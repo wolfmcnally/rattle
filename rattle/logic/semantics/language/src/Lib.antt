@@ -5,6 +5,7 @@
 
 pub mod Syntax
 pub mod Target
+pub mod Wasm32
 pub mod Types
 pub mod Value
 pub mod Floats

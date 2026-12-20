@@ -312,6 +312,11 @@ pub enum LoadError {
 
 impl Session {
     /// Call this before the first [`Self::load`].
+    pub fn set_wasm32(&mut self, selected: bool) {
+        self.configuration.is_wasm32 = selected;
+    }
+
+    /// The same holds here.
     pub fn set_features(&mut self, features: Vec<String>) {
         self.configuration.features = features;
     }

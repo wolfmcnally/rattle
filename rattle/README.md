@@ -22,7 +22,7 @@ The final `rattle` executable is not verified, since it statically links AnTT an
 
 ## Limitations
 
-Rattle only supports x86-64 Linux. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
+Rattle builds executables for x86-64 Linux. It can also [check a closed program for wasm32](#checking-a-32-bit-program) through MIR. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
 
 A verified program can still abort by running out of stack or heap, and the backend's theorem allows a stack overflow at any call. [The threat model](docs/THREAT_MODEL.md) enumerates the trusted base and lists known holes.
 
@@ -60,6 +60,36 @@ Bootstrapping the compiler takes four to six hours on 12 cores with 32 GiB of me
 ```
 
 This builds AnTT with Cargo, uses AnTT to build a first compiler, and then rebuilds the compiler with itself four times, checking that the last two builds match byte for byte. The result is in `build/rattle`. A healthy run can be silent for an hour, and it prints a harmless note that some functions aren't compiled. After editing the compiler or the logic, run `./bootstrap.sh build/rattle` to rebuild from your existing compiler in about 45 minutes.
+
+## Checking a 32-bit program
+
+After [building from source](#building-from-source), use Bash from this directory on x86-64 Linux. The [example](tests/target-width/main.rt) checks the largest unsigned 32-bit word and uses `core` to add two to forty. Run the [standalone check](tests/target-width/check.sh) with a new output directory. Allow about 8 GiB of additional space. Keep the directory and source paths in place while reusing the proofs.
+
+```sh
+bash tests/target-width/check.sh build/width
+```
+
+The script compares the default and explicit native invocations, checks the same source for wasm32, and challenges the result with a larger word, a false postcondition, unsupported operations and files from the other target. The two native executables return 42. The narrow verdict is a text file. The checked statement, including the quoted program and claim, is in `build/width/wasm32/verdict.statement`.
+
+To try the link yourself, load the logic arguments and the theorem of the sliced `core` dependency. The script writes one argument per line.
+
+```sh
+mapfile -t narrow < build/width/wasm32/args
+```
+
+```sh
+build/rattle verdict --target wasm32 --crate-name width --output build/checked-width "${narrow[@]}" build/width/wasm32/width.theorem
+```
+
+```sh
+cat build/checked-width
+```
+
+Try replacing just the last path with `build/width/x86_64-linux/width.theorem`. The compiler should name the expected and supplied targets and refuse the verdict. Use a fresh output name for each experiment.
+
+Choose `--target wasm32` on every step. The supported steps are `interface`, `codegen-interface`, `logic`, `contracts`, `theorem` and `verdict`. Use separate directories for each target. Omission selects `x86_64-linux`. A crate can limit its builds with `#![targets("x86_64-linux")]` or `#![targets("wasm32")]`. Portable proofs still have to justify their word-size assumptions.
+
+The narrow claim is `IsVerified` for MIR with a no-argument entry point, an empty input model and silent reports. It has little-endian four-byte pointers and machine words, alignment capped at eight for integers, and 65,536-byte pages. The closed profile rejects foreign code and assembly, indirect dispatch, coroutine resumption, vector operations, thread locals, atomics, mapping and unsupported intrinsics in the retained program. Only sliced dependencies can drop unused items. Constant evaluation supports scalar layout queries and word arithmetic. Unsupported representations and byte-level operations can prevent a build. The checked claim stops at MIR. There is no Wasm module, runtime or assertion about emitted Wasm bytes.
 
 ## Testing
 

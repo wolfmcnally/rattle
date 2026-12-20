@@ -1,0 +1,59 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The closed host contributes no statics, arguments or foreign code. Panic reports show zero bytes.
+mod Proofs {𝓁} where
+from RattleDescriptions.Linking.HostFacts {𝓁} use
+    HasSystemCall, HasTarget, Supports, SupportsAtomicPointers, fact_for_call
+from RattleDescriptions.Use {𝓁} use Host
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Wasm32 use Agrees, wasm32
+from RattleOwnership.Values use IsValidTarget
+from RattleSep.Operations.Reports {𝓁} use report_signature
+from RattleSpecs.ThisTarget use targeting
+from RattleStatements.Linking.Bare {𝓁} use bare_calls, reports_silently
+from RattleStatements.Linking.Launching {𝓁} use no_loader
+from RattleStatements.Linking.Programs {𝓁} use KnownHost, nothing_foreign
+from std.List use [], ◌∷◌
+from std.Path use refl
+
+pub valid : IsValidTarget wasm32
+valid = record {
+  pointer_align = (2, refl);
+  int_max_align = (3, refl);
+  max_atomic_size = (2, refl);
+  page_size = (16, refl);
+  pointers_fit = omega;
+  has_futexes = omega;
+}
+
+-- Reduce the semantics of the actual scalar layouts, including the coupling of float and integer alignment.
+pub layouts : Agrees [ 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 16, 8, 4294967296, 2147483647, 1073741824, 65536 ]
+layouts = refl
+
+abbrev pub host : CompilationConfig → Host
+host limits = record { target = wasm32; limits = limits; system_calls = bare_calls }
+
+abbrev pub known : (limits : CompilationConfig) → KnownHost (host limits)
+known limits = record {
+  valid = valid;
+  foreign = nothing_foreign;
+  loading = no_loader;
+  facts = [
+    record {
+      id = 0;
+      Holds = Supports;
+      proof = record { aligns_atomics = omega; aligns_pages = refl };
+    },
+    record {
+      id = 1;
+      Holds = SupportsAtomicPointers;
+      proof = record { aligned = refl; wide = omega; aligns_words = omega };
+    },
+    record { id = 3; Holds = HasTarget (targeting wasm32); proof = record { it = refl } },
+    record {
+      id = fact_for_call "report";
+      Holds = HasSystemCall "report" report_signature;
+      proof = reports_silently wasm32;
+    },
+  ];
+}

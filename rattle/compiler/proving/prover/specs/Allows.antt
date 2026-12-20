@@ -152,4 +152,5 @@ allowances = [
   ("verdict::layer::Layer::impl-Drop::drop", fallible_allocations),
   ("verdict::staged::Host::impl-Clone::clone", no_more),
   ("verdict::staged::impl-Host::has_stand_ins", no_more),
+  ("verdict::wasm32::impl-Prover::check_wasm32", unrestricted),
 ]

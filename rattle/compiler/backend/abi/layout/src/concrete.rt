@@ -76,7 +76,16 @@ pub enum Former {
 }
 
 impl Concrete {
-    /// `usize` is `u64`, and `isize` is `i64`.
+    /// The selected words for scalar evaluation. A term still needs its environment.
+    pub fn wasm32_type(ty: Ty) -> Ty {
+        match ty {
+            Ty::Usize => Ty::Int(IntTy::U32),
+            Ty::Isize => Ty::Int(IntTy::I32),
+            _ => ty,
+        }
+    }
+
+    /// On x86-64, `usize` is `u64`, and `isize` is `i64`.
     #[inline]
     pub fn scalar(ty: Ty) -> Self
         requires { is_scalar ty ≡ true }

@@ -74,6 +74,7 @@ pub fn check_starts(
     theorem: &Theorem,
     number: u32,
     limits: CompilationConfig,
+    is_wasm32: bool,
     typing: &mut Module,
 ) {
     let (place, mut offset) = (theorem.place(), 0u32);
@@ -89,7 +90,7 @@ pub fn check_starts(
 
         let name = start_name(it.id());
         let is_right = guards("IsAsDescribed")
-            .apply(target())
+            .apply(target(is_wasm32))
             .apply(quote_limits(limits))
             .apply(place.cite(theorem.code_library(), "code"))
             .apply(place.cite(Library::Typing, "headers"));
@@ -97,7 +98,7 @@ pub fn check_starts(
         let location = Location::new(number, Span::new(offset, 0));
         typing.define_opaque(
             &name,
-            crate::target::for_the_build(statement),
+            crate::target::for_target(statement, is_wasm32),
             Term::lambda("_", linking("refl")),
             Some(location),
         );

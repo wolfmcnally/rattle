@@ -108,7 +108,8 @@ fn next_one(bits: u64, start: usize) -> usize
     ensures found { result + 1 < 2 ^ usize_bits → test_bit bits result ≡ true }
 {
     if start >= 64 || bits >> start == 0 {
-        return usize::MAX;
+        // Keep the sentinel relative to the proof's target even after constant folding.
+        return !0usize;
     }
     start + (bits >> start).trailing_zeros() as usize
 }

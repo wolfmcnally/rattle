@@ -5,6 +5,7 @@
 
 use driver::Tests;
 use limits::{CompilationConfig, EffortConfig};
+use resolve::BuildTarget;
 use runtime::RuntimeConfig;
 
 pub const USAGE: &str = "\
@@ -34,6 +35,8 @@ steps:
   test-list ROOT          write each test's id and name, and how it has to end
 
 options:
+  --target NAME             x86_64-linux (default) or wasm32 (closed MIR verdict only)
+                             use the same selection for each step and separate output paths
   --unproved                allow an executable with no verdict; build and link require this
   --incremental             make build run again for each line of its standard input, redoing only
                             what has changed; it prints `ok` or `failed` after each build
@@ -181,6 +184,7 @@ pub enum Level {
 #[derive(Drop)]
 pub struct Arguments<'a> {
     pub step: Step,
+    pub is_wasm32: bool,
     pub crate_name: &'a str,
     pub library_crates: Vec<&'a str>,
     /// Each with its crate's name first.
@@ -239,6 +243,7 @@ impl<'a> Arguments<'a> {
         let mut words = words.iter();
         let mut arguments = Arguments {
             step: parse_step(words.next().map_or("", |word| word.as_str()))?,
+            is_wasm32: false,
             crate_name: "",
             library_crates: Vec::new(),
             features: Vec::new(),
@@ -291,6 +296,8 @@ impl<'a> Arguments<'a> {
         };
 
         let mut allows_unproved = false;
+        let mut has_target = false;
+        let mut native_option = None;
         while let Some(word) = words.next() {
             if word.starts_with("-O") || word.as_str() == "--baseline" {
                 arguments.set_level(word.as_str())?;
@@ -324,7 +331,23 @@ impl<'a> Arguments<'a> {
             } else if word.as_str() == "--no-fallback" {
                 arguments.refuses_fallback = true;
             } else if let Some(value) = words.next() {
-                arguments.set(word.as_str(), value.as_str())?;
+                let option = word.as_str();
+                if option == "--target" {
+                    if has_target {
+                        return Err(String::from("error: give `--target` only once"));
+                    }
+                    has_target = true;
+                    arguments.is_wasm32 = match BuildTarget::named(value.as_str()) {
+                        Some(BuildTarget::Wasm32) => true,
+                        Some(BuildTarget::X64Linux) => false,
+                        None => return Err(format!("error: unknown target `{value}`")),
+                    };
+                } else {
+                    if matches!(option, "--processor" | "--stack-size" | "--table-space" | "--foreign-stack") {
+                        native_option = Some(option);
+                    }
+                    arguments.set(option, value.as_str())?;
+                }
             } else {
                 return Err(format!("error: `{word}` needs a value"));
             }
@@ -335,6 +358,12 @@ impl<'a> Arguments<'a> {
         }
         if arguments.profile.is_some() && !matches!(arguments.level(), Level::O3) {
             return Err(String::from("error: only -O3 takes a `--profile`"));
+        }
+        if arguments.is_wasm32 {
+            if let Some(option) = native_option {
+                return Err(format!("error: wasm32 doesn't take `{option}`"));
+            }
+            arguments.check_wasm32()?;
         }
         check_unproved(arguments.step, allows_unproved)?;
         arguments.check_incremental()?;
@@ -368,6 +397,34 @@ impl<'a> Arguments<'a> {
         }
         arguments.check_outputs()?;
         Ok(arguments)
+    }
+
+    /// The bootstrap and listing drivers only have the native backend.
+    pub fn parse_native(words: &'a [String]) -> Result<Self, String> {
+        let arguments = Self::parse(words)?;
+        if arguments.is_wasm32 {
+            return Err(String::from("error: this compiler supports only x86_64-linux"));
+        }
+        Ok(arguments)
+    }
+
+    fn check_wasm32(&self) -> Result<(), String> {
+        if !matches!(
+            self.step,
+            Step::Interface | Step::CodegenInterface | Step::Logic | Step::Contracts
+                | Step::Theorem | Step::Verdict
+        ) {
+            return Err(String::from("error: wasm32 supports only interface, codegen-interface, logic, contracts, theorem and verdict"));
+        }
+        if self.image.is_some() || !self.axioms.is_empty() || !self.logic_axioms.is_empty()
+            || self.writes_mir || !self.bodies.is_empty() || !self.if_io_tests.is_empty()
+            || self.level.is_some() || self.fuel.is_some() || self.refuses_fallback
+            || self.is_whole_program || self.asks_for_notes
+            || self.tests == Tests::Kept || self.is_trial || !self.only.is_empty()
+        {
+            return Err(String::from("error: wasm32 requires a closed proof without axioms, conditional steps or native code generation"));
+        }
+        Ok(())
     }
 
     /// It proves nothing, and finds a built crate's files beside its interface.

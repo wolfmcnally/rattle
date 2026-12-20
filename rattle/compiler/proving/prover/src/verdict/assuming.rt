@@ -166,14 +166,20 @@ impl Prover {
 
 /// Those that the program's MIR or proofs name. antt refuses the link if one is left out.
 #[never_panics]
-fn find_imports(theorems: &[Theorem]) -> Result<Vec<Import>, Vec<Error>> {
-    let (mut named, mut imports, mut errors) = (BTreeSet::new(), Vec::new(), Vec::new());
+pub(super) fn named_by(theorems: &[Theorem]) -> BTreeSet<ItemId> {
+    let mut named = BTreeSet::new();
     'naming: for theorem in theorems {
         named.extend(theorem.mir.ids());
         named.extend(theorem.named.as_slice().iter().copied());
         named.extend(theorem.used.as_slice().iter().map(|it| it.0));
     }
+    named
+}
 
+#[never_panics]
+fn find_imports(theorems: &[Theorem]) -> Result<Vec<Import>, Vec<Error>> {
+    let named = named_by(theorems);
+    let (mut imports, mut errors) = (Vec::new(), Vec::new());
     'crates: for theorem in theorems {
         'foreign: for it in theorem.foreign.as_slice() {
             if !named.contains(&it.id()) {
@@ -300,6 +306,7 @@ fn program_theorem(
     define_axioms(&mut program, theorems, &added, stacked, imports, limits);
 
     let host = Host {
+        is_wasm32: false,
         limits,
         has_routines: false,
         has_imports: true,
@@ -390,7 +397,7 @@ fn statement(code: Term, main_crate: &str, limits: CompilationConfig) -> Term {
     let contracts = statements::Library::Contracts.path(main_crate);
     let is_verified = verified("IsVerifiedBeside")
         .apply(Term::Innermost(1))
-        .apply(staged::target())
+        .apply(staged::target(false))
         .apply(staged::quote_limits(limits))
         .apply(cite("RattleLinux", "SystemCalls", "linux_calls"))
         .apply(cite("RattleLinuxInputs", "Inputs", "linux_loader"))

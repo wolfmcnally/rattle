@@ -37,6 +37,7 @@ pub enum Lacks {
 #[derive(Drop)]
 pub struct KnownLogic {
     list: Vec<u8>,
+    pub is_wasm32: bool,
 }
 
 /// A library's files as they were hashed, for `antt::Project::hold_folder`.
@@ -49,7 +50,7 @@ pub struct Files {
 impl KnownLogic {
     /// `libraries` has each one's name and folder, and the result each one's files.
     #[unconfined]
-    pub fn new(declared: &str, libraries: &[(&str, &str)]) -> Result<(Self, Vec<Files>), Error>
+    pub fn new(is_wasm32: bool, declared: &str, libraries: &[(&str, &str)]) -> Result<(Self, Vec<Files>), Error>
         panics_only_if { AnttMayPanic }
     {
         let built = logic_hashes::HASHES.as_bytes();
@@ -72,7 +73,14 @@ impl KnownLogic {
         if lines.next().is_some() || !list.starts_with(built) {
             return Err(Error::TooFewLibraries);
         }
-        Ok((KnownLogic { list }, files))
+        let mut tagged = target_line(is_wasm32).to_vec();
+        tagged.extend_from_slice(&list);
+        Ok((KnownLogic { list: tagged, is_wasm32 }, files))
+    }
+
+    #[never_panics]
+    pub fn other_target(&self, file: &[u8]) -> bool {
+        file.starts_with(target_line(!self.is_wasm32))
     }
 
     #[never_panics]
@@ -123,6 +131,10 @@ impl KnownLogic {
         }
         Ok(contents)
     }
+}
+
+fn target_line(is_wasm32: bool) -> &'static [u8] {
+    if is_wasm32 { b"target: wasm32\n" } else { b"target: x86_64-linux\n" }
 }
 
 /// A file's list and its contents.

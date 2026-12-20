@@ -60,8 +60,14 @@ pub fn logic(arguments: &Arguments<'_>) -> Result<(), String>
 fn begin_logic(known: &KnownLogic, folder: &str) -> Result<(), String> {
     let begun = format!("{folder}/begun");
     let is_used = std::fs::read_dir(folder).is_ok_and(|mut it| it.next().is_some());
-    if is_used && !matches!(disk::read(&begun), Ok(list) if known.adds_to(&list)) {
-        return Err(format!("error: {folder} was made from other files; empty it"));
+    if is_used {
+        match disk::read(&begun) {
+            Ok(list) if known.adds_to(&list) => {}
+            Ok(list) if known.other_target(&list) => {
+                return Err(header::wrong_target(folder, known.is_wasm32));
+            }
+            _ => return Err(format!("error: {folder} was made from other files; empty it")),
+        }
     }
     std::fs::create_dir_all(folder).map_err(|error| disk::cannot("create", folder, &error))?;
     disk::write(&begun, &known.stamp(&[]))
@@ -516,6 +522,18 @@ pub fn verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
     let (prover, known) = start(arguments)?;
     let (theorems, proved, ids) = read_theorems(arguments, &known, pool)?;
 
+    if arguments.is_wasm32 {
+        prover
+            .check_wasm32(theorems, &proved, arguments.crate_name, arguments.limits)
+            .map_err(without_sources)?;
+        note_limits(arguments.limits)?;
+        let report = format!(
+            "checked MIR: {}::main on wasm32\nstatement: RattleGuarantees.Verified.IsVerified\nclaim: claim_of main-claim on the empty model\nloader: no_loader, calls: bare_calls\npointer and word: 4 bytes, alignment 4, little endian\npage: 65536 bytes\naxioms: none\n",
+            arguments.crate_name
+        );
+        return disk::write(arguments.output, report.as_bytes());
+    }
+
     let verdict = prover
         .check_program(
             theorems,
@@ -671,7 +689,7 @@ fn known_logic_of(arguments: &Arguments<'_>) -> Result<(KnownLogic, Vec<Files>),
         libraries.push(name_and_path(word)?);
     }
 
-    match KnownLogic::new(&declared, &libraries) {
+    match KnownLogic::new(arguments.is_wasm32, &declared, &libraries) {
         Ok(known) => Ok(known),
         Err(known_logic::Error::TooFewLibraries) => Err(String::from(
             "error: this step needs more of the logic's libraries",
@@ -702,16 +720,24 @@ fn start(arguments: &Arguments<'_>) -> Result<(Prover, KnownLogic), String>
     }
 
     let (mut known, files) = known_logic_of(arguments)?;
-    if let Some(checked) = arguments.checked_logic
-        && !matches!(disk::read(&list_in(checked)), Ok(list) if known.is_within(&list))
-    {
-        return Err(format!("error: {checked} is out of date; run the logic step again"));
+    if let Some(checked) = arguments.checked_logic {
+        match disk::read(&list_in(checked)) {
+            Ok(list) if known.is_within(&list) => {}
+            Ok(list) if known.other_target(&list) => {
+                return Err(header::wrong_target(checked, known.is_wasm32));
+            }
+            _ => return Err(format!("error: {checked} is out of date; run the logic step again")),
+        }
     }
     for accepted in &arguments.logic_axioms {
         known.accept_axiom(accepted);
     }
 
-    let cache = format!("{}.cache", arguments.output);
+    let cache = if arguments.is_wasm32 {
+        format!("{}.wasm32.cache", arguments.output)
+    } else {
+        format!("{}.cache", arguments.output)
+    };
     let mut prover = Prover::new(
         logic_of(arguments, files)?,
         &cache,
@@ -804,7 +830,7 @@ fn read_stored(stored: StoredInterface) -> Result<Interface, String> {
 #[never_panics]
 fn stamped<T: Encode>(known: &KnownLogic, value: &T) -> [Vec<u8>; 2] {
     [
-        header::new(Kind::Proof, Versions::none()),
+        header::new(Kind::Proof(known.is_wasm32), Versions::none()),
         known.stamp(&encoding::to_bytes(value)),
     ]
 }
@@ -817,7 +843,7 @@ fn read<T: Encode>(known: &KnownLogic, path: &str) -> Result<T, String> {
 
 #[never_panics]
 fn decode<T: Encode>(known: &KnownLogic, path: &str, file: &[u8]) -> Result<T, String> {
-    let (_, stamped) = header::check(path, file, Kind::Proof)?;
+    let (_, stamped) = header::check(path, file, Kind::Proof(known.is_wasm32))?;
     let contents = match known.contents_of(stamped) {
         Ok(contents) => contents,
         Err(Lacks::Library) => return Err(format!("error: {path} wasn't made in this logic")),

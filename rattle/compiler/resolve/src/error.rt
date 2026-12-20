@@ -115,6 +115,9 @@ pub enum Error {
     RepeatedAttribute,
     UnknownEdition,
     UnknownTarget,
+    WideConstant,
+    WordRepr,
+    UnsupportedTarget(BuildTarget),
     DependencyLacksTarget(BuildTarget),
 
     CrateNameTaken,
@@ -384,6 +387,11 @@ impl Error {
             Error::RepeatedAttribute => "this attribute is given twice",
             Error::UnknownEdition => "unknown edition",
             Error::UnknownTarget => "unknown target",
+            Error::WideConstant => "constant does not fit a 32-bit word on wasm32",
+            Error::WordRepr => "a word-sized enum representation is not supported on wasm32",
+            Error::UnsupportedTarget(target) => {
+                return format!("this crate doesn't support `{}`", target.name());
+            }
             Error::DependencyLacksTarget(target) => {
                 return format!(
                     "this crate supports `{}`, but one of its dependencies doesn't",

@@ -37,7 +37,7 @@ fn run(words: &[String]) -> Result<(), String> {
         "mir" => mir()?,
         "file" | "terms" => cut(words)?,
         _ => {
-            let arguments = Arguments::parse(words)?;
+            let arguments = Arguments::parse_native(words)?;
             cli::disk::remove_old_output(arguments.output)?;
             return cli::compile(&arguments, &Pool::new(arguments.threads.unwrap_or(1)));
         }

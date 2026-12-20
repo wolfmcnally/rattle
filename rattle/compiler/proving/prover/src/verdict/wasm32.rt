@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A checked MIR program for a closed host. This result cannot be passed to a machine backend.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+use super::layer::layers_of;
+use super::staged::{self, Host, by_refl, define_crates, is_verified, program_path, quote_limits};
+use super::{add_interfaces, find_too_deep, main_of, owners, quoting};
+use crate::instances::find_added;
+use crate::layers::stack;
+use crate::layouts::{Shown, crate_is_typed};
+use crate::link::slices::{add_slices, cut_to_slices};
+use crate::select::find_missing;
+use crate::target::{for_target, instantiate};
+use crate::{Error, Prover, Theorem};
+use antt::{Module, StoredInterface, Term};
+use base::Name;
+use goals::Library;
+use layout::Layout;
+use limits::CompilationConfig;
+use mir::{AllStatements, Constant, Declaration, Format, FunctionRef, IntTy, Intrinsic, Rvalue, Statement, Ty};
+use quote::{cite, quote_id};
+
+impl Prover {
+    /// Always reconstruct typing and static initialization in the selected target.
+    pub fn check_wasm32(
+        &self,
+        mut theorems: Vec<Theorem>,
+        proved: &[StoredInterface],
+        main_crate: &str,
+        limits: CompilationConfig,
+    ) -> Result<(), Vec<Error>>
+        panics_only_if { AnttMayPanic }
+    {
+        owners::check_program(&theorems)?;
+        cut_to_slices(&mut theorems);
+        // The foreign and assembly catalogs are crate-wide even after slicing.
+        let named = super::assuming::named_by(&theorems);
+        for it in &theorems {
+            for import in it.foreign.as_slice() {
+                if named.contains(&import.id()) {
+                    return Err(vec![Error::Wasm32(import.name().clone(), "foreign code")]);
+                }
+            }
+            for assembly in it.assembly.as_slice() {
+                if named.contains(&assembly.id()) {
+                    return Err(vec![Error::Wasm32(assembly.name().clone(), "assembly code")]);
+                }
+            }
+            closed(it).map_err(|error| vec![error])?;
+        }
+        let mut missing = find_missing(&theorems, main_crate);
+        missing.append(&mut find_too_deep(&theorems, limits));
+        if !missing.is_empty() {
+            return Err(missing);
+        }
+
+        let stacked = stack(&theorems)?;
+        let added = find_added(&stacked).map_err(|error| vec![error])?;
+        let mut project = self.project();
+        add_interfaces(&mut project, proved);
+        add_slices(&mut project, &theorems, &added, &stacked);
+
+        let all: Vec<Shown<'_>> = theorems.iter().map(|it| Shown::by(it)).collect();
+        let mut number = 0u32;
+        for it in &theorems {
+            project.add_module(
+                it.place().path(Library::Typing),
+                crate_is_typed(it, number, &all, limits, true),
+            );
+            number = number.saturating_add(1);
+        }
+
+        let stacked: Vec<&Theorem> = stacked.iter().map(|it| it.1).collect();
+        let layers = layers_of(&stacked);
+        quoting::add_all(&mut project, &layers);
+
+        let host = Host { limits, is_wasm32: true, has_routines: false, has_imports: false };
+        let mut program = Module::new();
+        program.take_level();
+        by_refl(&mut program, "layouts_agree", layouts());
+        define_crates(&mut program, &theorems, added);
+        let proof = is_verified(&mut program, &stacked, main_crate, &host);
+        let about = statement(Term::Innermost(0), main_crate, limits);
+        let carried = quoting::carry(&mut program, &layers, Term::lambda("code", about), proof);
+        instantiate(&mut program, true);
+
+        let stated = statement(quoting::code(&layers), main_crate, limits);
+        program.define_opaque("theorem", for_target(stated, true), for_target(carried, true), None);
+        project.add_module(program_path(), program);
+        let axioms = self.check_generated(project)?;
+        if !axioms.is_empty() {
+            return Err(vec![Error::Wasm32(Name::new(main_crate), "the program requires axioms")]);
+        }
+        Ok(())
+    }
+}
+
+/// The empty loader's model is the empty input list. State the claim for the actual quoted code.
+fn statement(code: Term, main_crate: &str, limits: CompilationConfig) -> Term {
+    let contracts = statements::Library::Contracts.path(main_crate);
+    let guarantee = cite("RattleDescriptions", "Program", "claim_of")
+        .apply(Term::global(&contracts, "main-claim"))
+        .apply(cite("RattleOwnership", "Model", "nil"));
+    let launcher = Term::project(staged::staged("Launching", "no_loader"), "launcher");
+    cite("RattleGuarantees", "Verified", "IsVerified")
+        .apply(staged::target(true))
+        .apply(quote_limits(limits))
+        .apply(staged::staged("Bare", "bare_calls"))
+        .apply(Term::project(launcher, "loader"))
+        .apply(code)
+        .apply(quote_id(main_of(main_crate)))
+        .apply(Term::lambda("_", guarantee))
+}
+
+fn layouts() -> Term {
+    let mut values = Vec::new();
+    for ty in [
+        Ty::RawPointer, Ty::Usize, Ty::Isize, Ty::Int(IntTy::U64),
+        Ty::Float(Format::Binary64), Ty::Int(IntTy::U128),
+    ] {
+        if let Some(it) = Layout::wasm32_scalar(ty) {
+            values.push(Term::Number(it.size()));
+            values.push(Term::Number(it.align()));
+        }
+    }
+    for value in [
+        limits::WASM32_ADDRESS_SPACE, limits::WASM32_MAX_TYPE_BYTES,
+        limits::WASM32_MAX_ALIGN, limits::WASM32_PAGE_SIZE,
+    ] {
+        values.push(Term::Number(value));
+    }
+    cite("RattleLanguage", "Wasm32", "Agrees").apply(statements::list(values))
+}
+
+/// The semantics permits atomics even on a target without threads. A closed verdict also
+/// excludes indirect calls, so no table or foreign function can supply a service at runtime.
+fn closed(theorem: &Theorem) -> Result<(), Error> {
+    for it in theorem.mir.declarations() {
+        match it.item().get() {
+            Declaration::ThreadLocal(_) => return Err(Error::Wasm32(it.name().clone(), "thread local")),
+            Declaration::Static(item) => {
+                for part in item.initial.parts() {
+                    if matches!(part, Constant::Table(_) | Constant::Function(..)) {
+                        return Err(Error::Wasm32(it.name().clone(), "indirect dispatch in a static"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for it in theorem.mir.functions() {
+        let reject = |reason| Error::Wasm32(it.name().clone(), reason);
+        if matches!(it.item().get().entry, mir::Entry::Resume(..)) {
+            return Err(reject("coroutine resumption"));
+        }
+        if goals::has_wide_word(it.item().get()) {
+            return Err(reject("a machine word requires 64 bits, but wasm32 has 32-bit words"));
+        }
+        for step in AllStatements::new(it.item().get().body) {
+            match step {
+                Statement::Vector(..) => return Err(reject("vector operation")),
+                Statement::WithWitness(..)
+                | Statement::Call(_, FunctionRef::Indirect(_) | FunctionRef::IndirectC(_), _)
+                | Statement::Assign(_, Rvalue::FunctionPointer(_) | Rvalue::TablePointer(_)
+                    | Rvalue::CFunctionPointer(_)) => return Err(reject("indirect dispatch")),
+                Statement::Assign(_, Rvalue::ThreadLocalPointer(_)) => return Err(reject("thread local")),
+                Statement::Assign(_, Rvalue::Intrinsic(intrinsic, _)) => match intrinsic {
+                    Intrinsic::Wide(..) | Intrinsic::FunnelShl | Intrinsic::FunnelShr
+                    | Intrinsic::Select(_) | Intrinsic::Repeat(_) | Intrinsic::BlackBox(_)
+                    | Intrinsic::Transmute(..) | Intrinsic::SpinLoop => {}
+                    Intrinsic::SystemCall(call) if call.name() == b"report" => {}
+                    Intrinsic::AtomicLoad(..) | Intrinsic::AtomicStore(..) | Intrinsic::Swap(..)
+                    | Intrinsic::CompareExchange(..) | Intrinsic::Fetch(..) | Intrinsic::Fence =>
+                        return Err(reject("atomic operations are unsupported")),
+                    _ => return Err(reject("unsupported intrinsic or host service")),
+                },
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}

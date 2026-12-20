@@ -30,6 +30,7 @@ pub struct TestBelow {
 #[derive(Clone, Drop)]
 pub struct Configuration {
     pub tests: Tests,
+    pub is_wasm32: bool,
     /// Each value for which `feature = ".."` holds.
     pub features: Vec<String>,
     pub has_debug_assertions: bool,
@@ -46,6 +47,7 @@ impl Configuration {
     pub fn without_features(tests: Tests) -> Self {
         Configuration {
             tests,
+            is_wasm32: false,
             features: Vec::new(),
             has_debug_assertions: true,
             edition: Configuration::NEWEST_EDITION,
@@ -134,7 +136,8 @@ impl Conditions<'_> {
         Ok(match name {
             "test" => self.configuration.tests == Tests::Kept,
             "debug_assertions" => self.has_debug_assertions(),
-            "true" | "unix" => true,
+            "true" => true,
+            "unix" => !self.configuration.is_wasm32,
             _ => false,
         })
     }
@@ -145,6 +148,11 @@ fn has_value(configuration: &Configuration, name: &str, value: &str) -> bool {
         "feature" => configuration.has_feature(value),
         "panic" => value == "abort",
         "target_abi" | "target_env" => value.is_empty(),
+        "target_arch" if configuration.is_wasm32 => value == "wasm32",
+        "target_family" if configuration.is_wasm32 => value == "wasm",
+        "target_has_atomic" if configuration.is_wasm32 => false,
+        "target_os" if configuration.is_wasm32 => value == "unknown",
+        "target_pointer_width" if configuration.is_wasm32 => value == "32",
         "target_arch" => value == "x86_64",
         "target_endian" => value == "little",
         "target_family" => value == "unix",

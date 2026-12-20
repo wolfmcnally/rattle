@@ -30,6 +30,7 @@ pub(crate) const TYPE_OVERFLOW: Outcome = Outcome::Aborted(AbortKind::TypeOverfl
 #[partial]
 pub(crate) struct Evaluator<'a> {
     pub(crate) types: Types<'a>,
+    pub(crate) is_wasm32: bool,
     pub(crate) program: &'a Program,
     pub(crate) world: World,
     /// The values that the running `decode` has begun.
@@ -251,7 +252,13 @@ impl Evaluator<'_> {
               result
         }
     {
-        or_abort(self.types.layout(ty))
+        let extent = or_abort(self.types.layout(ty))?;
+        if self.is_wasm32
+            && (extent.size() > limits::WASM32_MAX_TYPE_BYTES || extent.align() > limits::WASM32_MAX_ALIGN)
+        {
+            return Err(TYPE_OVERFLOW);
+        }
+        Ok(extent)
     }
 
     /// Only a struct, an enum, an array or a vector has a shape.

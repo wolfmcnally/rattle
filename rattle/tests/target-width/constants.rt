@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Observe compile-time word arithmetic and layout through type-checked array lengths.
+const WIDTH: usize = !0usize >> 31;
+const NEGATIVE: isize = !0isize;
+const TOP: usize = usize::MAX;
+const SIZE: usize = core::mem::size_of::<usize>();
+const SIGNED: usize = core::mem::size_of::<isize>();
+const POINTER: usize = core::mem::size_of::<*const u8>();
+const ALIGNED: usize = core::mem::align_of::<*const u8>();
+const LARGE: usize = core::mem::align_of::<u128>();
+const FLOAT: usize = core::mem::align_of::<f64>();
+
+pub fn width() -> [u8; WIDTH] { [1; 1] }
+pub fn negative() -> [u8; (NEGATIVE + 2) as usize] { [1; 1] }
+pub fn high() -> [u8; TOP >> 31] { [1; 1] }
+pub fn size() -> [u8; SIZE] { [1; 4] }
+pub fn signed() -> [u8; SIGNED] { [1; 4] }
+pub fn pointer() -> [u8; POINTER] { [1; 4] }
+pub fn align() -> [u8; ALIGNED] { [1; 4] }
+pub fn large() -> [u8; LARGE] { [1; 8] }
+pub fn float() -> [u8; FLOAT] { [1; 8] }
+
+const LOW: isize = -2147483648isize;
+pub fn inside() -> [u8; (LOW + 2147483647 + 1) as usize] { [] }

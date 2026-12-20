@@ -27,11 +27,11 @@ const BUFFER_BYTES: usize = 64 << 10;
 /// Its items are decoded on first use.
 #[unconfined]
 pub fn open_layouts(path: &str) -> Result<(Versions, Layouts), String> {
-    layouts_in(path, read(path)?)
+    layouts_in(path, read(path)?, false)
 }
 
-pub(crate) fn layouts_in(path: &str, file: Vec<u8>) -> Result<(Versions, Layouts), String> {
-    let (versions, rest) = header::check(path, &file, Kind::CodegenInterface)?;
+pub(crate) fn layouts_in(path: &str, file: Vec<u8>, is_wasm32: bool) -> Result<(Versions, Layouts), String> {
+    let (versions, rest) = header::check(path, &file, Kind::CodegenInterface(is_wasm32))?;
     let start = file.len().saturating_sub(rest.len());
     match StoredUnit::from_vec(file, start, &versions.checksums()) {
         Some(unit) => Ok((versions, Layouts::Stored(Arc::new(unit)))),
@@ -40,8 +40,8 @@ pub(crate) fn layouts_in(path: &str, file: Vec<u8>) -> Result<(Versions, Layouts
 }
 
 #[unconfined]
-pub fn write_layouts(path: &str, versions: Versions, file: Vec<u8>) -> Result<(), String> {
-    write_chunks(path, &[header::new(Kind::CodegenInterface, versions), file])
+pub fn write_layouts(is_wasm32: bool, path: &str, versions: Versions, file: Vec<u8>) -> Result<(), String> {
+    write_chunks(path, &[header::new(Kind::CodegenInterface(is_wasm32), versions), file])
 }
 
 /// Reads what [`write_with_limits`] or `exports::write` wrote, and fails unless that was given the same
@@ -109,11 +109,11 @@ fn after_limits<'a>(
 
 #[unconfined]
 pub fn read_interface(path: &str) -> Result<(Versions, Interface), String> {
-    interface_in(path, read(path)?)
+    interface_in(path, read(path)?, false)
 }
 
-pub(crate) fn interface_in(path: &str, file: Vec<u8>) -> Result<(Versions, Interface), String> {
-    let (versions, rest) = header::check(path, &file, Kind::Interface)?;
+pub(crate) fn interface_in(path: &str, file: Vec<u8>, is_wasm32: bool) -> Result<(Versions, Interface), String> {
+    let (versions, rest) = header::check(path, &file, Kind::Interface(is_wasm32))?;
     let start = file.len().saturating_sub(rest.len());
     match Interface::from_bytes_at(file, start) {
         Ok(interface) => Ok((versions, interface)),
@@ -145,10 +145,10 @@ impl Summed {
 
 /// It takes what `to_bytes` gave.
 #[unconfined]
-pub fn write_interface(path: &str, interface: &Interface, file: Vec<u8>) -> Result<(), String> {
+pub fn write_interface(is_wasm32: bool, path: &str, interface: &Interface, file: Vec<u8>) -> Result<(), String> {
     let mut versions = Versions::none();
     versions.add_interface(interface);
-    write_chunks(path, &[header::new(Kind::Interface, versions), file])
+    write_chunks(path, &[header::new(Kind::Interface(is_wasm32), versions), file])
 }
 
 #[unconfined]

@@ -42,7 +42,7 @@ pub fn interface(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
 
     // The process is about to exit, so freeing this would only waste time.
     std::mem::forget(session);
-    disk::write_interface(arguments.output, &interface, file)
+    disk::write_interface(arguments.is_wasm32, arguments.output, &interface, file)
 }
 
 #[unconfined]
@@ -78,7 +78,7 @@ fn write_layouts(
     for (krate, checksum) in session.library_checksums() {
         versions.add_checksum(krate, checksum);
     }
-    disk::write_layouts(path, versions, file_of_layouts(arguments, &layouts))
+    disk::write_layouts(arguments.is_wasm32, path, versions, file_of_layouts(arguments, &layouts))
 }
 
 pub fn file_of_interface(interface: &Interface) -> Result<Vec<u8>, String> {
@@ -440,6 +440,7 @@ fn load(
     }
     session.omit_library();
     session.find_tests_below();
+    session.set_wasm32(arguments.is_wasm32);
     session.set_features(arguments.features_of(arguments.crate_name));
     session.set_debug_assertions(arguments.has_debug_assertions(arguments.crate_name));
     session.set_edition(arguments.edition_of(arguments.crate_name));
@@ -464,7 +465,7 @@ fn read_interfaces(
     pool: &Pool,
 ) -> Result<Vec<Interface>, String> {
     let mut interfaces = Vec::new();
-    let outcomes = pool.map(&arguments.interfaces, |path| read_interface(path, decoding));
+    let outcomes = pool.map(&arguments.interfaces, |path| read_interface(path, decoding, arguments.is_wasm32));
     for (outcome, path) in outcomes.into_iter().zip(&arguments.interfaces) {
         let (versions, interface, sum) = outcome?;
         used.add_dependency(&versions);
@@ -483,10 +484,11 @@ fn read_interfaces(
 fn read_interface(
     path: &str,
     decoding: Decoding,
+    is_wasm32: bool,
 ) -> Result<(Versions, Interface, Option<Summed>), String> {
     let file = disk::read(path)?;
-    let sum = sum_if_asked(path, &file, Kind::Interface, decoding)?;
-    let (versions, interface) = disk::interface_in(path, file)?;
+    let sum = sum_if_asked(path, &file, Kind::Interface(is_wasm32), decoding)?;
+    let (versions, interface) = disk::interface_in(path, file, is_wasm32)?;
     Ok((versions, interface, sum))
 }
 
@@ -512,8 +514,8 @@ fn read_codegen_interfaces(
     let mut interfaces = Vec::new();
     for path in &arguments.codegen_interfaces {
         let file = disk::read(path)?;
-        sums.extend(sum_if_asked(path, &file, Kind::CodegenInterface, decoding)?);
-        let (versions, layouts) = layouts_in(path, file, decoding)?;
+        sums.extend(sum_if_asked(path, &file, Kind::CodegenInterface(arguments.is_wasm32), decoding)?);
+        let (versions, layouts) = layouts_in(path, file, decoding, arguments.is_wasm32)?;
         used.add_dependency(&versions);
         interfaces.push(layouts);
     }
@@ -524,17 +526,18 @@ fn layouts_in(
     path: &str,
     file: Vec<u8>,
     decoding: Decoding,
+    is_wasm32: bool,
 ) -> Result<(Versions, Layouts), String> {
     match decoding {
         Decoding::AtOnce | Decoding::Summed => {
-            let (versions, stored) = disk::layouts_in(path, file)?;
+            let (versions, stored) = disk::layouts_in(path, file, is_wasm32)?;
             let unit = stored.to_unit();
             if stored.is_damaged() {
                 return Err(disk::damaged(path));
             }
             Ok((versions, Layouts::Made(unit)))
         }
-        Decoding::OnFirstUse => disk::layouts_in(path, file),
+        Decoding::OnFirstUse => disk::layouts_in(path, file, is_wasm32),
     }
 }
 

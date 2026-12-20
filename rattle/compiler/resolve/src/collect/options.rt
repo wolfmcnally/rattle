@@ -158,7 +158,9 @@ impl CrateSettings {
     }
 
     pub(crate) fn is_same(&self, other: &CrateSettings) -> bool {
-        self.edition.settings() == other.edition.settings() && self.by_module == other.by_module
+        self.configuration.is_wasm32 == other.configuration.is_wasm32
+            && self.edition.settings() == other.edition.settings()
+            && self.by_module == other.by_module
     }
 }
 
@@ -166,12 +168,18 @@ impl CrateSettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BuildTarget {
     X64Linux,
+    Wasm32,
 }
 
 impl BuildTarget {
-    fn named(name: &str) -> Option<BuildTarget> {
+    pub fn selected(is_wasm32: bool) -> BuildTarget {
+        if is_wasm32 { BuildTarget::Wasm32 } else { BuildTarget::X64Linux }
+    }
+
+    pub fn named(name: &str) -> Option<BuildTarget> {
         match name {
             "x86_64-linux" => Some(BuildTarget::X64Linux),
+            "wasm32" => Some(BuildTarget::Wasm32),
             _ => None,
         }
     }
@@ -179,23 +187,32 @@ impl BuildTarget {
     pub fn name(self) -> &'static str {
         match self {
             BuildTarget::X64Linux => "x86_64-linux",
+            BuildTarget::Wasm32 => "wasm32",
         }
     }
 }
 
 impl Definitions {
+    pub fn is_wasm32(&self) -> bool {
+        self.settings.configuration.is_wasm32
+    }
+
     /// Reads what only a crate's root can say. Dialects are found with the modules' items.
     pub(crate) fn read_options(
         &mut self,
         root: &File<'_>,
+        configuration: Option<&Configuration>,
         dependencies: &[Interface],
     ) -> Outcome<()> {
         // Its two forms say different things.
         only_attribute(root, "total")?;
         let edition = edition_of(root)?;
         self.settings = CrateSettings::new(edition);
+        if let Some(config) = configuration {
+            self.settings.configuration = config.clone();
+        }
         self.main = main_of(root);
-        self.targets = targets(root, edition, dependencies)?;
+        self.targets = targets(root, edition, configuration, dependencies)?;
         Ok(())
     }
 
@@ -244,11 +261,6 @@ impl Definitions {
         }
 
         self.settings.extensions = files;
-        if let Some(root) = sources.first()
-            && let Some(configuration) = root.configuration()
-        {
-            self.settings.configuration = configuration.clone();
-        }
     }
 
     /// Whether an edit to one file changes what `main` claims. That can change the prelude, and `main`'s code.
@@ -331,19 +343,30 @@ fn crate_is_total(root: &File<'_>) -> bool {
     matches!(only_attribute(root, "total"), Ok(Some(mark)) if mark.arguments().is_empty())
 }
 
-/// The targets that a crate supports, in a fixed order. Each of its dependencies has to support them too.
+/// A configured build checks its selection. Keep the source list for portable proofs.
 fn targets(
     root: &File<'_>,
     edition: Edition,
+    configuration: Option<&Configuration>,
     dependencies: &[Interface],
 ) -> Outcome<Vec<BuildTarget>> {
+    let selected = configuration.map(|it| BuildTarget::selected(it.is_wasm32));
     let (span, targets) = match only_attribute(root, "targets")? {
         Some(attribute) => (attribute.name().span(), written_targets(attribute)?),
+        None if matches!(selected, Some(BuildTarget::Wasm32)) =>
+            (Span::new(0, 0), vec![BuildTarget::Wasm32]),
         None => (Span::new(0, 0), edition.default_targets()),
     };
 
+    if let Some(target) = selected && !targets.contains(&target) {
+        let location = if targets.is_empty() { Span::new(0, 0) } else { span };
+        return Err((location, Error::UnsupportedTarget(target)));
+    }
     for dependency in dependencies {
         for target in &targets {
+            if matches!(selected, Some(it) if it != *target) {
+                continue;
+            }
             if !dependency.targets().contains(target) {
                 return Err((span, Error::DependencyLacksTarget(*target)));
             }
@@ -420,6 +443,7 @@ impl Encode for BuildTarget {
     fn encode(&self, out: &mut Encoder) {
         match self {
             BuildTarget::X64Linux => 0u8.encode(out),
+            BuildTarget::Wasm32 => 1u8.encode(out),
         }
     }
 
@@ -427,6 +451,7 @@ impl Encode for BuildTarget {
     fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         match u8::decode(input)? {
             0 => Ok(BuildTarget::X64Linux),
+            1 => Ok(BuildTarget::Wasm32),
             _ => Err(input.error(DecodeErrorKind::InvalidValue)),
         }
     }

@@ -9,6 +9,7 @@ mod layer;
 pub(crate) mod owners;
 mod quoting;
 pub(crate) mod staged;
+mod wasm32;
 
 ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
 ghost { from Rattle.antt.specs.Project use definitions_of, libraries_of };
@@ -278,7 +279,7 @@ fn add_typing_of<level l>(
     if !matches!(theorem.typed_with, Some(own) if own.is_same(limits)) {
         project.add_module(
             theorem.place().path(Library::Typing),
-            crate_is_typed(theorem, number, all, limits),
+            crate_is_typed(theorem, number, all, limits, false),
         );
     } else if theorem.lower.is_none() {
         project.add_interface(&Interface::from_bytes(theorem.typing.as_slice().to_vec()));
@@ -320,6 +321,7 @@ fn program_theorem<level l>(
     let mut program = Module::new();
     program.take_level();
     let host = Host {
+        is_wasm32: false,
         limits,
         has_routines: !routines.is_empty(),
         has_imports: false,

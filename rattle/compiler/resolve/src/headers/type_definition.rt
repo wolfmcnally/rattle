@@ -142,6 +142,9 @@ pub(crate) fn type_with_fields<'a>(
         variants: Vec::new(),
     };
     let tag = tag_of(entry)?;
+    if definitions.is_wasm32() && matches!(tag, Some(IntTy::Usize | IntTy::Isize)) {
+        return Err((entry.item.span(), Error::WordRepr));
+    }
     let discriminants = builder.push_all(types, source, entry, tag)?;
 
     builder.mark_default(marked_default(definitions, entry)?);

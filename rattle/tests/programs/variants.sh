@@ -6,6 +6,10 @@
 # Bazel can't run inside a test, so this runs the compiler's steps on a copy, as bazel/ would.
 set -euo pipefail
 
+# Each concurrent program needs a full copy of the library proofs.
+variant_jobs=${VARIANT_JOBS:-4}
+[[ $variant_jobs == [1-4] ]] || { echo "VARIANT_JOBS must be 1 to 4" >&2; exit 1; }
+
 work=$1
 shift
 logic=(--untracked --logic-hashes "$LOGIC_HASHES")
@@ -1189,7 +1193,7 @@ check_in_copy() {
 
 programs=${VARIANTS:-"quadratic vec counter promised guard endless dekker queue cat echo variable cp linux replace cancel later separate families shapes lending steps triples marks allowing local destructors set allocator chosen noting writers operations boxes macros hello pointers lent_fields any impl_trait keyed text tied asm_identity assuming importing"}
 for program in $programs; do
-    while (($(jobs -r | wc -l) >= 4)); do wait -n || true; done
+    while (($(jobs -r | wc -l) >= variant_jobs)); do wait -n || true; done
     check_in_copy $program > "$work/$program.log" 2>&1 &
 done
 wait

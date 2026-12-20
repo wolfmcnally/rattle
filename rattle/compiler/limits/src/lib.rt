@@ -233,6 +233,17 @@ pub const MAX_ELEMENTS_IN_PLACE: u64 = 1 << 20;
 /// The most bytes in a type, which is the largest `isize`.
 pub const MAX_TYPE_BYTES: u64 = i64::MAX as u64;
 
+/// The narrow profile. Its checked layout agreement includes these bounds.
+pub const WASM32_ADDRESS_SPACE: u64 = 1 << 32;
+pub const WASM32_MAX_TYPE_BYTES: u64 = i32::MAX as u64;
+pub const WASM32_MAX_ALIGN: u64 = 1 << 30;
+pub const WASM32_PAGE_SIZE: u64 = 65536;
+
+/// Word constants use the compiler's 64-bit two's complement encoding at either width.
+pub fn fits_wasm32_isize(bits: u128) -> bool {
+    bits <= i32::MAX as u128 || (bits >= 0xffff_ffff_8000_0000 && bits <= u64::MAX as u128)
+}
+
 /// The most generic parameters and terms of an item, together.
 pub const MAX_TERMS: u32 = 1 << 24;
 

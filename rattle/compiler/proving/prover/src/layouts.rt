@@ -172,7 +172,7 @@ impl Prover {
             } else {
                 project.export(&library);
             }
-            let typed = crate_is_typed(it, checked::to_u32(number), &below, limits);
+            let typed = crate_is_typed(it, checked::to_u32(number), &below, limits, false);
             project.add_module(library, typed);
         }
 
@@ -218,13 +218,14 @@ fn largest_function(theorem: &Theorem) -> String {
     }
 }
 
-/// `typed : TypedCrate x86_64 limits`. A failed check has the crate's `number` for its file.
+/// `typed : TypedCrate target limits`. A failed check has the crate's `number` for its file.
 #[never_panics]
 pub fn crate_is_typed(
     theorem: &Theorem,
     number: u32,
     below: &[Shown<'_>],
     limits: CompilationConfig,
+    is_wasm32: bool,
 ) -> Module {
     let place = theorem.place();
 
@@ -259,7 +260,7 @@ pub fn crate_is_typed(
     let mut parts = Vec::new();
     for index in 0..=last {
         let arguments = vec![
-            target(),
+            target(is_wasm32),
             quote_limits(limits),
             code(),
             own("headers"),
@@ -284,10 +285,10 @@ pub fn crate_is_typed(
         .with("last_part", Term::Number(last))
         .with("parts", parts);
     let ty = staged("Headers", "TypedCrate")
-        .apply(target())
+        .apply(target(is_wasm32))
         .apply(quote_limits(limits));
     generated.define("typed", ty, checked.into_record(), None);
-    check_starts(theorem, number, limits, &mut generated);
+    check_starts(theorem, number, limits, is_wasm32, &mut generated);
     generated
 }
 

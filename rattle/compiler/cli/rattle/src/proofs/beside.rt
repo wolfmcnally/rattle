@@ -6,7 +6,7 @@
 use super::{decode, stamped};
 use crate::inputs::Inputs;
 use cli::arguments::Arguments;
-use cli::disk;
+use cli::{disk, header};
 use encoding::Encode;
 use known_logic::KnownLogic;
 
@@ -43,6 +43,8 @@ pub fn read<T: Encode>(
     let path = format!("{contracts}.{extension}");
     let file = disk::read(&path)?;
     if !made_from.had_beside(extension, &file) {
+        // A swapped target is more specific. Never decode a mismatched payload.
+        header::check(&path, &file, header::Kind::Proof(known.is_wasm32))?;
         return Err(format!("error: {path} wasn't made with {contracts}"));
     }
     decode(known, &path, &file)

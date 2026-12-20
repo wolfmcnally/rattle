@@ -266,6 +266,7 @@ impl Run {
         out: &mut Lowered,
     ) -> Result<Option<ItemId>, Error> {
         let mut options = options_for(scope.definitions.items(), target);
+        options.is_wasm32 = scope.definitions.is_wasm32();
         if let Some(left) = loaded.allowance {
             options.limits.max_constant_steps = options.limits.max_constant_steps.min(left);
         }
@@ -302,6 +303,13 @@ impl Run {
                 return Err(stopped(Stop::Unrepeatable));
             }
             Ok(declaration) => {
+                // The interpreter can keep typed temporaries in host storage, but a native
+                // byte offset into one must never escape into narrow MIR.
+                if options.is_wasm32 && let Declaration::Static(item) = declaration.get()
+                    && item.initial.parts().any(|part| matches!(part, Constant::Static(_, n) if n != 0))
+                {
+                    return Err(stopped(Stop::Ended(Outcome::Faulted(Fault::UnsupportedWasm32Constant))));
+                }
                 out.declare_packed(target.id, declaration);
                 if has_chosen_nan {
                     loaded.with_chosen_nans.insert(target.id);

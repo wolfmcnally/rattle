@@ -113,6 +113,13 @@ logic(
     visibility = ["//visibility:public"],
 )
 
+logic(
+    name = "wasm32_logic",
+    base = ":logic",
+    libraries = {"//logic/wasm32/host": "RattleWasm32Host"},
+    visibility = ["//visibility:public"],
+)
+
 checked_logic(
     name = "checked_logic",
     logic = ":logic",

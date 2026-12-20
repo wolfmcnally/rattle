@@ -269,6 +269,8 @@ impl<'a> Sources<'a> {
                     name.as_str(),
                     reason.as_str()
                 ),
+                Error::Wasm32(name, reason) =>
+                    format!("wasm32 cannot verify `{}`: {reason}\n", name.as_str()),
                 Error::NoImports => String::from(
                     "error: the program calls no foreign function, so it takes no `--image`\n\n",
                 ),

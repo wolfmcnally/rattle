@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![total]
+
+fn boundary() -> usize
+    ensures { result ≡ 4294967295 }
+{
+    4294967295usize
+}
+
+fn main() -> u8
+    ensures { result ≡ 42 }
+{
+    if boundary() == 4294967295usize {
+        40u8.wrapping_add(2)
+    } else {
+        1
+    }
+}

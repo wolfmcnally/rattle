@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:antt.bzl", "antt_library")
+
+antt_library(
+    name = "host",
+    deps = [
+        "//logic/descriptions",
+        "//logic/ownership",
+        "//logic/semantics/language",
+        "//logic/sep",
+        "//logic/specs",
+        "//logic/statements",
+    ],
+)

@@ -99,7 +99,16 @@ impl<'a> Evaluator<'a> {
                 Some(lane) => Ok(self.lane_of(lane, context.local(local)?.copy())?),
                 None => Ok(context.local(local)?.copy()),
             },
-            Operand::Constant(ty, bits) => self.scalar_value(context.concrete(ty)?, bits as u128),
+            Operand::Constant(ty, bits) => {
+                if self.is_wasm32 && match ty {
+                    Ty::Usize => bits > u32::MAX as u64,
+                    Ty::Isize => !limits::fits_wasm32_isize(bits as u128),
+                    _ => false,
+                } {
+                    return Err(Outcome::Faulted(Fault::UnsupportedWasm32Constant));
+                }
+                self.scalar_value(context.concrete(ty)?, bits as u128)
+            }
             Operand::WideConstant(ty, bits) => self.scalar_value(context.concrete(ty)?, bits),
         }
     }
@@ -385,6 +394,7 @@ impl<'a> Evaluator<'a> {
                 let index = self.read(context, source)?;
                 self.element_of(place, &index)
             }
+            Projection::Further(_) if self.is_wasm32 => Err(Outcome::Faulted(Fault::UnsupportedWasm32Constant)),
             Projection::Further(source) => {
                 let count = self.read(context, source)?;
                 self.further(place, &count)

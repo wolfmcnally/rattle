@@ -1,0 +1,41 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use ℕ
+from RattleIeee.Float use binary64
+from RattleLanguage.Layout.Scalars use float_layout, int_layout, pointer_layout
+from RattleLanguage.Syntax use u64, u128
+from RattleLanguage.Target use
+    Target, address_space, bits32, little_endian, max_align, max_type_size, signed_word, unsigned_word
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- Closed wasm32. The word and a pointer align to four bytes. A 64-bit integer or float
+-- aligns to eight. The program checker excludes atomic operations, including fences.
+abbrev pub wasm32 : Target
+wasm32 = record {
+  pointer_size = bits32;
+  pointer_align = 4;
+  int_max_align = 8;
+  are_powers = (2, 3, refl, refl);
+  endianness = little_endian;
+  max_atomic_size = 4;
+  has_fetch = λ _ _. false;
+  page_size = 65536;
+  has_system_calls = false;
+  has_mapping = false;
+  has_threads = false;
+  has_thread_locals = false;
+}
+
+-- The compiler supplies the sizes and alignments it computed, then the address and page limits.
+abbrev pub Agrees : List ℕ → Type 0
+Agrees values = values ≡ [
+  (pointer_layout wasm32 0).size, (pointer_layout wasm32 0).align,
+  (int_layout wasm32 (unsigned_word wasm32)).size, (int_layout wasm32 (unsigned_word wasm32)).align,
+  (int_layout wasm32 (signed_word wasm32)).size, (int_layout wasm32 (signed_word wasm32)).align,
+  (int_layout wasm32 u64).size, (int_layout wasm32 u64).align,
+  (float_layout wasm32 binary64).size, (float_layout wasm32 binary64).align,
+  (int_layout wasm32 u128).size, (int_layout wasm32 u128).align,
+  address_space wasm32, max_type_size wasm32, max_align wasm32, wasm32.page_size,
+]

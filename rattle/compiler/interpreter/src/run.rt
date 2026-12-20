@@ -14,6 +14,8 @@ use std::fmt;
 
 #[derive(Drop)]
 pub struct Options {
+    /// Compute constants at the narrow target's width. The execution step stays native.
+    pub is_wasm32: bool,
     /// Decides every choice, so runs with the same options are the same.
     pub seed: u64,
     pub stdin: Vec<u8>,
@@ -36,6 +38,7 @@ pub struct Options {
 impl Options {
     pub fn new() -> Self {
         Options {
+            is_wasm32: false,
             seed: 0,
             stdin: Vec::new(),
             has_inputs: false,

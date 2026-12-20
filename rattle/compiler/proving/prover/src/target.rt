@@ -21,7 +21,7 @@ const IN_SOURCE: &str =
 const IN_A_FILE: &str =
     "this needs the target, so start the file with these lines, keeping its own levels. NAME is the last name of its module, such as `specs` for specs/Lib.antt or `invariants` for proofs/Invariants.antt:\n    from RattleGenerated.Prelude use ThisTarget\n    mod NAME ⦃this_target : ThisTarget⦄ where";
 
-/// Every target that a crate can list so far has 64 bits, and the link checks that.
+/// An implicit default never gives a width assumption. Check the explicit list as well.
 #[never_panics]
 pub fn are_listed(source: &Crate<'_>) -> bool {
     matches!(source.file(0), Some(root) if crate_attribute(root.parsed().file(), "targets").is_some())
@@ -39,10 +39,25 @@ pub fn for_the_build<level l>(term: Term) -> Term
 }
 
 #[never_panics]
+pub fn for_target(term: Term, is_wasm32: bool) -> Term {
+    if !is_wasm32 {
+        return for_the_build(term);
+    }
+    let instance = cite("RattleGlue", "Linking", "targeting")
+        .apply(crate::verdict::staged::target(true));
+    Term::LetInstance(Box::new(instance), Box::new(term))
+}
+
+#[never_panics]
 pub fn all_for_the_build(module: &mut Module) {
+    instantiate(module, false);
+}
+
+#[never_panics]
+pub fn instantiate(module: &mut Module, is_wasm32: bool) {
     for mut it in module.take_definitions() {
-        it.ty = for_the_build(replace(&mut it.ty, Term::Number(0)));
-        it.body = for_the_build(replace(&mut it.body, Term::Number(0)));
+        it.ty = for_target(replace(&mut it.ty, Term::Number(0)), is_wasm32);
+        it.body = for_target(replace(&mut it.body, Term::Number(0)), is_wasm32);
         module.add(it);
     }
 }

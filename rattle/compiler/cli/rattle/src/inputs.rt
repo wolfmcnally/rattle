@@ -200,7 +200,7 @@ impl Inputs {
             let krate = krate.as_str();
             if options_of(arguments, krate) != *recorded {
                 return Err(format!(
-                    "error: {proof} was made with another `--feature`, `--no-debug-assertions`, `--edition` or `--env` for `{krate}` than this step has"
+                    "error: {proof} was made with another `--target`, `--feature`, `--no-debug-assertions`, `--edition` or `--env` for `{krate}` than this step has"
                 ));
             }
         }
@@ -276,7 +276,7 @@ fn options_of(arguments: &Arguments<'_>, krate: &str) -> u64 {
     features.dedup();
     variables.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut words = format!("{}", arguments.has_debug_assertions(krate));
+    let mut words = format!("{} {}", arguments.is_wasm32, arguments.has_debug_assertions(krate));
     for name in &features {
         words.push_str(&format!("\0--feature {name}"));
     }

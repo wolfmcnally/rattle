@@ -69,6 +69,7 @@ allowances = [
   ("kept::impl-Kept-a::shared", no_more),
   ("layout", no_more),
   ("layout::impl-Layout::scalar", allocations),
+  ("layout::impl-Layout::wasm32_scalar", allocations),
   ("layout::impl-crate-fmt-Debug-for-Layout::fmt", allocations),
   ("layout::impl-crate-fmt-Debug-for-Niche::fmt", allocations),
   ("layouts::Home::impl-Clone::clone", no_more),

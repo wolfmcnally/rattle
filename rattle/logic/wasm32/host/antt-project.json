@@ -1,0 +1,17 @@
+{
+  "name": "RattleWasm32Host",
+  "mounts": {
+    "RattleDescriptions": "../../descriptions",
+    "RattleLanguage": "../../semantics/language",
+    "RattleOwnership": "../../ownership",
+    "RattleSep": "../../sep",
+    "RattleSpecs": "../../specs",
+    "RattleStatements": "../../statements",
+    "std": "../../../antt/lib"
+  },
+  "native-extensions": [
+    "nat",
+    "char",
+    "string"
+  ]
+}

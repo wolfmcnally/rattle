@@ -15,6 +15,7 @@ ghost { from RattleLanguage.Value use width };
 ghost { from RattleUsable.Conditions use IsProper };
 ghost { from std.Option use some };
 
+use crate::concrete::Concrete;
 use mir::{Format, IntTy, Ty};
 
 /// What a type's users need to know in order to hold one.
@@ -90,6 +91,26 @@ impl Layout {
         ensures { result ≡ (as_extent self).inhabited }
     {
         self.inhabited
+    }
+
+    /// Narrow scalars used before code generation. The verdict checks the extents in AnTT.
+    pub fn wasm32_scalar(ty: Ty) -> Option<Self> {
+        let mut extent = match Concrete::wasm32_type(ty) {
+            Ty::RawPointer | Ty::NonNull => Layout::number(
+                4,
+                Niche {
+                    offset: 0,
+                    size: 4,
+                    first: 0,
+                    count: if matches!(ty, Ty::NonNull) { 1 } else { 0 },
+                    has_wrapped: false,
+                },
+            ),
+            Ty::Term(_) | Ty::Usize | Ty::Isize => return None,
+            fixed => Layout::scalar(fixed),
+        };
+        extent.align = extent.align.min(8);
+        Some(extent)
     }
 
     #[inline]
