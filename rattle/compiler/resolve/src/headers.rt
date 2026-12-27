@@ -238,11 +238,7 @@ pub(crate) fn constant<'a>(
         (None, _) => Initializer::Required,
         (Some(value), Head::Scalar(scalar)) if let Some(bits) = constant_bits(scalar, value) => {
             // Inlined constants bypass the interpreter, including constants used as lengths.
-            if definitions.is_wasm32() && match scalar {
-                types::Scalar::Int(types::IntTy::Usize) => bits > u32::MAX as u128,
-                types::Scalar::Int(types::IntTy::Isize) => !limits::fits_wasm32_isize(bits),
-                _ => false,
-            } {
+            if definitions.word_too_wide(scalar, bits) {
                 return Err((value.span(), Error::WideConstant));
             }
             Initializer::Bits(types::WideBits::new(bits))

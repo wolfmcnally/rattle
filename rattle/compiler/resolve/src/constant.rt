@@ -36,6 +36,15 @@ impl Computed {
 }
 
 impl Definitions {
+    /// Header literals can enter a type without ever reaching the interpreter.
+    pub(crate) fn word_too_wide(&self, ty: Scalar, bits: u128) -> bool {
+        self.is_wasm32() && match ty {
+            Scalar::Int(IntTy::Usize) => bits > u32::MAX as u128,
+            Scalar::Int(IntTy::Isize) => !limits::fits_wasm32_isize(bits),
+            _ => false,
+        }
+    }
+
     /// Whether resolving again with the numbers would only put each in its stand-in's place.
     pub fn has_only_inert_stand_ins(&self) -> bool {
         !self.computed.matters.load(Relaxed) && !self.is_library()

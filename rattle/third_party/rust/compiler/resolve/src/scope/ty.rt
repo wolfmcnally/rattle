@@ -1,4 +1,5 @@
 // Modified by Anthropic, 2026-12-14
+// Modified 2026-12-20 to check the selected word width for literal arguments.
 
 //! Written types.
 
@@ -284,6 +285,9 @@ impl<'a> Scope<'a> {
         ensures has { IfOk result (Has types.new.table) }
     {
         if let Some(bits) = plain_bits(value, ty) {
+            if self.definitions.word_too_wide(ty, bits as u128) {
+                return Err((value.span(), Error::WideConstant));
+            }
             return Ok(types.leaf(Head::Number(bits)));
         }
         self.computed_at(types, value.span(), form_of(value), ty)

@@ -9,7 +9,7 @@ use super::staged::{self, Host, by_refl, define_crates, is_verified, program_pat
 use super::{add_interfaces, find_too_deep, main_of, owners, quoting};
 use crate::instances::find_added;
 use crate::layers::stack;
-use crate::layouts::{Shown, crate_is_typed};
+use crate::layouts::{Shown, crate_is_typed, explain_untyped};
 use crate::link::slices::{add_slices, cut_to_slices};
 use crate::select::find_missing;
 use crate::target::{for_target, instantiate};
@@ -89,7 +89,13 @@ impl Prover {
         let stated = statement(quoting::code(&layers), main_crate, limits);
         program.define_opaque("theorem", for_target(stated, true), for_target(carried, true), None);
         project.add_module(program_path(), program);
-        let axioms = self.check_generated(project)?;
+        let axioms = match self.check_generated(project) {
+            Ok(it) => it,
+            Err(errors) => {
+                let crates: Vec<&Theorem> = theorems.iter().collect();
+                return Err(explain_untyped(errors, &crates, limits));
+            }
+        };
         if !axioms.is_empty() {
             return Err(vec![Error::Wasm32(Name::new(main_crate), "the program requires axioms")]);
         }

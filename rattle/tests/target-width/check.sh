@@ -82,6 +82,18 @@ refuse() {
     fi
 }
 
+# Check the same header before linking. Use core's codegen interface for const calls.
+check_header() {
+    local name=$1 reason=$2 source=$3
+    printf '%s\n' "$source" > "$out/$name.rt"
+    if [[ $target == wasm32 ]]; then
+        refuse "$reason" interface sizes "$out/$name.rti" "${interfaces[@]}" "$out/$name.rt"
+    else
+        steps interface sizes "$out/$name.rti" "${interfaces[@]}" "$out/$name.rt"
+        test -s "$out/$name.rti"
+    fi
+}
+
 setup() {
     out=$work/$1
     target=$1
@@ -93,7 +105,8 @@ setup() {
         mapfile -t logic < "$out/logic.args"
     fi
     proof=("${logic[@]}" --checked-logic "$out/checked")
-    inputs=(--interface "$out/core.rti" --codegen-interface "$out/core.rtc" --antt Lib.antt=tests/target-width/proofs/Lib.antt)
+    interfaces=(--interface "$out/core.rti" --codegen-interface "$out/core.rtc")
+    inputs=("${interfaces[@]}" --antt Lib.antt=tests/target-width/proofs/Lib.antt)
     client=("${inputs[@]}" --contracts "$out/core.contracts")
 }
 
@@ -126,6 +139,29 @@ for mode in x86_64-linux wasm32; do
     if [[ $target == x86_64-linux ]]; then select=(); fi
     steps logic core "$out/checked" "${logic[@]}"
     core
+    range='constant does not fit a 32-bit word on wasm32'
+    check_header array "$range" 'pub fn size(x: [u8; 4294967296]) {}'
+    check_header generic "$range" 'const fn num<const N: usize>() -> usize { N }
+pub const VALUE: usize = num::<4294967296>();'
+    check_header negative "$range" 'pub enum Flag { One = -2147483649 }'
+    check_header successor "$range" 'pub enum Flag { One = 2147483647, Too }'
+    check_header repr 'word-sized enum representation' '#[repr(usize)] pub enum Flag { One = 0 }'
+    check_header overflow 'Overflow, in `sizes::add`' 'const fn add(x: usize) -> usize { x + 1 }
+pub const VALUE: usize = add(4294967295usize);'
+    check_header aggregate 'UnsupportedWasm32Constant, in `core::mem::size_of`' \
+        'pub const VALUE: usize = core::mem::size_of::<(u8, u16)>();'
+    check_header offset 'UnsupportedWasm32Constant' "static BYTES: [u8; 2] = [40, 42];
+pub const OTHER: &'static u8 = &BYTES[1];"
+    # Keep both endpoints and explicitly wide integers available on either target.
+    cat > "$out/bounds.rt" <<'EOF'
+pub enum Word { Low = -2147483648, High = 2147483647 }
+#[repr(i64)] pub enum Wide { One = 2147483648 }
+const fn num<const N: usize>() -> usize { N }
+pub const VALUE: usize = num::<4294967295>();
+pub const LARGE: u64 = 4294967296u64;
+EOF
+    steps interface sizes "$out/bounds.rti" "${interfaces[@]}" "$out/bounds.rt"
+    test -s "$out/bounds.rti"
     # The final argument is the portable client's theorem or its replacement.
     printf '%s\n' "${proof[@]}" "$out/core.theorem" > "$out/args"
     if [[ $target == x86_64-linux ]]; then
@@ -175,6 +211,7 @@ EOF
                 *) exit 1 ;;
             esac
             refuse "$reason" verdict width "$out/$challenge" "${proof[@]}" "$out/core.theorem" "$out/$challenge.theorem"
+            grep -q '^error: wasm32 cannot verify ' "$out/$challenge.log"
         else
             steps verdict width "$out/$challenge" "${proof[@]}" "$out/core.theorem" "$out/$challenge.theorem"
             run_native "$out/$challenge"

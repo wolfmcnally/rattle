@@ -71,6 +71,8 @@ bash tests/target-width/check.sh build/width
 
 The script compares the default and explicit native invocations, checks the same source for wasm32, and challenges the result with a larger word, a false postcondition, unsupported operations and files from the other target. The two native executables return 42. The narrow verdict is a text file. The checked statement, including the quoted program and claim, is in `build/width/wasm32/verdict.statement`.
 
+The interface step also checks word-sized array lengths, const arguments and enum discriminants. A wasm32 `usize` can hold 4,294,967,295. An enum without an explicit representation uses signed word limits, including for an implicit value after a written one. A fixed-width integer such as `u64` keeps its width. The narrow evaluator refuses generic operations when it cannot recover their scalar type or represent a const argument in a word.
+
 To try the link yourself, load the logic arguments and the theorem of the sliced `core` dependency. The script writes one argument per line.
 
 ```sh

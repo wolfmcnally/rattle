@@ -157,6 +157,18 @@ pub(crate) fn type_with_fields<'a>(
 
     let (table, mut it) = with_bounds(builder, types, entry, &written, &keys)?;
     it.set_discriminants(tag, discriminants);
+    // An implicit successor can overflow even when every written value fits.
+    if definitions.is_wasm32() && tag.is_none() && !it.discriminants().is_empty() {
+        match it.all_discriminants(table.table()) {
+            Some(values) => {
+                if values.iter().any(|n| i32::try_from(*n).is_err()) {
+                    return Err((entry.item.span(), Error::WideConstant));
+                }
+            }
+            // Resolve again once computed discriminants are known.
+            None => definitions.computed.note_that_one_matters(),
+        }
+    }
     let whole = finish_type(definitions.items(), entry, table, generics, it)?;
     Ok(with_stage(whole, item.stage() != 0, item.stage()))
 }

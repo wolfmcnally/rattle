@@ -76,6 +76,15 @@ pub enum Former {
 }
 
 impl Concrete {
+    /// Check the encoded MIR bits before native scalar handles erase the word type.
+    pub fn wide_word(ty: Ty, bits: u128) -> bool {
+        match ty {
+            Ty::Usize => bits > u32::MAX as u128,
+            Ty::Isize => !limits::fits_wasm32_isize(bits),
+            _ => false,
+        }
+    }
+
     /// The selected words for scalar evaluation. A term still needs its environment.
     pub fn wasm32_type(ty: Ty) -> Ty {
         match ty {
