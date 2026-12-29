@@ -23,7 +23,8 @@ load(":dev.bzl", "dev_script")
 load(":foreign.bzl", "FOREIGN_ATTRIBUTES", "ForeignInfo", "compile_shims", "foreign_info", "image_library", "link_image")
 load(":limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
 load(":malloc.bzl", "MALLOC_TUNING")
-load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate")
+load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate", "wasm_crate_flags", "wasm_direct_interfaces", "wasm_prove_and_compile", "wasm_prove_crate")
+load(":target.bzl", "TARGET_ATTRIBUTES", "is_wasi", "is_wasm", "run_wasm_step")
 
 CrateInfo = provider(
     doc = "A compiled crate.",
@@ -40,6 +41,10 @@ CrateInfo = provider(
         "o3_objects": "Like objects, at O3.",
         "whole_program_object": "The File of one object at O3, for it and all the crates below it.",
         "test_list": "The File that lists its tests.",
+        "library_crates": "A depset of standard library crate names at or below this crate, in postorder.",
+        "wasm_interfaces": "A depset of (crate_name, rti File, rtc File) tuples in postorder for wasm32 verdicts.",
+        "wasi_unit": "The File of its compiled .rtu unit on wasm32-wasi, or None.",
+        "wasi_units": "A depset of (crate_name, .rtu File) pairs in postorder on wasm32-wasi.",
     },
 )
 
@@ -131,6 +136,8 @@ def _compile(ctx):
     named_interfaces = depset([(crate_name(ctx), interface)], transitive = [dep.named_interfaces for dep in deps])
     _check_names(named_interfaces)
 
+    library_crates = depset([crate_name(ctx)] if is_library(ctx) else [], transitive = [dep.library_crates for dep in deps], order = "postorder")
+
     return CrateInfo(
         interface = interface,
         codegen_interface = layouts,
@@ -144,6 +151,10 @@ def _compile(ctx):
         o3_objects = _above(at_o3, [dep.o3_objects for dep in deps]),
         whole_program_object = _optimize(ctx, "program.rts", ["-O3", "--whole-program"], bodies, bodies_below),
         test_list = _run_source_step(ctx, "test-list", "test-list", below),
+        library_crates = library_crates,
+        wasm_interfaces = depset(),
+        wasi_unit = None,
+        wasi_units = depset(),
     )
 
 def _runtime_options(ctx):
@@ -213,7 +224,136 @@ def _publish(ctx, linked):
     )
     return executable
 
+def _wasm_direct_crates(ctx):
+    return [(dep.label.name.partition(".")[0], dep[CrateInfo].interface, dep[CrateInfo].codegen_interface) for dep in ctx.attr.deps]
+
+def _wasm_library_crates(ctx):
+    deps = [dep[CrateInfo] for dep in ctx.attr.deps]
+    return depset([crate_name(ctx)] if is_library(ctx) else [], transitive = [dep.library_crates for dep in deps], order = "postorder")
+
+def _wasm_compile_interface(ctx, step, direct_crates, library_crates_list):
+    name = crate_name(ctx)
+    interface = ctx.actions.declare_file(ctx.label.name + ".rti")
+    layouts = ctx.actions.declare_file(ctx.label.name + ".rtc")
+    collect = {name + ".rti": interface, name + ".rtc": layouts}
+    wasi_unit = None
+    if step == "build-wasi":
+        wasi_unit = ctx.actions.declare_file(ctx.label.name + ".rtu")
+        collect[name + ".rtu"] = wasi_unit
+
+    stage, iface_words = wasm_direct_interfaces(direct_crates)
+    c_args = ctx.actions.args()
+    if step == "build-wasi":
+        c_args.add("build-wasi")
+    c_args.add("interface")
+    c_args.add_all(wasm_crate_flags(ctx, "interface", library_crates_list))
+    c_args.add_all(iface_words)
+    c_args.add("--output", "out/%s.rti" % name)
+    c_args.add("--codegen-output", "out/%s.rtc" % name)
+    c_args.add(ctx.file.root.path)
+
+    run_wasm_step(
+        ctx,
+        step = step,
+        compiler_args = c_args,
+        stage_inputs = stage,
+        collect_outputs = collect,
+        extra_inputs = ctx.files.srcs,
+        progress_message = "Compiling %s of %%{label}" % step,
+    )
+    return interface, layouts, wasi_unit
+
+def _wasm_crate_info(ctx, interface, layouts, wasi_unit, library_crates):
+    deps = [dep[CrateInfo] for dep in ctx.attr.deps]
+    name = crate_name(ctx)
+    named_interfaces = depset([(name, interface)], transitive = [dep.named_interfaces for dep in deps]) if interface else depset(transitive = [dep.named_interfaces for dep in deps])
+    if interface:
+        _check_names(named_interfaces)
+    wasi_units = depset([(name, wasi_unit)] if wasi_unit else [], transitive = [dep.wasi_units for dep in deps], order = "postorder")
+    wasm_interfaces = depset([(name, interface, layouts)] if interface and layouts else [], transitive = [dep.wasm_interfaces for dep in deps], order = "postorder")
+    return CrateInfo(
+        interface = interface,
+        codegen_interface = layouts,
+        mir = depset(),
+        objects = depset(),
+        unoptimized_objects = depset(),
+        bodies = depset(),
+        named_interfaces = named_interfaces,
+        exports = depset(),
+        dev_objects = depset(),
+        o3_objects = depset(),
+        whole_program_object = None,
+        test_list = None,
+        library_crates = library_crates,
+        wasm_interfaces = wasm_interfaces,
+        wasi_unit = wasi_unit,
+        wasi_units = wasi_units,
+    )
+
+def _wasm_library_impl(ctx):
+    direct_crates = _wasm_direct_crates(ctx)
+    library_crates = _wasm_library_crates(ctx)
+    library_crates_list = library_crates.to_list()
+    if is_wasi(ctx):
+        interface, layouts, unit = _wasm_compile_interface(ctx, "build-wasi", direct_crates, library_crates_list)
+        crate = _wasm_crate_info(ctx, interface, layouts, unit, library_crates)
+        code = depset([interface, layouts, unit])
+        return [crate, foreign_info(ctx), OutputGroupInfo(code = code), DefaultInfo(files = code)]
+
+    interface, layouts, _ = _wasm_compile_interface(ctx, "interface", direct_crates, library_crates_list)
+    crate = _wasm_crate_info(ctx, interface, layouts, None, library_crates)
+    code = depset([interface, layouts])
+    common = [crate, foreign_info(ctx), OutputGroupInfo(code = code)]
+    if not ctx.attr.proved:
+        return common + [DefaultInfo(files = code)]
+
+    proof = wasm_prove_crate(ctx, direct_crates, crate.wasm_interfaces, library_crates_list, is_program = False)
+    return common + [proof, DefaultInfo(files = depset([interface, layouts, proof.contracts, proof.theorem], transitive = [proof.checks]))]
+
+def _wasm_binary_launcher(ctx, wasm):
+    script = ctx.actions.declare_file(ctx.label.name + ".wasm.sh")
+    ctx.actions.write(script, '#!/bin/sh\nprintf "%s\\n" "$0"\n', is_executable = True)
+    return script
+
+def _wasm_binary_impl(ctx):
+    direct_crates = _wasm_direct_crates(ctx)
+    library_crates = _wasm_library_crates(ctx)
+    library_crates_list = library_crates.to_list()
+    if is_wasi(ctx):
+        interface, layouts, unit = _wasm_compile_interface(ctx, "build-wasi", direct_crates, library_crates_list)
+        crate = _wasm_crate_info(ctx, interface, layouts, unit, library_crates)
+        stage = {}
+        unit_words = []
+        for u_name, u_file in crate.wasi_units.to_list():
+            stage[u_name + ".rtu"] = u_file
+            unit_words.append("out/%s.rtu" % u_name)
+        wasm = ctx.actions.declare_file(ctx.label.name + ".wasm")
+        l_args = ctx.actions.args()
+        l_args.add("link-wasi")
+        l_args.add(crate_name(ctx))
+        l_args.add_all(unit_words)
+        run_wasm_step(
+            ctx,
+            step = "link-wasi",
+            compiler_args = l_args,
+            stage_inputs = stage,
+            collect_outputs = {"client.wasm": wasm},
+            progress_message = "Linking WASI command %{label}",
+        )
+        launcher = _wasm_binary_launcher(ctx, wasm)
+        return [crate, DefaultInfo(executable = launcher, files = depset([wasm])), OutputGroupInfo(wasm = depset([wasm]))]
+
+    if not ctx.attr.proved:
+        fail("wasm32 binaries require proofs; use --//bazel:target=wasm32-wasi for unverified WASI commands")
+    crate = _wasm_crate_info(ctx, None, None, None, library_crates)
+    proof = wasm_prove_crate(ctx, direct_crates, crate.wasm_interfaces, library_crates_list, is_program = True)
+    wasm = wasm_prove_and_compile(ctx, proof, direct_crates, crate.wasm_interfaces, library_crates_list)
+    launcher = _wasm_binary_launcher(ctx, wasm)
+    return [crate, proof, DefaultInfo(executable = launcher, files = depset([wasm])), OutputGroupInfo(wasm = depset([wasm]))]
+
 def _library_impl(ctx):
+    if is_wasm(ctx):
+        return _wasm_library_impl(ctx)
     crate = _compile(ctx)
     beside = [crate.bodies, crate.dev_objects, crate.exports, crate.objects]
     code = depset([crate.interface, crate.codegen_interface], transitive = beside)
@@ -233,6 +373,10 @@ def _build_whole(ctx, crate):
     return _run_step(ctx, "build", "unproved", ctx.actions.args().add_all(words), inputs)
 
 def _binary_impl(ctx):
+    if is_wasm(ctx):
+        return _wasm_binary_impl(ctx)
+    if ctx.attr.wasm_exports or ctx.attr.scoped_join:
+        fail("`wasm_exports` and `scoped_join` require --//bazel:target=wasm32")
     if foreign_info(ctx).shims:
         fail("a crate below this program calls foreign code, so the program needs `cc_deps = []`")
 
@@ -291,7 +435,7 @@ def _conditional_binary_impl(ctx):
     published = _publish(ctx, executable)
     return [crate, DefaultInfo(executable = published, files = depset([published, listed])), OutputGroupInfo(_validation = proof.checks)]
 
-_STEP_ATTRIBUTES = LIMIT_ATTRIBUTES | {
+_STEP_ATTRIBUTES = LIMIT_ATTRIBUTES | TARGET_ATTRIBUTES | {
     "large": attr.bool(doc = "Its proving steps reserve more memory. Outside the library and the compiler, its theorem also has fewer threads."),
     "proof_megabytes": attr.int(doc = "The memory that each step of proving reserves, or only the theorem of a large crate, if that needs more than most."),
     "threads": attr.int(doc = "Threads for each step, though proving uses at least 12. Raise it for a large crate.", default = 1),
@@ -326,7 +470,9 @@ _ATTRIBUTES = _STEP_ATTRIBUTES | _FUEL | FOREIGN_ATTRIBUTES | PROOF_ATTRIBUTES |
     "crate_features": attr.string_list(doc = "The features for `cfg` in its `.rs` files."),
     "debug_assertions": attr.bool(doc = "Whether its `.rs` files have them.", default = True),
     "deps": attr.label_list(doc = "The crates that it names.", providers = [CrateInfo]),
+    "infer_library_crates": attr.bool(doc = "On wasm32, omit --library-crates on interface and theorem steps."),
     "keeps_tests": attr.bool(doc = "Whether it is another target's NAME.tests."),
+    "library_crate": attr.bool(doc = "Whether this crate is a standard library crate for --library-crates propagation."),
     "proves_on_build": attr.bool(doc = "If False, only a theorem_test or a verdict checks its proofs.", default = True),
     "root": attr.label(doc = "The file of its root module.", allow_single_file = [".rs", ".rt"], mandatory = True),
     "srcs": attr.label_list(doc = "All its source files, and those that they include.", allow_files = True),
@@ -340,10 +486,17 @@ _RUNTIME_CONFIG = {
     "table_space": attr.string(doc = "Room for the tables that generic code builds."),
 }
 
+_WASM_BINARY_ATTRIBUTES = {
+    "scoped_join": attr.bool(doc = "On wasm32, emit a scoped-join module for the threaded host."),
+    "separate_contracts": attr.bool(doc = "On wasm32, check a binary's contracts as a separate step before its theorem."),
+    "verdict_type_depth": attr.int(doc = "On wasm32, --max-type-depth for the verdict step.", default = 128),
+    "wasm_exports": attr.string_list(doc = "On wasm32, export flags passed to verdict before --inspect interface."),
+}
+
 _library = rule(implementation = _library_impl, attrs = _ATTRIBUTES)
 _binary = rule(
     implementation = _binary_impl,
-    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK,
+    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK | _WASM_BINARY_ATTRIBUTES,
     executable = True,
 )
 _crate_test = rule(

@@ -4,11 +4,31 @@
 load(":limits.bzl", "LIMITS", "limit")
 load(":logic.bzl", "logic")
 load(":proofs.bzl", "checked_logic")
+load(":target.bzl", "target")
 
 # The compiler that the rules run.
 label_flag(
     name = "rattle",
     build_setting_default = "//:bootstrapped",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+target(
+    name = "target",
+    build_setting_default = "x86_64-linux",
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "no_wasm_tools",
+    srcs = [],
+    visibility = ["//visibility:public"],
+)
+
+label_flag(
+    name = "wasm_tools",
+    build_setting_default = ":no_wasm_tools",
     tags = ["manual"],
     visibility = ["//visibility:public"],
 )
@@ -30,6 +50,7 @@ exports_files([
     "hash_sources.sh",
     "lay_out.sh",
     "run_tests.sh",
+    "wasm_step.py",
 ])
 
 # What MIR and a claim mean. The compiler's own proofs are about these.

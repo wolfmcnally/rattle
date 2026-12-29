@@ -62,7 +62,8 @@ def copy_model(rctx, lock, is_whole = False):
             fail(differs + path + " is missing")
         rctx.file("locked/" + path, _without_license(rctx.read(file)), executable = False)
 
-    compared = rctx.execute(["sha256sum", "--check", "--quiet", "--strict", lock], working_directory = "locked")
+    sha256 = ["sha256sum"] if rctx.which("sha256sum") else ["shasum", "-a", "256"]
+    compared = rctx.execute(sha256 + ["--check", "--quiet", "--strict", lock], working_directory = "locked")
     if compared.return_code:
         fail(differs + compared.stdout + compared.stderr)
     others = _others(model, paths) if is_whole else []

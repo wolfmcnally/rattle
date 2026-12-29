@@ -19,7 +19,13 @@ contents() {
   cat -- "${all[@]}" < /dev/null
 }
 
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256_cmd=(sha256sum)
+else
+  sha256_cmd=(shasum -a 256)
+fi
+
 length=$(contents "$@" | wc -c)
 prefix=$(for byte in {0..7}; do printf '\\x%02x' $((length >> 8 * byte & 255)); done)
-hash=$({ printf %b "$prefix"; contents "$@"; } | sha256sum)
+hash=$({ printf %b "$prefix"; contents "$@"; } | "${sha256_cmd[@]}")
 echo "$name" "${hash%% *}" "$@"

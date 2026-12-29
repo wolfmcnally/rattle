@@ -13,6 +13,7 @@ load(":checked.bzl", "CHECKED_ATTRIBUTES", "actions_for")
 load(":limits.bzl", "limit_words")
 load(":logic.bzl", "LogicInfo", unchecked_logic = "logic")
 load(":malloc.bzl", "MALLOC_TUNING")
+load(":target.bzl", "run_wasm_step")
 
 ProofInfo = provider(
     doc = "A proved crate.",
@@ -25,8 +26,11 @@ ProofInfo = provider(
         "layouts": "A depset of what else its dependents' type checks read, which shows private fields.",
         "library": "The standard library's crates at or below it, by name, each with its contracts and passed_on.",
         "passed_on": "The File beside its contracts, of what its interface reaches in the crates below it.",
+        "records": "The File beside its contracts, of what its own theorem reads.",
         "theorem": "The File of its theorem, or for a sliced crate one that says that its types check.",
         "theorems": "A depset of what a verdict reads of it and of all the crates below it, in link order.",
+        "wasm_sources": "A depset of transitive source, spec and proof Files for wasm32 proof freshness checks.",
+        "wasm_theorems": "A depset of (crate_name, theorem File) pairs in link order for wasm32 verdicts.",
     },
 )
 
@@ -68,7 +72,9 @@ def crate_name(ctx):
     return ctx.label.name.partition(".")[0]
 
 def is_library(ctx):
-    """Only a crate in its own folder of //library is the standard library's."""
+    """Only a crate in its own folder of //library (or marked library_crate) is the standard library's."""
+    if getattr(ctx.attr, "library_crate", False):
+        return True
     library = Label("//library")
     return ctx.label.repo_name == library.repo_name and ctx.label.package == "%s/%s" % (library.package, crate_name(ctx))
 
@@ -231,6 +237,7 @@ def prove_crate(ctx, interfaces, codegen_interfaces, is_shared):
         if ctx.attr.sliced and not dep[ProofInfo].is_sliced:
             fail("a sliced crate can't depend on %s, which isn't sliced" % dep.label)
     deps = [dep[ProofInfo] for dep in ctx.attr.deps]
+    dep_sources = [dep.wasm_sources for dep in deps]
     library = _library_below(ctx)
     if crate_name(ctx) in library:
         fail("a crate below this one is also named `%s`" % crate_name(ctx))
@@ -269,7 +276,7 @@ def prove_crate(ctx, interfaces, codegen_interfaces, is_shared):
         linked = untyped if ctx.attr.sliced else theorem
 
     if is_library(ctx):
-        library[crate_name(ctx)] = struct(contracts = contracts, passed_on = passed_on)
+        library[crate_name(ctx)] = struct(contracts = contracts, passed_on = passed_on, records = records)
     tests = [ctx.attr.with_tests[ProofInfo]] if ctx.attr.with_tests else []
     return ProofInfo(
         all_contracts = depset([contracts], transitive = [dep.all_contracts for dep in deps]),
@@ -278,10 +285,13 @@ def prove_crate(ctx, interfaces, codegen_interfaces, is_shared):
         contracts = contracts,
         is_sliced = ctx.attr.sliced,
         passed_on = passed_on,
+        records = records,
         layouts = depset([layouts], transitive = [layouts_below]),
         library = library,
         theorem = theorem,
         theorems = depset([linked], transitive = [dep.theorems for dep in deps], order = "postorder"),
+        wasm_sources = depset(),
+        wasm_theorems = depset(),
     )
 
 def prove_and_compile(ctx, proof, options, bodies, other_inputs = [], other_outputs = []):
@@ -301,6 +311,7 @@ PROOF_ATTRIBUTES = CHECKED_ATTRIBUTES | {
     "specs": attr.label_list(doc = "The files of its specs/ and lemmas/.", allow_files = [".antt"]),
     "unproved": attr.string_list(doc = "Modules, like `io-error`, that its theorem leaves out, but for what the others use. A program that needs the rest gets no verdict."),
     "_linux_logic": attr.label(default = "//bazel:checked_linux_logic"),
+    "_wasm32_logic": attr.label(default = "//bazel:wasm32_logic", providers = [LogicInfo]),
 }
 
 def _checked_logic_impl(ctx):
@@ -354,3 +365,232 @@ def rattle_logic(name, libraries, base = None, axioms = [], visibility = None, t
         tags = tags,
         visibility = visibility,
     )
+
+def wasm_crate_flags(ctx, phase, library_crates, verdict_depth = 128):
+    """Compiler flags for one wasm32 or wasm32-wasi step."""
+    name = crate_name(ctx)
+    if is_library(ctx) and phase != "contracts":
+        libs = [name]
+    elif phase != "contracts" and getattr(ctx.attr, "infer_library_crates", False):
+        libs = []
+    else:
+        libs = list(library_crates)
+
+    words = ["--target", "wasm32", "--threads", "1", "--crate-name", name]
+    if libs:
+        words += ["--library-crates", ",".join(libs)]
+    for feature in getattr(ctx.attr, "crate_features", []):
+        words += ["--feature", "%s/%s" % (name, feature)]
+    if not getattr(ctx.attr, "debug_assertions", True):
+        words += ["--no-debug-assertions", name]
+    if getattr(ctx.attr, "crate_edition", ""):
+        words += ["--edition", "%s/%s" % (name, ctx.attr.crate_edition)]
+    for variable, value in getattr(ctx.attr, "crate_env", {}).items():
+        words += ["--env", "%s/%s=%s" % (name, variable, value)]
+    if phase == "verdict":
+        words += limit_words(ctx, verdict_depth)
+    elif phase != "interface":
+        words += limits_for(ctx, phase)
+    return words
+
+def _wasm_logic_words(logic):
+    words = ["--logic-hashes", logic.hashes.path]
+    for name, root in logic.roots.items():
+        words += ["--logic", "%s=%s" % (name, root.dirname)]
+    return words
+
+def wasm_direct_interfaces(direct_crates):
+    """Returns (stage_dict, flag_words) for direct dependency .rti/.rtc pairs."""
+    stage = {}
+    words = []
+    for dep_name, iface, codegen in direct_crates:
+        stage[dep_name + ".rti"] = iface
+        stage[dep_name + ".rtc"] = codegen
+        words += ["--interface", "out/%s.rti" % dep_name, "--codegen-interface", "out/%s.rtc" % dep_name]
+    return stage, words
+
+def wasm_prove_crate(ctx, direct_crates, transitive_interfaces, library_crates, is_program):
+    """Proves a crate for wasm32 using hosted wasm32_logic, returning ProofInfo."""
+    for dep in ctx.attr.deps:
+        if ProofInfo not in dep:
+            fail("a proved crate can't depend on %s, which isn't proved" % dep.label)
+        if ctx.attr.sliced and not dep[ProofInfo].is_sliced:
+            fail("a sliced crate can't depend on %s, which isn't sliced" % dep.label)
+
+    name = crate_name(ctx)
+    out_stem = "client" if is_program else name
+    separate = (not is_program) or getattr(ctx.attr, "separate_contracts", False)
+    logic = ctx.attr._wasm32_logic[LogicInfo]
+    logic_words = _wasm_logic_words(logic)
+    iface_stage, iface_words = wasm_direct_interfaces(direct_crates)
+    for i_name, i_rti, i_rtc in transitive_interfaces.to_list():
+        if i_name != name:
+            iface_stage[i_name + ".rti"] = i_rti
+            iface_stage[i_name + ".rtc"] = i_rtc
+
+    deps = [dep[ProofInfo] for dep in ctx.attr.deps]
+    dep_sources = [dep.wasm_sources for dep in deps]
+    library = _library_below(ctx)
+    if name in library:
+        fail("a crate below this one is also named `%s`" % name)
+
+    dep_contract_stage = {}
+    dep_contract_words = []
+    seen = {}
+    for lib_name in library_crates:
+        if lib_name in library and lib_name not in seen:
+            seen[lib_name] = True
+            info = library[lib_name]
+            dep_contract_words += ["--contracts", "out/%s.contracts" % lib_name]
+            dep_contract_stage[lib_name + ".contracts"] = info.contracts
+            dep_contract_stage[lib_name + ".contracts.below"] = info.passed_on
+            dep_contract_stage[lib_name + ".contracts.records"] = info.records
+    if not is_library(ctx):
+        for dep in ctx.attr.deps:
+            dep_name = dep.label.name.partition(".")[0]
+            if dep_name not in seen:
+                seen[dep_name] = True
+                info = dep[ProofInfo]
+                dep_contract_words += ["--contracts", "out/%s.contracts" % dep_name]
+                dep_contract_stage[dep_name + ".contracts"] = info.contracts
+                dep_contract_stage[dep_name + ".contracts.below"] = info.passed_on
+                dep_contract_stage[dep_name + ".contracts.records"] = info.records
+
+    contracts = None
+    passed_on = None
+    layouts = None
+    records = None
+    if separate:
+        contracts = ctx.actions.declare_file(ctx.label.name + ".contracts")
+        passed_on = ctx.actions.declare_file(ctx.label.name + ".contracts.below")
+        layouts = ctx.actions.declare_file(ctx.label.name + ".contracts.layouts")
+        records = ctx.actions.declare_file(ctx.label.name + ".contracts.records")
+        specs = read_by_contracts(ctx)
+        c_args = ctx.actions.args()
+        c_args.add("contracts")
+        c_args.add_all(wasm_crate_flags(ctx, "contracts", library_crates))
+        c_args.add_all(iface_words)
+        c_args.add("--output", "out/%s.contracts" % out_stem)
+        c_args.add_all(logic_words)
+        c_args.add_all(dep_contract_words)
+        c_args.add_all(_antt_files(ctx, "--antt", "specs", specs))
+        c_args.add(ctx.file.root.path)
+        run_wasm_step(
+            ctx,
+            step = "contracts",
+            compiler_args = c_args,
+            stage_inputs = iface_stage | dep_contract_stage,
+            collect_outputs = {
+                out_stem + ".contracts": contracts,
+                out_stem + ".contracts.below": passed_on,
+                out_stem + ".contracts.layouts": layouts,
+                out_stem + ".contracts.records": records,
+            },
+            extra_inputs = ctx.files.srcs + specs + [logic.hashes],
+            transitive_inputs = [logic.sources] + dep_sources,
+            progress_message = "Checking wasm32 contracts of %{label}",
+        )
+
+    theorem = ctx.actions.declare_file(ctx.label.name + ".theorem")
+    t_stage = iface_stage | dep_contract_stage
+    t_args = ctx.actions.args()
+    t_args.add("theorem")
+    t_args.add_all(wasm_crate_flags(ctx, "theorem", library_crates))
+    t_args.add_all(iface_words)
+    t_args.add("--output", "out/%s.theorem" % out_stem)
+    t_args.add_all(logic_words)
+    t_args.add_all(dep_contract_words)
+    t_extra = list(ctx.files.srcs) + list(ctx.files.specs) + list(ctx.files.proofs) + [logic.hashes]
+    if separate:
+        t_args.add("--contracts", "out/%s.contracts" % out_stem)
+        t_stage[out_stem + ".contracts"] = contracts
+        t_stage[out_stem + ".contracts.below"] = passed_on
+        t_stage[out_stem + ".contracts.records"] = records
+        if is_library(ctx) or ctx.attr.sliced:
+            t_args.add("--sliced")
+        for mod in ctx.attr.unproved:
+            t_args.add("--unproved-module", mod)
+    else:
+        t_args.add_all(_antt_files(ctx, "--spec", "specs", ctx.files.specs))
+    t_args.add_all(_antt_files(ctx, "--antt", "proofs", ctx.files.proofs))
+    t_args.add(ctx.file.root.path)
+    run_wasm_step(
+        ctx,
+        step = "theorem",
+        compiler_args = t_args,
+        stage_inputs = t_stage,
+        collect_outputs = {out_stem + ".theorem": theorem},
+        extra_inputs = t_extra,
+        transitive_inputs = [logic.sources] + dep_sources,
+        progress_message = "Checking wasm32 theorem of %{label}",
+    )
+
+    if is_library(ctx):
+        library[name] = struct(contracts = contracts, passed_on = passed_on, records = records)
+    return ProofInfo(
+        all_contracts = depset([contracts] if contracts else [], transitive = [dep.all_contracts for dep in deps]),
+        all_records = depset([records] if records else [], transitive = [dep.all_records for dep in deps]),
+        checks = depset([theorem] if ctx.attr.proves_on_build else [], transitive = [dep.checks for dep in deps]),
+        contracts = contracts,
+        is_sliced = ctx.attr.sliced,
+        passed_on = passed_on,
+        records = records,
+        layouts = depset([layouts] if layouts else [], transitive = [dep.layouts for dep in deps]),
+        library = library,
+        theorem = theorem,
+        theorems = depset([theorem], transitive = [dep.theorems for dep in deps], order = "postorder"),
+        wasm_sources = depset(ctx.files.srcs + ctx.files.specs + ctx.files.proofs, transitive = dep_sources),
+        wasm_theorems = depset([(out_stem, theorem)], transitive = [dep.wasm_theorems for dep in deps], order = "postorder"),
+    )
+
+def wasm_prove_and_compile(ctx, proof, direct_crates, transitive_interfaces, library_crates):
+    """Links wasm32 theorems and emits a validated .wasm module."""
+    logic = ctx.attr._wasm32_logic[LogicInfo]
+    logic_words = _wasm_logic_words(logic)
+    verdict_depth = getattr(ctx.attr, "verdict_type_depth", 128)
+    flags = wasm_crate_flags(ctx, "verdict", library_crates, verdict_depth = verdict_depth)
+
+    stage = {}
+    for i_name, i_rti, i_rtc in transitive_interfaces.to_list():
+        stage[i_name + ".rti"] = i_rti
+        stage[i_name + ".rtc"] = i_rtc
+    theorem_words = []
+    for t_name, t_file in proof.wasm_theorems.to_list():
+        stage[t_name + ".theorem"] = t_file
+        theorem_words.append("out/%s.theorem" % t_name)
+
+    v_args = ctx.actions.args()
+    v_args.add("verdict")
+    if getattr(ctx.attr, "scoped_join", False):
+        v_args.add("--scoped-join")
+    v_args.add_all(flags)
+    v_args.add_all(logic_words)
+    v_args.add("--emit-wasm")
+    v_args.add("--output", "out/client.wasm")
+    v_args.add_all(theorem_words)
+
+    extra_inputs = [logic.hashes]
+    exports = getattr(ctx.attr, "wasm_exports", [])
+    if exports:
+        iface_stage, iface_words = wasm_direct_interfaces(direct_crates)
+        stage = stage | iface_stage
+        v_args.add_all(exports)
+        v_args.add("--inspect", "interface")
+        v_args.add_all(flags)
+        v_args.add("--output", "out/export.rti")
+        v_args.add_all(iface_words)
+        v_args.add(ctx.file.root.path)
+        extra_inputs += list(ctx.files.srcs)
+
+    wasm = ctx.actions.declare_file(ctx.label.name + ".wasm")
+    run_wasm_step(
+        ctx,
+        step = "verdict",
+        compiler_args = v_args,
+        stage_inputs = stage,
+        collect_outputs = {"client.wasm": wasm},
+        extra_inputs = extra_inputs,
+        transitive_inputs = [logic.sources, proof.wasm_sources],
+        progress_message = "Linking wasm32 verdict of %{label}",
+    )
+    return wasm
