@@ -1,0 +1,64 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod Answers {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.wasm_layout.specs.Internal.Functions use answers_of
+from Rattle.wasm_layout.specs.Internal.Memos use Includes
+from Rattle.wasm_layout.specs.Layouts use IsFor
+from Rattle.mir.specs.Items use enter, function_of, generics_of, written_function_of
+from Rattle.mir.specs.Types.Items.ItemEntry use Entry
+from Rattle.mir.types use item-Entry as Entry-variants
+use Rattle.wasm_queue_values.crate.needs {𝓁} as goal
+use RattleLanguage.Syntax
+from std.Bool use true
+from std.List use [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+enter_generics : (e : Entry) (f : Syntax.Function) → (enter e f).generics ≡ f.generics
+enter_generics Entry-variants.Start _ = refl
+enter_generics (Entry-variants.Resume _ _ _) _ = refl
+
+pub build_item_map-loop-decl-init : goal.build_item_map-loop-decl-init-goal
+build_item_map-loop-decl-init known =
+    let (hlim, hstep) = known.loop-unit.invariant.lower in
+    record {
+      lower = (hlim, λ program hplim hunits.
+        let (hhas, hrem) = hstep program hplim hunits in
+        let hiter : known.loop-unit.unit-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+            grind only (known.next.ensures.value, known.in-Some.is) in
+        let hrem2 = rw hiter at hrem in
+        let hu = hrem2 known.in-Some.field-0.now (0, refl) in
+        let hdecl_eq : known.into_iter-2.result ≡ known.in-Some.field-0.now.declarations =
+            grind only (known.into_iter-2.ensures.value, known.declarations.ensures.value) in
+        (hhas, rw (← hdecl_eq) at hu, λ a p. hrem2 a (suc p.0, p.1)));
+    }
+
+pub build_item_map-loop-decl-preserved : goal.build_item_map-loop-decl-preserved-goal
+build_item_map-loop-decl-preserved known =
+    let (hlim, hstep) = known.loop-decl.invariant.lower in
+    let hlim2 = known.insert.ensures.limits ∙ hlim in
+    record {
+      lower = (hlim2, λ program hplim hunits.
+        let (hhas, hdecls, hrest) = hstep program hplim hunits in
+        let hiter : known.loop-decl.decl-iterator ≡ known.in-Some-next.field-0.now ∷ known.borrow-next-2.new =
+            grind only (known.next-2.ensures.value, known.in-Some-next.is) in
+        let hdecls2 = rw hiter at hdecls in
+        let hd = hdecls2 known.in-Some-next.field-0.now (0, refl) in
+        let hd2 = rw (← known.id.ensures.value, ← known.item.ensures.value, ← known.get.ensures.value) at hd in
+        (known.insert.ensures.items program hd2 hhas, λ a p. hdecls2 a (suc p.0, p.1), hrest));
+    }
+
+pub check_fn_terms_have_values-returns : goal.check_fn_terms_have_values-returns-goal
+check_fn_terms_have_values-returns known =
+    λ program htarget hinc.
+      let hinc2 = subst (λ m. Includes program m) known.new-layouts.ensures.precedes hinc in
+      let hisfor : IsFor known.in-Ok.field-0 program (generics_of known.args.func.now.generics) =
+          rw known.in-Ok.is at (known.new-layouts.ensures.sound program htarget hinc2) in
+      let htrue : (answers_of known.in-Ok.field-0).terms_have_values ≡ true =
+          sym known.terms_have_values.ensures.value ∙ known.if-not-terms_have_values.is in
+      let hgen : (function_of known.args.func.now).generics ≡ generics_of known.args.func.now.generics =
+          enter_generics known.args.func.now.entry (written_function_of known.args.func.now) in
+      (ap (λ (g : Syntax.Generics). g.parameter_count) hgen ∙ known.if-parameter_count-ne0.is,
+        λ env hinst. hisfor.has_values [] env (rw hgen at hinst) htrue)

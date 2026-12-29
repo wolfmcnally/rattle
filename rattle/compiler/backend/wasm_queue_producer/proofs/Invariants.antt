@@ -1,0 +1,146 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.mir.specs.Bodies use body_of
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+use Rattle.wasm_queue_producer.crate.given {𝓁} as goal
+from Rattle.wasm_queue_producer.specs.Build use
+    AllBodiesPayloadWF, QueueCompiledBounded, code_of, function_entry
+from Rattle.wasm_queue_producer.specs.QueueEncoding use
+    alloc_param_slots, alloc_var_slots, encode_seen_types, encode_sized_bodies, encode_u32_list,
+    find_nat, intern_suffix_types_go, lower_dc_body, lower_u8_args, repeat_i32
+from RattleGenerated.Prelude use Lift
+from RattleGuarantees.Crates use all_code, with_id
+from native.List use get_elem?, length
+from std.Bool use Bool
+from std.List use List, [], map, ◌++◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+abbrev pub extend_slots : goal.extend_slots-given {𝓁}
+extend_slots = record {
+  loop-s = λ now.
+      Lift {0, 𝓁} (now.dst.old ++ now.s-iterator ≡ now.args.dst.old ++ now.args.src.now);
+}
+
+abbrev pub push_repeat_i32 : goal.push_repeat_i32-given {𝓁}
+push_repeat_i32 = record {
+  loop-count = λ now.
+      Lift {0, 𝓁} (now.out.old ++ repeat_i32 now.count ≡ now.args.out.old ++ repeat_i32 now.args.count);
+}
+
+abbrev pub find_in_u32s : goal.find_in_u32s-given {𝓁}
+find_in_u32s = record {
+  loop-x = λ now.
+      Lift {0, 𝓁} (find_nat now.args.items.now now.args.key 0 ≡ find_nat now.x-iterator now.args.key now.idx);
+}
+
+abbrev pub find_in_queue : goal.find_in_queue-given {𝓁}
+find_in_queue = record {
+  loop-x = λ now.
+      Lift {0, 𝓁} (find_nat now.args.queue.now now.args.key 0 ≡ find_nat now.x-iterator now.args.key now.idx);
+}
+
+abbrev pub find_fn : goal.find_fn-given {𝓁}
+find_fn = record {
+  loop-unit = λ now.
+      Lift {0, 𝓁} (
+        with_id (all_code (map code_of now.args.units.now)).functions now.args.entry
+          ≡ with_id (all_code (map code_of now.unit-iterator)).functions now.args.entry);
+  loop-func = λ now.
+      Lift {0, 𝓁} (
+        with_id (all_code (map code_of now.args.units.now)).functions now.args.entry
+          ≡ with_id
+              (map function_entry now.func-iterator
+                ++ (all_code (map code_of now.unit-iterator)).functions)
+              now.args.entry);
+}
+
+abbrev pub discover_queue : goal.discover_queue-given {𝓁}
+discover_queue = record {
+  loop-cursor = λ now. Lift {0, 𝓁} (get_elem? now.queue 0 ≡ some now.args.entry);
+  loop-stmt = λ now. Lift {0, 𝓁} (get_elem? now.queue 0 ≡ some now.args.entry);
+  loop-existing = λ now. Lift {0, 𝓁} (get_elem? now.queue 0 ≡ some now.args.entry);
+}
+
+abbrev pub allocate_param_slots : goal.allocate_param_slots-given {𝓁}
+allocate_param_slots = record {
+  loop-ty = λ now.
+      Lift {0, 𝓁} (
+        (rest_slots : List (Option (Bool × ℕ))) → (end_slot : ℕ)
+        → alloc_param_slots (map ty_of now.ty-iterator) now.next ≡ some (rest_slots, end_slot)
+        → alloc_param_slots (map ty_of now.args.params) 1 ≡ some (now.slots ++ rest_slots, end_slot));
+}
+
+abbrev pub allocate_var_slots : goal.allocate_var_slots-given {𝓁}
+allocate_var_slots = record {
+  loop-ty = λ now.
+      Lift {0, 𝓁} (
+        (rest_slots : List (Option (Bool × ℕ))) → (end_slot : ℕ)
+        → alloc_var_slots (map ty_of now.ty-iterator) now.next ≡ some (rest_slots, end_slot)
+        → alloc_var_slots (map ty_of now.args.vars) now.args.start_slot
+            ≡ some (now.slots ++ rest_slots, end_slot));
+}
+
+abbrev pub emit_u8_args : goal.emit_u8_args-given {𝓁}
+emit_u8_args = record {
+  loop-op = λ now.
+      Lift {0, 𝓁} (
+        (rest_code : List ℕ)
+        → lower_u8_args now.args.slots.now (map operand_of now.op-iterator) ≡ some rest_code
+        → lower_u8_args now.args.slots.now (map operand_of now.args.args)
+            ≡ some (now.out ++ rest_code));
+}
+
+abbrev pub emit_dc_body : goal.emit_dc_body-given {𝓁}
+emit_dc_body = record {
+  loop-stmt = λ now.
+      Lift {0, 𝓁} (
+        (rest_code : List ℕ)
+        → lower_dc_body now.args.queue.now now.args.frame_next now.args.slots.now
+            (body_of now.stmt-iterator) ≡ some rest_code
+        → lower_dc_body now.args.queue.now now.args.frame_next now.args.slots.now
+            (body_of now.args.body) ≡ some (now.out ++ rest_code));
+}
+
+abbrev pub compile_queue : goal.compile_queue-given {𝓁}
+compile_queue = record {
+  loop-fid = λ now.
+      Lift {0, 𝓁} (
+        (rest_p : List ℕ) → (rest_b : List (List ℕ))
+        → QueueCompiledBounded (all_code (map code_of now.args.units.now)).functions
+            now.args.queue.now now.fid-iterator rest_p rest_b
+        → QueueCompiledBounded (all_code (map code_of now.args.units.now)).functions
+            now.args.queue.now now.args.queue.now (now.pcounts ++ rest_p) (now.bodies ++ rest_b));
+}
+
+abbrev pub intern_suffix_types : goal.intern_suffix_types-given {𝓁}
+intern_suffix_types = record {
+  loop-p = λ now.
+      Lift {0, 𝓁} (
+        intern_suffix_types_go [] [] now.args.pcounts.now
+          ≡ intern_suffix_types_go now.seen now.tidxs now.p-iterator);
+}
+
+abbrev pub encode_seen : goal.encode_seen-given {𝓁}
+encode_seen = record {
+  loop-p = λ now.
+      Lift {0, 𝓁} (now.out ++ encode_seen_types now.p-iterator ≡ encode_seen_types now.args.seen.now);
+}
+
+abbrev pub encode_tidxs : goal.encode_tidxs-given {𝓁}
+encode_tidxs = record {
+  loop-t = λ now.
+      Lift {0, 𝓁} (now.out ++ encode_u32_list now.t-iterator ≡ encode_u32_list now.args.tidxs.now);
+}
+
+abbrev pub encode_bodies : goal.encode_bodies-given {𝓁}
+encode_bodies = record {
+  loop-body = λ now.
+      Lift {0, 𝓁} (
+        (now.out ++ encode_sized_bodies now.body-iterator ≡ encode_sized_bodies now.args.bodies.now)
+        × (AllBodiesPayloadWF now.body-iterator → AllBodiesPayloadWF now.args.bodies.now));
+}

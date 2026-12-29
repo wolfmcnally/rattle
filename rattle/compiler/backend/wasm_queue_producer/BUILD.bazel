@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_library")
+load("//tests:defs.bzl", "theorem_test")
+
+rattle_library(
+    name = "wasm_queue_producer",
+    const_eval = True,
+    large = True,
+    logic = "//compiler:backend_logic",
+    proofs = ["proofs/Lib.antt", "proofs/Answers.antt", "proofs/Invariants.antt"],
+    specs = ["specs/Lib.antt", "specs/Build.antt", "specs/QueueEncoding.antt"],
+    deps = [
+        "//compiler/backend/wasm_queue_values",
+        "//compiler/backend/codegen",
+        "//compiler/base",
+        "//compiler/lemmas/goals:goal_lemmas",
+        "//compiler/limits",
+        "//compiler/mir",
+        "//library/std",
+    ],
+)
+
+theorem_test(
+    name = "wasm_queue_producer_test",
+    tags = ["manual"],
+    size = "small",
+    visibility = ["//compiler:__pkg__"],
+    crate = ":wasm_queue_producer",
+)

@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Browser module encoding.
+
+use super::ResultOf;
+use std::collections::HashMap;
+
+pub const I32: u8 = 0x7f;
+pub const I64: u8 = 0x7e;
+pub const VOID: u8 = 0x40;
+
+#[derive(Drop)]
+pub struct Code(pub Vec<u8>, pub bool);
+
+impl Code {
+    #[never_panics]
+    pub fn new() -> Self { Code(Vec::new(), false) }
+    #[never_panics]
+    pub fn op(&mut self, byte: u8) { self.0.push(byte); }
+    #[never_panics]
+    pub fn raw(&mut self, bytes: &[u8]) { self.0.extend_from_slice(bytes); }
+    #[never_panics]
+    pub fn u(&mut self, mut x: u32) {
+        while x > 127 {
+            self.op((x & 127) as u8 | 128);
+            x >>= 7;
+        }
+        self.op(x as u8);
+    }
+    #[never_panics]
+    pub fn count(&mut self, n: usize) -> ResultOf<()> {
+        let Ok(value) = u32::try_from(n) else { return Err("Wasm length".into()); };
+        self.u(value);
+        Ok(())
+    }
+    #[never_panics]
+    pub fn sized(&mut self, bytes: &[u8]) -> ResultOf<()> {
+        self.count(bytes.len())?;
+        self.raw(bytes);
+        Ok(())
+    }
+    #[never_panics]
+    pub fn name(&mut self, text: &str) -> ResultOf<()> { self.sized(text.as_bytes()) }
+    #[never_panics]
+    fn signed(&mut self, mut n: i64) {
+        loop {
+            let b = (n & 127) as u8;
+            n >>= 7;
+            if (n == 0 && b < 64) || (n == -1 && b >= 64) {
+                self.op(b);
+                break;
+            }
+            self.op(b | 128);
+        }
+    }
+    #[never_panics]
+    pub fn word(&mut self, x: u32) { self.op(0x41); self.signed(i32::from_le_bytes(x.to_le_bytes()) as i64); }
+    #[never_panics]
+    pub fn long(&mut self, x: u64) { self.op(0x42); self.signed(i64::from_le_bytes(x.to_le_bytes())); }
+    #[never_panics]
+    pub fn index(&mut self, op: u8, i: u32) { self.op(op); self.u(i); }
+    #[never_panics]
+    pub fn get(&mut self, i: u32) { self.index(0x20, i); }
+    #[never_panics]
+    pub fn set(&mut self, i: u32) { self.index(0x21, i); }
+    #[never_panics]
+    pub fn tee(&mut self, i: u32) { self.index(0x22, i); }
+    #[never_panics]
+    pub fn plus(&mut self, off: u32) { if off != 0 { self.word(off); self.op(0x6a); } }
+    #[never_panics]
+    pub fn addr(&mut self, reg: u32, off: u32) { self.get(reg); self.plus(off); }
+    #[never_panics]
+    pub fn mem(&mut self, op: u8, off: u32) { self.op(op); self.op(0); self.u(off); }
+    #[never_panics]
+    pub fn copy(&mut self, n: u32) { self.word(n); self.bulk(false); }
+    #[never_panics]
+    pub fn bulk(&mut self, fill: bool) {
+        if self.1 { self.index(0x10, fill as u32); }
+        else if fill { self.raw(&[0xfc, 11, 0]); }
+        else { self.raw(&[0xfc, 10, 0, 0]); }
+    }
+    #[never_panics]
+    pub fn trap_if(&mut self) { self.raw(&[0x04, VOID, 0x00, 0x0b]); }
+    #[never_panics]
+    pub fn end(&mut self) { self.op(0x0b); }
+
+    #[never_panics]
+    fn section(&mut self, id: u8, body: &Code) -> ResultOf<()> {
+        self.op(id);
+        self.sized(&body.0)?;
+        Ok(())
+    }
+
+    #[never_panics]
+    fn list(&mut self, id: u8, n: usize, body: &Code) -> ResultOf<()> {
+        self.op(id);
+        let mut count = Code::new();
+        count.count(n)?;
+        self.count(count.0.len().checked_add(body.0.len()).ok_or("Wasm length")?)?;
+        self.raw(&count.0);
+        self.raw(&body.0);
+        Ok(())
+    }
+}
+
+#[derive(Drop)]
+pub struct Module {
+    type_ids: HashMap<Vec<u8>, u32>,
+    types: Code,
+    funcs: Code,
+    code: Code,
+    names: Code,
+    count: u32,
+    exports: Code,
+    exported: usize,
+    table: Vec<u32>,
+    pub data: Vec<u8>,
+    pub start: u32,
+}
+
+impl Module {
+    #[never_panics]
+    pub fn new(start: u32) -> Self {
+        Self {
+            type_ids: HashMap::new(), types: Code::new(),
+            funcs: Code::new(), code: Code::new(), names: Code::new(),
+            count: 0, exports: Code::new(), exported: 0,
+            table: Vec::new(),
+            data: Vec::new(), start,
+        }
+    }
+    #[never_panics]
+    pub fn signature(&mut self, parameters: &[u8], result: u8) -> ResultOf<u32> {
+        let mut t = Code::new();
+        t.op(0x60);
+        t.sized(parameters)?;
+        if result == VOID { t.op(0); } else { t.raw(&[1, result]); }
+        if let Some(index) = self.type_ids.get(&t.0) { return Ok(*index); }
+        let Ok(index) = u32::try_from(self.type_ids.len()) else { return Err("Wasm type index".into()); };
+        self.types.raw(&t.0);
+        self.type_ids.insert(t.0, index);
+        Ok(index)
+    }
+    #[never_panics]
+    pub fn next_function(&self) -> u32 { self.count }
+
+    /// Wasm 1 has no memory.copy or memory.fill. Check both complete spans
+    /// before any write and walk backwards for overlap with a higher destination.
+    #[never_panics]
+    pub fn browser_memory(&mut self) -> ResultOf<()> {
+        let sig = self.signature(&[I32, I32, I32], VOID)?;
+        for fill in [false, true] {
+            let mut c = Code::new();
+            c.raw(&[1, 1, I32]); // dst, src or byte, count, stride
+            let pointers = if fill { 1 } else { 2 };
+            for i in 0..pointers {
+                c.get(i); c.op(0xad);
+                c.get(2); c.raw(&[0xad, 0x7c]); // unsigned end in i64
+                c.raw(&[0x3f, 0, 0xad]); c.long(16); c.op(0x86);
+                c.op(0x56); c.trap_if();
+            }
+            c.word(1); c.set(3);
+            if !fill {
+                c.get(0); c.get(1); c.raw(&[0x4b, 4, VOID]);
+                c.word(u32::MAX); c.set(3);
+                for i in 0..2 {
+                    c.get(i); c.get(2); c.op(0x6a); c.word(1); c.op(0x6b); c.set(i);
+                }
+                c.end();
+            }
+            c.raw(&[2, VOID, 3, VOID]);
+            c.get(2); c.raw(&[0x45, 0x0d, 1]);
+            c.get(0); c.get(1);
+            if !fill { c.mem(0x2d, 0); }
+            c.mem(0x3a, 0);
+            for i in 0..pointers {
+                c.get(i); c.get(3); c.op(0x6a); c.set(i);
+            }
+            c.get(2); c.word(1); c.op(0x6b); c.set(2);
+            c.raw(&[0x0c, 0, 0x0b, 0x0b, 0x0b]);
+            self.define(fill as u32, sig, if fill { "fill" } else { "copy" }, &c)?;
+        }
+        Ok(())
+    }
+    #[never_panics]
+    pub fn define(&mut self, index: u32, signature: u32, name: &str, body: &Code) -> ResultOf<()> {
+        if index != self.count { return Err("Wasm function order".into()); }
+        self.funcs.u(signature);
+        self.code.sized(&body.0)?;
+        self.names.u(index);
+        self.names.name(name)?;
+        self.count = self.count.checked_add(1).ok_or("Wasm function count")?;
+        Ok(())
+    }
+    #[never_panics]
+    pub fn export(&mut self, name: &str, kind: u8, index: u32) -> ResultOf<()> {
+        self.exports.name(name)?;
+        self.exports.index(kind, index);
+        self.exported = self.exported.checked_add(1).ok_or("Wasm export count")?;
+        Ok(())
+    }
+    #[never_panics]
+    pub fn pointer(&mut self, function: u32) -> ResultOf<u32> {
+        let found = self.table.iter().position(|i| panics_only_if { ⊥ } { *i == function });
+        let Ok(index) = u32::try_from(found.unwrap_or(self.table.len())) else {
+            return Err("Wasm table index".into());
+        };
+        let pointer = index.checked_add(1).ok_or("Wasm table index")?;
+        if found.is_none() { self.table.push(function); }
+        Ok(pointer)
+    }
+    #[never_panics]
+    pub fn data_len(&self) -> ResultOf<u32> {
+        let Ok(n) = u32::try_from(self.data.len()) else { return Err("static length".into()); };
+        Ok(n)
+    }
+
+    #[never_panics]
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        let mut out = Code::new();
+        out.raw(b"\0asm\x01\0\0\0");
+        out.list(1, self.type_ids.len(), &self.types)?;
+        out.list(3, self.count as usize, &self.funcs)?;
+        if !self.table.is_empty() {
+            let mut t = Code::new();
+            t.raw(&[1, 0x70, 1]);
+            t.count(self.table.len().checked_add(1).ok_or("Wasm table length")?)?;
+            t.count(self.table.len().checked_add(1).ok_or("Wasm table length")?)?;
+            out.section(4, &t)?;
+        }
+        let mut mem = Code::new();
+        let end = self.start.checked_add(self.data_len()?).ok_or("Wasm memory")?;
+        let pages = end.div_ceil(65536);
+        let pages = pages.max(1);
+        mem.raw(&[1, 1]);
+        mem.u(pages);
+        mem.u(pages);
+        out.section(5, &mem)?;
+        out.list(7, self.exported, &self.exports)?;
+        if !self.table.is_empty() {
+            let mut elems = Code::new();
+            elems.raw(&[1, 0, 0x41, 1, 0x0b]);
+            elems.count(self.table.len())?;
+            for &i in &self.table { elems.u(i); }
+            out.section(9, &elems)?;
+        }
+        out.list(10, self.count as usize, &self.code)?;
+        if !self.data.is_empty() {
+            let mut data = Code::new();
+            data.op(1);
+            data.op(0);
+            data.word(self.start);
+            data.end();
+            data.sized(&self.data)?;
+            out.section(11, &data)?;
+        }
+        Ok(out.0)
+    }
+}

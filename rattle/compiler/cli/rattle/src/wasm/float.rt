@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Keep floating-point bits in integer locals. Reinterpret only at an operation.
+
+use super::{Image, Kind, ResultOf, I32};
+use super::frame::{Frame, Slot};
+use wasm_layout::View;
+use mir::{BinaryOp as B, Format, Mode, Operand, Rounding, Ty, UnaryOp as U};
+
+
+impl Frame {
+    #[never_panics]
+    pub(super) fn float_cast(&mut self, im: &mut Image<'_>, dst: Slot, a: Kind, op: Operand, mode: u8) -> ResultOf<()> {
+        let src = im.view(a.ty)?;
+        let dest = im.view(dst.kind.ty)?;
+        match (mode, src, dest) {
+            (3, View::Scalar(Ty::Float(_)), View::Scalar(Ty::MaybeNan(_))) => {
+                self.value(im, op)?;
+                if a.size == 4 && dst.kind.size == 8 { self.code.raw(&[0xbe, 0xbb, 0xbd]); }
+                if a.size == 8 && dst.kind.size == 4 { self.code.raw(&[0xbf, 0xb6, 0xbc]); }
+            }
+            (0, View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)), View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)))
+                if a.size != dst.kind.size => {
+                // Exact conversion excludes NaN. Promotion preserves every other
+                // value, including signed zero. Demotion must also round-trip.
+                self.value(im, op)?;
+                if a.size == 4 {
+                    self.code.raw(&[0xbe, 0xbb]);
+                    let x = self.temp(0x7c, 0)?;
+                    self.code.tee(x); self.code.get(x); self.code.op(0x62);
+                    self.code.trap_if();
+                    self.code.get(x); self.code.op(0xbd);
+                } else {
+                    let x = self.temp(0x7c, 0)?;
+                    let y = self.temp(0x7d, 0)?;
+                    self.code.op(0xbf); self.code.tee(x);
+                    self.code.op(0xb6); self.code.tee(y);
+                    self.code.op(0xbb); self.code.get(x); self.code.op(0x62);
+                    self.code.trap_if();
+                    self.code.get(y); self.code.op(0xbc);
+                }
+            }
+            (0 | 1, View::Scalar(Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32)), View::Scalar(Ty::Int(_)))
+                if dst.kind.size <= 8 => {
+                self.value(im, op)?;
+                self.code.op(0xbe);
+                if mode == 0 {
+                    // Exact casts reject fractions, negative zero, and integers
+                    // beyond the consecutive range, even representable ones.
+                    let x = self.temp(0x7d, 0)?;
+                    self.code.tee(x);
+                    self.code.op(0x8b);
+                    self.code.op(0x43);
+                    self.code.raw(&0x4b800000u32.to_le_bytes());
+                    self.code.op(0x5e);
+                    self.code.trap_if();
+                    self.code.get(x);
+                    self.code.op(if dst.kind.signed { 0xae } else { 0xaf });
+                    let whole = self.temp(super::I64, 0)?;
+                    self.code.tee(whole);
+                    self.code.op(if dst.kind.signed { 0xb4 } else { 0xb5 });
+                    self.code.op(0xbc);
+                    self.code.get(x); self.code.raw(&[0xbc, 0x47]);
+                    self.code.trap_if();
+                    self.code.get(whole);
+                } else {
+                    self.code.op(if dst.kind.signed { 0xae } else { 0xaf });
+                }
+                if dst.kind.reg == I32 {
+                    self.range(dst.kind.signed, dst.kind)?;
+                    self.code.op(0xa7);
+                }
+            }
+            (4, View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)), View::Scalar(Ty::Int(_)))
+                if dst.kind.size <= 8 => {
+                if a.size == 4 {
+                    self.value(im, op)?;
+                    self.code.raw(&[0xbe, 0xbb]);
+                } else {
+                    self.double(im, op)?;
+                }
+                if dst.kind.signed { self.saturate_signed(dst.kind)?; }
+                else { self.saturate_unsigned(dst.kind)?; }
+            }
+            (0 | 3, View::Scalar(Ty::Int(_)), View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)))
+                if a.size <= 8 => {
+                self.value(im, op)?;
+                self.code.extend(a);
+                let single = dst.kind.size == 4;
+                // Exact casts admit only the consecutive integers of this
+                // format. A round trip alone would also admit larger powers.
+                if mode == 0 {
+                    let limit = if single { 1u64 << 24 } else { 1u64 << 53 };
+                    let value = self.temp(super::I64, 0)?;
+                    self.code.tee(value);
+                    self.code.long(limit);
+                    self.code.op(if a.signed { 0x55 } else { 0x56 });
+                    self.code.trap_if();
+                    if a.signed {
+                        self.code.get(value);
+                        self.code.long(0u64.wrapping_sub(limit));
+                        self.code.op(0x53);
+                        self.code.trap_if();
+                    }
+                    self.code.get(value);
+                }
+                let convert = if single { 0xb4 } else { 0xb9 };
+                self.code.op(if a.signed { convert } else { convert + 1 });
+                self.code.op(if single { 0xbc } else { 0xbd });
+            }
+            _ => return Err("unsupported float cast".into()),
+        }
+        self.save(dst)?;
+        Ok(())
+    }
+
+    // Use the exact power of two at the upper edge. Clamping a double
+    // to i64::MAX in floating point would round up and trap on truncation.
+    #[never_panics]
+    fn saturate_signed(&mut self, k: Kind) -> ResultOf<()> {
+        let x = self.temp(0x7c, 0)?;
+        if k.size == 0 || k.size > 8 || (k.reg == I32 && k.size > 4) {
+            return Err("signed saturation width".into());
+        }
+        let exponent = 8 * k.size - 1;
+        let limit = (1023 + exponent as u64) << 52;
+        self.code.tee(x);
+        self.code.get(x);
+        self.code.raw(&[0x62, 4, k.reg]); // NaN
+        self.code.number(k, 0);
+        self.code.op(5);
+        self.code.get(x);
+        self.code.op(0x44);
+        self.code.raw(&limit.to_le_bytes());
+        self.code.raw(&[0x66, 4, k.reg]); // x >= 2^exponent
+        if k.reg == I32 { self.code.word(u32::MAX >> (32 - exponent)); }
+        else { self.code.long(0x7fffffffffffffff); }
+        self.code.op(5);
+        self.code.get(x);
+        self.code.op(0x44);
+        self.code.raw(&(limit | (1u64 << 63)).to_le_bytes());
+        self.code.op(0xa5); // max(x, MIN)
+        self.code.op(if k.reg == I32 { 0xaa } else { 0xb0 });
+        self.code.end();
+        self.code.end();
+        Ok(())
+    }
+
+    // Wasm 1 truncation traps outside its range. Compare with the exact,
+    // exclusive upper bound before truncating, even when MAX rounds upward.
+    // The ordered test for positive values also maps NaN to zero.
+    #[never_panics]
+    fn saturate_unsigned(&mut self, k: Kind) -> ResultOf<()> {
+        let x = self.temp(0x7c, 0)?;
+        self.code.tee(x);
+        self.code.op(0x44);
+        self.code.raw(&0u64.to_le_bytes());
+        self.code.raw(&[0x64, 4, k.reg]);
+        self.code.get(x);
+        if k.size == 0 || k.size > 8 || (k.reg == I32 && k.size > 4) {
+            return Err("unsigned saturation width".into());
+        }
+        let bits = 8 * k.size;
+        let limit = (1023 + bits as u64) << 52;
+        self.code.op(0x44);
+        self.code.raw(&limit.to_le_bytes());
+        self.code.raw(&[0x66, 4, k.reg]);
+        if k.reg == I32 { self.code.word(u32::MAX >> (32 - bits)); }
+        else { self.code.long(u64::MAX); }
+        self.code.op(5);
+        self.code.get(x);
+        self.code.op(if k.reg == I32 { 0xab } else { 0xb1 });
+        self.code.end();
+        self.code.op(5);
+        self.code.number(k, 0);
+        self.code.end();
+        Ok(())
+    }
+
+    #[never_panics]
+    fn double(&mut self, im: &mut Image<'_>, a: Operand) -> ResultOf<()> {
+        if self.of(im, a)?.size != 8 { return Err("expected f64".into()); }
+        self.value(im, a)?;
+        self.code.op(0xbf);
+        Ok(())
+    }
+
+    #[never_panics]
+    fn real_result(&mut self, im: &Image<'_>, dst: Slot, arithmetic: bool) -> ResultOf<()> {
+        let single = dst.kind.size == 4;
+        if arithmetic && matches!(im.view(dst.kind.ty)?, View::Scalar(Ty::Float(_))) {
+            let t = self.temp(if single { 0x7d } else { 0x7c }, 0)?;
+            self.code.tee(t);
+            self.code.get(t);
+            self.code.op(if single { 0x5c } else { 0x62 });
+            self.code.trap_if();
+            self.code.get(t);
+        }
+        self.code.op(if single { 0xbc } else { 0xbd });
+        self.save(dst)?;
+        Ok(())
+    }
+
+    // nearest already handles signed zero and infinities. Adjust only a half
+    // step that it rounded toward zero.
+    #[never_panics]
+    fn away(&mut self) -> ResultOf<()> {
+        let a = self.temp(0x7c, 0)?;
+        let rounded = self.temp(0x7c, 1)?;
+        self.code.tee(a);
+        self.code.op(0x9e);
+        self.code.tee(rounded);
+        self.code.get(a);
+        self.code.raw(&[0xa1, 0x99, 0x44]);
+        self.code.raw(&0x3fe0000000000000u64.to_le_bytes());
+        self.code.op(0x61);
+        self.code.get(rounded); self.code.op(0x99);
+        self.code.get(a); self.code.op(0x99);
+        self.code.raw(&[0x63, 0x71, 4, 0x7c]);
+        self.code.get(rounded);
+        self.code.op(0x44);
+        self.code.raw(&0x3ff0000000000000u64.to_le_bytes());
+        self.code.get(a);
+        self.code.raw(&[0xa6, 0xa0, 5]);
+        self.code.get(rounded);
+        self.code.end();
+        Ok(())
+    }
+
+    #[never_panics]
+    pub(super) fn float_unary(&mut self, im: &mut Image<'_>, dst: Slot, op: U, a: Operand) -> ResultOf<()> {
+        if self.of(im, a)?.size == 4 {
+            self.value(im, a)?;
+            self.code.op(0xbe);
+            match op {
+                U::Neg => self.code.op(0x8c),
+                U::Abs(Mode::Strict) => self.code.op(0x8b),
+                U::Sqrt(Mode::Strict) => self.code.op(0x91),
+                U::ToWhole(Mode::Strict, way) => match way {
+                    Rounding::TowardPositive => self.code.op(0x8d),
+                    Rounding::TowardNegative => self.code.op(0x8e),
+                    Rounding::TowardZero => self.code.op(0x8f),
+                    Rounding::TiesEven => self.code.op(0x90),
+                    Rounding::TiesAway => {
+                        // Promotion is exact. Inputs at or above 2^23 in
+                        // magnitude are integral, and smaller rounded results
+                        // fit exactly in f32, including negative zero.
+                        self.code.op(0xbb);
+                        self.away()?;
+                        self.code.op(0xb6);
+                    }
+                }
+                _ => return Err(format!("unsupported f32 unary {op:?}")),
+            }
+            self.real_result(im, dst, !matches!(op, U::Neg | U::Abs(_)))?;
+            return Ok(());
+        }
+        self.double(im, a)?;
+        match op {
+            U::Neg => self.code.op(0x9a),
+            U::Abs(Mode::Strict) => self.code.op(0x99),
+            U::Sqrt(Mode::Strict) => self.code.op(0x9f),
+            U::ToWhole(Mode::Strict, way) => match way {
+                Rounding::TowardPositive => self.code.op(0x9b),
+                Rounding::TowardNegative => self.code.op(0x9c),
+                Rounding::TowardZero => self.code.op(0x9d),
+                Rounding::TiesEven => self.code.op(0x9e),
+                Rounding::TiesAway => self.away()?,
+            }
+            _ => return Err(format!("unsupported float unary {op:?}")),
+        }
+        self.real_result(im, dst, !matches!(op, U::Neg | U::Abs(_)))?;
+        Ok(())
+    }
+
+    #[never_panics]
+    pub(super) fn float_binary(&mut self, im: &mut Image<'_>, dst: Slot, op: B, a: Operand, b: Operand) -> ResultOf<()> {
+        if self.of(im, a)?.size == 4 {
+            // Keep arithmetic in binary32. In particular, exp2 relies on
+            // the low bits of a rounded sum to select a table entry.
+            let inst = match op {
+                B::Eq => 0x5b, B::Ne => 0x5c, B::Lt => 0x5d, B::Gt => 0x5e,
+                B::Le => 0x5f, B::Ge => 0x60,
+                B::Add(Mode::Strict) => 0x92,
+                B::Sub(Mode::Strict) => 0x93,
+                B::Mul(Mode::Strict) => 0x94,
+                B::Div(Mode::Strict) => 0x95,
+                B::CopySign => 0x98,
+                _ => return Err(format!("unsupported f32 binary {op:?}")),
+            };
+            if self.of(im, b)?.size != 4 { return Err("expected f32".into()); }
+            self.value(im, a)?; self.code.op(0xbe);
+            self.value(im, b)?; self.code.op(0xbe);
+            self.code.op(inst);
+            if inst <= 0x60 { self.save(dst)?; }
+            else { self.real_result(im, dst, op != B::CopySign)?; }
+            return Ok(());
+        }
+        self.double(im, a)?;
+        self.double(im, b)?;
+        let opcode = match op {
+            B::Eq => 0x61, B::Ne => 0x62, B::Lt => 0x63, B::Gt => 0x64,
+            B::Le => 0x65, B::Ge => 0x66,
+            B::Add(Mode::Strict) => 0xa0,
+            B::Sub(Mode::Strict) => 0xa1,
+            B::Mul(Mode::Strict) => 0xa2,
+            B::Div(Mode::Strict) => 0xa3,
+            B::CopySign => 0xa6,
+            _ => return Err(format!("unsupported float binary {op:?}")),
+        };
+        self.code.op(opcode);
+        if opcode <= 0x66 { self.save(dst)?; }
+        else { self.real_result(im, dst, op != B::CopySign)?; }
+        Ok(())
+    }
+
+    #[never_panics]
+    pub(super) fn mul_add(&mut self, im: &mut Image<'_>, dst: Slot, m: Mode, ty: Ty, a: Operand, b: Operand, c: Operand) -> ResultOf<()> {
+        if m != Mode::Strict || !matches!(ty, Ty::MaybeNan(_)) {
+            return Err("unsupported fused multiply-add mode".into());
+        }
+        let single = ty == Ty::MaybeNan(Format::Binary32);
+        let idx = im.browser_fused()?;
+        for arg in [a, b, c] {
+            self.value(im, arg)?;
+            if single { self.code.op(0xad); }
+        }
+        self.code.word(single as u32);
+        self.code.index(0x10, idx);
+        if single { self.code.op(0xa7); }
+        self.save(dst)?;
+        Ok(())
+    }
+}

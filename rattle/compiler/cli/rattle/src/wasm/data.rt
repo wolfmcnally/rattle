@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Materialize only reached statics.
+
+use super::{Image, Kind, ResultOf, align, need};
+use base::ItemId;
+use wasm_layout::{Concrete, Environment, Shape};
+use mir::{Constant, Declaration, Generics};
+
+impl<'a> Image<'a> {
+    #[never_panics]
+    pub(super) fn shape(&self, ty: Concrete) -> ResultOf<&Shape> {
+        if let Some(shape) = self.types.try_shape(ty) { return Ok(shape); }
+        let view = self.view(ty)?;
+        Err(format!("expected a composite, found {view:?}"))
+    }
+
+    #[never_panics]
+    pub(super) fn field(&mut self, ty: Concrete, variant: u32, index: u64) -> ResultOf<(u32, Kind)> {
+        let (off, field) = self.shape(ty)?.field(variant, index).ok_or("unknown field")?;
+        let Ok(offset) = u32::try_from(off) else { return Err("field offset".into()); };
+        Ok((offset, self.kind(field)?))
+    }
+
+    #[never_panics]
+    pub(super) fn reserve(&mut self, count: u32, by: u32) -> ResultOf<u32> {
+        let n = self.module.data_len()?;
+        let base = self.module.start;
+        let address = align(base.checked_add(n).ok_or("static address")?, by)?;
+        let end = address.checked_add(count.max(1)).ok_or("static extent")?;
+        if end > i32::MAX as u32 { return Err("large static".into()); }
+        let size = end.checked_sub(base).ok_or("static extent")?;
+        self.module.data.resize(size as usize, 0);
+        Ok(address)
+    }
+
+    #[never_panics]
+    pub(super) fn wide(&mut self, bits: u128) -> ResultOf<u32> {
+        let at = self.reserve(16, 8)?;
+        self.write(at, &bits.to_le_bytes())?;
+        Ok(at)
+    }
+
+    #[never_panics]
+    pub(super) fn uninitialized(&mut self, kind: Kind) -> ResultOf<u32> {
+        let key = (kind.size, kind.align);
+        if let Some(value) = self.zeros.get(&key) { return Ok(*value); }
+        let address = self.reserve(kind.size, kind.align)?;
+        self.zeros.insert(key, address);
+        Ok(address)
+    }
+
+    // Browser statics are dense. Validate the complete span before writing.
+    #[never_panics]
+    fn data_index(&self, at: u32, len: usize) -> ResultOf<usize> {
+        let i = at.checked_sub(self.module.start).ok_or("static address")? as usize;
+        let end = i.checked_add(len).ok_or("static extent")?;
+        if end > self.module.data.len() { return Err("static write out of bounds".into()); }
+        Ok(i)
+    }
+
+    #[never_panics]
+    fn write(&mut self, at: u32, bytes: &[u8]) -> ResultOf<()> {
+        let i = self.data_index(at, bytes.len())?;
+        let end = i.checked_add(bytes.len()).ok_or("static extent")?;
+        let dst = self.module.data.get_mut(i..end).ok_or("static write out of bounds")?;
+        if dst.len() != bytes.len() { return Err("static write length".into()); }
+        dst.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    #[never_panics]
+    pub(super) fn address(&mut self, id: ItemId, delta: u64) -> ResultOf<u32> {
+        let (address, size) = if let Some(known) = self.addresses.get(&id) {
+            *known
+        } else {
+            let (terms, ty, value) = match self.types.declaration(id) {
+                Some(Declaration::Static(data)) if data.id == id => {
+                    (data.terms, data.ty, data.initial)
+                }
+                _ => return Err(format!("missing static {id:?}")),
+            };
+            let g = Generics { parameter_count: 0, terms };
+            let env = need(self.types.instantiate(&g, &[]))?;
+            let kind = self.kind(need(env.resolve(ty))?)?;
+            let base = self.reserve(kind.size, kind.align)?;
+            self.addresses.insert(id, (base, kind.size));
+            self.initialize(&env, base, kind, value)?;
+            (base, kind.size)
+        };
+        if delta > size as u64 { return Err("static offset".into()); }
+        address.checked_add(delta as u32).ok_or("static address".into())
+    }
+
+    #[never_panics]
+    fn initialize(&mut self, env: &Environment, at: u32, kind: Kind, c: Constant<'_>) -> ResultOf<()> {
+        match c {
+            Constant::Scalar(ty, bits) => {
+                if bits == 0 && matches!(self.view(kind.ty)?, wasm_layout::View::MaybeUninit(_)) {
+                    return Ok(());
+                }
+                if Concrete::wide_word(ty, bits) || kind.size > 16 || need(env.resolve(ty))? != kind.ty {
+                    return Err("invalid scalar initializer".into());
+                }
+                self.write(at, &bits.to_le_bytes()[..kind.size as usize])?;
+            }
+            Constant::Static(id, off) => {
+                if kind.size != 4 { return Err("pointer width".into()); }
+                let address = self.address(id, off)?;
+                self.write(at, &address.to_le_bytes())?;
+            }
+            Constant::Function(id, args) => {
+                if kind.size != 4 { return Err("function address width".into()); }
+                let mut values = Vec::new();
+                for i in args { values.push(need(env.lookup(i))?); }
+                let index = self.index(id, values)?;
+                let ptr = self.module.pointer(index)?;
+                self.write(at, &ptr.to_le_bytes())?;
+            }
+            Constant::Aggregate(ty, variant, fields) => {
+                let shape = self.shape(kind.ty)?;
+                if need(env.resolve(ty))? != kind.ty || shape.field_count(variant) != Some(fields.len() as u64) {
+                    return Err("aggregate initializer".into());
+                }
+                if let Some(bytes) = fields.as_bytes() {
+                    if !bytes.is_empty() {
+                        if !shape.has_elements(1, bytes.len() as u64) { return Err("byte initializer".into()); }
+                        self.write(at, bytes)?;
+                        return Ok(());
+                    }
+                }
+                if let Some(value) = shape.tag_of_variant(variant) {
+                    let tag = shape.tag();
+                    let Ok(offset) = u32::try_from(tag.offset()) else { return Err("tag offset".into()); };
+                    let bytes = value.to_le_bytes();
+                    if tag.size() as usize > bytes.len() { return Err("tag size".into()); }
+                    self.write(at.checked_add(offset).ok_or("tag address")?, &bytes[..tag.size() as usize])?;
+                }
+                for (i, field) in fields.enumerate() {
+                    let (off, part) = self.field(kind.ty, variant, i as u64)?;
+                    self.initialize(env, at.checked_add(off).ok_or("field address")?, part, field)?;
+                }
+            }
+            Constant::Repeat(ty, length, element) => {
+                if need(env.resolve(ty))? != kind.ty || self.shape(kind.ty)?.field_count(0) != Some(length) {
+                    return Err("repeated initializer".into());
+                }
+                if length > 0 && kind.size != 0 {
+                    let (_, first) = self.field(kind.ty, 0, 0)?;
+                    if !self.shape(kind.ty)?.has_elements(first.size as u64, length) {
+                        return Err("array initializer".into());
+                    }
+                    self.initialize(env, at, first, element.get())?;
+                    let start = self.data_index(at, kind.size as usize)?;
+                    if first.size == 0 { return Err("zero repeat stride".into()); }
+                    let mut n = first.size as usize;
+                    while n < kind.size as usize {
+                        let len = n.min(kind.size as usize - n);
+                        let end = start.checked_add(len).ok_or("repeat source")?;
+                        let dst = start.checked_add(n).ok_or("repeat destination")?;
+                        let stop = dst.checked_add(len).ok_or("repeat extent")?;
+                        if stop > self.module.data.len() { return Err("repeat out of bounds".into()); }
+                        self.module.data.copy_within(start..end, dst);
+                        n += len;
+                    }
+                }
+            }
+            Constant::Table(_) => return Err("static witness table".into()),
+        }
+        Ok(())
+    }
+}

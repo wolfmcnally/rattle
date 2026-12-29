@@ -1,0 +1,279 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Target-generic arrangement and repr theorems over `RattleLanguage.Proofs.Usable`.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use modulo, ℤ
+from RattleLanguage.Layout use
+    arrange, can_restrict, extent_of, is_order as is_order_of, is_supported, layout_within,
+    shape_from
+from RattleLanguage.Layout.Rules use
+    Case, Extent, arrangement_of, cases_from, discriminants, fits_in, has_no_values, present,
+    tag_size
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Shape, is_number, tags_differ
+from RattleLanguage.Options use all, any, only_if, pair_up
+from RattleLanguage.Proofs.Usable.Arrangements use
+    accepted_on, chosen_plan, chosen_plan_fits, of_chosen, shape_on
+from RattleLanguage.Proofs.Usable.Cases use AreCases, are_cases, has_discriminant
+from RattleLanguage.Proofs.Usable.Layouts use IsProperLayout, is_proper_within
+from RattleLanguage.Proofs.Usable.Lists use
+    any_by_member, in_map, map_at, map_found, split_bool, split_option
+from RattleLanguage.Proofs.Usable.NoTag use no_tag_tells
+from RattleLanguage.Proofs.Usable.Numbers use
+    int_size_is_power, tag_size_is_power, tag_size_is_small
+from RattleLanguage.Proofs.Usable.Sound use Tells
+from RattleLanguage.Proofs.Usable.TagInFront use tag_in_front_tells, tag_size_is_valid
+from RattleLanguage.Proofs.Usable.TagInNiche use tag_in_niche_works
+from RattleLanguage.Syntax use IntTy, Repr, default_repr
+from RattleLanguage.Target use PointerSize, Target, max_align, x86_64
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use width
+from RattleUsable.Conditions use
+    Each, HasDistinctTags, In, IsPowerOfTwo, IsProper, are_distinct, is_order, widest_tag
+from RattleUsable.Proofs.Repr use align_is_power
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from native.Nat use mul-mod_right
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_supported_repr_on : Target → Repr → Bool
+is_supported_repr_on target repr =
+    leb (widest_tag repr) 8
+    && fits_in (widest_tag repr) repr.discriminants
+    && ltb 0 repr.align
+    && eqb (max_align target % repr.align) 0
+
+pub record SuitsOn (target : Target) (repr : Repr) (variants : List (List Extent)) : Type 0 where
+  pub orders : (index : ℕ) (extents : List Extent)
+      → get_elem? variants index ≡ some extents
+      → is_order (length extents) (get_or repr.orders index []) ≡ true
+  pub align : IsPowerOfTwo (max 1 repr.align)
+  pub given_tag : (ty : IntTy)
+      → repr.tag ≡ some ty
+      → (width ty / 8 ≤ 8) × HasDistinctTags (cases_from repr 0 variants) (width ty / 8)
+  pub chosen_tag :
+      repr.tag ≡ none
+      → 1 < length (present (cases_from repr 0 variants))
+      → HasDistinctTags (cases_from repr 0 variants) (tag_size target (cases_from repr 0 variants))
+
+divides_x86_64 : (target : Target) (align : ℕ)
+    → 0 < align
+    → max_align target % align ≡ 0
+    → max_align x86_64 % align ≡ 0
+divides_x86_64 target align pos divides =
+    let step : (256 ^ (elim target.pointer_size [ PointerSize.bits32 ↦ 4 | PointerSize.bits64 ↦ 8 ]) / 4) % align ≡ 0
+        → max_align x86_64 % align ≡ 0 =
+      elim target.pointer_size
+        as (λ p. (256 ^ (elim p [ PointerSize.bits32 ↦ 4 | PointerSize.bits64 ↦ 8 ]) / 4) % align ≡ 0
+            → max_align x86_64 % align ≡ 0) [
+        | PointerSize.bits32 ↦ λ h.
+            let mul : 256 ^ 4 / 4 ≡ align * (256 ^ 4 / 4 / align) = grind_qf only (pos, h) in
+            let big : max_align x86_64 ≡ align * (2 ^ 32 * (256 ^ 4 / 4 / align)) =
+              omega only mul in
+            rw big (mul-mod_right align (2 ^ 32 * (256 ^ 4 / 4 / align)))
+        | PointerSize.bits64 ↦ λ h. h
+      ] in
+    step divides
+
+pub align_is_power_on : (target : Target) (align : ℕ)
+    → 0 < align
+    → max_align target % align ≡ 0
+    → IsPowerOfTwo (max 1 align)
+align_is_power_on target align pos divides =
+    align_is_power (record default_repr { align = align })
+      (grind_qf only (pos, divides_x86_64 target align pos divides))
+
+mod _ (target : Target) (repr : Repr) (variants : List (List Extent)) where
+  abbrev cases : List Case
+  cases = cases_from repr 0 variants
+
+  pub suited_plan_tells_on :
+      AreCases cases → SuitsOn target repr variants → Tells cases (chosen_plan target repr variants)
+  suited_plan_tells_on are suits =
+      of_chosen target repr variants (Tells cases) (no_tag_tells target cases are)
+        (λ other found. (tag_in_niche_works target cases are other found).1)
+        (λ ty given.
+          tag_in_front_tells target cases are (width ty / 8) (int_size_is_power ty)
+            (suits.given_tag ty given).0 (suits.given_tag ty given).1)
+        λ absent several.
+          let valid = tag_size_is_valid target cases are in
+          tag_in_front_tells target cases are (tag_size target cases)
+            (tag_size_is_power (tag_size target cases) valid)
+            (tag_size_is_small (tag_size target cases) valid) (suits.chosen_tag absent several)
+
+mod _ (tag_of : Case → Option ℕ) where
+  is_unused : (number : ℕ) (cases : List Case)
+      → Each (λ case. tag_of case ≡ some number → ⊥) cases
+      → any (is_number number) (map tag_of cases) ≡ false
+  is_unused _ [] _ = refl
+  is_unused number (first ∷ rest) each =
+      let later = is_unused number rest λ case (index, found). each case (suc index, found) in
+      elim (split_option (tag_of first)) [
+        | inl no_tag ↦ rw no_tag later
+        | inr (n, has) ↦ rw has (grind_qf only (later, has, each first (0, refl)))
+      ]
+
+  own_tags_differ : (cases : List Case)
+      → ((i j : ℕ) (a b : Case) (n : ℕ)
+          → get_elem? cases i ≡ some a
+          → get_elem? cases j ≡ some b
+          → tag_of a ≡ some n
+          → tag_of b ≡ some n
+          → i ≡ j)
+      → tags_differ (map tag_of cases) ≡ true
+  own_tags_differ [] _ = refl
+  own_tags_differ (first ∷ rest) own =
+      let later = own_tags_differ rest λ i j a b n is_a is_b a_has b_has.
+        omega only (own (suc i) (suc j) a b n is_a is_b a_has b_has) in
+      elim (split_option (tag_of first)) [
+        | inl no_tag ↦ rw no_tag later
+        | inr (n, has) ↦
+            let unused = is_unused n rest λ other (j, found) again.
+              omega only (own 0 (suc j) first other n refl found has again) in
+            rw (has, unused) later
+      ]
+
+abbrev are_orders : Repr → List (List Concrete) → Bool
+are_orders repr types = all (λ it. it) (pair_up is_order_of types repr.orders)
+
+and_true : {a b : Bool} → a ≡ true → b ≡ true → (a && b) ≡ true
+and_true a b = rw (a, b)
+
+order_is_supported : (fields : List Concrete) (order : List ℕ)
+    → is_order (length fields) order ≡ true
+    → is_order_of fields order ≡ true
+order_is_supported _ [] _ = refl
+order_is_supported _ (_ ∷ _) valid = grind_qf only valid
+
+orders_are_supported : (types : List (List Concrete)) (orders : List (List ℕ))
+    → ((index : ℕ) (fields : List Concrete)
+        → get_elem? types index ≡ some fields
+        → is_order (length fields) (get_or orders index []) ≡ true)
+    → all (λ it. it) (pair_up is_order_of types orders) ≡ true
+orders_are_supported (fields ∷ types) (order ∷ orders) valid =
+    and_true (order_is_supported fields order (valid 0 fields refl))
+      (orders_are_supported types orders λ index. valid (suc index))
+orders_are_supported _ _ _ = refl
+
+is_supported_is_on : (target : Target) (repr : Repr) (types : List (List Concrete)) (shape : Shape)
+    → is_supported target repr types shape ≡ (
+        are_orders repr types && is_supported_repr_on target repr
+        && can_restrict types shape.size repr.valid)
+is_supported_is_on target repr types shape = elim (split_bool (are_orders repr types)) [
+  | inl is ↦ grind_qf only is
+  | inr is ↦ grind_qf only is
+]
+
+pub layout_is_proper_on : (declarations : Declarations) (depth : ℕ) (ty : Concrete) (layout : Layout)
+    → layout_within declarations depth ty ≡ some layout
+    → IsProperLayout layout
+layout_is_proper_on = is_proper_within
+
+pub arrange_succeeds_on : (target : Target) (repr : Repr) (types : List (List Concrete))
+    (variants : List (List Layout))
+    → map length types ≡ map length (map (map extent_of) variants)
+    → Each (Each IsProper) (map (map extent_of) variants)
+    → SuitsOn target repr (map (map extent_of) variants)
+    → is_supported_repr_on target repr ≡ true
+    → let it = arrangement_of target repr (map (map extent_of) variants) in
+      (declarations : Declarations)
+      → declarations.target ≡ target
+      → arrange declarations repr types variants
+        ≡ only_if (can_restrict types it.extent.size repr.valid) (shape_from it variants)
+arrange_succeeds_on target repr types variants counts proper suits supported declarations on_target =
+    let extents = map (map extent_of) variants in
+    let shape = shape_on repr variants target in
+    let orders = orders_are_supported types repr.orders λ index fields found.
+      let own =
+        map_found length extents index (length fields)
+          (ap (λ it. get_elem? it index) (sym counts) ∙ map_at length types index fields found) in
+      subst (λ count. is_order count (get_or repr.orders index []) ≡ true) own.2
+        (suits.orders index own.0 own.1) in
+    let tells = suited_plan_tells_on target repr extents (are_cases repr extents proper suits.align) suits in
+    let differ =
+      own_tags_differ (chosen_plan target repr extents).tag_of (cases_from repr 0 extents)
+        tells.unique in
+    let accepted : accepted_on repr variants types target
+        ≡ only_if (can_restrict types shape.size repr.valid) shape =
+      ap (λ passes. only_if passes shape)
+        (ap (λ b. b && is_supported target repr types shape) differ
+          ∙ is_supported_is_on target repr types shape
+          ∙ ap (λ b. b && can_restrict types shape.size repr.valid) (and_true orders supported)) in
+    ap (accepted_on repr variants types) on_target ∙ accepted
+
+pub arrangement_is_proper_on : (target : Target) (repr : Repr) (variants : List (List Extent))
+    → Each (Each IsProper) variants
+    → SuitsOn target repr variants
+    → IsProper (arrangement_of target repr variants).extent
+arrangement_is_proper_on target repr variants proper suits =
+    let are = are_cases repr variants proper suits.align in
+    let fits = chosen_plan_fits target repr variants are in
+    record {
+      align = fits.align;
+      niche = fits.niche (suited_plan_tells_on target repr variants are suits).narrow;
+    }
+
+pub case_fits_on : (target : Target) (repr : Repr) (variants : List (List Extent))
+    → Each (Each IsProper) variants
+    → IsPowerOfTwo (max 1 repr.align)
+    → Each
+        (λ (case : Case). case.size ≤ (arrangement_of target repr variants).extent.size)
+        (cases_from repr 0 variants)
+case_fits_on target repr variants proper power case member =
+    ((chosen_plan_fits target repr variants (are_cases repr variants proper power)).each case
+      member).size
+
+pub distinct_tags_on : (target : Target) (cases : List Case) (size : ℕ)
+    → are_distinct (map (λ (n : ℤ). modulo n (256 ^ size)) (discriminants target cases)) ≡ true
+    → HasDistinctTags cases size
+distinct_tags_on target = go
+  where
+    number : (size : ℕ) → ℤ → ℕ
+    number size discriminant = modulo discriminant (256 ^ size)
+
+    tags_in : (size : ℕ) → List Case → List ℕ
+    tags_in size cases = map (number size) (discriminants target cases)
+
+    repeats : (size : ℕ) (first : Case) (rest : List Case) (a b : Case)
+        → some first ≡ some a
+        → In b rest
+        → has_no_values a ≡ false
+        → has_no_values b ≡ false
+        → number size a.discriminant ≡ number size b.discriminant
+        → are_distinct (tags_in size (first ∷ rest)) ≡ true
+        → ⊥
+    repeats size first rest a b is_a member a_has b_has same distinct =
+        let kept : has_no_values first ≡ false = cc only (is_a, a_has) in
+        let again =
+          any_by_member (eqb (number size first.discriminant)) (tags_in size rest)
+            (number size b.discriminant)
+            (in_map (number size) (discriminants target rest) b.discriminant
+              (has_discriminant target rest b member b_has))
+            (grind_qf only (is_a, same)) in
+        grind_qf only (again, rw kept at distinct)
+
+    later : (size : ℕ) (first : Case) (rest : List Case)
+        → are_distinct (tags_in size (first ∷ rest)) ≡ true
+        → are_distinct (tags_in size rest) ≡ true
+    later size first rest distinct = elim (split_bool (has_no_values first)) [
+      | inl dropped ↦ rw dropped at distinct
+      | inr kept ↦ grind_qf only (rw kept at distinct)
+    ]
+
+    go : (cases : List Case) (size : ℕ)
+        → are_distinct (tags_in size cases) ≡ true
+        → HasDistinctTags cases size
+    go [] _ _ _ _ _ _ is_a _ _ _ _ = absurd cc
+    go (_ ∷ _) _ _ zero zero _ _ _ _ _ _ _ = refl
+    go (first ∷ rest) size distinct zero (suc j) a b is_a is_b a_has b_has same =
+        absurd (repeats size first rest a b is_a (j, is_b) a_has b_has same distinct)
+    go (first ∷ rest) size distinct (suc i) zero a b is_a is_b a_has b_has same =
+        absurd (repeats size first rest b a is_b (i, is_a) b_has a_has (sym same) distinct)
+    go (first ∷ rest) size distinct (suc i) (suc j) a b is_a is_b a_has b_has same = ap suc (
+        go rest size (later size first rest distinct) i j a b is_a is_b a_has b_has same)

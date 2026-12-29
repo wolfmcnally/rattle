@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Strict freestanding binary32/binary64 fused multiply-add in Wasm 1 integer
+//! operations, mirroring `rattle/support.rt::fused` without linear memory.
+
+use super::{Code, Image, ResultOf, I32, I64, VOID};
+
+// Parameters: (x: i64, y: i64, z: i64, single: i32) -> i64
+const X: u32 = 0;
+const Y: u32 = 1;
+const Z: u32 = 2;
+const SINGLE: u32 = 3;
+
+// 22 i64 locals (4..=25)
+const SIGN: u32 = 4;
+const INF: u32 = 5;
+const NAN: u32 = 6;
+const PSIGN: u32 = 7;
+const ASIGN: u32 = 8;
+const A: u32 = 9;
+const B: u32 = 10;
+const C: u32 = 11;
+const AM: u32 = 12;
+const BM: u32 = 13;
+const CM: u32 = 14;
+const PLO: u32 = 15;
+const PHI: u32 = 16;
+const QHI: u32 = 17;
+const SLO: u32 = 18;
+const SHI: u32 = 19;
+const RSIGN: u32 = 20;
+const T0: u32 = 21;
+const T1: u32 = 22;
+const T2: u32 = 23;
+const T3: u32 = 24;
+const FRAC64: u32 = 25;
+
+// 13 i32 locals (26..=38)
+const BIAS: u32 = 26;
+const FRAC: u32 = 27;
+const AE: u32 = 28;
+const BE: u32 = 29;
+const CE: u32 = 30;
+const UNIT: u32 = 31;
+const HP: u32 = 32;
+const HC: u32 = 33;
+const DIST: u32 = 34;
+const TOP: u32 = 35;
+const EXP: u32 = 36;
+const INC: u32 = 37;
+const EQH: u32 = 38;
+
+#[never_panics]
+fn emit_parts(c: &mut Code, bits: u32, mag: u32, exp: u32) {
+    c.get(bits); c.get(FRAC64); c.raw(&[0x88, 0xa7]); c.set(exp);
+    c.long(1); c.get(FRAC64); c.op(0x86); c.set(T0);
+    c.get(T0); c.long(0); c.get(exp); c.op(0x1b); c.set(T1);
+    c.get(bits); c.get(T0); c.long(1); c.raw(&[0x7d, 0x83]); c.get(T1); c.op(0x84); c.set(mag);
+    c.get(exp); c.word(1); c.get(exp); c.op(0x1b); c.set(exp);
+}
+
+#[never_panics]
+fn emit_mul(c: &mut Code) {
+    let mask = 0xffffffffu64;
+    // T0 = (AM & mask) * (BM & mask)
+    c.get(AM); c.long(mask); c.op(0x83);
+    c.get(BM); c.long(mask); c.raw(&[0x83, 0x7e]); c.set(T0);
+    // T1 = (AM >> 32) * (BM & mask) + (T0 >> 32)
+    c.get(AM); c.long(32); c.op(0x88);
+    c.get(BM); c.long(mask); c.raw(&[0x83, 0x7e]);
+    c.get(T0); c.long(32); c.raw(&[0x88, 0x7c]); c.set(T1);
+    // T2 = (AM & mask) * (BM >> 32) + (T1 & mask)
+    c.get(AM); c.long(mask); c.op(0x83);
+    c.get(BM); c.long(32); c.raw(&[0x88, 0x7e]);
+    c.get(T1); c.long(mask); c.raw(&[0x83, 0x7c]); c.set(T2);
+    // PHI = (AM >> 32) * (BM >> 32) + (T1 >> 32) + (T2 >> 32)
+    c.get(AM); c.long(32); c.op(0x88);
+    c.get(BM); c.long(32); c.raw(&[0x88, 0x7e]);
+    c.get(T1); c.long(32); c.raw(&[0x88, 0x7c]);
+    c.get(T2); c.long(32); c.raw(&[0x88, 0x7c]); c.set(PHI);
+    // PLO = (T2 << 32) | (T0 & mask)
+    c.get(T2); c.long(32); c.op(0x86);
+    c.get(T0); c.long(mask); c.raw(&[0x83, 0x84]); c.set(PLO);
+}
+
+#[never_panics]
+fn emit_highest(c: &mut Code, lo: u32, hi: u32, scale: u32, out: u32) {
+    c.get(lo); c.get(hi); c.raw(&[0x84, 0x50, 0x04, I32]);
+    c.word(0);
+    c.op(0x05);
+    c.get(scale); c.word(127); c.op(0x6a);
+    c.get(hi); c.raw(&[0x50, 0x04, I32]);
+    c.get(lo); c.raw(&[0x79, 0xa7]); c.word(64); c.op(0x6a);
+    c.op(0x05);
+    c.get(hi); c.raw(&[0x79, 0xa7]);
+    c.end();
+    c.op(0x6b);
+    c.end();
+    c.set(out);
+}
+
+#[never_panics]
+fn emit_rescale(c: &mut Code, lo: u32, hi: u32, scale: u32, unit: u32) {
+    c.get(lo); c.get(hi); c.raw(&[0x84, 0x50, 0x45, 0x04, VOID]);
+    c.get(scale); c.get(unit); c.raw(&[0x4f, 0x04, VOID]);
+    c.get(scale); c.get(unit); c.op(0x6b); c.tee(DIST);
+    c.raw(&[0x04, VOID]);
+    c.get(DIST); c.word(64); c.raw(&[0x49, 0x04, VOID]);
+    c.get(DIST); c.op(0xad); c.set(T0);
+    c.get(hi); c.get(T0); c.op(0x86);
+    c.get(lo); c.long(64); c.get(T0); c.raw(&[0x7d, 0x88, 0x84]); c.set(hi);
+    c.get(lo); c.get(T0); c.op(0x86); c.set(lo);
+    c.op(0x05);
+    c.get(lo); c.get(DIST); c.op(0xad); c.op(0x86); c.set(hi);
+    c.long(0); c.set(lo);
+    c.end();
+    c.end();
+    c.op(0x05);
+    c.get(unit); c.get(scale); c.op(0x6b); c.tee(DIST);
+    c.word(128); c.raw(&[0x4f, 0x04, VOID]);
+    c.long(1); c.set(lo);
+    c.long(0); c.set(hi);
+    c.op(0x05);
+    c.get(DIST); c.word(64); c.raw(&[0x49, 0x04, VOID]);
+    c.get(DIST); c.op(0xad); c.set(T0);
+    c.long(64); c.get(T0); c.op(0x7d); c.set(T1);
+    c.get(lo); c.get(T0); c.op(0x88);
+    c.get(hi); c.get(T1); c.raw(&[0x86, 0x84]);
+    c.get(lo); c.get(T1); c.op(0x86); c.long(0); c.raw(&[0x52, 0xad, 0x84]); c.set(lo);
+    c.get(hi); c.get(T0); c.op(0x88); c.set(hi);
+    c.op(0x05);
+    c.get(DIST); c.word(64); c.raw(&[0x6b, 0xad]); c.tee(T0);
+    c.raw(&[0x50, 0x04, VOID]);
+    c.get(hi); c.get(lo); c.long(0); c.raw(&[0x52, 0xad, 0x84]); c.set(lo);
+    c.op(0x05);
+    c.long(64); c.get(T0); c.op(0x7d); c.set(T1);
+    c.get(hi); c.get(T0); c.op(0x88);
+    c.get(lo); c.long(0); c.op(0x52);
+    c.get(hi); c.get(T1); c.op(0x86); c.long(0); c.raw(&[0x52, 0x72, 0xad, 0x84]); c.set(lo);
+    c.end();
+    c.long(0); c.set(hi);
+    c.end();
+    c.end();
+    c.end();
+    c.end();
+}
+
+impl<'a> Image<'a> {
+    #[never_panics]
+    pub(super) fn emit_fused(&mut self) -> ResultOf<(u32, Code)> {
+        let sig = self.module.signature(&[I64, I64, I64, I32], I64)?;
+        let mut c = Code::new();
+        c.raw(&[2, 22, I64, 13, I32]);
+
+        c.word(127); c.word(1023); c.get(SINGLE); c.op(0x1b); c.set(BIAS);
+        c.word(23); c.word(52); c.get(SINGLE); c.op(0x1b); c.tee(FRAC); c.op(0xad); c.set(FRAC64);
+        c.long(1u64 << 31); c.long(1u64 << 63); c.get(SINGLE); c.op(0x1b); c.set(SIGN);
+        c.get(BIAS); c.word(1); c.op(0x74); c.word(1); c.raw(&[0x6a, 0xad]); c.get(FRAC64); c.op(0x86); c.set(INF);
+        c.get(INF); c.long(1); c.get(FRAC64); c.long(1); c.raw(&[0x7d, 0x86, 0x84]); c.set(NAN);
+        c.get(X); c.get(Y); c.op(0x85); c.get(SIGN); c.op(0x83); c.set(PSIGN);
+        c.get(Z); c.get(SIGN); c.op(0x83); c.set(ASIGN);
+        c.get(SIGN); c.long(1); c.op(0x7d); c.set(T0);
+        c.get(X); c.get(T0); c.op(0x83); c.set(A);
+        c.get(Y); c.get(T0); c.op(0x83); c.set(B);
+        c.get(Z); c.get(T0); c.op(0x83); c.set(C);
+
+        // NaN inputs
+        c.get(A); c.get(INF); c.op(0x56);
+        c.get(B); c.get(INF); c.raw(&[0x56, 0x72]);
+        c.get(C); c.get(INF); c.raw(&[0x56, 0x72, 0x04, VOID]);
+        c.get(NAN); c.op(0x0f);
+        c.end();
+
+        // Infinite factor
+        c.get(A); c.get(INF); c.op(0x51);
+        c.get(B); c.get(INF); c.raw(&[0x51, 0x72, 0x04, VOID]);
+        c.get(A); c.op(0x50);
+        c.get(B); c.raw(&[0x50, 0x72]);
+        c.get(C); c.get(INF); c.op(0x51);
+        c.get(ASIGN); c.get(PSIGN); c.raw(&[0x52, 0x71, 0x72, 0x04, VOID]);
+        c.get(NAN); c.op(0x0f);
+        c.end();
+        c.get(PSIGN); c.get(INF); c.raw(&[0x84, 0x0f]);
+        c.end();
+
+        // Infinite addend
+        c.get(C); c.get(INF); c.raw(&[0x51, 0x04, VOID]);
+        c.get(Z); c.op(0x0f);
+        c.end();
+
+        // Zero factor
+        c.get(A); c.op(0x50);
+        c.get(B); c.raw(&[0x50, 0x72, 0x04, VOID]);
+        c.get(PSIGN); c.get(ASIGN); c.op(0x83);
+        c.get(Z);
+        c.get(C); c.raw(&[0x50, 0x1b, 0x0f]);
+        c.end();
+
+        emit_parts(&mut c, A, AM, AE);
+        emit_parts(&mut c, B, BM, BE);
+        emit_parts(&mut c, C, CM, CE);
+        c.long(0); c.set(QHI);
+        emit_mul(&mut c);
+
+        // ps = ae + be + 4096 - 2 * (bias + frac); cs = ce + 4096 - (bias + frac)
+        c.get(AE); c.get(BE); c.op(0x6a); c.word(4096); c.op(0x6a);
+        c.get(BIAS); c.get(FRAC); c.op(0x6a); c.word(1); c.raw(&[0x74, 0x6b]); c.set(AE);
+        c.get(CE); c.word(4096); c.op(0x6a);
+        c.get(BIAS); c.get(FRAC); c.raw(&[0x6a, 0x6b]); c.set(CE);
+
+        emit_highest(&mut c, PLO, PHI, AE, HP);
+        emit_highest(&mut c, CM, QHI, CE, HC);
+        c.get(HP); c.get(HC); c.get(HP); c.get(HC); c.raw(&[0x4b, 0x1b]);
+        c.word(126); c.op(0x6b); c.set(UNIT);
+
+        emit_rescale(&mut c, PLO, PHI, AE, UNIT);
+        emit_rescale(&mut c, CM, QHI, CE, UNIT);
+
+        // Combine signed magnitudes into (SLO, SHI) and RSIGN
+        c.get(PSIGN); c.get(ASIGN); c.raw(&[0x51, 0x04, VOID]);
+        c.get(PSIGN); c.set(RSIGN);
+        c.get(PLO); c.get(CM); c.op(0x7c); c.tee(SLO);
+        c.get(PLO); c.raw(&[0x54, 0xad]);
+        c.get(PHI); c.get(QHI); c.raw(&[0x7c, 0x7c]); c.set(SHI);
+        c.op(0x05);
+        c.get(PHI); c.get(QHI); c.op(0x56);
+        c.get(PHI); c.get(QHI); c.op(0x51);
+        c.get(PLO); c.get(CM); c.raw(&[0x56, 0x71, 0x72, 0x04, VOID]);
+        c.get(PSIGN); c.set(RSIGN);
+        c.get(PLO); c.get(CM); c.op(0x7d); c.set(SLO);
+        c.get(PHI); c.get(QHI); c.op(0x7d);
+        c.get(PLO); c.get(CM); c.raw(&[0x54, 0xad, 0x7d]); c.set(SHI);
+        c.op(0x05);
+        c.get(QHI); c.get(PHI); c.op(0x56);
+        c.get(QHI); c.get(PHI); c.op(0x51);
+        c.get(CM); c.get(PLO); c.raw(&[0x56, 0x71, 0x72, 0x04, VOID]);
+        c.get(ASIGN); c.set(RSIGN);
+        c.get(CM); c.get(PLO); c.op(0x7d); c.set(SLO);
+        c.get(QHI); c.get(PHI); c.op(0x7d);
+        c.get(CM); c.get(PLO); c.raw(&[0x54, 0xad, 0x7d]); c.set(SHI);
+        c.op(0x05);
+        c.long(0); c.op(0x0f);
+        c.end();
+        c.end();
+        c.end();
+
+        // Pack (SLO, SHI) at scale UNIT with ties-to-even rounding
+        c.get(SLO); c.get(SHI); c.raw(&[0x84, 0x50, 0x04, VOID]);
+        c.get(RSIGN); c.op(0x0f);
+        c.end();
+        emit_highest(&mut c, SLO, SHI, UNIT, TOP);
+        c.word(4097); c.get(BIAS); c.op(0x6b); c.set(DIST);
+        c.get(TOP); c.get(DIST); c.get(TOP); c.get(DIST); c.raw(&[0x4b, 0x1b]); c.set(TOP);
+        c.get(TOP); c.get(BIAS); c.op(0x6a); c.word(4096); c.op(0x6b); c.tee(EXP);
+        c.get(BIAS); c.word(1); c.raw(&[0x74, 0x4b, 0x04, VOID]);
+        c.get(RSIGN); c.get(INF); c.raw(&[0x84, 0x0f]);
+        c.end();
+        c.get(TOP); c.get(FRAC); c.op(0x6b); c.set(DIST);
+        c.get(DIST); c.get(UNIT); c.raw(&[0x4d, 0x04, VOID]);
+        c.get(SLO); c.get(UNIT); c.get(DIST); c.raw(&[0x6b, 0xad, 0x86]); c.set(T3);
+        c.op(0x05);
+        c.get(DIST); c.get(UNIT); c.op(0x6b); c.tee(DIST);
+        c.word(128); c.raw(&[0x4b, 0x04, VOID]);
+        c.get(RSIGN); c.op(0x0f);
+        c.end();
+        c.get(DIST); c.word(128); c.raw(&[0x46, 0x04, VOID]);
+        c.get(RSIGN);
+        c.get(SHI); c.long(1u64 << 63); c.op(0x56);
+        c.get(SHI); c.long(1u64 << 63); c.op(0x51);
+        c.get(SLO); c.long(0); c.raw(&[0x52, 0x71, 0x72, 0xad, 0x84, 0x0f]);
+        c.end();
+        c.get(DIST); c.word(64); c.raw(&[0x49, 0x04, VOID]);
+        c.get(DIST); c.op(0xad); c.set(T1);
+        c.get(SLO); c.get(T1); c.op(0x88);
+        c.get(SHI); c.long(64); c.get(T1); c.raw(&[0x7d, 0x86, 0x84]); c.set(T0);
+        c.get(SLO); c.long(1); c.get(T1); c.op(0x86); c.long(1); c.raw(&[0x7d, 0x83]); c.set(T2);
+        c.long(1); c.get(T1); c.long(1); c.raw(&[0x7d, 0x86]); c.set(T1);
+        c.get(T2); c.get(T1); c.op(0x56); c.set(INC);
+        c.get(T2); c.get(T1); c.op(0x51); c.set(EQH);
+        c.op(0x05);
+        c.get(DIST); c.word(64); c.raw(&[0x46, 0x04, VOID]);
+        c.get(SHI); c.set(T0);
+        c.get(SLO); c.long(1u64 << 63); c.op(0x56); c.set(INC);
+        c.get(SLO); c.long(1u64 << 63); c.op(0x51); c.set(EQH);
+        c.op(0x05);
+        c.get(DIST); c.word(64); c.raw(&[0x6b, 0xad]); c.set(T1);
+        c.get(SHI); c.get(T1); c.op(0x88); c.set(T0);
+        c.get(SHI); c.long(1); c.get(T1); c.op(0x86); c.long(1); c.raw(&[0x7d, 0x83]); c.set(T2);
+        c.long(1); c.get(T1); c.long(1); c.raw(&[0x7d, 0x86]); c.set(T1);
+        c.get(T2); c.get(T1); c.op(0x56);
+        c.get(T2); c.get(T1); c.op(0x51);
+        c.get(SLO); c.long(0); c.raw(&[0x52, 0x71, 0x72]); c.set(INC);
+        c.get(T2); c.get(T1); c.op(0x51);
+        c.get(SLO); c.raw(&[0x50, 0x71]); c.set(EQH);
+        c.end();
+        c.end();
+        c.get(T0);
+        c.get(INC);
+        c.get(EQH); c.get(T0); c.long(1); c.raw(&[0x83, 0xa7, 0x71, 0x72, 0xad, 0x7c]);
+        c.set(T3);
+        c.end();
+        c.get(RSIGN);
+        c.get(EXP); c.word(1); c.raw(&[0x6b, 0xad]); c.get(FRAC64); c.op(0x86);
+        c.get(T3); c.raw(&[0x7c, 0x84]);
+        c.end();
+        Ok((sig, c))
+    }
+}

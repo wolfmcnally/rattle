@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One wasm32 image from the reachable typed MIR. This pass is not verified.
+
+mod binary;
+mod frame;
+mod data;
+mod ops;
+mod runtime;
+mod math;
+mod wide;
+mod float;
+mod fused;
+mod vectors;
+
+use base::ItemId;
+use binary::{Code, Module, I32, I64, VOID};
+use codegen::{Named, Unit};
+use wasm_layout::{Concrete, Environment, ItemMap, Types, View};
+use limits::CompilationConfig;
+use mir::{FunctionRef, GenericArg, IntTy, PackedFunction, Ty};
+use std::collections::{HashMap, HashSet};
+
+type Instance = (ItemId, Vec<Concrete>);
+type ResultOf<T> = Result<T, String>;
+
+#[never_panics]
+fn need<T: Drop>(value: Result<T, wasm_layout::Error>) -> ResultOf<T> {
+    value.map_err(|error| panics_only_if { ⊥ } { format!("wasm32 layout: {error:?}") })
+}
+
+#[never_panics]
+fn align(value: u32, by: u32) -> ResultOf<u32> {
+    if !by.is_power_of_two() { return Err("invalid alignment".into()); }
+    let mask = by.checked_sub(1).ok_or("invalid alignment")?;
+    Ok(value.checked_add(mask).ok_or("wasm32 alignment overflow")? & !mask)
+}
+
+#[derive(Clone, Copy)]
+struct Kind {
+    ty: Concrete,
+    size: u32,
+    align: u32,
+    // Nonempty aggregates and wide integers are addressed in the linear frame.
+    reg: u8,
+    signed: bool,
+}
+
+impl Kind {
+    #[never_panics]
+    fn memory(self) -> bool { self.reg == VOID && self.size != 0 }
+    #[never_panics]
+    fn argument(self) -> u8 { if self.memory() { I32 } else { self.reg } }
+}
+
+#[derive(Drop)]
+struct Image<'a> {
+    types: Types<'a>,
+    definitions: HashMap<ItemId, &'a Named<PackedFunction>>,
+    seen: HashSet<ItemId>,
+    first: u32,
+    indices: HashMap<Instance, u32>,
+    queue: Vec<Option<Instance>>,
+    fused: Option<u32>,
+    addresses: HashMap<ItemId, (u32, u32)>,
+    zeros: HashMap<(u32, u32), u32>,
+    module: Module,
+}
+
+#[never_panics]
+fn generic(env: &Environment, arg: GenericArg) -> ResultOf<Concrete> {
+    let GenericArg::Known(i) = arg else { return Err("dynamic witness".into()); };
+    need(env.lookup(i))
+}
+
+impl<'a> Image<'a> {
+    #[never_panics]
+    fn view(&self, ty: Concrete) -> ResultOf<View> {
+        Ok(self.types.try_view(ty).ok_or("unknown wasm32 type")?)
+    }
+
+    #[never_panics]
+    fn kind(&mut self, ty: Concrete) -> ResultOf<Kind> {
+        if !self.types.owns(ty) { return Err("unknown wasm32 type".into()); }
+        let layout = need(self.types.layout(ty))?;
+        let size = u32::try_from(layout.size()).map_err(|_| panics_only_if { ⊥ } { "wasm32 type size" })?;
+        let align = u32::try_from(layout.align()).map_err(|_| panics_only_if { ⊥ } { "wasm32 type alignment" })?;
+        let mut reg = VOID;
+        let mut signed = false;
+        if let View::Scalar(t) = self.view(ty)? {
+            if let Ty::Int(i) = t { signed = i.is_signed(); }
+            if size == 8 { reg = I64; }
+            if matches!(size, 1 | 2 | 4) { reg = I32; }
+        }
+        Ok(Kind { ty, size, align, reg, signed })
+    }
+
+    #[never_panics]
+    fn index(&mut self, id: ItemId, args: Vec<Concrete>) -> ResultOf<u32> {
+        let key = (id, args);
+        if let Some(i) = self.indices.get(&key) { return Ok(*i); }
+        let f = self.definitions.get(&id).ok_or_else(|| panics_only_if { ⊥ } { format!("no body for {id:?}") })?;
+        if self.seen.insert(id) && goals::has_wide_word(f.item().get()) {
+            return Err(format!("unsupported wasm32 word in {}", f.name().as_str()));
+        }
+        let Ok(n) = u32::try_from(self.queue.len()) else { return Err("function count".into()); };
+        let index = self.first.checked_add(n).ok_or("function count")?;
+        if index >= 1000000 { return Err("too many concrete Wasm functions".into()); }
+        self.indices.insert(key.clone(), index);
+        self.queue.push(Some(key));
+        Ok(index)
+    }
+
+    #[never_panics]
+    pub(super) fn browser_fused(&mut self) -> ResultOf<u32> {
+        if let Some(i) = self.fused { return Ok(i); }
+        let Ok(n) = u32::try_from(self.queue.len()) else { return Err("function count".into()); };
+        let index = self.first.checked_add(n).ok_or("function count")?;
+        if index >= 1000000 { return Err("too many concrete Wasm functions".into()); }
+        self.fused = Some(index);
+        self.queue.push(None);
+        Ok(index)
+    }
+
+    #[never_panics]
+    fn function(&mut self, env: &Environment, f: FunctionRef<'_>) -> ResultOf<(u32, bool)> {
+        let (id, mut args, extra) = match f {
+            FunctionRef::Function(id, extra) => (id, Vec::new(), extra),
+            FunctionRef::Method(arg, tr, i, extra) => {
+                let witness = generic(env, arg)?;
+                if !self.types.owns(witness) { return Err("unknown method witness".into()); }
+                let (id, args) = need(self.types.method(witness, tr, i))?;
+                (id, args, extra)
+            }
+            _ => return Err("indirect call".into()),
+        };
+        for arg in extra { args.push(generic(env, arg)?); }
+        Ok((self.index(id, args)?, false))
+    }
+
+    #[never_panics]
+    fn build(mut self, entry: ItemId) -> ResultOf<Vec<u8>> {
+        let own = self.definitions.get(&entry).ok_or("no main")?.item().get();
+        if own.generics.parameter_count != 0 || own.parameters.len() != 0 ||
+            own.result != Ty::Int(IntTy::U8) {
+            return Err("expected main() -> u8".into());
+        }
+        self.module.browser_memory()?;
+        self.first = self.module.next_function();
+        {
+            let wrapper = self.first;
+            self.first = self.first.checked_add(1).ok_or("function count")?;
+            let start = self.index(entry, Vec::new())?;
+            let mut code = Code::new();
+            code.op(0);
+            code.word(32);
+            code.index(0x10, start);
+            code.end();
+            let sig = self.module.signature(&[], I32)?;
+            let name = "main";
+            self.module.define(wrapper, sig, name, &code)?;
+            self.module.export(name, 0, wrapper)?;
+        }
+        let mut i = 0;
+        while i < self.queue.len() {
+            let (sig, name, code) = if let Some((id, args)) = self.queue[i].clone() {
+                let node = *self.definitions.get(&id).ok_or("lost function")?;
+                let name = node.name().as_str();
+                let f = node.item().get();
+                if !self.types.owns_all(&args) { return Err("unknown type argument".into()); }
+                let env = need(self.types.instantiate(&f.generics, &args))?;
+                let body = self.compile(env, f);
+                let (sig, code) = body.map_err(|why| panics_only_if { ⊥ } { format!("{name}: {why}") })?;
+                (sig, name, code)
+            } else {
+                let (sig, code) = self.emit_fused()?;
+                (sig, "fused", code)
+            };
+            let Ok(n) = u32::try_from(i) else { return Err("function index".into()); };
+            self.module.define(self.first.checked_add(n).ok_or("function index")?, sig, name, &code)?;
+            i += 1;
+        }
+        self.module.finish()
+    }
+}
+
+#[never_panics]
+pub fn emit(entry: ItemId, units: &[Unit], config: CompilationConfig) -> ResultOf<Vec<u8>> {
+    let mut map = ItemMap::new(config);
+    let mut definitions = HashMap::new();
+    let mut declarations = HashMap::new();
+    for unit in units {
+        for d in unit.declarations() {
+            if let Some(prev) = declarations.insert(d.id(), d.item()) {
+                if !prev.is_same(d.item()) { return Err(format!("conflicting declaration {}", d.name().as_str())); }
+            } else {
+                map.insert(d.id(), &d.item().get());
+            }
+        }
+        for f in unit.functions() {
+            if let Some(prev) = definitions.insert(f.id(), f) {
+                if !prev.item().is_same(f.item()) { return Err(format!("conflicting body {}", f.name().as_str())); }
+            }
+        }
+    }
+    let image = Image {
+        types: Types::new(&map), definitions,
+        seen: HashSet::new(), first: 0, indices: HashMap::new(), queue: Vec::new(), fused: None,
+        addresses: HashMap::new(), zeros: HashMap::new(),
+        module: Module::new(65536),
+    };
+    image.build(entry)
+}

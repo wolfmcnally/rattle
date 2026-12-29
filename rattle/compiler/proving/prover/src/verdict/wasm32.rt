@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! A checked MIR program for a closed host. This result cannot be passed to a machine backend.
+//! A checked MIR program for a closed host. The theorem stops at the quoted MIR.
 
 ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
 
@@ -15,7 +15,8 @@ use crate::select::find_missing;
 use crate::target::{for_target, instantiate};
 use crate::{Error, Prover, Theorem};
 use antt::{Module, StoredInterface, Term};
-use base::Name;
+use base::{ItemId, Name};
+use codegen::Unit;
 use goals::Library;
 use layout::Layout;
 use limits::CompilationConfig;
@@ -30,7 +31,7 @@ impl Prover {
         proved: &[StoredInterface],
         main_crate: &str,
         limits: CompilationConfig,
-    ) -> Result<(), Vec<Error>>
+    ) -> Result<(ItemId, Vec<Unit>), Vec<Error>>
         panics_only_if { AnttMayPanic }
     {
         owners::check_program(&theorems)?;
@@ -99,7 +100,8 @@ impl Prover {
         if !axioms.is_empty() {
             return Err(vec![Error::Wasm32(Name::new(main_crate), "the program requires axioms")]);
         }
-        Ok(())
+        // Both quoting::code and mir_of traverse the same layers last first.
+        Ok((main_of(main_crate), super::mir_of(layers)))
     }
 }
 

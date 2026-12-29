@@ -1,0 +1,67 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Rattle.wasm_layout.specs.Internal.Memos use Has, Includes
+from Rattle.wasm_layout.specs.Sources use Declares
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+use Rattle.wasm_queue_values.crate.given {𝓁} as goal
+from Rattle.wasm_queue_values.specs.Values use
+    QueueTermsHaveValues, UnitsDeclared, code_of, function_entry
+from RattleGenerated.Prelude use Lift
+from RattleGuarantees.Crates use all_code, with_id
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Wasm32 use wasm32
+from RattleUsable.Conditions use Each
+from std.List use map, ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub build_item_map : goal.build_item_map-given {𝓁}
+build_item_map = record {
+  loop-unit = λ now.
+      Lift {0, 𝓁} (
+        (now.map.0 ≡ now.args.config)
+        × ((program : Declarations)
+            → program.limits ≡ now.args.config
+            → UnitsDeclared program now.args.units.now
+            → Each (Has program) now.map.1
+              × UnitsDeclared program now.unit-iterator));
+  loop-decl = λ now.
+      Lift {0, 𝓁} (
+        (now.map.0 ≡ now.args.config)
+        × ((program : Declarations)
+            → program.limits ≡ now.args.config
+            → UnitsDeclared program now.args.units.now
+            → Each (Has program) now.map.1
+              × Each (λ (d : Named Declaration). Declares program d.id d.item) now.decl-iterator
+              × UnitsDeclared program now.unit-iterator));
+}
+
+abbrev pub find_fn : goal.find_fn-given {𝓁}
+find_fn = record {
+  loop-unit = λ now.
+      Lift {0, 𝓁} (
+        with_id (all_code (map code_of now.args.units.now)).functions now.args.entry
+          ≡ with_id (all_code (map code_of now.unit-iterator)).functions now.args.entry);
+  loop-func = λ now.
+      Lift {0, 𝓁} (
+        with_id (all_code (map code_of now.args.units.now)).functions now.args.entry
+          ≡ with_id
+              (map function_entry now.func-iterator
+                ++ (all_code (map code_of now.unit-iterator)).functions)
+              now.args.entry);
+}
+
+abbrev pub check_queue_terms_have_values : goal.check_queue_terms_have_values-given {𝓁}
+check_queue_terms_have_values = record {
+  loop-fid = λ now.
+      Lift {0, 𝓁} (
+        (program : Declarations)
+        → program.target ≡ wasm32
+        → program.limits ≡ now.args.config
+        → UnitsDeclared program now.args.units.now
+        → QueueTermsHaveValues program (all_code (map code_of now.args.units.now)).functions now.fid-iterator
+        → QueueTermsHaveValues program (all_code (map code_of now.args.units.now)).functions now.args.queue.now);
+}

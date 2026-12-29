@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Proved physical `wasm32` instantiation and `terms_have_values` verification for direct-call
+//! queues, reusing checked B01 `layout` (`v48`) and x86 `suit` (`IsFor.has_values`) semantics
+//! while keeping logical `x86_64` (`Types::for_interpreter`) intact.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+ghost { from Rattle.wasm_layout.specs.Internal.Memos use Includes };
+ghost { from Rattle.mir.specs.Items use function_of };
+ghost {
+    from Rattle.wasm_queue_values.specs.Values use
+        FnTermsHaveValues, QueueTermsHaveValues, UnitsDeclared, code_of
+};
+ghost { from RattleGuarantees.Crates use all_code, with_id };
+ghost { from RattleLanguage.Types use Declarations };
+ghost { from RattleLanguage.Wasm32 use wasm32 };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from std.List use map };
+
+use base::ItemId;
+use codegen::{Named, Unit};
+use wasm_layout::{ItemMap, Layouts, Types};
+use limits::CompilationConfig;
+use mir::{Function, PackedFunction};
+
+/// Builds a checked `ItemMap` from all declarations in `units`, proving `Includes program result`
+/// for any `program` with matching `limits` and `UnitsDeclared program units.now`.
+pub fn build_item_map(units: &[Unit], config: CompilationConfig) -> ItemMap
+    ensures {
+        (program : Declarations)
+        → program.limits ≡ config
+        → UnitsDeclared program units.now
+        → Includes program result
+    }
+{
+    let mut map = ItemMap::new(config);
+    for unit in units {
+        for decl in unit.declarations() {
+            map.insert(decl.id(), &decl.item().get());
+        }
+    }
+    map
+}
+
+fn find_fn<'a>(entry: ItemId, units: &'a [Unit]) -> Option<&'a Named<PackedFunction>>
+    ensures {
+        IfSome result λ found.
+          with_id (all_code (map code_of units.now)).functions entry
+            ≡ Some (function_of found.now.item)
+    }
+{
+    for unit in units {
+        for func in unit.functions() {
+            if func.id() == entry {
+                return Some(func);
+            }
+        }
+    }
+    None
+}
+
+/// Checks `parameter_count == 0` and physical `wasm32` `Layouts::new` + `terms_have_values()`,
+/// matching x86 `baseline/src/generic/needs.rt::suit` (`IsFor.has_values` → `HasAllValues`).
+#[partial]
+pub fn check_fn_terms_have_values(func: &Function<'_>, map: &ItemMap) -> Result<(), String>
+    ensures {
+        IfOk result λ _.
+          (program : Declarations)
+          → program.target ≡ wasm32
+          → Includes program map.now
+          → FnTermsHaveValues program (function_of func.now)
+    }
+{
+    if func.generics.parameter_count != 0 {
+        return Err(String::from("wasm_queue_values: generic function unsupported"));
+    }
+    let mut map_ref = map;
+    let Ok(layouts) = Layouts::new(&func.generics, &mut map_ref) else {
+        return Err(String::from("wasm_queue_values: layout evaluation failed"));
+    };
+    if !layouts.terms_have_values() {
+        return Err(String::from("wasm_queue_values: terms lack values on wasm32"));
+    }
+    Ok(())
+}
+
+/// Checks every queued function in `queue` against physical `wasm32` `Layouts::new` +
+/// `terms_have_values()`, proving `QueueTermsHaveValues` (yielding `all is_some` on `wasm32`).
+#[partial]
+pub fn check_queue_terms_have_values(
+    units: &[Unit],
+    queue: &[ItemId],
+    config: CompilationConfig,
+) -> Result<(), String>
+    ensures {
+        IfOk result λ _.
+          (program : Declarations)
+          → program.target ≡ wasm32
+          → program.limits ≡ config
+          → UnitsDeclared program units.now
+          → QueueTermsHaveValues program (all_code (map code_of units.now)).functions queue.now
+    }
+{
+    let map = build_item_map(units, config);
+    for &fid in queue {
+        let Some(found) = find_fn(fid, units) else {
+            return Err(String::from("wasm_queue_values: missing queued function"));
+        };
+        let func = found.item().get();
+        check_fn_terms_have_values(&func, &map)?;
+    }
+    Ok(())
+}
+
+/// Logical `x86_64` interpreter `Types` mode remains intact alongside physical `wasm32` `Layouts`.
+pub fn interpreter_types_preserved<'a>(map: &'a ItemMap) -> Types<'a>
+    ensures { result.items ≡ map.now }
+{
+    Types::for_interpreter(map)
+}

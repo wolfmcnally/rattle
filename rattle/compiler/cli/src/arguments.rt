@@ -35,8 +35,10 @@ steps:
   test-list ROOT          write each test's id and name, and how it has to end
 
 options:
-  --target NAME             x86_64-linux (default) or wasm32 (closed MIR verdict only)
+  --target NAME             x86_64-linux (default) or wasm32 (closed MIR verdict)
                              use the same selection for each step and separate output paths
+  --emit-wasm               verdict --target wasm32 only, compare Browser direct-call queue
+                            bytes before writing. The MIR verdict excludes translation and IO
   --unproved                allow an executable with no verdict; build and link require this
   --incremental             make build run again for each line of its standard input, redoing only
                             what has changed; it prints `ok` or `failed` after each build
@@ -211,6 +213,7 @@ pub struct Arguments<'a> {
     pub is_trial: bool,
     pub skips_callees: bool,
     pub writes_mir: bool,
+    pub writes_wasm: bool,
     pub refuses_fallback: bool,
     asks_for_notes: bool,
     pub checked_logic: Option<&'a str>,
@@ -269,6 +272,7 @@ impl<'a> Arguments<'a> {
             is_trial: false,
             skips_callees: false,
             writes_mir: false,
+            writes_wasm: false,
             refuses_fallback: false,
             asks_for_notes: false,
             checked_logic: None,
@@ -320,6 +324,8 @@ impl<'a> Arguments<'a> {
                 arguments.is_sliced = true;
             } else if word.as_str() == "--mir" {
                 arguments.writes_mir = true;
+            } else if word.as_str() == "--emit-wasm" {
+                arguments.writes_wasm = true;
             } else if word.as_str() == "--whole-program" {
                 arguments.is_whole_program = true;
             } else if word.as_str() == "--notes" {
@@ -358,6 +364,9 @@ impl<'a> Arguments<'a> {
         }
         if arguments.profile.is_some() && !matches!(arguments.level(), Level::O3) {
             return Err(String::from("error: only -O3 takes a `--profile`"));
+        }
+        if arguments.writes_wasm && !(arguments.is_wasm32 && matches!(arguments.step, Step::Verdict)) {
+            return Err(String::from("error: --emit-wasm requires verdict --target wasm32"));
         }
         if arguments.is_wasm32 {
             if let Some(option) = native_option {

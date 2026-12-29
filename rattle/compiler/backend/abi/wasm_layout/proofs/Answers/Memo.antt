@@ -1,0 +1,461 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod Memo {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero-le, ℕ, ◌-◌, ◌≤◌
+from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
+use Rattle.wasm_layout.crate.needs {𝓁} as goal
+use Rattle.wasm_layout.crate.proofs.Entries {𝓁} as entries
+use Rattle.wasm_layout.crate.proofs.Equality {𝓁} as exact
+from Rattle.wasm_layout.specs.Handles use is_scalar, target_of, value_of
+from Rattle.wasm_layout.specs.Internal.Lookups use is_resolved, resolved_on, scalar_extent
+from Rattle.wasm_layout.specs.Lemmas.Bounds use small_power_is_aligned
+from Rattle.wasm_layout.specs.Lemmas.Functions use
+    entry_for_is_right, low_has_scalar, scalar_at_is, scalar_at_is_resolved, scalar_extent_is,
+    scalar_is_low
+from Rattle.wasm_layout.specs.Lemmas.Memos use
+    HasLayout-around, IsComposite, array_is_right, array_size, composite_is_right, instance_fails,
+    instance_gives, instance_is_composite, layouts_exist, maybe_uninit_is_right, simd_is_right
+from Rattle.wasm_layout.specs.Lemmas.Owning use
+    elements_are_ready, finds_inserted, kept_has_size, others_stay, sized_by_shape
+from Rattle.wasm_layout.specs.Lemmas.Sizes use scalar_is_sized
+from Rattle.wasm_layout.specs.Shape use as_extent
+from Rattle.wasm_layout.specs.Types.MemoEntry use view_fields as entry_fields
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as Ty
+from RattleLanguage.Layout use layout_within, scalar_layout
+from RattleLanguage.Layout.Rules use Extent
+from RattleLanguage.Target use max_type_size
+from RattleLanguage.Wasm32 use wasm32
+from RattleLanguage.Types use instance_of
+from RattleLemmas.Proofs.Rules use elements
+from RattleLists.Cases use same_some
+from RattleUsable.Conditions use IsProper
+from std.Bool use false, true, true≢false
+from std.List use [], map, ◌∷◌
+from std.Logic use inl, inr
+use std.Option as maybe
+from std.Option use none
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub memo-Entry-impl-PartialEq-eq-returns-else-eq :
+    goal.memo-Entry-impl-PartialEq-eq-returns-else-eq-goal
+memo-Entry-impl-PartialEq-eq-returns-else-eq known = grind (usual, entry_fields)
+
+pub memo-Entry-impl-PartialEq-eq-returns-else-eq-2 :
+    goal.memo-Entry-impl-PartialEq-eq-returns-else-eq-2-goal
+memo-Entry-impl-PartialEq-eq-returns-else-eq-2 known = grind (usual, entry_fields)
+
+pub memo-Entry-impl-PartialEq-eq-returns-else-eq-3 :
+    goal.memo-Entry-impl-PartialEq-eq-returns-else-eq-3-goal
+memo-Entry-impl-PartialEq-eq-returns-else-eq-3 known = grind (usual, entry_fields)
+
+pub memo-Entry-impl-PartialEq-eq-returns : goal.memo-Entry-impl-PartialEq-eq-returns-goal
+memo-Entry-impl-PartialEq-eq-returns known = grind (usual, entry_fields)
+
+pub memo-impl-Entry-array-returns-clause-height :
+    goal.memo-impl-Entry-array-returns-clause-height-goal
+memo-impl-Entry-array-returns-clause-height known = grind (usual, entry_fields)
+
+pub memo-impl-Entry-array-returns-clause-entry :
+    goal.memo-impl-Entry-array-returns-clause-entry-goal
+memo-impl-Entry-array-returns-clause-entry known =
+    rw
+      (entries.view_is known.args.ty known.around.result
+        (entries.Held.Array known.array_shape.result) (grind_qf)).1
+      λ m depth on_target shallow is (enough, has).
+        let (extent, small) =
+          rw known.layout-each.ensures.value at
+            (rw known.in_ok-layout.is at known.array_layout-layout.ensures.value) in
+        let height = known.around.ensures.height ∙ ap suc known.height.ensures.value in
+        let right =
+          array_is_right m known.args.element known.args.inner known.args.count has
+            known.around.result height shallow (ap as_extent known.around.ensures.layout ∙ extent)
+            (subst (λ size. size ≤ max_type_size m.program.target)
+              (ap (λ (it : Extent). it.size) extent
+                ∙ array_size (as_extent known.args.inner.layout) known.args.count)
+              (rw (← on_target) at small)) in
+        (refl, omega only (enough, height),
+          rw (is, known.array_shape.ensures.value, known.layout-each.ensures.value)
+            (right.0, (right.1, (_, refl, refl))))
+
+pub memo-impl-Entry-array-returns-clause-own : goal.memo-impl-Entry-array-returns-clause-own-goal
+memo-impl-Entry-array-returns-clause-own known =
+    rw
+      (entries.view_is known.args.ty known.around.result
+        (entries.Held.Array known.array_shape.result) (grind_qf)).1
+      λ nodes memo ready sized. record {
+        own = λ _. rw known.array_shape.ensures.value (elements_are_ready nodes memo _ _ _ ready);
+        sized = λ shape. sized_by_shape memo _ shape (
+            rw (known.array_shape.ensures.value, known.layout-each.ensures.value)
+              (sized, λ variant is. omega only (same_some {a = 0} {b = variant} is)));
+      }
+
+pub memo-impl-Entry-array-returns-clause-placed :
+    goal.memo-impl-Entry-array-returns-clause-placed-goal
+memo-impl-Entry-array-returns-clause-placed known = grind (usual, entry_fields)
+
+pub memo-impl-Entry-array-returns-clause-suits :
+    goal.memo-impl-Entry-array-returns-clause-suits-goal
+memo-impl-Entry-array-returns-clause-suits known =
+    rw
+      (entries.view_is known.args.ty known.around.result
+        (entries.Held.Array known.array_shape.result) (grind_qf)).1
+      ((known.layout-each.result.size, rw known.array_shape.ensures.value))
+
+pub memo-impl-Entry-instance-returns-in_err-layout-clause-entry :
+    goal.memo-impl-Entry-instance-returns-in_err-layout-clause-entry-goal
+memo-impl-Entry-instance-returns-in_err-layout-clause-entry known =
+    λ m depth id arguments on_target _ found is types enough fields _ definite.
+      let (layouts, has_layouts, extents) =
+        layouts_exist m known.args.height depth known.args.variants enough fields in
+      ap (layout_within m.program (suc depth)) is
+      ∙ instance_gives m id arguments _ found depth _ layouts types has_layouts none (
+          (rw known.in_err-layout.is at known.lay_out_variants-layout.ensures).shape m layouts
+            on_target extents definite)
+
+pub memo-impl-Entry-instance-returns-clause-height :
+    goal.memo-impl-Entry-instance-returns-clause-height-goal
+memo-impl-Entry-instance-returns-clause-height known = grind (usual, entry_fields)
+
+pub memo-impl-Entry-instance-returns-clause-entry :
+    goal.memo-impl-Entry-instance-returns-clause-entry-goal
+memo-impl-Entry-instance-returns-clause-entry known =
+    rw
+      (entries.view_is known.args.ty known.around.result
+        (entries.Held.Instance known.in_ok-layout.field-0.1) (grind_qf)).1
+      λ m depth id arguments on_target shallow found is types enough fields reach.
+        let relates = λ (within : ℕ) (deep : known.args.height ≤ within).
+          let it = layouts_exist m known.args.height within known.args.variants deep fields in
+          (rw known.in_ok-layout.is at known.lay_out_variants-layout.ensures).shape m it.0 on_target it.2 in
+        let right =
+          composite_is_right m (instance_of id arguments) known.in_ok-layout.field-0.1
+            known.around.result known.args.height known.around.ensures.height shallow
+            (subst (λ it. IsProper (as_extent it)) (sym known.around.ensures.layout)
+              (relates depth enough).2.is_proper)
+            (types
+              ∙ ap (λ it. maybe.Option.some (map (map (value_of m)) it))
+                  (sym (rw known.in_ok-layout.is at known.lay_out_variants-layout.ensures).types))
+            (λ within deep.
+              let it = layouts_exist m known.args.height within known.args.variants deep fields in
+              subst
+                (λ layout.
+                  IsComposite m (instance_of id arguments) known.in_ok-layout.field-0.1
+                    (as_extent layout) within)
+                (sym known.around.ensures.layout)
+                (instance_is_composite m id arguments _ found within _ it.0 types it.1
+                  (known.in_ok-layout.field-0.0, known.in_ok-layout.field-0.1)
+                  (relates within deep)))
+            λ within low.
+              instance_fails m id arguments _ found within (rw types (reach within low)) in
+        (refl, omega only (enough, known.around.ensures.height),
+          rw is (right.0, (right.1, (id, arguments, refl))))
+
+pub memo-impl-Entry-instance-returns-clause-own :
+    goal.memo-impl-Entry-instance-returns-clause-own-goal
+memo-impl-Entry-instance-returns-clause-own known =
+    rw
+      (entries.view_is known.args.ty known.around.result
+        (entries.Held.Instance known.in_ok-layout.field-0.1) (grind_qf)).1
+      λ nodes memo ready sized. record {
+        own = λ _. record {
+          each =
+              rw (rw known.in_ok-layout.is at known.lay_out_variants-layout.ensures).types
+                ready.each;
+        };
+        sized = λ shape.
+            sized_by_shape memo known.in_ok-layout.field-0.1 shape
+              ((rw known.in_ok-layout.is at known.lay_out_variants-layout.ensures).sized memo sized,
+                (rw known.in_ok-layout.is at known.lay_out_variants-layout.ensures).untagged);
+      }
+
+pub memo-impl-Entry-instance-returns-clause-placed :
+    goal.memo-impl-Entry-instance-returns-clause-placed-goal
+memo-impl-Entry-instance-returns-clause-placed known = grind (usual, entry_fields)
+
+pub memo-impl-Entry-maybe_uninit-returns-clause-height :
+    goal.memo-impl-Entry-maybe_uninit-returns-clause-height-goal
+memo-impl-Entry-maybe_uninit-returns-clause-height known = grind (usual, entry_fields)
+
+pub memo-impl-Entry-maybe_uninit-returns-clause-entry :
+    goal.memo-impl-Entry-maybe_uninit-returns-clause-entry-goal
+memo-impl-Entry-maybe_uninit-returns-clause-entry known =
+    rw (entries.view_is known.args.ty known.around.result entries.Held.MaybeUninit (grind_qf)).1
+      λ m depth held shallow is (enough, has).
+        let height = known.around.ensures.height ∙ ap suc known.height.ensures.value in
+        let extent = rw known.layout.ensures.value at (ap as_extent known.around.ensures.layout) in
+        (refl, omega only (enough, height),
+          (rw is (
+            maybe_uninit_is_right m.program held known.args.inner known.around.result has height
+              shallow extent),
+          (held, is)))
+
+pub memo-impl-Entry-maybe_uninit-returns-clause-own :
+    goal.memo-impl-Entry-maybe_uninit-returns-clause-own-goal
+memo-impl-Entry-maybe_uninit-returns-clause-own known = grind (usual, entry_fields)
+
+pub memo-impl-Entry-maybe_uninit-returns-clause-placed :
+    goal.memo-impl-Entry-maybe_uninit-returns-clause-placed-goal
+memo-impl-Entry-maybe_uninit-returns-clause-placed known = grind (usual, entry_fields)
+
+pub memo-impl-Entry-shape-returns : goal.memo-impl-Entry-shape-returns-goal
+memo-impl-Entry-shape-returns known = grind (usual, entry_fields)
+
+pub memo-impl-Entry-simd-around-requires-clause-aligned :
+    goal.memo-impl-Entry-simd-around-requires-clause-aligned-goal
+memo-impl-Entry-simd-around-requires-clause-aligned known =
+    let each = known.layout-each.result in
+    let extent = (rw known.in_ok-array.is at known.array_layout-array.ensures.value).0 in
+    let size =
+      ap (λ (it : Extent). it.size) extent ∙ array_size (as_extent each) known.args.count in
+    let cap : max_type_size (target_of known.args.logical_words) ≤ 9223372036854775807 =
+      elim known.args.logical_words as (λ b. max_type_size (target_of b) ≤ 9223372036854775807) [
+        | true ↦ omega
+        | false ↦ omega
+      ] in
+    small_power_is_aligned _ (rw (size, known.layout-each.ensures.value) known.requires.size)
+      (omega only ((rw known.in_ok-array.is at known.array_layout-array.ensures.value).1, cap))
+
+pub memo-impl-Entry-simd-returns-clause-height :
+    goal.memo-impl-Entry-simd-returns-clause-height-goal
+memo-impl-Entry-simd-returns-clause-height known = grind (usual, entry_fields)
+
+pub memo-impl-Entry-simd-returns-clause-entry : goal.memo-impl-Entry-simd-returns-clause-entry-goal
+memo-impl-Entry-simd-returns-clause-entry known =
+    rw
+      (entries.view_is known.args.ty known.around.result
+        (entries.Held.Simd known.array_shape.result) (grind_qf)).1
+      λ m depth on_target shallow is (enough, has) vector.
+        let (extent, small) =
+          rw known.layout-each.ensures.value at
+            (rw known.in_ok-array.is at known.array_layout-array.ensures.value) in
+        let height = known.around.ensures.height ∙ ap suc known.height.ensures.value in
+        let size =
+          ap (λ (it : Extent). it.size) extent
+          ∙ array_size (as_extent known.args.inner.layout) known.args.count in
+        let right =
+          simd_is_right m known.args.lane known.args.inner known.args.count has known.around.result
+            height shallow vector
+            (ap as_extent known.around.ensures.layout
+              ∙ ap₂ (λ (it : Extent) (align : ℕ). record it { align = align }) extent size)
+            (subst (λ it. it ≤ max_type_size m.program.target) size (rw (← on_target) at small)) in
+        (refl, omega only (enough, height),
+          rw (is, known.array_shape.ensures.value, known.layout-each.ensures.value)
+            (right.0, (right.1, (_, refl, refl))))
+
+pub memo-impl-Entry-simd-returns-clause-own : goal.memo-impl-Entry-simd-returns-clause-own-goal
+memo-impl-Entry-simd-returns-clause-own known =
+    rw
+      (entries.view_is known.args.ty known.around.result
+        (entries.Held.Simd known.array_shape.result) (grind_qf)).1
+      λ nodes memo ready sized. record {
+        own = λ _. rw known.array_shape.ensures.value (elements_are_ready nodes memo _ _ _ ready);
+        sized = λ shape. sized_by_shape memo _ shape (
+            rw (known.array_shape.ensures.value, known.layout-each.ensures.value)
+              (sized, λ variant is. omega only (same_some {a = 0} {b = variant} is)));
+      }
+
+pub memo-impl-Entry-simd-returns-clause-placed :
+    goal.memo-impl-Entry-simd-returns-clause-placed-goal
+memo-impl-Entry-simd-returns-clause-placed known = grind (usual, entry_fields)
+
+pub memo-impl-Entry-simd-returns-clause-suits : goal.memo-impl-Entry-simd-returns-clause-suits-goal
+memo-impl-Entry-simd-returns-clause-suits known =
+    rw
+      (entries.view_is known.args.ty known.around.result
+        (entries.Held.Simd known.array_shape.result) (grind_qf)).1
+      ((known.layout-each.result.size, rw known.array_shape.ensures.value))
+
+resolved_is_scalar : (ty : Ty) → is_resolved ty ≡ true → is_scalar ty ≡ true
+resolved_is_scalar (Ty.Term _) h = absurd (true≢false (sym h))
+resolved_is_scalar Ty.Usize h = absurd (true≢false (sym h))
+resolved_is_scalar Ty.Isize h = absurd (true≢false (sym h))
+resolved_is_scalar _ _ = refl
+
+resolved_on_wasm32 : (ty : Ty) → is_resolved ty ≡ true → resolved_on wasm32 ty ≡ ty
+resolved_on_wasm32 (Ty.Term _) h = absurd (true≢false (sym h))
+resolved_on_wasm32 Ty.Usize h = absurd (true≢false (sym h))
+resolved_on_wasm32 Ty.Isize h = absurd (true≢false (sym h))
+resolved_on_wasm32 _ _ = refl
+
+pub memo-impl-Measured-scalar-scalar-requires : goal.memo-impl-Measured-scalar-scalar-requires-goal
+memo-impl-Measured-scalar-scalar-requires known =
+    scalar_at_is_resolved known.args.ty known.unwrap-own.result cc
+
+pub memo-impl-Measured-scalar-expect-allowed : goal.memo-impl-Measured-scalar-expect-allowed-goal
+memo-impl-Measured-scalar-expect-allowed known = λ is_none.
+    let resolved = scalar_at_is_resolved known.args.ty known.unwrap-own.result cc in
+    absurd (true≢false (sym (resolved_is_scalar known.unwrap-own.result resolved)
+      ∙ rw is_none at known.wasm32_scalar.ensures.value))
+
+pub memo-impl-Measured-scalar-returns-clause-extent :
+    goal.memo-impl-Measured-scalar-returns-clause-extent-goal
+memo-impl-Measured-scalar-returns-clause-extent known = λ own found.
+    let scalar : known.unwrap-own.result ≡ own = cc in
+    elim known.if-logical_words.branch [
+      | inl logical ↦
+          let (layout, is, same) = logical.scalar.ensures.layout in
+          rw (logical.value-is, logical.if-logical_words.is)
+            (sym same ∙ scalar_extent_is _ known.unwrap-own.result layout is ∙ ap (scalar_extent _) scalar)
+      | inr physical ↦
+          let ok = rw physical.expect.ensures.value at physical.wasm32_scalar.ensures.value in
+          let (layout, is, same) = ok.3 in
+          let resolved = scalar_at_is_resolved known.args.ty known.unwrap-own.result cc in
+          rw (physical.value-is, physical.if-logical_words.is)
+            (sym same
+              ∙ scalar_extent_is _ known.unwrap-own.result layout
+                  (rw (resolved_on_wasm32 known.unwrap-own.result resolved) at is)
+              ∙ ap (scalar_extent _) scalar)
+    ]
+
+pub memo-impl-Measured-scalar-returns-clause-layout :
+    goal.memo-impl-Measured-scalar-returns-clause-layout-goal
+memo-impl-Measured-scalar-returns-clause-layout known = λ m on_target.
+    let is = scalar_at_is m known.args.ty known.unwrap-own.result cc in
+    elim known.if-logical_words.branch [
+      | inl logical ↦
+          let (layout, found, same) = logical.scalar.ensures.layout in
+          let on_x86 = rw logical.if-logical_words.is at on_target in
+          rw logical.value-is (
+            HasLayout-around m.program _ _ 0 refl zero-le logical.scalar.ensures.is_proper
+              (λ depth _. (layout,
+                ap (layout_within m.program (suc depth)) is
+                  ∙ ap (λ target. scalar_layout target (ty_of known.unwrap-own.result)) on_x86
+                  ∙ found,
+                same))
+              λ _ never. absurd (omega only never))
+      | inr physical ↦
+          let ok = rw physical.expect.ensures.value at physical.wasm32_scalar.ensures.value in
+          let (layout, found, same) = ok.3 in
+          let resolved = scalar_at_is_resolved known.args.ty known.unwrap-own.result cc in
+          let on_wasm = rw physical.if-logical_words.is at on_target in
+          rw physical.value-is (
+            HasLayout-around m.program _ _ 0 refl zero-le ok.1
+              (λ depth _. (layout,
+                ap (layout_within m.program (suc depth)) is
+                  ∙ ap (λ target. scalar_layout target (ty_of known.unwrap-own.result)) on_wasm
+                  ∙ rw (resolved_on_wasm32 known.unwrap-own.result resolved) at found,
+                same))
+              λ _ never. absurd (omega only never))
+    ]
+
+pub memo-impl-Memo-get-returns : goal.memo-impl-Memo-get-returns-goal
+memo-impl-Memo-get-returns known = grind (usual, entry_fields)
+
+pub memo-impl-Memo-insert-returns-clause-found :
+    goal.memo-impl-Memo-insert-returns-clause-found-goal
+memo-impl-Memo-insert-returns-clause-found known = rw known.end-self (
+    finds_inserted known.args.self.old
+      (record known.args.self.old {
+        entries = known.borrow-push.new;
+        positions = known.borrow-set_position.new;
+      })
+      known.args.entry known.push.ensures.values
+      (grind entry_fields))
+
+pub memo-impl-Memo-insert-returns-clause-stays :
+    goal.memo-impl-Memo-insert-returns-clause-stays-goal
+memo-impl-Memo-insert-returns-clause-stays known = rw known.end-self (
+    others_stay known.args.self.old
+      (record known.args.self.old {
+        entries = known.borrow-push.new;
+        positions = known.borrow-set_position.new;
+      })
+      known.args.entry known.push.ensures.values (grind entry_fields) refl (
+      rw (entries.fields_are known.fields_of-entry.is (grind_qf)).0 at
+        known.set_position.ensures.others))
+
+pub memo-impl-Memo-insert-returns-clause-adds : goal.memo-impl-Memo-insert-returns-clause-adds-goal
+memo-impl-Memo-insert-returns-clause-adds known = grind (usual, elements)
+
+pub memo-impl-Memo-is_same-returns : goal.memo-impl-Memo-is_same-returns-goal
+memo-impl-Memo-is_same-returns known = λ h.
+    let entries =
+      exact.same_lists _ exact.same_entry known.args.self.now.entries known.args.other.now.entries
+        (rw known.eq.ensures.value at known.if-not-eq.is) in
+    let positions =
+      exact.same_lists _ exact.same_number known.args.self.now.positions
+        known.args.other.now.positions
+        (rw known.eq-2.ensures.value at known.if-not-eq-2.is) in
+    let logical : known.args.self.now.logical_words ≡ known.args.other.now.logical_words =
+      grind (usual, h) in
+    λ i. record { entries = entries i; logical_words = logical i; positions = positions i }
+
+pub memo-impl-Memo-recall-scalar-requires : goal.memo-impl-Memo-recall-scalar-requires-goal
+memo-impl-Memo-recall-scalar-requires known =
+    low_has_scalar known.args.ty
+      ((rw known.if-is_scalar.is at known.is_scalar.ensures.value).0 refl)
+
+pub memo-impl-Memo-recall-returns-then-is_scalar :
+    goal.memo-impl-Memo-recall-returns-then-is_scalar-goal
+memo-impl-Memo-recall-returns-then-is_scalar known =
+    let low = (rw known.if-is_scalar.is at known.is_scalar.ensures.value).0 refl in
+    let enough : known.scalar.result.height ≤ known.args.depth = omega in
+    record {
+      within = record { height = enough; scalar = known.scalar.ensures.extent };
+      stored = (inl low,
+          scalar_is_sized _ known.args.ty (as_extent known.scalar.result.layout)
+            (low_has_scalar known.args.ty low) known.scalar.ensures.extent);
+      measures = λ m on_target _. (enough, known.scalar.ensures.layout m on_target);
+    }
+
+pub memo-impl-Memo-recall-returns : goal.memo-impl-Memo-recall-returns-goal
+memo-impl-Memo-recall-returns known =
+    let it = rw known.in_ok-within.is at known.within.ensures in
+    record {
+      within = record {
+        height = it.height;
+        scalar = λ own found. absurd (true≢false (
+              sym (known.is_scalar.ensures.value.1 (scalar_is_low known.args.ty own found))
+              ∙ known.if-is_scalar.is));
+      };
+      stored = (inr it.kept, it.size);
+      measures = λ m _ right. it.layout m right;
+    }
+
+pub memo-impl-Memo-within-returns-clause-layout :
+    goal.memo-impl-Memo-within-returns-clause-layout-goal
+memo-impl-Memo-within-returns-clause-layout known = elim known.if-height-depth.branch [
+  | inl way ↦
+      let same = (entries.fields_are known.fields_of-value.is (grind_qf)).1 in
+      rw (way.value-is, same)
+        λ m each. (grind_qf,
+          (entry_for_is_right m known.args.self.now known.args.ty known.in_ok-measured.field-0.now
+            each (sym (rw known.in_ok-measured.is at known.get-measured.ensures.value))).0)
+  | inr way ↦ grind_qf
+]
+
+pub memo-impl-Memo-within-returns-clause-kept : goal.memo-impl-Memo-within-returns-clause-kept-goal
+memo-impl-Memo-within-returns-clause-kept known = elim known.if-height-depth.branch [
+  | inl way ↦ rw way.value-is (record {
+    entry = known.in_ok-measured.field-0.now;
+    found = sym (rw known.in_ok-measured.is at known.get-measured.ensures.value);
+  })
+  | inr way ↦ grind_qf
+]
+
+pub memo-impl-Memo-within-returns-clause-size : goal.memo-impl-Memo-within-returns-clause-size-goal
+memo-impl-Memo-within-returns-clause-size known = elim known.if-height-depth.branch [
+  | inl way ↦
+      let same = (entries.fields_are known.fields_of-value.is (grind_qf)).1 in
+      rw (way.value-is, same)
+        (kept_has_size _ _ known.in_ok-measured.field-0.now
+          (sym (rw known.in_ok-measured.is at known.get-measured.ensures.value)))
+  | inr way ↦ grind_qf
+]
+
+pub memo-impl-Memo-within-returns-clause-deep : goal.memo-impl-Memo-within-returns-clause-deep-goal
+memo-impl-Memo-within-returns-clause-deep known = grind (usual, entry_fields)
+
+pub memo-set_position-loop-_missing-preserved : goal.memo-set_position-loop-_missing-preserved-goal
+memo-set_position-loop-_missing-preserved known = grind (usual, elements)
+
+pub memo-set_position-returns-clause-set : goal.memo-set_position-returns-clause-set-goal
+memo-set_position-returns-clause-set known = grind (usual, elements)
+
+pub memo-set_position-returns-clause-others : goal.memo-set_position-returns-clause-others-goal
+memo-set_position-returns-clause-others known = grind (usual, elements)
+
+pub memo-set_position-returns-clause-only : goal.memo-set_position-returns-clause-only-goal
+memo-set_position-returns-clause-only known = grind (usual, elements)

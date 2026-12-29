@@ -1,0 +1,317 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a proved C11 Wasm Browser direct-call queue build ensures: `BuildsQueue` and `code_of`,
+-- matching upstream `codegen/specs/Program.antt`, `backend/build/specs/Build.antt`,
+-- and v60 `wasm_producer/specs/Build.antt`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.mir.specs.Items use
+    function_of, impl_of, static_of, thread_local_of, type_definition_of
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.types use item-Declaration as Kinds
+from Rattle.wasm_queue_producer.specs.QueueEncoding use
+    alloc_param_slots, alloc_var_slots, browser_copy_raw, browser_fill_raw,
+    browser_main_wrapper_raw, encode_browser_queue_module, encode_seen_types,
+    encode_sized_bodies, encode_u32, encode_u32_list, find_nat, intern_suffix_types_go,
+    lower_dc_fn
+from Rattle.wasm_queue_values.specs.Values use
+    QueueTermsHaveValues, UnitsDeclared
+from RattleGuarantees.Crates use CrateCode, all_code, with_id
+from RattleLanguage.Limits use CompilationConfig
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Wasm32 use wasm32
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌≡◌
+
+abbrev pub as_type : Declaration → Option Mir.TypeDefinition
+as_type (Kinds.«Type» it) = some (type_definition_of it)
+as_type _ = none
+
+abbrev pub as_impl : Declaration → Option Mir.Impl
+as_impl (Kinds.Impl it) = some (impl_of it)
+as_impl _ = none
+
+abbrev pub as_static : Declaration → Option Mir.Static
+as_static (Kinds.Static it) = some (static_of it)
+as_static _ = none
+
+abbrev pub as_thread_local : Declaration → Option Mir.ThreadLocal
+as_thread_local (Kinds.ThreadLocal it) = some (thread_local_of it)
+as_thread_local _ = none
+
+abbrev pub with_entry : {X : Type 0} (id : ℕ) → Option X → List (ℕ × X) → List (ℕ × X)
+with_entry id (some it) rest = (id, it) ∷ rest
+with_entry _ none rest = rest
+
+abbrev pub selected :
+    {X : Type 0} → (Declaration → Option X) → List (Named Declaration) → List (ℕ × X)
+selected _ [] = []
+selected pick (it ∷ rest) = with_entry it.id (pick it.item) (selected pick rest)
+
+abbrev pub function_entry : Named Function → ℕ × Mir.Function
+function_entry it = (it.id, function_of it.item)
+
+abbrev pub without_id : ℕ × Mir.Static → Mir.Static
+without_id it = it.1
+
+abbrev pub code_of : Crate → CrateCode
+code_of it = record {
+  types = selected as_type it.declarations;
+  impls = selected as_impl it.declarations;
+  functions = map function_entry it.functions;
+  statics = map without_id (selected as_static it.declarations);
+  thread_locals = selected as_thread_local it.declarations;
+}
+
+-- Every queued function exists in `fns` and lowers under the same closed `queue`.
+abbrev pub QueueCompiled :
+    List (ℕ × Mir.Function) → List ℕ → List ℕ → List ℕ → List (List ℕ) → Type 0
+QueueCompiled _ _ [] [] [] = Unit
+QueueCompiled fns queue (fid ∷ q_rest) (pcount ∷ t_rest) (body ∷ b_rest) =
+    (f : Mir.Function)
+    × (with_id fns fid ≡ some f)
+    × (lower_dc_fn queue f ≡ some (pcount, body))
+    × QueueCompiled fns queue q_rest t_rest b_rest
+QueueCompiled _ _ _ _ _ = ⊥
+
+-- Proved successful-output contract connecting a checked crate list and entry `ItemId`
+-- to the exact proof-encoded freestanding Browser direct-call queue Wasm bytes.
+pub record BuildsQueue (limits : CompilationConfig) (crates : List CrateCode)
+    (main : ℕ) (bytes : List ℕ) : Type 0 where
+  pub queue : List ℕ
+  pub starts_at_main : get_elem? queue 0 ≡ some main
+  pub suffix_pcounts : List ℕ
+  pub suffix_bodies : List (List ℕ)
+  pub compiled : QueueCompiled (all_code crates).functions queue queue suffix_pcounts suffix_bodies
+  pub main_zero_params : get_elem? suffix_pcounts 0 ≡ some 0
+  pub encoded : bytes ≡ encode_browser_queue_module suffix_pcounts suffix_bodies
+
+-- ============================================================================
+-- Existing Runtime `u32` Bounds Carried Through Successful Queue Output
+-- (Preserves `BuildsQueue` projection, code behavior, admission, exact bytes)
+-- ============================================================================
+
+-- Already-checked `end_slot : u32` bound from `lower_fn` (`allocate_param_slots` + `allocate_var_slots`).
+abbrev pub EndSlotU32 : Mir.Function → Type 0
+EndSlotU32 f =
+    (pslots : List (Option (Bool × ℕ))) × (frame_next : ℕ)
+    × (alloc_param_slots f.parameters 1 ≡ some (pslots, frame_next))
+    × (vslots : List (Option (Bool × ℕ))) × (end_slot : ℕ)
+    × (alloc_var_slots f.variables (frame_next + 1) ≡ some (vslots, end_slot))
+    × (end_slot < 4294967296)
+
+-- `QueueCompiled` enriched with per-function `EndSlotU32`.
+abbrev pub QueueCompiledBounded :
+    List (ℕ × Mir.Function) → List ℕ → List ℕ → List ℕ → List (List ℕ) → Type 0
+QueueCompiledBounded _ _ [] [] [] = Unit
+QueueCompiledBounded fns queue (fid ∷ q_rest) (pcount ∷ t_rest) (body ∷ b_rest) =
+    (f : Mir.Function)
+    × (with_id fns fid ≡ some f)
+    × (lower_dc_fn queue f ≡ some (pcount, body))
+    × EndSlotU32 f
+    × QueueCompiledBounded fns queue q_rest t_rest b_rest
+QueueCompiledBounded _ _ _ _ _ = ⊥
+
+pub queue_compiled_of_bounded :
+    {fns : List (ℕ × Mir.Function)} {queue q_rem pcounts : List ℕ} {bodies : List (List ℕ)} →
+    QueueCompiledBounded fns queue q_rem pcounts bodies →
+    QueueCompiled fns queue q_rem pcounts bodies
+queue_compiled_of_bounded {q_rem = []} {pcounts = []} {bodies = []} _ = tt
+queue_compiled_of_bounded {q_rem = []} {pcounts = []} {bodies = _ ∷ _} h = absurd h
+queue_compiled_of_bounded {q_rem = []} {pcounts = _ ∷ _} h = absurd h
+queue_compiled_of_bounded {q_rem = _ ∷ _} {pcounts = []} h = absurd h
+queue_compiled_of_bounded {q_rem = _ ∷ _} {pcounts = _ ∷ _} {bodies = []} h = absurd h
+queue_compiled_of_bounded {q_rem = _ ∷ qr} {pcounts = _ ∷ pr} {bodies = _ ∷ br} (f, hf, hlow, _, hrest) =
+    (f, hf, hlow, queue_compiled_of_bounded {q_rem = qr} {pcounts = pr} {bodies = br} hrest)
+
+pub queue_compiled_lengths :
+    {fns : List (ℕ × Mir.Function)} {queue q_rem pcounts : List ℕ} {bodies : List (List ℕ)} →
+    QueueCompiledBounded fns queue q_rem pcounts bodies →
+    (length q_rem ≡ length bodies) × (length q_rem ≡ length pcounts)
+queue_compiled_lengths {q_rem = []} {pcounts = []} {bodies = []} _ = (refl, refl)
+queue_compiled_lengths {q_rem = []} {pcounts = []} {bodies = _ ∷ _} h = absurd h
+queue_compiled_lengths {q_rem = []} {pcounts = _ ∷ _} h = absurd h
+queue_compiled_lengths {q_rem = _ ∷ _} {pcounts = []} h = absurd h
+queue_compiled_lengths {q_rem = _ ∷ _} {pcounts = _ ∷ _} {bodies = []} h = absurd h
+queue_compiled_lengths {q_rem = _ ∷ qr} {pcounts = _ ∷ pr} {bodies = _ ∷ br} (_, _, _, _, hrest) =
+    let (hb, hp) = queue_compiled_lengths {q_rem = qr} {pcounts = pr} {bodies = br} hrest in
+    (omega only hb, omega only hp)
+
+pub find_nat_lt_length :
+    (xs : List ℕ) (key idx pos : ℕ) →
+    find_nat xs key idx ≡ some pos →
+    pos < idx + length xs
+find_nat_lt_length [] _ _ _ h =
+    absurd (subst (λ o. elim o [ none ↦ Unit {0} | some _ ↦ ⊥ ]) h tt)
+find_nat_lt_length (x ∷ rest) key idx pos h =
+    elim (eqb x key) as (λ b.
+        cond b (some idx) (find_nat rest key (idx + 1)) ≡ some pos →
+        pos < idx + length (x ∷ rest)) [
+      true ↦ λ hsome.
+        let heq : idx ≡ pos =
+            subst (λ o. elim o [ none ↦ Unit {0} | some y ↦ idx ≡ y ]) hsome refl in
+        omega only heq
+    | false ↦ λ hrec.
+        let ih = find_nat_lt_length rest key (idx + 1) pos hrec in
+        omega only ih
+    ] h
+
+pub record QueueU32Bounds
+    (crates : List CrateCode) (queue : List ℕ)
+    (suffix_pcounts : List ℕ) (suffix_bodies : List (List ℕ)) : Type 0 where
+  pub compiled_bounded : QueueCompiledBounded (all_code crates).functions queue queue suffix_pcounts suffix_bodies
+  pub bodies_u32 : 3 + length suffix_bodies < 4294967296
+  pub queue_u32 : 3 + length queue < 4294967296
+  pub qpos_u32 : (qpos : ℕ) → qpos < length queue → 3 + qpos < 4294967296
+  pub find_qpos_u32 : (callee qpos : ℕ) → find_nat queue callee 0 ≡ some qpos → 3 + qpos < 4294967296
+
+-- Preserves the exact original `BuildsQueue` projection (`builds`) alongside `QueueU32Bounds` (`bounds`).
+pub record BuildsQueueBounded
+    (limits : CompilationConfig) (crates : List CrateCode)
+    (main : ℕ) (bytes : List ℕ) : Type 0 where
+  pub builds : BuildsQueue limits crates main bytes
+  pub bounds : QueueU32Bounds crates builds.queue builds.suffix_pcounts builds.suffix_bodies
+
+pub mk_builds_queue_bounded :
+    {limits : CompilationConfig} {crates : List CrateCode} {main : ℕ} {bytes : List ℕ}
+    (queue suffix_pcounts : List ℕ) (suffix_bodies : List (List ℕ)) →
+    get_elem? queue 0 ≡ some main →
+    QueueCompiledBounded (all_code crates).functions queue queue suffix_pcounts suffix_bodies →
+    get_elem? suffix_pcounts 0 ≡ some 0 →
+    bytes ≡ encode_browser_queue_module suffix_pcounts suffix_bodies →
+    3 + length suffix_bodies < 4294967296 →
+    BuildsQueueBounded limits crates main bytes
+mk_builds_queue_bounded queue suffix_pcounts suffix_bodies hmain hcb hp0 henc hbu32 =
+    let (hlen_b, _) = queue_compiled_lengths hcb in
+    let hqu32 : 3 + length queue < 4294967296 = omega only (hlen_b, hbu32) in
+    record {
+      builds = record {
+        queue = queue;
+        starts_at_main = hmain;
+        suffix_pcounts = suffix_pcounts;
+        suffix_bodies = suffix_bodies;
+        compiled = queue_compiled_of_bounded hcb;
+        main_zero_params = hp0;
+        encoded = henc;
+      };
+      bounds = record {
+        compiled_bounded = hcb;
+        bodies_u32 = hbu32;
+        queue_u32 = hqu32;
+        qpos_u32 = λ qpos hlt. omega only (hlt, hqu32);
+        find_qpos_u32 = λ callee qpos hfind.
+          let hlt : qpos < 0 + length queue = find_nat_lt_length queue callee 0 qpos hfind in
+          omega only (hlt, hqu32);
+      };
+    }
+
+-- Preserves `BuildsQueueBounded` (`.bounded`, including `.bounded.builds` and `.bounded.bounds`)
+-- alongside physical `wasm32` `QueueTermsHaveValues` proved by `496c4c49` `check_queue_terms_have_values`
+-- on the exact same runtime `units`, `queue`, and `limits`.
+pub record BuildsQueueBoundedValues
+    (limits : CompilationConfig) (units : List Crate)
+    (main : ℕ) (bytes : List ℕ) : Type 0 where
+  pub bounded : BuildsQueueBounded limits (map code_of units) main bytes
+  pub values : (program : Declarations)
+      → program.target ≡ wasm32
+      → program.limits ≡ limits
+      → UnitsDeclared program units
+      → QueueTermsHaveValues program (all_code (map code_of units)).functions bounded.builds.queue
+
+pub mk_builds_queue_bounded_values :
+    {limits : CompilationConfig} {units : List Crate} {main : ℕ} {bytes : List ℕ}
+    (queue suffix_pcounts : List ℕ) (suffix_bodies : List (List ℕ)) →
+    get_elem? queue 0 ≡ some main →
+    QueueCompiledBounded (all_code (map code_of units)).functions queue queue suffix_pcounts suffix_bodies →
+    get_elem? suffix_pcounts 0 ≡ some 0 →
+    bytes ≡ encode_browser_queue_module suffix_pcounts suffix_bodies →
+    3 + length suffix_bodies < 4294967296 →
+    ((program : Declarations)
+      → program.target ≡ wasm32
+      → program.limits ≡ limits
+      → UnitsDeclared program units
+      → QueueTermsHaveValues program (all_code (map code_of units)).functions queue) →
+    BuildsQueueBoundedValues limits units main bytes
+unfolding mk_builds_queue_bounded
+mk_builds_queue_bounded_values queue suffix_pcounts suffix_bodies hmain hcb hp0 henc hbu32 hvals =
+    record {
+      bounded = mk_builds_queue_bounded queue suffix_pcounts suffix_bodies hmain hcb hp0 henc hbu32;
+      values = hvals;
+    }
+
+-- ============================================================================
+-- Existing Runtime Wasm 1.0 Section & Code-Body Payload Bounds Carried Through
+-- Successful `encode_bodies` / `encode_module` Output (ZERO executable changes)
+-- ============================================================================
+
+abbrev pub AllByteVals : List ℕ → Type 0
+AllByteVals [] = Unit
+AllByteVals (b ∷ rest) = (b < 256) × AllByteVals rest
+
+abbrev pub AllBodiesPayloadWF : List (List ℕ) → Type 0
+AllBodiesPayloadWF [] = Unit
+AllBodiesPayloadWF (bd ∷ rest) = (length bd < 4294967296) × AllByteVals bd × AllBodiesPayloadWF rest
+
+abbrev pub encode_browser_sec1 : List ℕ → List ℕ
+encode_browser_sec1 pcounts =
+    let q = intern_suffix_types_go [] [] pcounts in
+    encode_u32 (2 + length q.0)
+      ++ [ 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x00, 0x60, 0x00, 0x01, 0x7f ]
+      ++ encode_seen_types q.0
+
+abbrev pub encode_browser_sec3 : List ℕ → List ℕ
+encode_browser_sec3 pcounts =
+    let q = intern_suffix_types_go [] [] pcounts in
+    encode_u32 (3 + length q.1) ++ [ 0, 0, 1 ] ++ encode_u32_list q.1
+
+abbrev pub encode_browser_sec10 : List (List ℕ) → List ℕ
+encode_browser_sec10 bodies =
+    encode_u32 (3 + length bodies)
+      ++ [ 120 ] ++ browser_copy_raw
+      ++ [ 60 ] ++ browser_fill_raw
+      ++ [ 6 ] ++ browser_main_wrapper_raw
+      ++ encode_sized_bodies bodies
+
+pub record QueuePayloadU32Bounds (pcounts : List ℕ) (bodies : List (List ℕ)) : Type 0 where
+  pub bodies_wf : AllBodiesPayloadWF bodies
+  pub sec1_u32 : length (encode_browser_sec1 pcounts) < 4294967296
+  pub sec3_u32 : length (encode_browser_sec3 pcounts) < 4294967296
+  pub sec10_u32 : length (encode_browser_sec10 bodies) < 4294967296
+
+-- Enriches `BuildsQueueBoundedValues` with the already-checked `encode_module` / `encode_bodies`
+-- Wasm 1.0 payload bounds (`QueuePayloadU32Bounds`), preserving `.base` projection intact.
+pub record BuildsQueuePayloadBoundedValues
+    (limits : CompilationConfig) (units : List Crate)
+    (main : ℕ) (bytes : List ℕ) : Type 0 where
+  pub base : BuildsQueueBoundedValues limits units main bytes
+  pub payload : QueuePayloadU32Bounds base.bounded.builds.suffix_pcounts base.bounded.builds.suffix_bodies
+
+pub mk_builds_queue_payload_bounded_values :
+    {limits : CompilationConfig} {units : List Crate} {main : ℕ} {bytes : List ℕ}
+    (queue suffix_pcounts : List ℕ) (suffix_bodies : List (List ℕ)) →
+    get_elem? queue 0 ≡ some main →
+    QueueCompiledBounded (all_code (map code_of units)).functions queue queue suffix_pcounts suffix_bodies →
+    get_elem? suffix_pcounts 0 ≡ some 0 →
+    bytes ≡ encode_browser_queue_module suffix_pcounts suffix_bodies →
+    3 + length suffix_bodies < 4294967296 →
+    ((program : Declarations)
+      → program.target ≡ wasm32
+      → program.limits ≡ limits
+      → UnitsDeclared program units
+      → QueueTermsHaveValues program (all_code (map code_of units)).functions queue) →
+    QueuePayloadU32Bounds suffix_pcounts suffix_bodies →
+    BuildsQueuePayloadBoundedValues limits units main bytes
+unfolding mk_builds_queue_bounded_values mk_builds_queue_bounded
+mk_builds_queue_payload_bounded_values queue suffix_pcounts suffix_bodies hmain hcb hp0 henc hbu32 hvals hpay =
+    record {
+      base = mk_builds_queue_bounded_values queue suffix_pcounts suffix_bodies hmain hcb hp0 henc hbu32 hvals;
+      payload = hpay;
+    }

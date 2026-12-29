@@ -1,0 +1,32 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_library")
+load("//tests:defs.bzl", "theorem_test")
+
+rattle_library(
+    name = "wasm_layout",
+    const_eval = True,
+    large = True,
+    logic = "//compiler:front_logic",
+    proofs = glob(["proofs/**/*.antt"], allow_empty = False),
+    specs = glob(["specs/**/*.antt"], allow_empty = False) + glob(["lemmas/**/*.antt"], allow_empty = False),
+    threads = 8,
+    deps = [
+        "//compiler/base",
+        "//compiler/base/stack",
+        "//compiler/lemmas/goals:goal_lemmas",
+        "//compiler/lemmas/std:std_lemmas",
+        "//compiler/limits",
+        "//compiler/mir",
+        "//library/std",
+    ],
+)
+
+theorem_test(
+    name = "wasm_layout_test",
+    tags = ["manual"],
+    size = "small",
+    visibility = ["//compiler:__pkg__"],
+    crate = ":wasm_layout",
+)
