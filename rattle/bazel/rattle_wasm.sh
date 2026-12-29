@@ -4,7 +4,13 @@
 set -eu
 
 prefix="${RATTLE_PREFIX:-${HOME:-}/.local/opt/rattle}"
-host="${RATTLE_HOST:-${prefix}/libexec/rattle/rattle-host}"
+if [ -n "${RATTLE_HOST:-}" ]; then
+  host="$RATTLE_HOST"
+elif [ -x "${HOME:-}/.local/opt/rattle-dev/bin/rattle-host" ]; then
+  host="${HOME}/.local/opt/rattle-dev/bin/rattle-host"
+else
+  host="${prefix}/libexec/rattle/rattle-host"
+fi
 wasm="${RATTLE_WASM:-${prefix}/libexec/rattle/rattle.wasm}"
 out="${RATTLE_OUT_DIR:-$PWD/out}"
 

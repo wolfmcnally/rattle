@@ -1,0 +1,1955 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- General MIR-to-Wasm32 lowering and simulation proof for the freestanding
+-- structured scalar/control-flow MIR subset.
+--
+-- Proves once, axiom-free and hole-free, that for ANY closed freestanding Rattle MIR
+-- program whose `main` function lies in the supported subset, the canonical Wasm32
+-- module emitted by `lower_main_module` satisfies `WasmIsCompiledFrom` and
+-- `WasmIsBuiltFrom` (and therefore transfers every `IsVerified` claim via `WasmMeetsClaim`).
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleDenotation.Denotation use Flow, and_then, after_block, after_iteration, or_fault, returned_value, run_body
+from RattleDenotation.Expressions use Locals, evaluate, read, update
+from RattleDenotation.Operations use Call, Op
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Operators use binary_value, truncated_value, unary_value
+from RattleLanguage.Options use all, bind, is_some
+from RattleLanguage.Syntax use BinaryOp, Body, Function, FunctionId, Mode, Operand, Rvalue, Statement, Ty, UnaryOp, add, assign, block, cast, constant, copy, eq, exit, ge, gt, label, le, local_types, loop, lt, mul, ne, operand, return, shl, shr, skip, sub, truncating_cast, u32, u8, unary, unreachable, user_abort, wrapping, ◌⨾◌
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value
+from RattleLanguage.Wasm32 use wasm32
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use ret, ◌⊕◌
+from RattleTrees.Tree use Tree, iterate, pure, step, ◌>>=◌
+from RattleTrees.Proofs.Tree use again, bind_assoc, iterate_unfold, pure-bind, step-bind
+from RattleWasmModel.Semantics use WFrame, WLabel, WState, WStep, WVal, closed_host, eval_i32_binop, i32_sub_u, replace_frame, step_block, step_br_block, step_br_if_false, step_br_if_true_block, step_br_if_true_loop, step_br_loop, step_call_defined, step_call_import, step_drop, step_end_frame_inner, step_end_frame_main, step_end_label, step_extend_s, step_extend_u, step_i32_binop, step_i32_const, step_i32_div_trap, step_i32_eqz, step_i64_binop, step_i64_const, step_if, step_load8_u, step_load_i32, step_load_i32_trap, step_load_i64, step_local_get, step_local_set, step_local_tee, step_loop, step_memory_grow_fail, step_memory_grow_ok, step_memory_size, step_nop, step_return_inner, step_return_main, step_select, step_stack_overflow, step_store8, step_store_i32, step_store_i32_trap, step_store_i64, step_unreachable, step_wrap, vi32, W32
+from RattleWasmModel.Syntax use ExportDesc, FuncBody, FuncType, Instr, Instrs, WasmModule, bt_empty, exp_func, icons, inil, vt_i32, w_block, w_br, w_br_if, w_call, w_drop, w_i32_add, w_i32_and, w_i32_const, w_i32_div_s, w_i32_div_u, w_i32_eq, w_i32_eqz, w_i32_ge_s, w_i32_ge_u, w_i32_gt_s, w_i32_gt_u, w_i32_le_s, w_i32_le_u, w_i32_load, w_i32_load16_s, w_i32_load16_u, w_i32_load8_s, w_i32_load8_u, w_i32_lt_s, w_i32_lt_u, w_i32_mul, w_i32_ne, w_i32_or, w_i32_rem_s, w_i32_rem_u, w_i32_shl, w_i32_shr_s, w_i32_shr_u, w_i32_store, w_i32_store16, w_i32_store8, w_i32_sub, w_i32_wrap_i64, w_i32_xor, w_i64_add, w_i64_and, w_i64_const, w_i64_extend_i32_s, w_i64_extend_i32_u, w_i64_load, w_i64_mul, w_i64_or, w_i64_shl, w_i64_shr_s, w_i64_shr_u, w_i64_store, w_i64_sub, w_i64_xor, w_if, w_local_get, w_local_set, w_local_tee, w_loop, w_memory_grow, w_memory_size, w_nop, w_return, w_select, w_unreachable
+from RattleWasmModel.Validate use HasMainExport, ValidModule, name_main
+from RattleWasmRefinement.Platform use bare_wasm_calls
+from native.Bits use eq_of_test_bit-eq
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- 1. Instruction sequence concatenation and stuttering weights
+-- =============================================================================
+
+abbrev pub iappend : Instrs → Instrs → Instrs
+iappend inil ys = ys
+iappend (icons x xs) ys = icons x (iappend xs ys)
+
+pub iappend_nil : (xs : Instrs) → iappend xs inil ≡ xs
+iappend_nil inil = refl
+iappend_nil (icons x xs) = ap (icons x) (iappend_nil xs)
+
+pub iappend_assoc : (xs ys zs : Instrs) → iappend (iappend xs ys) zs ≡ iappend xs (iappend ys zs)
+iappend_assoc inil _ _ = refl
+iappend_assoc (icons x xs) ys zs = ap (icons x) (iappend_assoc xs ys zs)
+
+abbrev mutual
+  pub instr_weight : Instr → ℕ
+  instr_weight (w_block _ body) = 2 + instrs_weight body
+  instr_weight (w_loop _ body) = 2 + instrs_weight body
+  instr_weight (w_if _ thn els) = 2 + instrs_weight thn + instrs_weight els
+  instr_weight _ = 1
+
+  pub instrs_weight : Instrs → ℕ
+  instrs_weight inil = 0
+  instrs_weight (icons ins rest) = instr_weight ins + instrs_weight rest
+
+pub instrs_weight_append : (xs ys : Instrs)
+    → instrs_weight (iappend xs ys) ≡ instrs_weight xs + instrs_weight ys
+instrs_weight_append inil _ = omega
+instrs_weight_append (icons ins xs) ys = omega (instrs_weight_append xs ys)
+
+abbrev pub label_weight : WLabel → ℕ
+label_weight lbl = 1 + instrs_weight lbl.cont
+
+abbrev pub labels_weight : List WLabel → ℕ
+labels_weight [] = 0
+labels_weight (lbl ∷ rest) = label_weight lbl + labels_weight rest
+
+abbrev pub frame_weight : WFrame → ℕ
+frame_weight fr = instrs_weight fr.code + labels_weight fr.labels
+
+abbrev pub state_measure : WState closed_host → ℕ
+state_measure st = elim st.frames [ [] ↦ 0 | fr ∷ _ ↦ frame_weight fr ]
+
+pub labels_weight_drop : (lbls : List WLabel) (d : ℕ) (lbl : WLabel)
+    → get_elem? lbls d ≡ some lbl
+    → label_weight lbl + labels_weight (drop (suc d) lbls) ≤ labels_weight lbls
+labels_weight_drop [] zero _ bad = absurd (cc only bad)
+labels_weight_drop [] (suc _) _ bad = absurd (cc only bad)
+labels_weight_drop (x ∷ xs) zero lbl h =
+    let same : x ≡ lbl = grind_qf only h in
+    omega (ap label_weight same)
+labels_weight_drop (x ∷ xs) (suc d) lbl h =
+    omega (labels_weight_drop xs d lbl h)
+
+-- =============================================================================
+-- 2. Supported freestanding MIR subset and canonical Wasm32 lowering
+-- =============================================================================
+
+abbrev pub is_supported_ty : Ty → Bool
+is_supported_ty Ty.bool = true
+is_supported_ty (Ty.int u8) = true
+is_supported_ty (Ty.int u32) = true
+is_supported_ty _ = false
+
+abbrev pub is_supported_operand : ℕ → Operand → Bool
+is_supported_operand n_locals (copy l) = ltb l n_locals
+is_supported_operand _ (constant Ty.bool bits) = ltb bits 2
+is_supported_operand _ (constant (Ty.int u8) bits) = ltb bits 256
+is_supported_operand _ (constant (Ty.int u32) bits) = ltb bits W32
+is_supported_operand _ (constant _ _) = false
+
+abbrev pub lower_operand : Operand → Instrs
+lower_operand (copy l) = icons (w_local_get l) inil
+lower_operand (constant _ bits) = icons (w_i32_const bits) inil
+
+abbrev pub u32_binop_instr : BinaryOp → Option Instr
+u32_binop_instr (add wrapping) = some w_i32_add
+u32_binop_instr (sub wrapping) = some w_i32_sub
+u32_binop_instr (mul wrapping) = some w_i32_mul
+u32_binop_instr BinaryOp.bit_and = some w_i32_and
+u32_binop_instr BinaryOp.bit_or = some w_i32_or
+u32_binop_instr BinaryOp.bit_xor = some w_i32_xor
+u32_binop_instr (shl wrapping) = some w_i32_shl
+u32_binop_instr (shr wrapping) = some w_i32_shr_u
+u32_binop_instr eq = some w_i32_eq
+u32_binop_instr ne = some w_i32_ne
+u32_binop_instr lt = some w_i32_lt_u
+u32_binop_instr le = some w_i32_le_u
+u32_binop_instr gt = some w_i32_gt_u
+u32_binop_instr ge = some w_i32_ge_u
+u32_binop_instr _ = none
+
+abbrev pub u8_binop_instr : BinaryOp → Option (Instr × Bool)
+u8_binop_instr (add wrapping) = some (w_i32_add, true)
+u8_binop_instr (sub wrapping) = some (w_i32_sub, true)
+u8_binop_instr (mul wrapping) = some (w_i32_mul, true)
+u8_binop_instr BinaryOp.bit_and = some (w_i32_and, false)
+u8_binop_instr BinaryOp.bit_or = some (w_i32_or, false)
+u8_binop_instr BinaryOp.bit_xor = some (w_i32_xor, false)
+u8_binop_instr eq = some (w_i32_eq, false)
+u8_binop_instr ne = some (w_i32_ne, false)
+u8_binop_instr lt = some (w_i32_lt_u, false)
+u8_binop_instr le = some (w_i32_le_u, false)
+u8_binop_instr gt = some (w_i32_gt_u, false)
+u8_binop_instr ge = some (w_i32_ge_u, false)
+u8_binop_instr _ = none
+
+abbrev pub bool_binop_instr : BinaryOp → Option Instr
+bool_binop_instr BinaryOp.bit_and = some w_i32_and
+bool_binop_instr BinaryOp.bit_or = some w_i32_or
+bool_binop_instr BinaryOp.bit_xor = some w_i32_xor
+bool_binop_instr eq = some w_i32_eq
+bool_binop_instr ne = some w_i32_ne
+bool_binop_instr _ = none
+
+abbrev pub is_supported_cast : Ty → Ty → Bool
+is_supported_cast (Ty.int u8) (Ty.int u32) = true
+is_supported_cast (Ty.int u8) (Ty.int u8) = true
+is_supported_cast (Ty.int u32) (Ty.int u32) = true
+is_supported_cast Ty.bool (Ty.int u8) = true
+is_supported_cast Ty.bool (Ty.int u32) = true
+is_supported_cast _ _ = false
+
+abbrev pub is_supported_trunc_cast : Ty → Ty → Bool
+is_supported_trunc_cast (Ty.int u32) (Ty.int u8) = true
+is_supported_trunc_cast from_ty to_ty = is_supported_cast from_ty to_ty
+
+abbrev pub is_supported_rvalue : ℕ → Rvalue → Bool
+is_supported_rvalue n (operand arg) = is_supported_operand n arg
+is_supported_rvalue n (unary UnaryOp.not Ty.bool arg) = is_supported_operand n arg
+is_supported_rvalue n (Rvalue.binary bop (Ty.int u32) a b) =
+    is_some (u32_binop_instr bop) && is_supported_operand n a && is_supported_operand n b
+is_supported_rvalue n (Rvalue.binary bop (Ty.int u8) a b) =
+    is_some (u8_binop_instr bop) && is_supported_operand n a && is_supported_operand n b
+is_supported_rvalue n (Rvalue.binary bop Ty.bool a b) =
+    is_some (bool_binop_instr bop) && is_supported_operand n a && is_supported_operand n b
+is_supported_rvalue n (cast from_ty to_ty arg) =
+    is_supported_cast from_ty to_ty && is_supported_operand n arg
+is_supported_rvalue n (truncating_cast from_ty to_ty arg) =
+    is_supported_trunc_cast from_ty to_ty && is_supported_operand n arg
+is_supported_rvalue _ _ = false
+
+abbrev pub mask_u8 : Instrs
+mask_u8 = icons (w_i32_const 255) (icons w_i32_and inil)
+
+abbrev pub lower_rvalue : Rvalue → Instrs
+lower_rvalue (operand arg) = lower_operand arg
+lower_rvalue (unary UnaryOp.not Ty.bool arg) = iappend (lower_operand arg) (icons w_i32_eqz inil)
+lower_rvalue (Rvalue.binary bop (Ty.int u32) a b) =
+    elim (u32_binop_instr bop) [
+      some ins ↦ iappend (lower_operand a) (iappend (lower_operand b) (icons ins inil))
+    | none ↦ icons w_unreachable inil
+    ]
+lower_rvalue (Rvalue.binary bop (Ty.int u8) a b) =
+    elim (u8_binop_instr bop) [
+      some (ins, false) ↦ iappend (lower_operand a) (iappend (lower_operand b) (icons ins inil))
+    | some (ins, true) ↦ iappend (lower_operand a) (iappend (lower_operand b) (icons ins mask_u8))
+    | none ↦ icons w_unreachable inil
+    ]
+lower_rvalue (Rvalue.binary bop Ty.bool a b) =
+    elim (bool_binop_instr bop) [
+      some ins ↦ iappend (lower_operand a) (iappend (lower_operand b) (icons ins inil))
+    | none ↦ icons w_unreachable inil
+    ]
+lower_rvalue (cast _ _ arg) = lower_operand arg
+lower_rvalue (truncating_cast (Ty.int u32) (Ty.int u8) arg) = iappend (lower_operand arg) mask_u8
+lower_rvalue (truncating_cast _ _ arg) = lower_operand arg
+lower_rvalue _ = icons w_unreachable inil
+
+abbrev mutual
+  pub is_supported_stmt : (n_locals depth : ℕ) → Statement → Bool
+  is_supported_stmt n _ (assign dst rv) = ltb dst n && is_supported_rvalue n rv
+  is_supported_stmt n d (Statement.cond c thn els) =
+      is_supported_operand n c && is_supported_body n d thn && is_supported_body n d els
+  is_supported_stmt n d (block body) = is_supported_body n (suc d) body
+  is_supported_stmt n d (loop body) = is_supported_body n (suc d) body
+  is_supported_stmt _ d (exit k) = ltb k d
+  is_supported_stmt n _ (return arg) = is_supported_operand n arg
+  is_supported_stmt _ _ (label _) = true
+  is_supported_stmt _ _ (Statement.abort user_abort) = true
+  is_supported_stmt _ _ unreachable = true
+  is_supported_stmt _ _ _ = false
+
+  pub is_supported_body : (n_locals depth : ℕ) → Body → Bool
+  is_supported_body _ _ skip = true
+  is_supported_body n d (first ⨾ rest) =
+      is_supported_stmt n d first && is_supported_body n d rest
+
+abbrev mutual
+  pub lower_stmt : List ℕ → Statement → Instrs
+  lower_stmt _ (assign dst rv) = iappend (lower_rvalue rv) (icons (w_local_set dst) inil)
+  lower_stmt shift (Statement.cond c thn els) =
+      iappend (lower_operand c)
+        (icons (w_if bt_empty (lower_body (map suc shift) thn) (lower_body (map suc shift) els)) inil)
+  lower_stmt shift (block body) =
+      icons (w_block bt_empty (lower_body (0 ∷ map suc shift) body)) inil
+  lower_stmt shift (loop body) =
+      icons (w_loop bt_empty (iappend (lower_body (0 ∷ map suc shift) body) (icons (w_br 0) inil))) inil
+  lower_stmt shift (exit k) =
+      elim (get_elem? shift k) [
+        some widx ↦ icons (w_br widx) inil
+      | none ↦ icons w_unreachable inil
+      ]
+  lower_stmt _ (return arg) = iappend (lower_operand arg) (icons w_return inil)
+  lower_stmt _ (label _) = icons w_nop inil
+  lower_stmt _ (Statement.abort _) = icons w_unreachable inil
+  lower_stmt _ unreachable = icons w_unreachable inil
+  lower_stmt _ _ = icons w_unreachable inil
+
+  pub lower_body : List ℕ → Body → Instrs
+  lower_body _ skip = inil
+  lower_body shift (first ⨾ rest) = iappend (lower_stmt shift first) (lower_body shift rest)
+
+abbrev pub main_func_type : FuncType
+main_func_type = record { params = []; results = [ vt_i32 ] }
+
+abbrev pub main_export_desc : ExportDesc
+main_export_desc = record { name = name_main; kind = exp_func; idx = 0 }
+
+abbrev pub lower_main_body : Function → FuncBody
+lower_main_body f = record {
+  locals = [ (length (local_types f), vt_i32) ];
+  body = lower_body [] f.body;
+}
+
+abbrev pub lower_main_module : Function → WasmModule
+lower_main_module f = record {
+  types = [ main_func_type ];
+  imports = [];
+  funcs = [ 0 ];
+  memory = none;
+  exports = [ main_export_desc ];
+  codes = [ lower_main_body f ];
+  datas = [];
+}
+
+pub lower_main_valid : (f : Function) → ValidModule (lower_main_module f)
+lower_main_valid _ = record {
+  funcs_match_codes = refl;
+  imports_valid = tt;
+  funcs_valid = (omega, tt);
+  memory_valid = tt;
+  exports_valid = (omega, tt);
+  data_valid = tt;
+}
+
+pub lower_main_has_main : (f : Function) → HasMainExport (lower_main_module f)
+lower_main_has_main _ = (main_export_desc, 0, refl, refl, refl, omega)
+
+-- Preconditions on a closed freestanding MIR program lowered by this backend.
+pub record SupportedMain (config : RuntimeConfig) (program : Program) (main : FunctionId)
+    (f : Function) : Type 0 where
+  pub target_is_wasm32 : program.declarations.target ≡ wasm32
+  pub calls_are_bare : program.system_calls ≡ bare_wasm_calls
+  pub no_inputs : config.inputs ≡ none
+  pub no_statics : program.statics ≡ []
+  pub has_main : program.functions main ≡ some f
+  pub no_generic_params : f.generics.parameter_count ≡ 0
+  pub no_generic_terms : f.generics.terms ≡ []
+  pub no_params : f.parameters ≡ []
+  pub result_is_u8 : f.result ≡ Ty.int u8
+  pub locals_supported : all is_supported_ty (local_types f) ≡ true
+  pub body_supported : is_supported_body (length (local_types f)) 0 f.body ≡ true
+
+-- =============================================================================
+-- 3. Value relation, locals relation, and pure stack evaluation
+-- =============================================================================
+
+abbrev pub ValRel : Value → WVal → Type 0
+ValRel (Value.bool b) (vi32 w) = w ≡ cond b 1 0
+ValRel (Value.int u8 (pos n)) (vi32 w) = (n < 256) × (w ≡ n)
+ValRel (Value.int u32 (pos n)) (vi32 w) = (n < W32) × (w ≡ n)
+ValRel _ _ = ⊥
+
+abbrev pub LocalsRel : ℕ → Locals → List WVal → Type 0
+LocalsRel n_locals mlocals wlocals =
+    (length wlocals ≡ n_locals)
+    × ((i : ℕ) (v : Value)
+        → mlocals i ≡ some v
+        → (wv : WVal) × (get_elem? wlocals i ≡ some wv) × ValRel v wv)
+
+-- Pure straight-line stack step (used for operands and rvalues; never traps or branches).
+abbrev pub step_pure_instr : List WVal → Instr → List WVal → Option (List WVal)
+step_pure_instr _ (w_i32_const n) stk = some (vi32 (n % W32) ∷ stk)
+step_pure_instr wl (w_local_get idx) stk =
+    bind (get_elem? wl idx) λ v. some (v ∷ stk)
+step_pure_instr _ w_i32_eqz (vi32 a ∷ stk) =
+    some (vi32 (cond (eqb (a % W32) 0) 1 0) ∷ stk)
+step_pure_instr _ w_i32_add (vi32 b ∷ vi32 a ∷ stk) =
+    some (vi32 ((a % W32 + b % W32) % W32) ∷ stk)
+step_pure_instr _ w_i32_sub (vi32 b ∷ vi32 a ∷ stk) =
+    some (vi32 (i32_sub_u a b) ∷ stk)
+step_pure_instr _ w_i32_mul (vi32 b ∷ vi32 a ∷ stk) =
+    some (vi32 (((a % W32) * (b % W32)) % W32) ∷ stk)
+step_pure_instr _ w_i32_and (vi32 b ∷ vi32 a ∷ stk) =
+    some (vi32 (bit_and (a % W32) (b % W32) % W32) ∷ stk)
+step_pure_instr _ w_i32_or (vi32 b ∷ vi32 a ∷ stk) =
+    some (vi32 (bit_or (a % W32) (b % W32) % W32) ∷ stk)
+step_pure_instr _ w_i32_xor (vi32 b ∷ vi32 a ∷ stk) =
+    some (vi32 (bit_xor (a % W32) (b % W32) % W32) ∷ stk)
+step_pure_instr _ w_i32_shl (vi32 b ∷ vi32 a ∷ stk) =
+    some (vi32 (((a % W32) * (2 ^ (b % 32))) % W32) ∷ stk)
+step_pure_instr _ w_i32_shr_u (vi32 b ∷ vi32 a ∷ stk) =
+    some (vi32 ((a % W32) / (2 ^ (b % 32))) ∷ stk)
+step_pure_instr _ w_i32_eq (vi32 b ∷ vi32 a ∷ stk) =
+    some (vi32 (cond (eqb (a % W32) (b % W32)) 1 0) ∷ stk)
+step_pure_instr _ w_i32_ne (vi32 b ∷ vi32 a ∷ stk) =
+    some (vi32 (cond (eqb (a % W32) (b % W32)) 0 1) ∷ stk)
+step_pure_instr _ w_i32_lt_u (vi32 b ∷ vi32 a ∷ stk) =
+    some (vi32 (cond (ltb (a % W32) (b % W32)) 1 0) ∷ stk)
+step_pure_instr _ w_i32_le_u (vi32 b ∷ vi32 a ∷ stk) =
+    some (vi32 (cond (leb (a % W32) (b % W32)) 1 0) ∷ stk)
+step_pure_instr _ w_i32_gt_u (vi32 b ∷ vi32 a ∷ stk) =
+    some (vi32 (cond (ltb (b % W32) (a % W32)) 1 0) ∷ stk)
+step_pure_instr _ w_i32_ge_u (vi32 b ∷ vi32 a ∷ stk) =
+    some (vi32 (cond (leb (b % W32) (a % W32)) 1 0) ∷ stk)
+step_pure_instr _ _ _ = none
+
+abbrev pub run_pure : List WVal → Instrs → List WVal → Option (List WVal)
+run_pure _ inil stk = some stk
+run_pure wl (icons ins rest) stk = bind (step_pure_instr wl ins stk) (run_pure wl rest)
+
+pub run_pure_append : (wl : List WVal) (xs ys : Instrs) (stk mid : List WVal)
+    → run_pure wl xs stk ≡ some mid
+    → run_pure wl (iappend xs ys) stk ≡ run_pure wl ys mid
+run_pure_append wl inil ys stk mid h =
+    let s : stk ≡ mid = grind_qf only h in ap (run_pure wl ys) s
+run_pure_append wl (icons ins xs) ys stk mid h =
+    go (step_pure_instr wl ins stk) (λ stk' h'. run_pure_append wl xs ys stk' mid h') h
+  where
+    go : (r : Option (List WVal))
+        → ((stk' : List WVal) → run_pure wl xs stk' ≡ some mid → run_pure wl (iappend xs ys) stk' ≡ run_pure wl ys mid)
+        → bind r (run_pure wl xs) ≡ some mid
+        → bind r (run_pure wl (iappend xs ys)) ≡ run_pure wl ys mid
+    go none _ bad = absurd (cc only bad)
+    go (some stk') ih h' = ih stk' h'
+
+-- Determinism: if `step_pure_instr fr.locals ins fr.stack ≡ some stk'`, then any `WStep`
+-- from `fr` with `fr.code ≡ icons ins code'` produces `replace_frame st (record fr { stack = stk'; code = code' }) []`
+-- and `instr_weight ins ≡ 1`!
+pub pure_instr_weight : (wl : List WVal) (ins : Instr) (stk stk' : List WVal)
+    → step_pure_instr wl ins stk ≡ some stk'
+    → instr_weight ins ≡ 1
+pure_instr_weight _ (w_i32_const _) _ _ _ = refl
+pure_instr_weight _ (w_local_get _) _ _ _ = refl
+pure_instr_weight _ w_i32_eqz _ _ _ = refl
+pure_instr_weight _ w_i32_add _ _ _ = refl
+pure_instr_weight _ w_i32_sub _ _ _ = refl
+pure_instr_weight _ w_i32_mul _ _ _ = refl
+pure_instr_weight _ w_i32_and _ _ _ = refl
+pure_instr_weight _ w_i32_or _ _ _ = refl
+pure_instr_weight _ w_i32_xor _ _ _ = refl
+pure_instr_weight _ w_i32_shl _ _ _ = refl
+pure_instr_weight _ w_i32_shr_u _ _ _ = refl
+pure_instr_weight _ w_i32_eq _ _ _ = refl
+pure_instr_weight _ w_i32_ne _ _ _ = refl
+pure_instr_weight _ w_i32_lt_u _ _ _ = refl
+pure_instr_weight _ w_i32_le_u _ _ _ = refl
+pure_instr_weight _ w_i32_gt_u _ _ _ = refl
+pure_instr_weight _ w_i32_ge_u _ _ _ = refl
+pure_instr_weight _ (w_block _ _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_loop _ _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_if _ _ _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_unreachable _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_nop _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_br _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_br_if _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_return _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_call _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_drop _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_select _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_local_set _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_local_tee _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_i32_load _ _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_i32_load8_u _ _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_i32_load8_s _ _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_i32_load16_u _ _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_i32_load16_s _ _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_i64_load _ _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_i32_store _ _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_i32_store8 _ _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_i32_store16 _ _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_i64_store _ _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_memory_size _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_memory_grow _ _ bad = absurd (cc only bad)
+pure_instr_weight _ (w_i64_const _) _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i32_lt_s _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i32_gt_s _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i32_le_s _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i32_ge_s _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i32_div_u _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i32_div_s _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i32_rem_u _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i32_rem_s _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i32_shr_s _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i64_add _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i64_sub _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i64_mul _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i64_and _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i64_or _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i64_xor _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i64_shl _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i64_shr_u _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i64_shr_s _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i32_wrap_i64 _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i64_extend_i32_u _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i64_extend_i32_s _ _ bad = absurd (cc only bad)
+
+pub pure_step_det : {m : WasmModule} {st st' : WState closed_host} {fr : WFrame}
+    {ins : Instr} {code' : Instrs} {stk' : List WVal}
+    → st.frames ≡ [ fr ]
+    → fr.code ≡ icons ins code'
+    → step_pure_instr fr.locals ins fr.stack ≡ some stk'
+    → WStep m closed_host st st'
+    → st' ≡ replace_frame st (record fr { stack = stk'; code = code' }) []
+pure_step_det {st} {fr} {ins} {code'} {stk'} frs code ok (step_i32_const {fr = f0} {rest = r0} {n} {code' = c0} _ f2 c2) =
+    let f_eq : f0 ≡ fr = grind_qf only (frs, f2) in
+    let r_eq : r0 ≡ [] = grind_qf only (frs, f2) in
+    let c_eq : fr.code ≡ icons (w_i32_const n) c0 = subst (λ x. x.code ≡ icons (w_i32_const n) c0) f_eq c2 in
+    let ins_eq : ins ≡ w_i32_const n = grind_qf only (code, c_eq) in
+    let tail_eq : c0 ≡ code' = grind_qf only (code, c_eq) in
+    let stk_eq : stk' ≡ vi32 (n % W32) ∷ fr.stack =
+      grind_qf only (subst (λ i. step_pure_instr fr.locals i fr.stack ≡ some stk') ins_eq ok) in
+    grind_qf only (f_eq, r_eq, tail_eq, stk_eq)
+pure_step_det {st} {fr} {ins} {code'} {stk'} frs code ok (step_local_get {fr = f0} {rest = r0} {idx} {v} {code' = c0} _ f2 c2 got) =
+    let f_eq : f0 ≡ fr = grind_qf only (frs, f2) in
+    let r_eq : r0 ≡ [] = grind_qf only (frs, f2) in
+    let c_eq : fr.code ≡ icons (w_local_get idx) c0 = subst (λ x. x.code ≡ icons (w_local_get idx) c0) f_eq c2 in
+    let ins_eq : ins ≡ w_local_get idx = grind_qf only (code, c_eq) in
+    let tail_eq : c0 ≡ code' = grind_qf only (code, c_eq) in
+    let got' : get_elem? fr.locals idx ≡ some v = subst (λ x. get_elem? x.locals idx ≡ some v) f_eq got in
+    let stk_eq : stk' ≡ v ∷ fr.stack =
+      grind_qf only (subst (λ i. step_pure_instr fr.locals i fr.stack ≡ some stk') ins_eq ok, got') in
+    grind_qf only (f_eq, r_eq, tail_eq, stk_eq)
+pure_step_det {st} {fr} {ins} {code'} {stk'} frs code ok (step_i32_eqz {fr = f0} {rest = r0} {a} {stk = s0} {code' = c0} _ f2 c2 s2) =
+    let f_eq : f0 ≡ fr = grind_qf only (frs, f2) in
+    let r_eq : r0 ≡ [] = grind_qf only (frs, f2) in
+    let c_eq : fr.code ≡ icons w_i32_eqz c0 = subst (λ x. x.code ≡ icons w_i32_eqz c0) f_eq c2 in
+    let s_eq : fr.stack ≡ vi32 a ∷ s0 = subst (λ x. x.stack ≡ vi32 a ∷ s0) f_eq s2 in
+    let ins_eq : ins ≡ w_i32_eqz = grind_qf only (code, c_eq) in
+    let tail_eq : c0 ≡ code' = grind_qf only (code, c_eq) in
+    let ok1 = subst (λ i. step_pure_instr fr.locals i fr.stack ≡ some stk') ins_eq ok in
+    let ok2 = subst (λ s. step_pure_instr fr.locals w_i32_eqz s ≡ some stk') s_eq ok1 in
+    let stk_eq : stk' ≡ vi32 (cond (eqb (a % W32) 0) 1 0) ∷ s0 = grind_qf only ok2 in
+    grind_qf only (f_eq, r_eq, tail_eq, stk_eq)
+pure_step_det {st} {fr} {ins} {code'} {stk'} frs code ok (step_i32_binop {fr = f0} {rest = r0} {op = bop} {a} {b} {res} {stk = s0} {code' = c0} _ f2 c2 s2 ev) =
+    let f_eq : f0 ≡ fr = grind_qf only (frs, f2) in
+    let r_eq : r0 ≡ [] = grind_qf only (frs, f2) in
+    let c_eq : fr.code ≡ icons bop c0 = subst (λ x. x.code ≡ icons bop c0) f_eq c2 in
+    let s_eq : fr.stack ≡ vi32 b ∷ vi32 a ∷ s0 = subst (λ x. x.stack ≡ vi32 b ∷ vi32 a ∷ s0) f_eq s2 in
+    let ins_eq : ins ≡ bop = grind_qf only (code, c_eq) in
+    let tail_eq : c0 ≡ code' = grind_qf only (code, c_eq) in
+    let ok1 = subst (λ i. step_pure_instr fr.locals i fr.stack ≡ some stk') ins_eq ok in
+    let ok2 = subst (λ s. step_pure_instr fr.locals bop s ≡ some stk') s_eq ok1 in
+    let stk_eq : stk' ≡ vi32 res ∷ s0 = binop_agrees bop a b res s0 ok2 ev in
+    grind_qf only (f_eq, r_eq, tail_eq, stk_eq)
+  where
+    binop_agrees : (bop : Instr) (a b res : ℕ) (stk : List WVal)
+        → step_pure_instr fr.locals bop (vi32 b ∷ vi32 a ∷ stk) ≡ some stk'
+        → eval_i32_binop bop a b ≡ some res
+        → stk' ≡ vi32 res ∷ stk
+    binop_agrees w_i32_add _ _ _ _ o e = grind_qf only (o, e)
+    binop_agrees w_i32_sub _ _ _ _ o e = grind_qf only (o, e)
+    binop_agrees w_i32_mul _ _ _ _ o e = grind_qf only (o, e)
+    binop_agrees w_i32_and _ _ _ _ o e = grind_qf only (o, e)
+    binop_agrees w_i32_or _ _ _ _ o e = grind_qf only (o, e)
+    binop_agrees w_i32_xor _ _ _ _ o e = grind_qf only (o, e)
+    binop_agrees w_i32_shl _ _ _ _ o e = grind_qf only (o, e)
+    binop_agrees w_i32_shr_u _ _ _ _ o e = grind_qf only (o, e)
+    binop_agrees w_i32_eq _ _ _ _ o e = grind_qf only (o, e)
+    binop_agrees w_i32_ne _ _ _ _ o e = grind_qf only (o, e)
+    binop_agrees w_i32_lt_u _ _ _ _ o e = grind_qf only (o, e)
+    binop_agrees w_i32_le_u _ _ _ _ o e = grind_qf only (o, e)
+    binop_agrees w_i32_gt_u _ _ _ _ o e = grind_qf only (o, e)
+    binop_agrees w_i32_ge_u _ _ _ _ o e = grind_qf only (o, e)
+    binop_agrees w_unreachable _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_nop _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_block _ _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_loop _ _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_if _ _ _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_br _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_br_if _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_return _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_call _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_drop _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_select _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_local_get _) _ _ _ _ _ e = absurd (cc only e)
+    binop_agrees (w_local_set _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_local_tee _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_i32_load _ _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_i32_load8_u _ _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_i32_load8_s _ _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_i32_load16_u _ _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_i32_load16_s _ _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_i64_load _ _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_i32_store _ _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_i32_store8 _ _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_i32_store16 _ _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_i64_store _ _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_memory_size _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_memory_grow _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees (w_i32_const _) _ _ _ _ _ e = absurd (cc only e)
+    binop_agrees (w_i64_const _) _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i32_eqz _ _ _ _ _ e = absurd (cc only e)
+    binop_agrees w_i32_lt_s _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i32_gt_s _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i32_le_s _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i32_ge_s _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i32_div_u _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i32_div_s _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i32_rem_u _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i32_rem_s _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i32_shr_s _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i64_add _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i64_sub _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i64_mul _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i64_and _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i64_or _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i64_xor _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i64_shl _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i64_shr_u _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i64_shr_s _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i32_wrap_i64 _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i64_extend_i32_u _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i64_extend_i32_s _ _ _ _ o _ = absurd (cc only o)
+pure_step_det {fr} {ins} {stk'} frs code ok (step_i32_div_trap {fr = f0} {op = bop} _ f2 c2 _ is_div _) =
+    let f_eq : f0 ≡ fr = grind_qf only (frs, f2) in
+    let c_eq = subst (λ x. x.code ≡ icons bop _) f_eq c2 in
+    let ins_eq : ins ≡ bop = grind_qf only (code, c_eq) in
+    let ok1 = subst (λ i. step_pure_instr fr.locals i fr.stack ≡ some stk') ins_eq ok in
+    absurd (no_div bop is_div ok1)
+  where
+    no_div : (bop : Instr) → RattleWasmModel.Semantics.is_i32_div_op bop ≡ true
+        → step_pure_instr fr.locals bop fr.stack ≡ some stk' → ⊥
+    no_div w_i32_div_u _ o = cc only o
+    no_div w_i32_div_s _ o = cc only o
+    no_div w_i32_rem_u _ o = cc only o
+    no_div w_i32_rem_s _ o = cc only o
+    no_div _ d _ = cc only d
+pure_step_det {fr} {ins} {stk'} frs code ok (step_i64_binop {fr = f0} {op = bop} {a} {b} {res} _ f2 c2 _ ev) =
+    let f_eq : f0 ≡ fr = grind_qf only (frs, f2) in
+    let c_eq = subst (λ x. x.code ≡ icons bop _) f_eq c2 in
+    let ins_eq : ins ≡ bop = grind_qf only (code, c_eq) in
+    let ok1 = subst (λ i. step_pure_instr fr.locals i fr.stack ≡ some stk') ins_eq ok in
+    absurd (no_i64 bop ev ok1)
+  where
+    no_i64 : (bop : Instr) → RattleWasmModel.Semantics.eval_i64_binop bop a b ≡ some res
+        → step_pure_instr fr.locals bop fr.stack ≡ some stk' → ⊥
+    no_i64 w_i64_add _ o = cc only o
+    no_i64 w_i64_sub _ o = cc only o
+    no_i64 w_i64_mul _ o = cc only o
+    no_i64 w_i64_and _ o = cc only o
+    no_i64 w_i64_or _ o = cc only o
+    no_i64 w_i64_xor _ o = cc only o
+    no_i64 w_i64_shl _ o = cc only o
+    no_i64 w_i64_shr_u _ o = cc only o
+    no_i64 w_i64_shr_s _ o = cc only o
+    no_i64 _ e _ = cc only e
+pure_step_det {fr} frs code ok (step_unreachable _ f2 c2) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_nop _ f2 c2) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_i64_const _ f2 c2) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_drop _ f2 c2 _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_select _ f2 c2 _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_local_set _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_local_tee _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_wrap _ f2 c2 _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_extend_u _ f2 c2 _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_extend_s _ f2 c2 _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_load_i32 _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_load_i32_trap _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_load8_u _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_load_i64 _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_store_i32 _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_store_i32_trap _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_store8 _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_store_i64 _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_memory_size _ f2 c2) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_memory_grow_ok _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_memory_grow_fail _ f2 c2 _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_block _ f2 c2) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_loop _ f2 c2) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_if _ f2 c2 _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_end_label _ f2 c2 _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_br_block _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_br_loop _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_br_if_false _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_br_if_true_block _ f2 c2 _ _ _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_br_if_true_loop _ f2 c2 _ _ _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_call_defined _ f2 c2 _ _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_call_import _ f2 c2 _ _ _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_stack_overflow _ f2 c2) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_return_inner _ f2 _ _) =
+    absurd (grind_qf only (frs, f2))
+pure_step_det {fr} frs code ok (step_return_main _ f2 c2 _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {fr} frs code ok (step_end_frame_inner _ f2 _ _ _) =
+    absurd (grind_qf only (frs, f2))
+pure_step_det {fr} frs code ok (step_end_frame_main _ f2 c2 _ _) =
+    absurd (grind_qf only (frs, f2, code, c2, ok))
+
+-- =============================================================================
+-- 4. Arithmetic / bit lemmas and pure expression lowering correctness
+-- =============================================================================
+
+pub bit_and_255 : (x : ℕ) → bit_and x 255 ≡ x % 256
+bit_and_255 x =
+    eq_of_test_bit-eq _ _ λ i.
+      rw (native.Bits.test_bit-bit_and x 255 i,
+          native.Bits.test_bit-two-pow-sub-one 8 i,
+          native.Bits.test_bit-mod-two-pow 8 x i)
+        grind_qf
+
+pub bit_and_lt_pow : (k a b : ℕ) → a < 2 ^ k → b < 2 ^ k → bit_and a b < 2 ^ k
+bit_and_lt_pow k a b ha hb =
+    let ma : a % 2 ^ k ≡ a = grind ha in
+    let mb : b % 2 ^ k ≡ b = grind hb in
+    let eq_m : bit_and a b % 2 ^ k ≡ bit_and a b =
+      native.Bits.bit_and-mod-two-pow k a b ∙ rw (ma, mb) refl in
+    grind (sym eq_m, native.Bits.two-pow-pos k)
+
+pub bit_or_lt_pow : (k a b : ℕ) → a < 2 ^ k → b < 2 ^ k → bit_or a b < 2 ^ k
+bit_or_lt_pow k a b ha hb =
+    let ma : a % 2 ^ k ≡ a = grind ha in
+    let mb : b % 2 ^ k ≡ b = grind hb in
+    let eq_m : bit_or a b % 2 ^ k ≡ bit_or a b =
+      native.Bits.bit_or-mod-two-pow k a b ∙ rw (ma, mb) refl in
+    grind (sym eq_m, native.Bits.two-pow-pos k)
+
+pub bit_xor_lt_pow : (k a b : ℕ) → a < 2 ^ k → b < 2 ^ k → bit_xor a b < 2 ^ k
+bit_xor_lt_pow k a b ha hb =
+    let ma : a % 2 ^ k ≡ a = grind ha in
+    let mb : b % 2 ^ k ≡ b = grind hb in
+    let eq_m : bit_xor a b % 2 ^ k ≡ bit_xor a b =
+      native.Bits.bit_xor-mod-two-pow k a b ∙ rw (ma, mb) refl in
+    grind (sym eq_m, native.Bits.two-pow-pos k)
+
+get_elem?_set_same : {A : Type 0} (xs : List A) (i : ℕ) (v : A)
+    → i < length xs → get_elem? (set xs i v) i ≡ some v
+get_elem?_set_same [] zero _ bad = absurd (omega bad)
+get_elem?_set_same [] (suc _) _ bad = absurd (omega bad)
+get_elem?_set_same (_ ∷ _) zero _ _ = refl
+get_elem?_set_same (_ ∷ xs) (suc i) v h_lt = get_elem?_set_same xs i v (omega h_lt)
+
+get_elem?_set_other : {A : Type 0} (xs : List A) (i j : ℕ) (v : A)
+    → ¬ (i ≡ j) → get_elem? (set xs i v) j ≡ get_elem? xs j
+get_elem?_set_other [] _ _ _ _ = refl
+get_elem?_set_other (_ ∷ _) zero zero _ neq = absurd (neq refl)
+get_elem?_set_other (_ ∷ _) zero (suc _) _ _ = refl
+get_elem?_set_other (_ ∷ _) (suc _) zero _ _ = refl
+get_elem?_set_other (_ ∷ xs) (suc i) (suc j) v neq =
+    get_elem?_set_other xs i j v (λ e. neq (ap suc e))
+
+pub locals_rel_init : (n : ℕ) → LocalsRel n (λ _. none) (replicate n (vi32 0))
+locals_rel_init n = (native.List.length-replicate n (vi32 0), λ _ _ bad. absurd (cc only bad))
+
+pub locals_rel_update : {n : ℕ} {ml : Locals} {wl : List WVal} {dst : ℕ} {v : Value} {wv : WVal}
+    → LocalsRel n ml wl
+    → dst < n
+    → ValRel v wv
+    → LocalsRel n (update ml dst v) (set wl dst wv)
+locals_rel_update {n} {ml} {wl} {dst} {v} {wv} (len_eq, rel) dst_lt vrel =
+    (native.List.length-set wl dst wv ∙ len_eq,
+     λ i val hit.
+       let cases : (i ≡ dst) ⊎ (¬ (i ≡ dst)) = omega in
+       elim cases [
+         inl same ↦
+           let e_true : eqb i dst ≡ true = grind only same in
+           let hit1 : some v ≡ some val = subst (λ b. cond b (some v) (ml i) ≡ some val) e_true hit in
+           let v_eq : v ≡ val = grind_qf only hit1 in
+           let at_i : get_elem? (set wl dst wv) i ≡ some wv =
+             subst (λ k. get_elem? (set wl dst wv) k ≡ some wv) (sym same)
+               (get_elem?_set_same wl dst wv (omega (len_eq, dst_lt))) in
+           (wv, at_i, subst (λ x. ValRel x wv) v_eq vrel)
+       | inr diff ↦
+           let e_false : eqb i dst ≡ false = grind only diff in
+           let hit1 : ml i ≡ some val = subst (λ b. cond b (some v) (ml i) ≡ some val) e_false hit in
+           let (wv', at_i', vr') = rel i val hit1 in
+           (wv', get_elem?_set_other wl dst i wv (λ e. diff (sym e)) ∙ at_i', vr')
+       ])
+
+pub lower_operand_ok : {ctx : Context} {n : ℕ} {ml : Locals} {wl stk : List WVal}
+    {arg : Operand} {v : Value}
+    → ctx.declarations.target ≡ wasm32
+    → ctx.environment ≡ []
+    → LocalsRel n ml wl
+    → is_supported_operand n arg ≡ true
+    → read ctx ml arg ≡ some v
+    → (wv : WVal) × (run_pure wl (lower_operand arg) stk ≡ some (wv ∷ stk)) × ValRel v wv
+lower_operand_ok {wl} {stk} {arg = copy l} _ _ (_, rel) _ got =
+    let (wv, at_l, vr) = rel l _ got in
+    (wv, rw at_l refl, vr)
+lower_operand_ok {ctx} {wl} {stk} {arg = constant Ty.bool bits} tgt _ _ sup got =
+    let b_lt : bits < 2 = grind only sup in
+    let eq_val : Value.bool (eqb bits 1) ≡ _ =
+      grind_qf only (got, tgt, b_lt) in
+    let b_mod : bits % W32 ≡ cond (eqb bits 1) 1 0 = grind only b_lt in
+    (vi32 (bits % W32), refl, subst (λ x. ValRel x (vi32 (bits % W32))) eq_val b_mod)
+lower_operand_ok {ctx} {wl} {stk} {arg = constant (Ty.int u8) bits} tgt _ _ sup got =
+    let b_lt : bits < 256 = grind only sup in
+    let eq_val : Value.int u8 (pos bits) ≡ _ =
+      grind only (got, tgt, b_lt) in
+    (vi32 (bits % W32), refl, subst (λ x. ValRel x (vi32 (bits % W32))) eq_val (b_lt, omega b_lt))
+lower_operand_ok {ctx} {wl} {stk} {arg = constant (Ty.int u32) bits} tgt _ _ sup got =
+    let b_lt : bits < W32 = grind only sup in
+    let eq_val : Value.int u32 (pos bits) ≡ _ =
+      grind only (got, tgt, b_lt) in
+    (vi32 (bits % W32), refl, subst (λ x. ValRel x (vi32 (bits % W32))) eq_val (b_lt, omega b_lt))
+lower_operand_ok {arg = constant Ty.unit _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant Ty.usize _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant Ty.isize _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant Ty.raw_pointer _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant Ty.non_null _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.int RattleLanguage.Syntax.u16) _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.int RattleLanguage.Syntax.u64) _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.int RattleLanguage.Syntax.u128) _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.int RattleLanguage.Syntax.i8) _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.int RattleLanguage.Syntax.i16) _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.int RattleLanguage.Syntax.i32) _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.int RattleLanguage.Syntax.i64) _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.int RattleLanguage.Syntax.i128) _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.float _) _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.maybe_nan _) _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.array _ _) _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.simd _ _) _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.named _) _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.maybe_uninit _) _} _ _ _ sup _ = absurd (cc only sup)
+lower_operand_ok {arg = constant (Ty.generic _) _} _ _ _ sup _ = absurd (cc only sup)
+
+-- Helper: `read_as` succeeds only when `read` succeeds and `has_type` holds.
+read_as_some : {ctx : Context} {ml : Locals} {ty : Ty} {arg : Operand} {v : Value}
+    → RattleDenotation.Expressions.read_as ctx ml ty arg ≡ some v
+    → (read ctx ml arg ≡ some v) × (has_type ctx v ty ≡ true)
+read_as_some {ctx} {ml} {ty} {arg} {v} h = go (read ctx ml arg) refl h
+  where
+    go : (r : Option Value) → read ctx ml arg ≡ r
+        → bind r (λ val. RattleLanguage.Options.only_if (has_type ctx val ty) val) ≡ some v
+        → (read ctx ml arg ≡ some v) × (has_type ctx v ty ≡ true)
+    go none _ bad = absurd (cc only bad)
+    go (some val) eq_r h' =
+        elim (has_type ctx val ty) as (λ b. has_type ctx val ty ≡ b → RattleLanguage.Options.only_if b val ≡ some v → (read ctx ml arg ≡ some v) × (has_type ctx v ty ≡ true)) [
+          true ↦ λ ht ok. let ve : val ≡ v = grind_qf only ok in (eq_r ∙ ap some ve, subst (λ x. has_type ctx x ty ≡ true) ve ht)
+        | false ↦ λ _ bad. absurd (cc only bad)
+        ] refl h'
+
+-- Pure binary operator correctness lemmas for u32, u8, and bool.
+val_rel_u32 : (v : Value) (wv : WVal)
+    → ValRel v wv → (a : ℕ) → v ≡ Value.int u32 (pos a) → (a < W32) × (wv ≡ vi32 a)
+val_rel_u32 (Value.int u32 (pos n)) (vi32 w) (h_lt, eq_w) a eq_v =
+    let eq_n : n ≡ a = grind_qf only eq_v in
+    (subst (λ k. k < W32) eq_n h_lt, ap vi32 (eq_w ∙ eq_n))
+val_rel_u32 (Value.int u32 (pos _)) (RattleWasmModel.Semantics.vi64 _) bad _ _ = absurd bad
+val_rel_u32 (Value.bool _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u32 (Value.int u8 _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u32 (Value.int u32 (negsuc _)) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u32 (Value.int _ _) _ bad _ _ = absurd bad
+val_rel_u32 Value.unit _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u32 (Value.float _ _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u32 (Value.maybe_nan _ _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u32 (Value.ptr _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u32 (Value.any_bytes _ _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u32 (Value.aggregate _ _ _) _ _ _ eq_v = absurd (cc only eq_v)
+
+pub val_rel_u8 : (v : Value) (wv : WVal)
+    → ValRel v wv → (a : ℕ) → v ≡ Value.int u8 (pos a) → (a < 256) × (wv ≡ vi32 a)
+val_rel_u8 (Value.int u8 (pos n)) (vi32 w) (h_lt, eq_w) a eq_v =
+    let eq_n : n ≡ a = grind_qf only eq_v in
+    (subst (λ k. k < 256) eq_n h_lt, ap vi32 (eq_w ∙ eq_n))
+val_rel_u8 (Value.int u8 (pos _)) (RattleWasmModel.Semantics.vi64 _) bad _ _ = absurd bad
+val_rel_u8 (Value.bool _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u8 (Value.int u32 _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u8 (Value.int u8 (negsuc _)) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u8 (Value.int _ _) _ bad _ _ = absurd bad
+val_rel_u8 Value.unit _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u8 (Value.float _ _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u8 (Value.maybe_nan _ _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u8 (Value.ptr _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u8 (Value.any_bytes _ _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_u8 (Value.aggregate _ _ _) _ _ _ eq_v = absurd (cc only eq_v)
+
+pub val_rel_bool : (v : Value) (wv : WVal)
+    → ValRel v wv → (b : Bool) → v ≡ Value.bool b → wv ≡ vi32 (cond b 1 0)
+val_rel_bool (Value.bool b0) (vi32 w) eq_w b eq_v =
+    let eq_b : b0 ≡ b = grind_qf only eq_v in
+    ap vi32 (eq_w ∙ ap (λ x. cond x 1 0) eq_b)
+val_rel_bool (Value.bool _) (RattleWasmModel.Semantics.vi64 _) bad _ _ = absurd bad
+val_rel_bool (Value.int _ _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_bool Value.unit _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_bool (Value.float _ _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_bool (Value.maybe_nan _ _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_bool (Value.ptr _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_bool (Value.any_bytes _ _) _ _ _ eq_v = absurd (cc only eq_v)
+val_rel_bool (Value.aggregate _ _ _) _ _ _ eq_v = absurd (cc only eq_v)
+
+-- Helper: `has_type` on supported types pins down the Value constructor!
+has_type_u32 : {ctx : Context} {v : Value}
+    → ctx.declarations.target ≡ wasm32 → ctx.environment ≡ []
+    → has_type ctx v (Ty.int u32) ≡ true
+    → (n : ℕ) × (v ≡ Value.int u32 (pos n)) × (n < W32)
+has_type_u32 {v = Value.int u32 (pos n)} tgt env ht =
+    (n, refl, grind only (tgt, env, ht))
+has_type_u32 {v = Value.int u32 (negsuc _)} tgt env ht =
+    absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.int u8 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.int RattleLanguage.Syntax.u16 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.int RattleLanguage.Syntax.u64 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.int RattleLanguage.Syntax.u128 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.int RattleLanguage.Syntax.i8 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.int RattleLanguage.Syntax.i16 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.int RattleLanguage.Syntax.i32 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.int RattleLanguage.Syntax.i64 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.int RattleLanguage.Syntax.i128 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.bool _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.unit} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.float _ _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.maybe_nan _ _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.ptr _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.any_bytes _ _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u32 {v = Value.aggregate _ _ _} tgt env ht = absurd (grind only (tgt, env, ht))
+
+pub has_type_u8 : {ctx : Context} {v : Value}
+    → ctx.declarations.target ≡ wasm32 → ctx.environment ≡ []
+    → has_type ctx v (Ty.int u8) ≡ true
+    → (n : ℕ) × (v ≡ Value.int u8 (pos n)) × (n < 256)
+has_type_u8 {v = Value.int u8 (pos n)} tgt env ht =
+    (n, refl, grind only (tgt, env, ht))
+has_type_u8 {v = Value.int u8 (negsuc _)} tgt env ht =
+    absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.int u32 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.int RattleLanguage.Syntax.u16 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.int RattleLanguage.Syntax.u64 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.int RattleLanguage.Syntax.u128 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.int RattleLanguage.Syntax.i8 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.int RattleLanguage.Syntax.i16 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.int RattleLanguage.Syntax.i32 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.int RattleLanguage.Syntax.i64 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.int RattleLanguage.Syntax.i128 _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.bool _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.unit} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.float _ _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.maybe_nan _ _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.ptr _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.any_bytes _ _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_u8 {v = Value.aggregate _ _ _} tgt env ht = absurd (grind only (tgt, env, ht))
+
+pub has_type_bool : {ctx : Context} {v : Value}
+    → ctx.declarations.target ≡ wasm32 → ctx.environment ≡ []
+    → has_type ctx v Ty.bool ≡ true
+    → (b : Bool) × (v ≡ Value.bool b)
+has_type_bool {v = Value.bool b} _ _ _ = (b, refl)
+has_type_bool {v = Value.int _ _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_bool {v = Value.unit} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_bool {v = Value.float _ _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_bool {v = Value.maybe_nan _ _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_bool {v = Value.ptr _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_bool {v = Value.any_bytes _ _} tgt env ht = absurd (grind only (tgt, env, ht))
+has_type_bool {v = Value.aggregate _ _ _} tgt env ht = absurd (grind only (tgt, env, ht))
+
+-- Correctness of each supported `u32` binary op.
+u32_binop_ok : (wl : List WVal) (bop : BinaryOp) (ins : Instr) (a : ℕ) (vb : Value) (wvb : WVal) (res : Value)
+    → u32_binop_instr bop ≡ some ins
+    → a < W32
+    → ValRel vb wvb
+    → binary_value bop (Value.int u32 (pos a)) vb ≡ some res
+    → (wv : WVal) × (step_pure_instr wl ins [ wvb, vi32 a ] ≡ some [ wv ]) × ValRel res wv
+u32_binop_ok _ (add wrapping) ins a (Value.int u32 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_add = grind_qf only h_ins in
+    let res_eq : res ≡ Value.int u32 (pos ((a + b) % W32)) = grind only (ev, ha, hb) in
+    let step_eq : step_pure_instr _ ins [ vi32 wb, vi32 a ] ≡ some [ vi32 ((a + b) % W32) ] =
+      rw (ins_eq, eq_wb) (ap (λ x. some [ vi32 x ]) (omega (ha, hb))) in
+    (vi32 ((a + b) % W32), step_eq, subst (λ x. ValRel x (vi32 ((a + b) % W32))) (sym res_eq) (omega, refl))
+u32_binop_ok _ (sub wrapping) ins a (Value.int u32 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_sub = grind_qf only h_ins in
+    let res_eq : res ≡ Value.int u32 (pos (i32_sub_u a b)) =
+      let cases : (b ≤ a) ⊎ (a < b) = omega in
+      elim cases [ inl h_le ↦ grind only (ev, ha, hb, h_le) | inr h_lt ↦ grind only (ev, ha, hb, h_lt) ] in
+    let step_eq : step_pure_instr _ ins [ vi32 wb, vi32 a ] ≡ some [ vi32 (i32_sub_u a b) ] =
+      rw (ins_eq, eq_wb) refl in
+    (vi32 (i32_sub_u a b), step_eq, subst (λ x. ValRel x (vi32 (i32_sub_u a b))) (sym res_eq) (omega, refl))
+u32_binop_ok _ (mul wrapping) ins a (Value.int u32 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_mul = grind_qf only h_ins in
+    let res_eq : res ≡ Value.int u32 (pos ((a * b) % W32)) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    let step_eq : step_pure_instr _ ins [ vi32 wb, vi32 a ] ≡ some [ vi32 ((a * b) % W32) ] =
+      rw (ins_eq, eq_wb, ma, mb) refl in
+    (vi32 ((a * b) % W32), step_eq, subst (λ x. ValRel x (vi32 ((a * b) % W32))) (sym res_eq) (omega, refl))
+u32_binop_ok _ BinaryOp.bit_and ins a (Value.int u32 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_and = grind_qf only h_ins in
+    let bd : bit_and a b < W32 = bit_and_lt_pow 32 a b ha hb in
+    let res_eq : res ≡ Value.int u32 (pos (bit_and a b)) = grind only (ev, ha, hb, bd) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    let mres : bit_and a b % W32 ≡ bit_and a b = omega bd in
+    let step_eq : step_pure_instr _ ins [ vi32 wb, vi32 a ] ≡ some [ vi32 (bit_and a b) ] =
+      rw (ins_eq, eq_wb, ma, mb, mres) refl in
+    (vi32 (bit_and a b), step_eq, subst (λ x. ValRel x (vi32 (bit_and a b))) (sym res_eq) (bd, refl))
+u32_binop_ok _ BinaryOp.bit_or ins a (Value.int u32 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_or = grind_qf only h_ins in
+    let bd : bit_or a b < W32 = bit_or_lt_pow 32 a b ha hb in
+    let res_eq : res ≡ Value.int u32 (pos (bit_or a b)) = grind only (ev, ha, hb, bd) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    let mres : bit_or a b % W32 ≡ bit_or a b = omega bd in
+    let step_eq : step_pure_instr _ ins [ vi32 wb, vi32 a ] ≡ some [ vi32 (bit_or a b) ] =
+      rw (ins_eq, eq_wb, ma, mb, mres) refl in
+    (vi32 (bit_or a b), step_eq, subst (λ x. ValRel x (vi32 (bit_or a b))) (sym res_eq) (bd, refl))
+u32_binop_ok _ BinaryOp.bit_xor ins a (Value.int u32 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_xor = grind_qf only h_ins in
+    let bd : bit_xor a b < W32 = bit_xor_lt_pow 32 a b ha hb in
+    let res_eq : res ≡ Value.int u32 (pos (bit_xor a b)) = grind only (ev, ha, hb, bd) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    let mres : bit_xor a b % W32 ≡ bit_xor a b = omega bd in
+    let step_eq : step_pure_instr _ ins [ vi32 wb, vi32 a ] ≡ some [ vi32 (bit_xor a b) ] =
+      rw (ins_eq, eq_wb, ma, mb, mres) refl in
+    (vi32 (bit_xor a b), step_eq, subst (λ x. ValRel x (vi32 (bit_xor a b))) (sym res_eq) (bd, refl))
+u32_binop_ok _ (shl wrapping) ins a (Value.int u32 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_shl = grind_qf only h_ins in
+    let res_eq : res ≡ Value.int u32 (pos ((a * 2 ^ (b % 32)) % W32)) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let step_eq : step_pure_instr _ ins [ vi32 wb, vi32 a ] ≡ some [ vi32 ((a * 2 ^ (b % 32)) % W32) ] =
+      rw (ins_eq, eq_wb, ma) refl in
+    (vi32 ((a * 2 ^ (b % 32)) % W32), step_eq,
+     subst (λ x. ValRel x (vi32 ((a * 2 ^ (b % 32)) % W32))) (sym res_eq) (omega, refl))
+u32_binop_ok _ (shl wrapping) ins a (Value.int u8 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_shl = grind_qf only h_ins in
+    let res_eq : res ≡ Value.int u32 (pos ((a * 2 ^ (b % 32)) % W32)) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let step_eq : step_pure_instr _ ins [ vi32 wb, vi32 a ] ≡ some [ vi32 ((a * 2 ^ (b % 32)) % W32) ] =
+      rw (ins_eq, eq_wb, ma) refl in
+    (vi32 ((a * 2 ^ (b % 32)) % W32), step_eq,
+     subst (λ x. ValRel x (vi32 ((a * 2 ^ (b % 32)) % W32))) (sym res_eq) (omega, refl))
+u32_binop_ok _ (shr wrapping) ins a (Value.int u32 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_shr_u = grind_qf only h_ins in
+    let res_eq : res ≡ Value.int u32 (pos (a / 2 ^ (b % 32))) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let step_eq : step_pure_instr _ ins [ vi32 wb, vi32 a ] ≡ some [ vi32 (a / 2 ^ (b % 32)) ] =
+      rw (ins_eq, eq_wb, ma) refl in
+    (vi32 (a / 2 ^ (b % 32)), step_eq,
+     subst (λ x. ValRel x (vi32 (a / 2 ^ (b % 32)))) (sym res_eq)
+       (omega (ha, native.Bits.two-pow-pos (b % 32)), refl))
+u32_binop_ok _ (shr wrapping) ins a (Value.int u8 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_shr_u = grind_qf only h_ins in
+    let res_eq : res ≡ Value.int u32 (pos (a / 2 ^ (b % 32))) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let step_eq : step_pure_instr _ ins [ vi32 wb, vi32 a ] ≡ some [ vi32 (a / 2 ^ (b % 32)) ] =
+      rw (ins_eq, eq_wb, ma) refl in
+    (vi32 (a / 2 ^ (b % 32)), step_eq,
+     subst (λ x. ValRel x (vi32 (a / 2 ^ (b % 32)))) (sym res_eq)
+       (omega (ha, native.Bits.two-pow-pos (b % 32)), refl))
+u32_binop_ok _ eq ins a (Value.int u32 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_eq = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (eqb a b) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    (vi32 (cond (eqb a b) 1 0), rw (ins_eq, eq_wb, ma, mb) refl,
+     subst (λ x. ValRel x (vi32 (cond (eqb a b) 1 0))) (sym res_eq) refl)
+u32_binop_ok _ ne ins a (Value.int u32 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_ne = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (not (eqb a b)) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    let w_eq : cond (eqb a b) 0 1 ≡ cond (not (eqb a b)) 1 0 = grind_qf in
+    (vi32 (cond (eqb a b) 0 1), rw (ins_eq, eq_wb, ma, mb) refl,
+     subst (λ x. ValRel x (vi32 (cond (eqb a b) 0 1))) (sym res_eq) w_eq)
+u32_binop_ok _ lt ins a (Value.int u32 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_lt_u = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (ltb a b) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    (vi32 (cond (ltb a b) 1 0), rw (ins_eq, eq_wb, ma, mb) refl,
+     subst (λ x. ValRel x (vi32 (cond (ltb a b) 1 0))) (sym res_eq) refl)
+u32_binop_ok _ le ins a (Value.int u32 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_le_u = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (leb a b) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    (vi32 (cond (leb a b) 1 0), rw (ins_eq, eq_wb, ma, mb) refl,
+     subst (λ x. ValRel x (vi32 (cond (leb a b) 1 0))) (sym res_eq) refl)
+u32_binop_ok _ gt ins a (Value.int u32 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_gt_u = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (ltb b a) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    (vi32 (cond (ltb b a) 1 0), rw (ins_eq, eq_wb, ma, mb) refl,
+     subst (λ x. ValRel x (vi32 (cond (ltb b a) 1 0))) (sym res_eq) refl)
+u32_binop_ok _ ge ins a (Value.int u32 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_ge_u = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (leb b a) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    (vi32 (cond (leb b a) 1 0), rw (ins_eq, eq_wb, ma, mb) refl,
+     subst (λ x. ValRel x (vi32 (cond (leb b a) 1 0))) (sym res_eq) refl)
+u32_binop_ok _ _ _ _ (Value.int u32 (pos _)) (RattleWasmModel.Semantics.vi64 _) _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.int u8 (pos _)) (RattleWasmModel.Semantics.vi64 _) _ _ _ bad _ = absurd bad
+u32_binop_ok _ (add wrapping) _ _ (Value.int u8 _) _ _ _ _ _ ev = absurd (cc only ev)
+u32_binop_ok _ (sub wrapping) _ _ (Value.int u8 _) _ _ _ _ _ ev = absurd (cc only ev)
+u32_binop_ok _ (mul wrapping) _ _ (Value.int u8 _) _ _ _ _ _ ev = absurd (cc only ev)
+u32_binop_ok _ BinaryOp.bit_and _ _ (Value.int u8 _) _ _ _ _ _ ev = absurd (cc only ev)
+u32_binop_ok _ BinaryOp.bit_or _ _ (Value.int u8 _) _ _ _ _ _ ev = absurd (cc only ev)
+u32_binop_ok _ BinaryOp.bit_xor _ _ (Value.int u8 _) _ _ _ _ _ ev = absurd (cc only ev)
+u32_binop_ok _ eq _ _ (Value.int u8 _) _ _ _ _ _ ev = absurd (cc only ev)
+u32_binop_ok _ ne _ _ (Value.int u8 _) _ _ _ _ _ ev = absurd (cc only ev)
+u32_binop_ok _ lt _ _ (Value.int u8 _) _ _ _ _ _ ev = absurd (cc only ev)
+u32_binop_ok _ le _ _ (Value.int u8 _) _ _ _ _ _ ev = absurd (cc only ev)
+u32_binop_ok _ gt _ _ (Value.int u8 _) _ _ _ _ _ ev = absurd (cc only ev)
+u32_binop_ok _ ge _ _ (Value.int u8 _) _ _ _ _ _ ev = absurd (cc only ev)
+u32_binop_ok _ _ _ _ (Value.bool _) _ _ _ _ _ ev = absurd (cc only ev)
+u32_binop_ok _ _ _ _ (Value.int u8 (negsuc _)) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.int u32 (negsuc _)) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.int RattleLanguage.Syntax.u16 _) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.int RattleLanguage.Syntax.u64 _) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.int RattleLanguage.Syntax.u128 _) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.int RattleLanguage.Syntax.i8 _) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.int RattleLanguage.Syntax.i16 _) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.int RattleLanguage.Syntax.i32 _) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.int RattleLanguage.Syntax.i64 _) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.int RattleLanguage.Syntax.i128 _) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ Value.unit _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.float _ _) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.maybe_nan _ _) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.ptr _) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.any_bytes _ _) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ (Value.aggregate _ _ _) _ _ _ _ bad _ = absurd bad
+u32_binop_ok _ _ _ _ _ _ _ h_ins _ _ _ = absurd (cc only h_ins)
+
+-- Correctness of each supported `u8` binary op (with optional `mask_u8` tail).
+u8_binop_tail : Instr → Bool → Instrs
+u8_binop_tail ins false = icons ins inil
+u8_binop_tail ins true = icons ins mask_u8
+
+u8_binop_ok : (wl : List WVal) (bop : BinaryOp) (ins : Instr) (masked : Bool)
+    (a : ℕ) (vb : Value) (wvb : WVal) (res : Value)
+    → u8_binop_instr bop ≡ some (ins, masked)
+    → a < 256
+    → ValRel vb wvb
+    → binary_value bop (Value.int u8 (pos a)) vb ≡ some res
+    → (wv : WVal) × (run_pure wl (u8_binop_tail ins masked) [ wvb, vi32 a ] ≡ some [ wv ]) × ValRel res wv
+unfolding u8_binop_tail
+u8_binop_ok _ (add wrapping) ins masked a (Value.int u8 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_add = grind_qf only h_ins in
+    let mk_eq : masked ≡ true = grind_qf only h_ins in
+    let res_eq : res ≡ Value.int u8 (pos ((a + b) % 256)) = grind only (ev, ha, hb) in
+    let r1 : (a % W32 + b % W32) % W32 ≡ a + b = omega (ha, hb) in
+    let r2 : bit_and ((a + b) % W32) (255 % W32) % W32 ≡ (a + b) % 256 =
+      let m1 : (a + b) % W32 ≡ a + b = omega (ha, hb) in
+      let ba : bit_and (a + b) 255 ≡ (a + b) % 256 = bit_and_255 (a + b) in
+      rw (m1, ba) omega in
+    let step_eq : run_pure _ (u8_binop_tail ins masked) [ vi32 wb, vi32 a ] ≡ some [ vi32 ((a + b) % 256) ] =
+      rw (ins_eq, mk_eq, eq_wb, r1, r2) refl in
+    (vi32 ((a + b) % 256), step_eq, subst (λ x. ValRel x (vi32 ((a + b) % 256))) (sym res_eq) (omega, refl))
+u8_binop_ok _ (sub wrapping) ins masked a (Value.int u8 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_sub = grind_qf only h_ins in
+    let mk_eq : masked ≡ true = grind_qf only h_ins in
+    let sub8 : ℕ = (a + 256 - b) % 256 in
+    let res_eq : res ≡ Value.int u8 (pos sub8) =
+      let cases : (b ≤ a) ⊎ (a < b) = omega in
+      elim cases [ inl h_le ↦ grind only (ev, ha, hb, h_le) | inr lt_ab ↦ grind only (ev, ha, hb, lt_ab) ] in
+    let sub_mod : bit_and (i32_sub_u a b % W32) (255 % W32) % W32 ≡ sub8 =
+      let m1 : i32_sub_u a b % W32 ≡ i32_sub_u a b = omega in
+      let ba : bit_and (i32_sub_u a b) 255 ≡ i32_sub_u a b % 256 = bit_and_255 (i32_sub_u a b) in
+      let same : i32_sub_u a b % 256 ≡ sub8 = omega (ha, hb) in
+      rw (m1, ba, same) omega in
+    let step_eq : run_pure _ (u8_binop_tail ins masked) [ vi32 wb, vi32 a ] ≡ some [ vi32 sub8 ] =
+      rw (ins_eq, mk_eq, eq_wb, sub_mod) refl in
+    (vi32 sub8, step_eq, subst (λ x. ValRel x (vi32 sub8)) (sym res_eq) (omega, refl))
+u8_binop_ok _ (mul wrapping) ins masked a (Value.int u8 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_mul = grind_qf only h_ins in
+    let mk_eq : masked ≡ true = grind_qf only h_ins in
+    let res_eq : res ≡ Value.int u8 (pos ((a * b) % 256)) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    let prod_lt : a * b < W32 = grind only (ha, hb) in
+    let mp : (a * b) % W32 ≡ a * b = omega prod_lt in
+    let ba : bit_and (a * b) 255 ≡ (a * b) % 256 = bit_and_255 (a * b) in
+    let m2 : ((a * b) % 256) % W32 ≡ (a * b) % 256 = omega in
+    let step_eq : run_pure _ (u8_binop_tail ins masked) [ vi32 wb, vi32 a ] ≡ some [ vi32 ((a * b) % 256) ] =
+      rw (ins_eq, mk_eq, eq_wb, ma, mb, mp, mp, ba, m2) refl in
+    (vi32 ((a * b) % 256), step_eq, subst (λ x. ValRel x (vi32 ((a * b) % 256))) (sym res_eq) (omega, refl))
+u8_binop_ok _ BinaryOp.bit_and ins masked a (Value.int u8 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_and = grind_qf only h_ins in
+    let mk_eq : masked ≡ false = grind_qf only h_ins in
+    let bd : bit_and a b < 256 = bit_and_lt_pow 8 a b ha hb in
+    let res_eq : res ≡ Value.int u8 (pos (bit_and a b)) = grind only (ev, ha, hb, bd) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    let mres : bit_and a b % W32 ≡ bit_and a b = omega bd in
+    (vi32 (bit_and a b), rw (ins_eq, mk_eq, eq_wb, ma, mb, mres) refl,
+     subst (λ x. ValRel x (vi32 (bit_and a b))) (sym res_eq) (bd, refl))
+u8_binop_ok _ BinaryOp.bit_or ins masked a (Value.int u8 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_or = grind_qf only h_ins in
+    let mk_eq : masked ≡ false = grind_qf only h_ins in
+    let bd : bit_or a b < 256 = bit_or_lt_pow 8 a b ha hb in
+    let res_eq : res ≡ Value.int u8 (pos (bit_or a b)) = grind only (ev, ha, hb, bd) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    let mres : bit_or a b % W32 ≡ bit_or a b = omega bd in
+    (vi32 (bit_or a b), rw (ins_eq, mk_eq, eq_wb, ma, mb, mres) refl,
+     subst (λ x. ValRel x (vi32 (bit_or a b))) (sym res_eq) (bd, refl))
+u8_binop_ok _ BinaryOp.bit_xor ins masked a (Value.int u8 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_xor = grind_qf only h_ins in
+    let mk_eq : masked ≡ false = grind_qf only h_ins in
+    let bd : bit_xor a b < 256 = bit_xor_lt_pow 8 a b ha hb in
+    let res_eq : res ≡ Value.int u8 (pos (bit_xor a b)) = grind only (ev, ha, hb, bd) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    let mres : bit_xor a b % W32 ≡ bit_xor a b = omega bd in
+    (vi32 (bit_xor a b), rw (ins_eq, mk_eq, eq_wb, ma, mb, mres) refl,
+     subst (λ x. ValRel x (vi32 (bit_xor a b))) (sym res_eq) (bd, refl))
+u8_binop_ok _ eq ins masked a (Value.int u8 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_eq = grind_qf only h_ins in
+    let mk_eq : masked ≡ false = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (eqb a b) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    (vi32 (cond (eqb a b) 1 0), rw (ins_eq, mk_eq, eq_wb, ma, mb) refl,
+     subst (λ x. ValRel x (vi32 (cond (eqb a b) 1 0))) (sym res_eq) refl)
+u8_binop_ok _ ne ins masked a (Value.int u8 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_ne = grind_qf only h_ins in
+    let mk_eq : masked ≡ false = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (not (eqb a b)) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    let w_eq : cond (eqb a b) 0 1 ≡ cond (not (eqb a b)) 1 0 = grind_qf in
+    (vi32 (cond (eqb a b) 0 1), rw (ins_eq, mk_eq, eq_wb, ma, mb) refl,
+     subst (λ x. ValRel x (vi32 (cond (eqb a b) 0 1))) (sym res_eq) w_eq)
+u8_binop_ok _ lt ins masked a (Value.int u8 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_lt_u = grind_qf only h_ins in
+    let mk_eq : masked ≡ false = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (ltb a b) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    (vi32 (cond (ltb a b) 1 0), rw (ins_eq, mk_eq, eq_wb, ma, mb) refl,
+     subst (λ x. ValRel x (vi32 (cond (ltb a b) 1 0))) (sym res_eq) refl)
+u8_binop_ok _ le ins masked a (Value.int u8 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_le_u = grind_qf only h_ins in
+    let mk_eq : masked ≡ false = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (leb a b) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    (vi32 (cond (leb a b) 1 0), rw (ins_eq, mk_eq, eq_wb, ma, mb) refl,
+     subst (λ x. ValRel x (vi32 (cond (leb a b) 1 0))) (sym res_eq) refl)
+u8_binop_ok _ gt ins masked a (Value.int u8 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_gt_u = grind_qf only h_ins in
+    let mk_eq : masked ≡ false = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (ltb b a) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    (vi32 (cond (ltb b a) 1 0), rw (ins_eq, mk_eq, eq_wb, ma, mb) refl,
+     subst (λ x. ValRel x (vi32 (cond (ltb b a) 1 0))) (sym res_eq) refl)
+u8_binop_ok _ ge ins masked a (Value.int u8 (pos b)) (vi32 wb) res h_ins ha (hb, eq_wb) ev =
+    let ins_eq : ins ≡ w_i32_ge_u = grind_qf only h_ins in
+    let mk_eq : masked ≡ false = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (leb b a) = grind only (ev, ha, hb) in
+    let ma : a % W32 ≡ a = omega ha in
+    let mb : b % W32 ≡ b = omega hb in
+    (vi32 (cond (leb b a) 1 0), rw (ins_eq, mk_eq, eq_wb, ma, mb) refl,
+     subst (λ x. ValRel x (vi32 (cond (leb b a) 1 0))) (sym res_eq) refl)
+u8_binop_ok _ _ _ _ _ (Value.int u8 (pos _)) (RattleWasmModel.Semantics.vi64 _) _ _ _ bad _ = absurd bad
+u8_binop_ok _ (add wrapping) _ _ _ (Value.int u32 _) _ _ _ _ _ ev = absurd (cc only ev)
+u8_binop_ok _ (sub wrapping) _ _ _ (Value.int u32 _) _ _ _ _ _ ev = absurd (cc only ev)
+u8_binop_ok _ (mul wrapping) _ _ _ (Value.int u32 _) _ _ _ _ _ ev = absurd (cc only ev)
+u8_binop_ok _ BinaryOp.bit_and _ _ _ (Value.int u32 _) _ _ _ _ _ ev = absurd (cc only ev)
+u8_binop_ok _ BinaryOp.bit_or _ _ _ (Value.int u32 _) _ _ _ _ _ ev = absurd (cc only ev)
+u8_binop_ok _ BinaryOp.bit_xor _ _ _ (Value.int u32 _) _ _ _ _ _ ev = absurd (cc only ev)
+u8_binop_ok _ eq _ _ _ (Value.int u32 _) _ _ _ _ _ ev = absurd (cc only ev)
+u8_binop_ok _ ne _ _ _ (Value.int u32 _) _ _ _ _ _ ev = absurd (cc only ev)
+u8_binop_ok _ lt _ _ _ (Value.int u32 _) _ _ _ _ _ ev = absurd (cc only ev)
+u8_binop_ok _ le _ _ _ (Value.int u32 _) _ _ _ _ _ ev = absurd (cc only ev)
+u8_binop_ok _ gt _ _ _ (Value.int u32 _) _ _ _ _ _ ev = absurd (cc only ev)
+u8_binop_ok _ ge _ _ _ (Value.int u32 _) _ _ _ _ _ ev = absurd (cc only ev)
+u8_binop_ok _ _ _ _ _ (Value.bool _) _ _ _ _ _ ev = absurd (cc only ev)
+u8_binop_ok _ _ _ _ _ (Value.int u8 (negsuc _)) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ (Value.int u32 (negsuc _)) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ (Value.int RattleLanguage.Syntax.u16 _) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ (Value.int RattleLanguage.Syntax.u64 _) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ (Value.int RattleLanguage.Syntax.u128 _) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ (Value.int RattleLanguage.Syntax.i8 _) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ (Value.int RattleLanguage.Syntax.i16 _) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ (Value.int RattleLanguage.Syntax.i32 _) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ (Value.int RattleLanguage.Syntax.i64 _) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ (Value.int RattleLanguage.Syntax.i128 _) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ Value.unit _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ (Value.float _ _) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ (Value.maybe_nan _ _) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ (Value.ptr _) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ (Value.any_bytes _ _) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ (Value.aggregate _ _ _) _ _ _ _ bad _ = absurd bad
+u8_binop_ok _ _ _ _ _ _ _ _ h_ins _ _ _ = absurd (cc only h_ins)
+
+bool_w_and : (a b : Bool) → bit_and (cond a 1 0 % W32) (cond b 1 0 % W32) % W32 ≡ cond (a && b) 1 0
+bool_w_and true true = refl
+bool_w_and true false = refl
+bool_w_and false true = refl
+bool_w_and false false = refl
+
+bool_w_or : (a b : Bool) → bit_or (cond a 1 0 % W32) (cond b 1 0 % W32) % W32 ≡ cond (std.Bool.◌||◌ a b) 1 0
+bool_w_or true true = refl
+bool_w_or true false = refl
+bool_w_or false true = refl
+bool_w_or false false = refl
+
+bool_w_xor : (a b : Bool) → bit_xor (cond a 1 0 % W32) (cond b 1 0 % W32) % W32 ≡ cond (std.Bool.xor a b) 1 0
+unfolding std.Bool.xor
+bool_w_xor true true = refl
+bool_w_xor true false = refl
+bool_w_xor false true = refl
+bool_w_xor false false = refl
+
+bool_w_eq : (a b : Bool) → cond {A = ℕ} (eqb (cond a 1 0 % W32) (cond b 1 0 % W32)) 1 0 ≡ cond (std.Bool.beq a b) 1 0
+bool_w_eq true true = refl
+bool_w_eq true false = refl
+bool_w_eq false true = refl
+bool_w_eq false false = refl
+
+bool_w_ne : (a b : Bool) → cond {A = ℕ} (eqb (cond a 1 0 % W32) (cond b 1 0 % W32)) 0 1 ≡ cond (std.Bool.xor a b) 1 0
+unfolding std.Bool.xor
+bool_w_ne true true = refl
+bool_w_ne true false = refl
+bool_w_ne false true = refl
+bool_w_ne false false = refl
+
+-- Correctness of each supported `bool` binary op.
+bool_binop_ok : (wl : List WVal) (bop : BinaryOp) (ins : Instr) (a : Bool) (vb : Value) (wvb : WVal) (res : Value)
+    → bool_binop_instr bop ≡ some ins
+    → ValRel vb wvb
+    → binary_value bop (Value.bool a) vb ≡ some res
+    → (wv : WVal) × (step_pure_instr wl ins [ wvb, vi32 (cond a 1 0) ] ≡ some [ wv ]) × ValRel res wv
+bool_binop_ok _ BinaryOp.bit_and ins a (Value.bool b) (vi32 wb) res h_ins eq_wb ev =
+    let ins_eq : ins ≡ w_i32_and = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (a && b) = grind_qf only ev in
+    (vi32 (cond (a && b) 1 0), rw (ins_eq, eq_wb, bool_w_and a b) refl,
+     subst (λ x. ValRel x (vi32 (cond (a && b) 1 0))) (sym res_eq) refl)
+bool_binop_ok _ BinaryOp.bit_or ins a (Value.bool b) (vi32 wb) res h_ins eq_wb ev =
+    let ins_eq : ins ≡ w_i32_or = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (std.Bool.◌||◌ a b) = grind_qf only ev in
+    (vi32 (cond (std.Bool.◌||◌ a b) 1 0), rw (ins_eq, eq_wb, bool_w_or a b) refl,
+     subst (λ x. ValRel x (vi32 (cond (std.Bool.◌||◌ a b) 1 0))) (sym res_eq) refl)
+bool_binop_ok _ BinaryOp.bit_xor ins a (Value.bool b) (vi32 wb) res h_ins eq_wb ev =
+    let ins_eq : ins ≡ w_i32_xor = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (std.Bool.xor a b) = grind_qf only ev in
+    (vi32 (cond (std.Bool.xor a b) 1 0), rw (ins_eq, eq_wb, bool_w_xor a b) refl,
+     subst (λ x. ValRel x (vi32 (cond (std.Bool.xor a b) 1 0))) (sym res_eq) refl)
+bool_binop_ok _ eq ins a (Value.bool b) (vi32 wb) res h_ins eq_wb ev =
+    let ins_eq : ins ≡ w_i32_eq = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (std.Bool.beq a b) = grind_qf only ev in
+    (vi32 (cond (std.Bool.beq a b) 1 0), rw (ins_eq, eq_wb, bool_w_eq a b) refl,
+     subst (λ x. ValRel x (vi32 (cond (std.Bool.beq a b) 1 0))) (sym res_eq) refl)
+bool_binop_ok _ ne ins a (Value.bool b) (vi32 wb) res h_ins eq_wb ev =
+    let ins_eq : ins ≡ w_i32_ne = grind_qf only h_ins in
+    let res_eq : res ≡ Value.bool (std.Bool.xor a b) = grind_qf only ev in
+    (vi32 (cond (std.Bool.xor a b) 1 0), rw (ins_eq, eq_wb, bool_w_ne a b) refl,
+     subst (λ x. ValRel x (vi32 (cond (std.Bool.xor a b) 1 0))) (sym res_eq) refl)
+bool_binop_ok _ _ _ _ (Value.bool _) (RattleWasmModel.Semantics.vi64 _) _ _ bad _ = absurd bad
+bool_binop_ok _ _ _ _ (Value.int _ _) _ _ _ _ ev = absurd (cc only ev)
+bool_binop_ok _ _ _ _ Value.unit _ _ _ _ ev = absurd (cc only ev)
+bool_binop_ok _ _ _ _ (Value.float _ _) _ _ _ _ ev = absurd (cc only ev)
+bool_binop_ok _ _ _ _ (Value.maybe_nan _ _) _ _ _ _ ev = absurd (cc only ev)
+bool_binop_ok _ _ _ _ (Value.ptr _) _ _ _ _ ev = absurd (cc only ev)
+bool_binop_ok _ _ _ _ (Value.any_bytes _ _) _ _ _ _ ev = absurd (cc only ev)
+bool_binop_ok _ _ _ _ (Value.aggregate _ _ _) _ _ _ _ ev = absurd (cc only ev)
+bool_binop_ok _ _ _ _ _ _ _ h_ins _ _ = absurd (cc only h_ins)
+
+bool_w_not : (b : Bool) → cond {A = ℕ} (eqb (cond b 1 0 % W32) 0) 1 0 ≡ cond (not b) 1 0
+bool_w_not true = refl
+bool_w_not false = refl
+
+-- Every supported binary op has `gives_in (binary_mode bop) = gives` (never `any_nan`).
+not_any_nan_u32 : (bop : BinaryOp) → is_some (u32_binop_instr bop) ≡ true
+    → RattleLanguage.Operators.binary_mode bop ≢ RattleLanguage.Syntax.any_nan
+not_any_nan_u32 (add wrapping) _ = λ e. cc only e
+not_any_nan_u32 (sub wrapping) _ = λ e. cc only e
+not_any_nan_u32 (mul wrapping) _ = λ e. cc only e
+not_any_nan_u32 BinaryOp.bit_and _ = λ e. cc only e
+not_any_nan_u32 BinaryOp.bit_or _ = λ e. cc only e
+not_any_nan_u32 BinaryOp.bit_xor _ = λ e. cc only e
+not_any_nan_u32 (shl wrapping) _ = λ e. cc only e
+not_any_nan_u32 (shr wrapping) _ = λ e. cc only e
+not_any_nan_u32 eq _ = λ e. cc only e
+not_any_nan_u32 ne _ = λ e. cc only e
+not_any_nan_u32 lt _ = λ e. cc only e
+not_any_nan_u32 le _ = λ e. cc only e
+not_any_nan_u32 gt _ = λ e. cc only e
+not_any_nan_u32 ge _ = λ e. cc only e
+not_any_nan_u32 _ bad = absurd (cc only bad)
+
+gives_in_not_nan : (m : Mode) (v : Value) → m ≢ RattleLanguage.Syntax.any_nan
+    → RattleDenotation.Expressions.gives_in m v ≡ some (ret v)
+gives_in_not_nan RattleLanguage.Syntax.strict _ _ = refl
+gives_in_not_nan wrapping _ _ = refl
+gives_in_not_nan RattleLanguage.Syntax.saturating _ _ = refl
+gives_in_not_nan RattleLanguage.Syntax.any_nan _ neq = absurd (neq refl)
+
+not_any_nan_u8 : (bop : BinaryOp) → is_some (u8_binop_instr bop) ≡ true
+    → RattleLanguage.Operators.binary_mode bop ≢ RattleLanguage.Syntax.any_nan
+not_any_nan_u8 (add wrapping) _ = λ e. cc only e
+not_any_nan_u8 (sub wrapping) _ = λ e. cc only e
+not_any_nan_u8 (mul wrapping) _ = λ e. cc only e
+not_any_nan_u8 BinaryOp.bit_and _ = λ e. cc only e
+not_any_nan_u8 BinaryOp.bit_or _ = λ e. cc only e
+not_any_nan_u8 BinaryOp.bit_xor _ = λ e. cc only e
+not_any_nan_u8 eq _ = λ e. cc only e
+not_any_nan_u8 ne _ = λ e. cc only e
+not_any_nan_u8 lt _ = λ e. cc only e
+not_any_nan_u8 le _ = λ e. cc only e
+not_any_nan_u8 gt _ = λ e. cc only e
+not_any_nan_u8 ge _ = λ e. cc only e
+not_any_nan_u8 _ bad = absurd (cc only bad)
+
+not_any_nan_bool : (bop : BinaryOp) → is_some (bool_binop_instr bop) ≡ true
+    → RattleLanguage.Operators.binary_mode bop ≢ RattleLanguage.Syntax.any_nan
+not_any_nan_bool BinaryOp.bit_and _ = λ e. cc only e
+not_any_nan_bool BinaryOp.bit_or _ = λ e. cc only e
+not_any_nan_bool BinaryOp.bit_xor _ = λ e. cc only e
+not_any_nan_bool eq _ = λ e. cc only e
+not_any_nan_bool ne _ = λ e. cc only e
+not_any_nan_bool _ bad = absurd (cc only bad)
+
+bind_some_inv : {A B : Type 0} {x : Option A} {f : A → Option B} {y : B}
+    → bind x f ≡ some y → (a : A) × (x ≡ some a) × (f a ≡ some y)
+bind_some_inv {x = none} bad = absurd (cc only bad)
+bind_some_inv {x = some a} ok = (a, refl, ok)
+
+eval_binary_inv : (ctx : Context) (ml : Locals) (bop : BinaryOp) (ty : Ty) (a b : Operand)
+    {act : RattleDenotation.Context.Action}
+    → evaluate ctx ml (Rvalue.binary bop ty a b) ≡ some act
+    → (va vb v : Value)
+      × (read ctx ml a ≡ some va)
+      × (has_type ctx va ty ≡ true)
+      × (read ctx ml b ≡ some vb)
+      × (binary_value bop va vb ≡ some v)
+      × (RattleDenotation.Expressions.gives_in (RattleLanguage.Operators.binary_mode bop) v ≡ some act)
+eval_binary_inv ctx ml bop ty a b {act} ev =
+    go_a (read ctx ml a) refl ev
+  where
+    go_v : (va vb : Value) → read ctx ml a ≡ some va → has_type ctx va ty ≡ true → read ctx ml b ≡ some vb
+        → (rv : Option Value) → binary_value bop va vb ≡ rv
+        → bind rv (RattleDenotation.Expressions.gives_in (RattleLanguage.Operators.binary_mode bop)) ≡ some act
+        → (va0 vb0 v0 : Value) × (read ctx ml a ≡ some va0) × (has_type ctx va0 ty ≡ true)
+          × (read ctx ml b ≡ some vb0) × (binary_value bop va0 vb0 ≡ some v0)
+          × (RattleDenotation.Expressions.gives_in (RattleLanguage.Operators.binary_mode bop) v0 ≡ some act)
+    go_v _ _ _ _ _ none _ bad = absurd (cc only bad)
+    go_v va vb rda ht rdb (some v) eq_bv g = (va, vb, v, rda, ht, rdb, eq_bv, g)
+
+    go_b : (va : Value) → read ctx ml a ≡ some va → has_type ctx va ty ≡ true
+        → (rb : Option Value) → read ctx ml b ≡ rb
+        → bind rb (λ vb. bind (binary_value bop va vb) (RattleDenotation.Expressions.gives_in (RattleLanguage.Operators.binary_mode bop))) ≡ some act
+        → (va0 vb0 v0 : Value) × (read ctx ml a ≡ some va0) × (has_type ctx va0 ty ≡ true)
+          × (read ctx ml b ≡ some vb0) × (binary_value bop va0 vb0 ≡ some v0)
+          × (RattleDenotation.Expressions.gives_in (RattleLanguage.Operators.binary_mode bop) v0 ≡ some act)
+    go_b _ _ _ none _ bad = absurd (cc only bad)
+    go_b va rda ht (some vb) rdb h = go_v va vb rda ht rdb (binary_value bop va vb) refl h
+
+    go_a : (ra : Option Value) → read ctx ml a ≡ ra
+        → bind (bind ra (λ val. RattleLanguage.Options.only_if (has_type ctx val ty) val))
+            (λ va. bind (read ctx ml b) (λ vb. bind (binary_value bop va vb) (RattleDenotation.Expressions.gives_in (RattleLanguage.Operators.binary_mode bop))))
+          ≡ some act
+        → (va0 vb0 v0 : Value) × (read ctx ml a ≡ some va0) × (has_type ctx va0 ty ≡ true)
+          × (read ctx ml b ≡ some vb0) × (binary_value bop va0 vb0 ≡ some v0)
+          × (RattleDenotation.Expressions.gives_in (RattleLanguage.Operators.binary_mode bop) v0 ≡ some act)
+    go_a none _ bad = absurd (cc only bad)
+    go_a (some va) rda h =
+        elim (has_type ctx va ty) as (λ flag. has_type ctx va ty ≡ flag
+          → bind (RattleLanguage.Options.only_if flag va)
+              (λ v'. bind (read ctx ml b) (λ vb. bind (binary_value bop v' vb) (RattleDenotation.Expressions.gives_in (RattleLanguage.Operators.binary_mode bop))))
+            ≡ some act
+          → (va0 vb0 v0 : Value) × (read ctx ml a ≡ some va0) × (has_type ctx va0 ty ≡ true)
+            × (read ctx ml b ≡ some vb0) × (binary_value bop va0 vb0 ≡ some v0)
+            × (RattleDenotation.Expressions.gives_in (RattleLanguage.Operators.binary_mode bop) v0 ≡ some act)) [
+          true ↦ λ ht h'. go_b va rda ht (read ctx ml b) refl h'
+        | false ↦ λ _ bad. absurd (cc only bad)
+        ] refl h
+
+eval_cast_inv : (ctx : Context) (ml : Locals) (conv : Ty → Value → Option Value)
+    (from_ty to_ty : Ty) (arg : Operand) {act : RattleDenotation.Context.Action}
+    → bind (RattleDenotation.Expressions.cast_by ctx ml conv from_ty to_ty arg) RattleDenotation.Context.gives ≡ some act
+    → (va v : Value)
+      × (read ctx ml arg ≡ some va)
+      × (has_type ctx va from_ty ≡ true)
+      × (bind (concrete ctx to_ty) (elim [ scalar t ↦ conv t va | _ ↦ none ]) ≡ some v)
+      × (act ≡ ret v)
+eval_cast_inv ctx ml conv from_ty to_ty arg {act} ev =
+    go_a (read ctx ml arg) refl ev
+  where
+    go_c : (va : Value) → read ctx ml arg ≡ some va → has_type ctx va from_ty ≡ true
+        → (rc : Option Value) → bind (concrete ctx to_ty) (elim [ scalar t ↦ conv t va | _ ↦ none ]) ≡ rc
+        → bind rc RattleDenotation.Context.gives ≡ some act
+        → (va0 v0 : Value) × (read ctx ml arg ≡ some va0) × (has_type ctx va0 from_ty ≡ true)
+          × (bind (concrete ctx to_ty) (elim [ scalar t ↦ conv t va0 | _ ↦ none ]) ≡ some v0)
+          × (act ≡ ret v0)
+    go_c _ _ _ none _ bad = absurd (cc only bad)
+    go_c va rd ht (some v) eq_c g = (va, v, rd, ht, eq_c, grind_qf only g)
+
+    go_a : (ra : Option Value) → read ctx ml arg ≡ ra
+        → bind (bind (bind ra (λ val. RattleLanguage.Options.only_if (has_type ctx val from_ty) val))
+            (λ va. bind (concrete ctx to_ty) (elim [ scalar t ↦ conv t va | _ ↦ none ])))
+            RattleDenotation.Context.gives ≡ some act
+        → (va0 v0 : Value) × (read ctx ml arg ≡ some va0) × (has_type ctx va0 from_ty ≡ true)
+          × (bind (concrete ctx to_ty) (elim [ scalar t ↦ conv t va0 | _ ↦ none ]) ≡ some v0)
+          × (act ≡ ret v0)
+    go_a none _ bad = absurd (cc only bad)
+    go_a (some va) rd h =
+        elim (has_type ctx va from_ty) as (λ flag. has_type ctx va from_ty ≡ flag
+          → bind (bind (RattleLanguage.Options.only_if flag va)
+              (λ v'. bind (concrete ctx to_ty) (elim [ scalar t ↦ conv t v' | _ ↦ none ])))
+              RattleDenotation.Context.gives ≡ some act
+          → (va0 v0 : Value) × (read ctx ml arg ≡ some va0) × (has_type ctx va0 from_ty ≡ true)
+            × (bind (concrete ctx to_ty) (elim [ scalar t ↦ conv t va0 | _ ↦ none ]) ≡ some v0)
+            × (act ≡ ret v0)) [
+          true ↦ λ ht h'. go_c va rd ht (bind (concrete ctx to_ty) (elim [ scalar t ↦ conv t va | _ ↦ none ])) refl h'
+        | false ↦ λ _ bad. absurd (cc only bad)
+        ] refl h
+
+-- Main pure rvalue lowering correctness theorem!
+pub lower_rvalue_ok : {ctx : Context} {n : ℕ} {ml : Locals} {wl : List WVal}
+    {rv : Rvalue} {act : RattleDenotation.Context.Action}
+    → ctx.declarations.target ≡ wasm32
+    → ctx.environment ≡ []
+    → LocalsRel n ml wl
+    → is_supported_rvalue n rv ≡ true
+    → evaluate ctx ml rv ≡ some act
+    → (v : Value) × (wv : WVal)
+      × (act ≡ ret v)
+      × (run_pure wl (lower_rvalue rv) [] ≡ some [ wv ])
+      × ValRel v wv
+unfolding u8_binop_tail
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = operand arg} {act} tgt env lrel sup ev =
+    let (v, rd, g) = bind_some_inv ev in
+    let (wv, rp, vr) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup rd in
+    (v, wv, grind_qf only g, rp, vr)
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = unary UnaryOp.not Ty.bool arg} {act} tgt env lrel sup ev =
+    let (v, ev_uv, ev_g) = bind_some_inv ev in
+    let (va, ra, uv) = bind_some_inv ev_uv in
+    let (rd, ht) = read_as_some {ctx = ctx} {ml = ml} {ty = Ty.bool} {arg = arg} ra in
+    let (b, eq_va) = has_type_bool {ctx = ctx} tgt env ht in
+    let (wva, rp_a, vr_a) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup rd in
+    let eq_wva : wva ≡ vi32 (cond b 1 0) = val_rel_bool va wva vr_a b eq_va in
+    let uv' : unary_value UnaryOp.not (Value.bool b) ≡ some v =
+      subst (λ x. unary_value UnaryOp.not x ≡ some v) eq_va uv in
+    let v_eq : v ≡ Value.bool (not b) = grind_qf only uv' in
+    let rp_all : run_pure wl (iappend (lower_operand arg) (icons w_i32_eqz inil)) []
+                 ≡ some [ vi32 (cond (not b) 1 0) ] =
+      run_pure_append wl (lower_operand arg) (icons w_i32_eqz inil) [] [ wva ] rp_a
+      ∙ rw (eq_wva, bool_w_not b) refl in
+    (v, vi32 (cond (not b) 1 0), grind_qf only ev_g, rp_all,
+     subst (λ x. ValRel x (vi32 (cond (not b) 1 0))) (sym v_eq) refl)
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = Rvalue.binary bop (Ty.int u32) a b} {act} tgt env lrel sup ev =
+    go_ins (u32_binop_instr bop) refl (grind_qf only sup) (grind_qf only sup) (grind_qf only sup)
+  where
+    go_ins : (mi : Option Instr) → u32_binop_instr bop ≡ mi → is_some mi ≡ true
+        → is_supported_operand n a ≡ true → is_supported_operand n b ≡ true
+        → (v : Value) × (wv : WVal)
+          × (act ≡ ret v)
+          × (run_pure wl (elim mi [ some ins ↦ iappend (lower_operand a) (iappend (lower_operand b) (icons ins inil)) | none ↦ icons w_unreachable inil ]) [] ≡ some [ wv ])
+          × ValRel v wv
+    go_ins none _ bad _ _ = absurd (cc only bad)
+    go_ins (some ins) eq_mi _ sup_a sup_b =
+        let (va, vb, v, rda, hta, rb, bv, ev3) = eval_binary_inv ctx ml bop (Ty.int u32) a b ev in
+        let (na, eq_va, ha) = has_type_u32 {ctx = ctx} tgt env hta in
+        let (wva, rp_a, vr_a) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup_a rda in
+        let (_, eq_wva) = val_rel_u32 va wva vr_a na eq_va in
+        let (wvb, rp_b, vr_b) = lower_operand_ok {ctx = ctx} {stk = [ wva ]} tgt env lrel sup_b rb in
+        let bv' : binary_value bop (Value.int u32 (pos na)) vb ≡ some v =
+          subst (λ x. binary_value bop x vb ≡ some v) eq_va bv in
+        let (wv, step_ok, vr_res) = u32_binop_ok wl bop ins na vb wvb v eq_mi ha vr_b bv' in
+        let rp_all : run_pure wl (iappend (lower_operand a) (iappend (lower_operand b) (icons ins inil))) [] ≡ some [ wv ] =
+          run_pure_append wl (lower_operand a) (iappend (lower_operand b) (icons ins inil)) [] [ wva ] rp_a
+          ∙ run_pure_append wl (lower_operand b) (icons ins inil) [ wva ] [ wvb, wva ] rp_b
+          ∙ ap (λ x. run_pure wl (icons ins inil) [ wvb, x ]) eq_wva
+          ∙ rw step_ok refl in
+        let act_eq = sym (gives_in_not_nan (RattleLanguage.Operators.binary_mode bop) v
+            (not_any_nan_u32 bop (rw eq_mi refl))) ∙ ev3 in
+        (v, wv, grind_qf only act_eq, rp_all, vr_res)
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = Rvalue.binary bop (Ty.int u8) a b} {act} tgt env lrel sup ev =
+    go_ins (u8_binop_instr bop) refl (grind_qf only sup) (grind_qf only sup) (grind_qf only sup)
+  where
+    go_ins : (mi : Option (Instr × Bool)) → u8_binop_instr bop ≡ mi → is_some mi ≡ true
+        → is_supported_operand n a ≡ true → is_supported_operand n b ≡ true
+        → (v : Value) × (wv : WVal)
+          × (act ≡ ret v)
+          × (run_pure wl (elim mi [
+              some (ins, false) ↦ iappend (lower_operand a) (iappend (lower_operand b) (icons ins inil))
+            | some (ins, true) ↦ iappend (lower_operand a) (iappend (lower_operand b) (icons ins mask_u8))
+            | none ↦ icons w_unreachable inil ]) [] ≡ some [ wv ])
+          × ValRel v wv
+    go_ins none _ bad _ _ = absurd (cc only bad)
+    go_ins (some (ins, masked)) eq_mi _ sup_a sup_b =
+        let (va, vb, v, rda, hta, rb, bv, ev3) = eval_binary_inv ctx ml bop (Ty.int u8) a b ev in
+        let (na, eq_va, ha) = has_type_u8 {ctx = ctx} tgt env hta in
+        let (wva, rp_a, vr_a) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup_a rda in
+        let (_, eq_wva) = val_rel_u8 va wva vr_a na eq_va in
+        let (wvb, rp_b, vr_b) = lower_operand_ok {ctx = ctx} {stk = [ wva ]} tgt env lrel sup_b rb in
+        let bv' : binary_value bop (Value.int u8 (pos na)) vb ≡ some v =
+          subst (λ x. binary_value bop x vb ≡ some v) eq_va bv in
+        let (wv, tail_ok, vr_res) = u8_binop_ok wl bop ins masked na vb wvb v eq_mi ha vr_b bv' in
+        let rp_all : run_pure wl (iappend (lower_operand a) (iappend (lower_operand b) (u8_binop_tail ins masked))) [] ≡ some [ wv ] =
+          run_pure_append wl (lower_operand a) (iappend (lower_operand b) (u8_binop_tail ins masked)) [] [ wva ] rp_a
+          ∙ run_pure_append wl (lower_operand b) (u8_binop_tail ins masked) [ wva ] [ wvb, wva ] rp_b
+          ∙ ap (λ x. run_pure wl (u8_binop_tail ins masked) [ wvb, x ]) eq_wva
+          ∙ tail_ok in
+        let act_eq = sym (gives_in_not_nan (RattleLanguage.Operators.binary_mode bop) v
+            (not_any_nan_u8 bop (rw eq_mi refl))) ∙ ev3 in
+        let rp_goal = elim masked as (λ mk. run_pure wl (iappend (lower_operand a) (iappend (lower_operand b) (u8_binop_tail ins mk))) [] ≡ some [ wv ]
+            → run_pure wl (elim mk [ false ↦ iappend (lower_operand a) (iappend (lower_operand b) (icons ins inil))
+                                   | true ↦ iappend (lower_operand a) (iappend (lower_operand b) (icons ins mask_u8)) ]) [] ≡ some [ wv ]) [
+          false ↦ λ p. p | true ↦ λ p. p
+        ] rp_all in
+        (v, wv, grind_qf only act_eq, rp_goal, vr_res)
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = Rvalue.binary bop Ty.bool a b} {act} tgt env lrel sup ev =
+    go_ins (bool_binop_instr bop) refl (grind_qf only sup) (grind_qf only sup) (grind_qf only sup)
+  where
+    go_ins : (mi : Option Instr) → bool_binop_instr bop ≡ mi → is_some mi ≡ true
+        → is_supported_operand n a ≡ true → is_supported_operand n b ≡ true
+        → (v : Value) × (wv : WVal)
+          × (act ≡ ret v)
+          × (run_pure wl (elim mi [ some ins ↦ iappend (lower_operand a) (iappend (lower_operand b) (icons ins inil)) | none ↦ icons w_unreachable inil ]) [] ≡ some [ wv ])
+          × ValRel v wv
+    go_ins none _ bad _ _ = absurd (cc only bad)
+    go_ins (some ins) eq_mi _ sup_a sup_b =
+        let (va, vb, v, rda, hta, rb, bv, ev3) = eval_binary_inv ctx ml bop Ty.bool a b ev in
+        let (ba, eq_va) = has_type_bool {ctx = ctx} tgt env hta in
+        let (wva, rp_a, vr_a) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup_a rda in
+        let eq_wva : wva ≡ vi32 (cond ba 1 0) = val_rel_bool va wva vr_a ba eq_va in
+        let (wvb, rp_b, vr_b) = lower_operand_ok {ctx = ctx} {stk = [ wva ]} tgt env lrel sup_b rb in
+        let bv' : binary_value bop (Value.bool ba) vb ≡ some v =
+          subst (λ x. binary_value bop x vb ≡ some v) eq_va bv in
+        let (wv, step_ok, vr_res) = bool_binop_ok wl bop ins ba vb wvb v eq_mi vr_b bv' in
+        let rp_all : run_pure wl (iappend (lower_operand a) (iappend (lower_operand b) (icons ins inil))) [] ≡ some [ wv ] =
+          run_pure_append wl (lower_operand a) (iappend (lower_operand b) (icons ins inil)) [] [ wva ] rp_a
+          ∙ run_pure_append wl (lower_operand b) (icons ins inil) [ wva ] [ wvb, wva ] rp_b
+          ∙ ap (λ x. run_pure wl (icons ins inil) [ wvb, x ]) eq_wva
+          ∙ rw step_ok refl in
+        let act_eq = sym (gives_in_not_nan (RattleLanguage.Operators.binary_mode bop) v
+            (not_any_nan_bool bop (rw eq_mi refl))) ∙ ev3 in
+        (v, wv, grind_qf only act_eq, rp_all, vr_res)
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = cast (Ty.int u8) (Ty.int u32) arg} tgt env lrel sup ev =
+    let (va, v, rd, ht, cv1, act_eq) = eval_cast_inv ctx ml RattleLanguage.Operators.cast_value (Ty.int u8) (Ty.int u32) arg ev in
+    let (na, eq_va, ha) = has_type_u8 {ctx = ctx} tgt env ht in
+    let (wv, rp, vr) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup rd in
+    let (_, eq_wv) = val_rel_u8 va wv vr na eq_va in
+    let v_eq : v ≡ Value.int u32 (pos na) = grind only (cv1, eq_va, ha) in
+    (v, wv, act_eq, rp,
+     subst (λ x. ValRel x wv) (sym v_eq) (rw eq_wv (omega ha, refl)))
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = cast (Ty.int u8) (Ty.int u8) arg} tgt env lrel sup ev =
+    let (va, v, rd, ht, cv1, act_eq) = eval_cast_inv ctx ml RattleLanguage.Operators.cast_value (Ty.int u8) (Ty.int u8) arg ev in
+    let (na, eq_va, ha) = has_type_u8 {ctx = ctx} tgt env ht in
+    let (wv, rp, vr) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup rd in
+    let (_, eq_wv) = val_rel_u8 va wv vr na eq_va in
+    let v_eq : v ≡ Value.int u8 (pos na) = grind only (cv1, eq_va, ha) in
+    (v, wv, act_eq, rp,
+     subst (λ x. ValRel x wv) (sym v_eq) (rw eq_wv (ha, refl)))
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = cast (Ty.int u32) (Ty.int u32) arg} tgt env lrel sup ev =
+    let (va, v, rd, ht, cv1, act_eq) = eval_cast_inv ctx ml RattleLanguage.Operators.cast_value (Ty.int u32) (Ty.int u32) arg ev in
+    let (na, eq_va, ha) = has_type_u32 {ctx = ctx} tgt env ht in
+    let (wv, rp, vr) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup rd in
+    let (_, eq_wv) = val_rel_u32 va wv vr na eq_va in
+    let v_eq : v ≡ Value.int u32 (pos na) = grind only (cv1, eq_va, ha) in
+    (v, wv, act_eq, rp,
+     subst (λ x. ValRel x wv) (sym v_eq) (rw eq_wv (ha, refl)))
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = cast Ty.bool (Ty.int u8) arg} tgt env lrel sup ev =
+    let (va, v, rd, ht, cv1, act_eq) = eval_cast_inv ctx ml RattleLanguage.Operators.cast_value Ty.bool (Ty.int u8) arg ev in
+    let (ba, eq_va) = has_type_bool {ctx = ctx} tgt env ht in
+    let (wv, rp, vr) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup rd in
+    let eq_wv = val_rel_bool va wv vr ba eq_va in
+    let v_eq : v ≡ Value.int u8 (pos (cond ba 1 0)) = grind only (cv1, eq_va) in
+    (v, wv, act_eq, rp,
+     subst (λ x. ValRel x wv) (sym v_eq) (rw eq_wv (grind_qf, refl)))
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = cast Ty.bool (Ty.int u32) arg} tgt env lrel sup ev =
+    let (va, v, rd, ht, cv1, act_eq) = eval_cast_inv ctx ml RattleLanguage.Operators.cast_value Ty.bool (Ty.int u32) arg ev in
+    let (ba, eq_va) = has_type_bool {ctx = ctx} tgt env ht in
+    let (wv, rp, vr) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup rd in
+    let eq_wv = val_rel_bool va wv vr ba eq_va in
+    let v_eq : v ≡ Value.int u32 (pos (cond ba 1 0)) = grind only (cv1, eq_va) in
+    (v, wv, act_eq, rp,
+     subst (λ x. ValRel x wv) (sym v_eq) (rw eq_wv (grind_qf, refl)))
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = truncating_cast (Ty.int u32) (Ty.int u8) arg} tgt env lrel sup ev =
+    let (va, v, rd, ht, cv1, act_eq) = eval_cast_inv ctx ml truncated_value (Ty.int u32) (Ty.int u8) arg ev in
+    let (na, eq_va, ha) = has_type_u32 {ctx = ctx} tgt env ht in
+    let (wva, rp_a, vr) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup rd in
+    let (_, eq_wva) = val_rel_u32 va wva vr na eq_va in
+    let v_eq : v ≡ Value.int u8 (pos (na % 256)) = grind only (cv1, eq_va, ha) in
+    let m1 : na % W32 ≡ na = omega ha in
+    let ba : bit_and na 255 ≡ na % 256 = bit_and_255 na in
+    let m2 : (na % 256) % W32 ≡ na % 256 = omega in
+    let rp_all : run_pure wl (iappend (lower_operand arg) mask_u8) [] ≡ some [ vi32 (na % 256) ] =
+      run_pure_append wl (lower_operand arg) mask_u8 [] [ wva ] rp_a
+      ∙ rw (eq_wva, m1, ba, m2) refl in
+    (v, vi32 (na % 256), act_eq, rp_all,
+     subst (λ x. ValRel x (vi32 (na % 256))) (sym v_eq) (omega, refl))
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = truncating_cast (Ty.int u8) (Ty.int u32) arg} tgt env lrel sup ev =
+    let (va, v, rd, ht, cv1, act_eq) = eval_cast_inv ctx ml truncated_value (Ty.int u8) (Ty.int u32) arg ev in
+    let (na, eq_va, ha) = has_type_u8 {ctx = ctx} tgt env ht in
+    let (wv, rp, vr) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup rd in
+    let (_, eq_wv) = val_rel_u8 va wv vr na eq_va in
+    let v_eq : v ≡ Value.int u32 (pos na) = grind only (cv1, eq_va, ha) in
+    (v, wv, act_eq, rp,
+     subst (λ x. ValRel x wv) (sym v_eq) (rw eq_wv (omega ha, refl)))
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = truncating_cast (Ty.int u8) (Ty.int u8) arg} tgt env lrel sup ev =
+    let (va, v, rd, ht, cv1, act_eq) = eval_cast_inv ctx ml truncated_value (Ty.int u8) (Ty.int u8) arg ev in
+    let (na, eq_va, ha) = has_type_u8 {ctx = ctx} tgt env ht in
+    let (wv, rp, vr) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup rd in
+    let (_, eq_wv) = val_rel_u8 va wv vr na eq_va in
+    let v_eq : v ≡ Value.int u8 (pos na) = grind only (cv1, eq_va, ha) in
+    (v, wv, act_eq, rp,
+     subst (λ x. ValRel x wv) (sym v_eq) (rw eq_wv (ha, refl)))
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = truncating_cast (Ty.int u32) (Ty.int u32) arg} tgt env lrel sup ev =
+    let (va, v, rd, ht, cv1, act_eq) = eval_cast_inv ctx ml truncated_value (Ty.int u32) (Ty.int u32) arg ev in
+    let (na, eq_va, ha) = has_type_u32 {ctx = ctx} tgt env ht in
+    let (wv, rp, vr) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup rd in
+    let (_, eq_wv) = val_rel_u32 va wv vr na eq_va in
+    let v_eq : v ≡ Value.int u32 (pos na) = grind only (cv1, eq_va, ha) in
+    (v, wv, act_eq, rp,
+     subst (λ x. ValRel x wv) (sym v_eq) (rw eq_wv (ha, refl)))
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = truncating_cast Ty.bool (Ty.int u8) arg} tgt env lrel sup ev =
+    let (va, v, rd, ht, cv1, act_eq) = eval_cast_inv ctx ml truncated_value Ty.bool (Ty.int u8) arg ev in
+    let (ba, eq_va) = has_type_bool {ctx = ctx} tgt env ht in
+    let (wv, rp, vr) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup rd in
+    let eq_wv = val_rel_bool va wv vr ba eq_va in
+    let v_eq : v ≡ Value.int u8 (pos (cond ba 1 0)) = grind only (cv1, eq_va) in
+    (v, wv, act_eq, rp,
+     subst (λ x. ValRel x wv) (sym v_eq) (rw eq_wv (grind_qf, refl)))
+lower_rvalue_ok {ctx} {n} {ml} {wl} {rv = truncating_cast Ty.bool (Ty.int u32) arg} tgt env lrel sup ev =
+    let (va, v, rd, ht, cv1, act_eq) = eval_cast_inv ctx ml truncated_value Ty.bool (Ty.int u32) arg ev in
+    let (ba, eq_va) = has_type_bool {ctx = ctx} tgt env ht in
+    let (wv, rp, vr) = lower_operand_ok {ctx = ctx} {stk = []} tgt env lrel sup rd in
+    let eq_wv = val_rel_bool va wv vr ba eq_va in
+    let v_eq : v ≡ Value.int u32 (pos (cond ba 1 0)) = grind only (cv1, eq_va) in
+    (v, wv, act_eq, rp,
+     subst (λ x. ValRel x wv) (sym v_eq) (rw eq_wv (grind_qf, refl)))
+lower_rvalue_ok {rv = unary _ _ _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.binary _ _ _ _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = cast _ _ _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = truncating_cast _ _ _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.mul_add _ _ _ _ _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.saturating_cast _ _ _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.bit_cast _ _ _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.rounding_cast _ _ _ _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.choose_bits _ _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.construct _ _ _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.extract _ _ _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.variant_of _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.load _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.address_of _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.variant_at _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.size_of _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.align_of _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.size_from _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.align_from _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.const_value _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.is_same _ _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.function_pointer _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.c_function_pointer _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.table_pointer _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.static_pointer _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.thread_local_pointer _} _ _ _ sup _ = absurd (cc only sup)
+lower_rvalue_ok {rv = Rvalue.intrinsic _ _} _ _ _ sup _ = absurd (cc only sup)
+
+-- =============================================================================
+-- 5. Structured control stack (`CtrlFrame`, `labels_of`, `eval_stack`)
+-- =============================================================================
+
+pub data CtrlFrame : Type 0 where
+  cf_block : (rest : Body) → CtrlFrame
+  cf_loop : (lbody : Body) (rest : Body) → CtrlFrame
+  cf_if : (rest : Body) → CtrlFrame
+
+abbrev pub shift_of : List CtrlFrame → List ℕ
+shift_of [] = []
+shift_of (cf_block _ ∷ outer) = 0 ∷ map suc (shift_of outer)
+shift_of (cf_loop _ _ ∷ outer) = 0 ∷ map suc (shift_of outer)
+shift_of (cf_if _ ∷ outer) = map suc (shift_of outer)
+
+abbrev pub mir_depth : List CtrlFrame → ℕ
+mir_depth [] = 0
+mir_depth (cf_block _ ∷ outer) = suc (mir_depth outer)
+mir_depth (cf_loop _ _ ∷ outer) = suc (mir_depth outer)
+mir_depth (cf_if _ ∷ outer) = mir_depth outer
+
+abbrev pub stack_supported : ℕ → List CtrlFrame → Bool
+stack_supported _ [] = true
+stack_supported n (cf_block rest ∷ outer) =
+    is_supported_body n (mir_depth outer) rest && stack_supported n outer
+stack_supported n (cf_loop lbody rest ∷ outer) =
+    is_supported_body n (suc (mir_depth outer)) lbody
+    && is_supported_body n (mir_depth outer) rest
+    && stack_supported n outer
+stack_supported n (cf_if rest ∷ outer) =
+    is_supported_body n (mir_depth outer) rest && stack_supported n outer
+
+abbrev pub stack_tail : List CtrlFrame → Instrs
+stack_tail (cf_loop _ _ ∷ _) = icons (w_br 0) inil
+stack_tail _ = inil
+
+abbrev pub label_of_frame : CtrlFrame → List CtrlFrame → WLabel
+label_of_frame (cf_block rest) outer = record {
+  arity = 0;
+  loop_body = none;
+  saved_stack = [];
+  cont = iappend (lower_body (shift_of outer) rest) (stack_tail outer);
+}
+label_of_frame (cf_loop lbody rest) outer = record {
+  arity = 0;
+  loop_body = some (iappend (lower_body (0 ∷ map suc (shift_of outer)) lbody) (icons (w_br 0) inil));
+  saved_stack = [];
+  cont = iappend (lower_body (shift_of outer) rest) (stack_tail outer);
+}
+label_of_frame (cf_if rest) outer = record {
+  arity = 0;
+  loop_body = none;
+  saved_stack = [];
+  cont = iappend (lower_body (shift_of outer) rest) (stack_tail outer);
+}
+
+abbrev pub labels_of : List CtrlFrame → List WLabel
+labels_of [] = []
+labels_of (cf ∷ outer) = label_of_frame cf outer ∷ labels_of outer
+
+abbrev pub loop_step_fn : Context → List Ty → Body → Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+loop_step_fn ctx types lbody cur =
+    run_body ctx types lbody cur >>= λ fl. pure (after_iteration fl)
+
+abbrev pub eval_stack : Context → List Ty → List CtrlFrame → Flow → Computation
+eval_stack ctx _ [] flow = or_fault (returned_value ctx (Ty.int u8) flow)
+eval_stack ctx types (cf_block rest ∷ outer) flow =
+    and_then (run_body ctx types rest) (after_block flow) >>= eval_stack ctx types outer
+eval_stack ctx types (cf_loop lbody rest ∷ outer) flow =
+    again (loop_step_fn ctx types lbody) (after_iteration flow)
+    >>= and_then (run_body ctx types rest)
+    >>= eval_stack ctx types outer
+eval_stack ctx types (cf_if rest ∷ outer) flow =
+    and_then (run_body ctx types rest) flow >>= eval_stack ctx types outer
+
+pub eval_stack_return : (ctx : Context) (types : List Ty) (stk : List CtrlFrame) (v : Value)
+    → eval_stack ctx types stk (RattleDenotation.Denotation.returning v)
+      ≡ or_fault (returned_value ctx (Ty.int u8) (RattleDenotation.Denotation.returning v))
+eval_stack_return _ _ [] _ = refl
+eval_stack_return ctx types (cf_block rest ∷ outer) v =
+    pure-bind (RattleDenotation.Denotation.returning v) (eval_stack ctx types outer)
+    ∙ eval_stack_return ctx types outer v
+eval_stack_return ctx types (cf_loop lbody rest ∷ outer) v =
+    ap (λ t. t >>= eval_stack ctx types outer)
+      (pure-bind (RattleDenotation.Denotation.returning v) (and_then (run_body ctx types rest)))
+    ∙ pure-bind (RattleDenotation.Denotation.returning v) (eval_stack ctx types outer)
+    ∙ eval_stack_return ctx types outer v
+eval_stack_return ctx types (cf_if rest ∷ outer) v =
+    pure-bind (RattleDenotation.Denotation.returning v) (eval_stack ctx types outer)
+    ∙ eval_stack_return ctx types outer v
+
+pub loop_unfold_stack : (ctx : Context) (types : List Ty) (lbody rest : Body)
+    (outer : List CtrlFrame) (ml : Locals)
+    → (iterate (loop_step_fn ctx types lbody) ml
+        >>= and_then (run_body ctx types rest)
+        >>= eval_stack ctx types outer)
+      ≡ (run_body ctx types lbody ml >>= eval_stack ctx types (cf_loop lbody rest ∷ outer))
+loop_unfold_stack ctx types lbody rest outer ml =
+    let u1 = ap (λ t. t >>= and_then (run_body ctx types rest) >>= eval_stack ctx types outer)
+               (iterate_unfold (loop_step_fn ctx types lbody) ml) in
+    let u2 = bind_assoc (run_body ctx types lbody ml) (λ fl. pure (after_iteration fl))
+               (again (loop_step_fn ctx types lbody)) in
+    let u3 : (run_body ctx types lbody ml >>= λ fl. pure (after_iteration fl) >>= again (loop_step_fn ctx types lbody))
+             ≡ (run_body ctx types lbody ml >>= λ fl. again (loop_step_fn ctx types lbody) (after_iteration fl)) =
+      ap (λ f. run_body ctx types lbody ml >>= f)
+        (fun_ext λ fl. pure-bind (after_iteration fl) (again (loop_step_fn ctx types lbody))) in
+    u1
+    ∙ ap (λ t. t >>= eval_stack ctx types outer)
+        (ap (λ t. t >>= and_then (run_body ctx types rest)) (u2 ∙ u3)
+         ∙ bind_assoc (run_body ctx types lbody ml)
+             (λ fl. again (loop_step_fn ctx types lbody) (after_iteration fl))
+             (and_then (run_body ctx types rest)))
+    ∙ bind_assoc (run_body ctx types lbody ml)
+        (λ fl. again (loop_step_fn ctx types lbody) (after_iteration fl) >>= and_then (run_body ctx types rest))
+        (eval_stack ctx types outer)
+
+pub eval_stack_loop_end : (ctx : Context) (types : List Ty) (lbody rest : Body)
+    (outer : List CtrlFrame) (ml : Locals)
+    → eval_stack ctx types (cf_loop lbody rest ∷ outer) (RattleDenotation.Denotation.normally ml)
+      ≡ step (run_body ctx types lbody ml >>= eval_stack ctx types (cf_loop lbody rest ∷ outer))
+eval_stack_loop_end ctx types lbody rest outer ml =
+    ap (λ t. t >>= eval_stack ctx types outer)
+      (step-bind (iterate (loop_step_fn ctx types lbody) ml) (and_then (run_body ctx types rest)))
+    ∙ step-bind
+        (iterate (loop_step_fn ctx types lbody) ml >>= and_then (run_body ctx types rest))
+        (eval_stack ctx types outer)
+    ∙ ap step (loop_unfold_stack ctx types lbody rest outer ml)
+
+pub eval_stack_loop_exit0 : (ctx : Context) (types : List Ty) (lbody rest : Body)
+    (outer : List CtrlFrame) (ml : Locals)
+    → eval_stack ctx types (cf_loop lbody rest ∷ outer) (RattleDenotation.Denotation.exiting 0 ml)
+      ≡ step (run_body ctx types lbody ml >>= eval_stack ctx types (cf_loop lbody rest ∷ outer))
+eval_stack_loop_exit0 = eval_stack_loop_end
+
+-- Outcome of resolving `exit k` against a control stack `stk`: either breaks out of an
+-- enclosing `block` or jumps to the top of an enclosing `loop`.
+pub data ExitTarget (ctx : Context) (types : List Ty) (n : ℕ) (stk : List CtrlFrame)
+    (k : ℕ) (ml : Locals) (widx : ℕ) : Type 0 where
+  exit_to_block : (rest : Body) (outer : List CtrlFrame) (lbl : WLabel)
+      → get_elem? (labels_of stk) widx ≡ some lbl
+      → lbl.loop_body ≡ none
+      → lbl.arity ≡ 0
+      → lbl.saved_stack ≡ []
+      → lbl.cont ≡ iappend (lower_body (shift_of outer) rest) (stack_tail outer)
+      → drop (suc widx) (labels_of stk) ≡ labels_of outer
+      → is_supported_body n (mir_depth outer) rest ≡ true
+      → stack_supported n outer ≡ true
+      → eval_stack ctx types stk (RattleDenotation.Denotation.exiting k ml)
+        ≡ (run_body ctx types rest ml >>= eval_stack ctx types outer)
+      → ExitTarget ctx types n stk k ml widx
+  exit_to_loop : (lbody rest : Body) (outer : List CtrlFrame) (lbl : WLabel)
+      → get_elem? (labels_of stk) widx ≡ some lbl
+      → lbl.loop_body ≡ some (iappend (lower_body (0 ∷ map suc (shift_of outer)) lbody) (icons (w_br 0) inil))
+      → lbl.saved_stack ≡ []
+      → drop widx (labels_of stk) ≡ labels_of (cf_loop lbody rest ∷ outer)
+      → is_supported_body n (suc (mir_depth outer)) lbody ≡ true
+      → stack_supported n (cf_loop lbody rest ∷ outer) ≡ true
+      → eval_stack ctx types stk (RattleDenotation.Denotation.exiting k ml)
+        ≡ step (run_body ctx types lbody ml >>= eval_stack ctx types (cf_loop lbody rest ∷ outer))
+      → ExitTarget ctx types n stk k ml widx
+
+get_elem?_map_suc : (xs : List ℕ) (k v : ℕ)
+    → get_elem? xs k ≡ some v → get_elem? (map suc xs) k ≡ some (suc v)
+get_elem?_map_suc [] zero _ bad = absurd (cc only bad)
+get_elem?_map_suc [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_map_suc (x ∷ _) zero v h = grind_qf only h
+get_elem?_map_suc (_ ∷ xs) (suc k) v h = get_elem?_map_suc xs k v h
+
+pub eval_stack_exit : (ctx : Context) (types : List Ty) (n : ℕ) (stk : List CtrlFrame)
+    (k : ℕ) (ml : Locals)
+    → k < mir_depth stk
+    → stack_supported n stk ≡ true
+    → (widx : ℕ) × (get_elem? (shift_of stk) k ≡ some widx)
+      × ExitTarget ctx types n stk k ml widx
+eval_stack_exit _ _ _ [] _ _ bad _ = absurd (omega bad)
+eval_stack_exit ctx types n (cf_block rest ∷ outer) zero ml _ sup =
+    (0, refl,
+     exit_to_block rest outer (label_of_frame (cf_block rest) outer)
+       refl refl refl refl refl refl
+       (grind_qf only sup) (grind_qf only sup) refl)
+eval_stack_exit ctx types n (cf_block rest ∷ outer) (suc k) ml h_lt sup =
+    let (widx, sh_eq, tgt) =
+      eval_stack_exit ctx types n outer k ml (omega h_lt) (grind_qf only sup) in
+    let pre = pure-bind (RattleDenotation.Denotation.exiting k ml) (eval_stack ctx types outer) in
+    (suc widx, get_elem?_map_suc (shift_of outer) k widx sh_eq,
+     elim tgt [
+       exit_to_block r o lbl at_w lb ar ss ct dr sup_r sup_o ev ↦
+         exit_to_block r o lbl at_w lb ar ss ct dr sup_r sup_o (pre ∙ ev)
+     | exit_to_loop lbod r o lbl at_w lb ss dr sup_lb sup_st ev ↦
+         exit_to_loop lbod r o lbl at_w lb ss dr sup_lb sup_st (pre ∙ ev)
+     ])
+eval_stack_exit ctx types n (cf_loop lbody rest ∷ outer) zero ml _ sup =
+    (0, refl,
+     exit_to_loop lbody rest outer (label_of_frame (cf_loop lbody rest) outer)
+       refl refl refl refl
+       (grind_qf only sup) sup
+       (eval_stack_loop_exit0 ctx types lbody rest outer ml))
+eval_stack_exit ctx types n (cf_loop lbody rest ∷ outer) (suc k) ml h_lt sup =
+    let (widx, sh_eq, tgt) =
+      eval_stack_exit ctx types n outer k ml (omega h_lt) (grind_qf only sup) in
+    let pre =
+      ap (λ t. t >>= eval_stack ctx types outer)
+        (pure-bind (RattleDenotation.Denotation.exiting k ml) (and_then (run_body ctx types rest)))
+      ∙ pure-bind (RattleDenotation.Denotation.exiting k ml) (eval_stack ctx types outer) in
+    (suc widx, get_elem?_map_suc (shift_of outer) k widx sh_eq,
+     elim tgt [
+       exit_to_block r o lbl at_w lb ar ss ct dr sup_r sup_o ev ↦
+         exit_to_block r o lbl at_w lb ar ss ct dr sup_r sup_o (pre ∙ ev)
+     | exit_to_loop lbod r o lbl at_w lb ss dr sup_lb sup_st ev ↦
+         exit_to_loop lbod r o lbl at_w lb ss dr sup_lb sup_st (pre ∙ ev)
+     ])
+eval_stack_exit ctx types n (cf_if rest ∷ outer) k ml h_lt sup =
+    let (widx, sh_eq, tgt) =
+      eval_stack_exit ctx types n outer k ml h_lt (grind_qf only sup) in
+    let pre = pure-bind (RattleDenotation.Denotation.exiting k ml) (eval_stack ctx types outer) in
+    (suc widx, get_elem?_map_suc (shift_of outer) k widx sh_eq,
+     elim tgt [
+       exit_to_block r o lbl at_w lb ar ss ct dr sup_r sup_o ev ↦
+         exit_to_block r o lbl at_w lb ar ss ct dr sup_r sup_o (pre ∙ ev)
+     | exit_to_loop lbod r o lbl at_w lb ss dr sup_lb sup_st ev ↦
+         exit_to_loop lbod r o lbl at_w lb ss dr sup_lb sup_st (pre ∙ ev)
+     ])

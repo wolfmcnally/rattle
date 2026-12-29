@@ -1,0 +1,33 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.wasm_lower.crate.given {𝓁} use
+    bump_shift-given, check_tys-given, push_shift_zero-given
+from Rattle.wasm_lower.specs use ty_of
+from RattleLanguage.Options use all
+from RattleWasmRefinement.Lowering use is_supported_ty
+from std.Bool use true
+from std.List use map, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub check_tys : check_tys-given
+check_tys = record {
+  loop-t = λ now.
+      all is_supported_ty (map ty_of now.t-iterator)
+      ≡ all is_supported_ty (map ty_of now.args.tys.now);
+}
+
+abbrev pub bump_shift : bump_shift-given
+bump_shift = record {
+  loop-s = λ now.
+      now.out ++ map suc now.s-iterator ≡ map suc now.args.shift.now;
+}
+
+abbrev pub push_shift_zero : push_shift_zero-given
+push_shift_zero = record {
+  loop-s = λ now.
+      now.out ++ map suc now.s-iterator ≡ 0 ∷ map suc now.args.shift.now;
+}

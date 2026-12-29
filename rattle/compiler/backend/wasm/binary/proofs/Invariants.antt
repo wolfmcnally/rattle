@@ -1,0 +1,111 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.wasm_binary.crate.given {𝓁} use
+    check_datas-given, check_exports-given, check_funcs-given, check_has_main-given,
+    check_imports-given, push_code_section-given, push_data_section-given,
+    push_export_section-given, push_func_body-given, push_func_section-given,
+    push_import_section-given, push_type_section-given, push_valtypes-given
+from Rattle.wasm_binary.specs use
+    dataseg_of, export_of, funcbody_of, functype_of, import_of, local_group_of,
+    opt_memlimits_of, valtype_of
+from RattleWasmModel.Binary use
+    encode_data_seg, encode_export, encode_func_body, encode_functype, encode_import,
+    encode_list, encode_local_group, encode_u32, encode_valtypes, encode_vec
+from RattleWasmModel.Validate use
+    AllDataInBounds, AllExportsValid, AllFuncTypesValid, AllImportTypesValid
+from native.List use length
+from std.List use map, ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub push_valtypes : push_valtypes-given
+push_valtypes = record {
+  loop-t = λ now.
+      now.out.old ++ encode_valtypes (map valtype_of now.t-iterator)
+      ≡ now.args.out.old ++ encode_valtypes (map valtype_of now.args.ts.now);
+}
+
+abbrev pub push_func_body : push_func_body-given
+push_func_body = record {
+  loop-group = λ now.
+      now.payload ++ encode_list encode_local_group (map local_group_of now.group-iterator)
+      ≡ encode_vec encode_local_group (map local_group_of now.args.fb.now.locals);
+}
+
+abbrev pub push_type_section : push_type_section-given
+push_type_section = record {
+  loop-ft = λ now.
+      now.sec ++ encode_list encode_functype (map functype_of now.ft-iterator)
+      ≡ encode_vec encode_functype (map functype_of now.args.types.now);
+}
+
+abbrev pub push_import_section : push_import_section-given
+push_import_section = record {
+  loop-imp = λ now.
+      now.sec ++ encode_list encode_import (map import_of now.imp-iterator)
+      ≡ encode_vec encode_import (map import_of now.args.imports.now);
+}
+
+abbrev pub push_func_section : push_func_section-given
+push_func_section = record {
+  loop-tidx = λ now.
+      now.sec ++ encode_list encode_u32 now.tidx-iterator
+      ≡ encode_vec encode_u32 now.args.funcs.now;
+}
+
+abbrev pub push_export_section : push_export_section-given
+push_export_section = record {
+  loop-e = λ now.
+      now.sec ++ encode_list encode_export (map export_of now.e-iterator)
+      ≡ encode_vec encode_export (map export_of now.args.exports.now);
+}
+
+abbrev pub push_code_section : push_code_section-given
+push_code_section = record {
+  loop-fb = λ now.
+      now.sec ++ encode_list encode_func_body (map funcbody_of now.fb-iterator)
+      ≡ encode_vec encode_func_body (map funcbody_of now.args.codes.now);
+}
+
+abbrev pub push_data_section : push_data_section-given
+push_data_section = record {
+  loop-seg = λ now.
+      now.sec ++ encode_list encode_data_seg (map dataseg_of now.seg-iterator)
+      ≡ encode_vec encode_data_seg (map dataseg_of now.args.datas.now);
+}
+
+abbrev pub check_imports : check_imports-given
+check_imports = record {
+  loop-imp = λ now.
+      AllImportTypesValid now.args.n_types (map import_of now.imp-iterator)
+      → AllImportTypesValid now.args.n_types (map import_of now.args.imports.now);
+}
+
+abbrev pub check_funcs : check_funcs-given
+check_funcs = record {
+  loop-tidx = λ now.
+      AllFuncTypesValid now.args.n_types now.tidx-iterator
+      → AllFuncTypesValid now.args.n_types now.args.funcs.now;
+}
+
+abbrev pub check_exports : check_exports-given
+check_exports = record {
+  loop-e = λ now.
+      AllExportsValid now.args.n_funcs (opt_memlimits_of now.args.mem) (map export_of now.e-iterator)
+      → AllExportsValid now.args.n_funcs (opt_memlimits_of now.args.mem) (map export_of now.args.exports.now);
+}
+
+abbrev pub check_datas : check_datas-given
+check_datas = record {
+  loop-seg = λ now.
+      AllDataInBounds (opt_memlimits_of now.args.mem) (map dataseg_of now.seg-iterator)
+      → AllDataInBounds (opt_memlimits_of now.args.mem) (map dataseg_of now.args.datas.now);
+}
+
+abbrev pub check_has_main : check_has_main-given
+check_has_main = record {
+  loop-i = λ now. now.i ≤ length now.args.exports.now;
+}

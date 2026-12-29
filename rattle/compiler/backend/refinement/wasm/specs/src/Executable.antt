@@ -1,0 +1,102 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for WebAssembly bytes to be a compiled executable of a Rattle MIR program.
+-- Mirrors Rattle.linux.specs.Executable for the closed freestanding Wasm32 target
+-- (and extensible to trusted WASI/JS hosts via WHost and observe).
+
+from Prim.Native.Nat use ℕ
+from RattleBehavior.Behavior use
+    Allows, Explains, HangingCalls, IsSafe, Ledger, Snapshot, Source, StartsIn, Status, crashed,
+    exited, overflowed, panicked, running
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Operations use call
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
+from RattleLanguage.Types use scalar
+from RattleLanguage.Wasm32 use wasm32
+use RattleMachine.Fairness as Mir
+from RattleWasmModel.Binary use Bytes
+from RattleWasmModel.Semantics use
+    HostEvent, IsStart, Loadable, WDefined, WHost, WMemInBounds, WReachable, WRun, WState, WStatus,
+    closed_host, w_exited, w_overflowed, w_running, w_stuck, w_trapped
+from RattleWasmModel.Syntax use WasmModule
+from RattleWasmModel.Validate use HasNoWritableCode
+from RattleWasmRefinement.Platform use bare_wasm_calls
+from std.List use List, []
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub wasm_status : WStatus → Status
+wasm_status w_running = running
+wasm_status (w_exited code) = exited code
+wasm_status w_trapped = panicked
+wasm_status w_overflowed = overflowed
+wasm_status w_stuck = crashed
+
+abbrev pub wasm_ledger : Ledger
+wasm_ledger = record {
+  asked = λ _. 0;
+  refused_maps = λ _. 0;
+  refused_threads = 0;
+}
+
+abbrev pub wasm_snapshot : {host : WHost} → (List HostEvent → List Event) → WState host → Snapshot
+wasm_snapshot observe st = record {
+  status = wasm_status st.status;
+  trace = observe st.trace;
+  ledger = wasm_ledger;
+}
+
+abbrev pub closed_observe : List HostEvent → List Event
+closed_observe _ = []
+
+-- Some run of MIR looks like this at some time.
+abbrev pub WasmMayShow : Source → Snapshot → Type 0
+WasmMayShow source seen = ∥ (
+    (run : Mir.Run source.program) × (time : ℕ) × StartsIn source (run.state 0)
+    × Explains source run time seen) ∥₁
+
+-- Refinement of a concrete loaded Wasm32 execution against a Rattle MIR source program.
+pub record WasmRunsAs (source : Source) (m : WasmModule) (host : WHost)
+    (observe : List HostEvent → List Event) (may_hang : HangingCalls) (start : WState host)
+    : Type 0 where
+  -- No reachable state is stuck.
+  pub is_defined : WDefined m host start
+  -- Linear memory bounds hold in every reachable state.
+  pub preserves_mem : (now : WState host) → WReachable m host start now → WMemInBounds m now
+  -- Every reachable state is explained by some MIR run.
+  pub is_explained : (now : WState host)
+      → WReachable m host start now
+      → WasmMayShow source (wasm_snapshot observe now)
+  -- Every complete Wasm execution is allowed by a fair MIR run.
+  pub is_allowed : (run : WRun m host start)
+      → Allows source may_hang (λ time. wasm_snapshot observe (run.state time))
+
+-- A Wasm module is a valid executable of `source` under the closed freestanding host.
+pub record WasmIsExecutableOf (source : Source) (bytes : Bytes) : Type 0 where
+  pub loads : Loadable bytes
+  pub no_writable_code : HasNoWritableCode bytes
+  pub runs : (may_hang : HangingCalls) (start : WState closed_host)
+      → IsSafe source
+      → IsStart loads.wasm_mod closed_host start
+      → WasmRunsAs source loads.wasm_mod closed_host closed_observe may_hang start
+
+-- What the Wasm32 compiler backend proves for any closed verified MIR program.
+pub record WasmIsCompiledFrom (config : RuntimeConfig) (program : Program) (main : FunctionId)
+    (bytes : Bytes) : Type 0 where
+  pub is_for_wasm32 :
+      (program.declarations.target ≡ wasm32)
+      × (program.system_calls ≡ bare_wasm_calls)
+      × (config.inputs ≡ std.Option.none)
+  pub has_signature : (f : Function)
+      → program.functions main ≡ some f
+      → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
+  pub is_executable :
+      WasmIsExecutableOf
+        (record {
+          program = program;
+          main = call (record { id = main; generic_args = [] }) [] (scalar (Ty.int u8));
+          config = config;
+        })
+        bytes

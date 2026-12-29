@@ -1,0 +1,605 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whole-program claim transfer for WebAssembly 32-bit executables:
+-- `IsVerified wasm32 ...` + `WasmIsCompiledFrom` ⇒ `WasmMeetsClaim` (axiom-free, hole-free).
+-- Mirrors Rattle.linux.specs.Claim and Rattle.linux.specs.Lemmas.Claim.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌≤◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use
+    Behavior, Explains, Explanation, HangingCalls, IsSafe, Shows, Snapshot, Source, StartsIn,
+    Status, as_loaded, crashed, exited, has_aborted, has_exited, has_returned, panicked
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Proofs.Behavior use
+    IsRunning, IsUnfinished, Means, keeps_termination, never_halts, shows_means,
+    steps_to
+from RattleBehavior.Proofs.Statics use same_run, same_steps, still_fair
+from RattleDenotation.Operations use
+    AtomicOp, Builtin, Invocation, Request, RequestAnswer, abort, atomic, await_reply, on_world,
+    plain
+from RattleDenotation.Platform use
+    Buffer, Event, Exchange, OpenCall, SystemCall, calls_in, map_refused, replied, requested,
+    spawn_refused
+from RattleDenotation.Program use Program
+from RattleFunction.Proofs.Blocks use when_done
+from RattleGuarantees.Calls use calls_of, count
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use Assumptions, Claim, IsCorrect, MayEndAs, main_call, may_block
+from RattleGuarantees.Limit use DoesOnly, KeepsWithin, RequestsOnly
+from RattleGuarantees.Proofs.Termination use fair_with_more, on_fair_runs
+from RattleGuarantees.Verified use IsCorrectForAllInputs, IsVerified, with_statics
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, map_pages
+from RattleLanguage.Syntax use FunctionId, user_abort
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer, Value
+from RattleLanguage.Wasm32 use wasm32
+from RattleMachine.Fairness use Run, in_calls
+from RattleMachine.Machine use
+    MayHaveTrace, Outcome, State, Step, Steps, calls_platform, halted, halts, pauses, performs,
+    schedules, spawn_fails, start, stopped, trace_of
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use
+    RequestChoice, World, before_seq_cst, fill_buffers, perform, perform_atomic, perform_plain,
+    refusals, start_call
+from RattleMemory.Memory use Memory, MemoryChoice, ThreadId
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use Result, done, impossible
+from RattleThreads.Proofs.Endless.Extend use is_true
+from RattleTrees.Node use op
+from RattleWasmModel.Binary use Bytes
+from RattleWasmModel.Semantics use
+    HostEvent, IsStart, Loadable, WDefined, WHost, WMemInBounds, WReachable, WRun, WState, WStatus,
+    closed_host, w_running
+from RattleWasmModel.Syntax use WasmModule
+from RattleWasmModel.Validate use HasNoWritableCode
+from RattleWasmRefinement.Executable use
+    WasmIsCompiledFrom, WasmMayShow, WasmRunsAs, closed_observe, wasm_snapshot, wasm_status
+from RattleWasmRefinement.Platform use bare_wasm_calls, bare_wasm_loader
+from std.Bool use Bool, cond, false, true
+from std.HLevel use ⊥_prop
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use Lift, inl, inr, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Specification records
+
+abbrev pub WasmShowsOnly : (limit : Option (Builtin → Type 0)) → Snapshot → Type 0
+WasmShowsOnly none _ = Unit {0}
+WasmShowsOnly (some Allowed) seen =
+    (may : Builtin → Bool)
+    → ((operation : Builtin) → Allowed operation → may operation ≡ true)
+    → ∥ RequestsOnly bare_wasm_calls (λ operation. may operation ≡ true) seen.trace ∥₁
+      × (seen.status ≡ panicked → may (abort user_abort) ≡ true)
+
+pub record WasmKeepsClaim {κ μ} (claim : Claim {κ, μ}) (seen : Snapshot) : Type (κ ⊔ μ) where
+  pub has_not_crashed : ¬ (seen.status ≡ crashed)
+  pub may_panic : seen.status ≡ panicked → claim.may_panic ≡ true
+  pub always : ∥ claim.always seen.trace ∥₁
+  pub ensures : (code : ℕ) → seen.status ≡ exited code → ∥ claim.ensures code seen.trace ∥₁
+  pub limit : WasmShowsOnly claim.limit seen
+
+pub record WasmRunsWell {κ μ} (source : Source) (claim : Claim {κ, μ}) (m : WasmModule)
+    (host : WHost) (observe : List HostEvent → List Event) (may_hang : HangingCalls)
+    (start : WState host) : Type (κ ⊔ μ) where
+  pub is_defined : WDefined m host start
+  pub preserves_mem : (now : WState host) → WReachable m host start now → WMemInBounds m now
+  pub keeps : (now : WState host)
+      → WReachable m host start now
+      → WasmKeepsClaim claim (wasm_snapshot observe now)
+  pub is_explained : (now : WState host)
+      → WReachable m host start now
+      → WasmMayShow source (wasm_snapshot observe now)
+  pub has_cause : (run : WRun m host start)
+      → ∥ Explanation source may_hang (λ time. wasm_snapshot observe (run.state time)) ∥₁
+  pub ends : (assumed : Assumptions)
+      → claim.total ≡ some assumed
+      → ((name : String) (arguments : List ℕ)
+          → assumed.returns name arguments ≡ true
+          → may_hang name arguments ≡ false)
+      → (run : WRun m host start)
+      → (since : ℕ)
+      → ((time : ℕ)
+          → since ≤ time
+          → count assumed.finitely_many (calls_of (wasm_snapshot observe (run.state time)).trace)
+            ≡ count assumed.finitely_many (calls_of (wasm_snapshot observe (run.state since)).trace))
+      → ¬ ((time : ℕ) → (run.state time).status ≡ w_running)
+
+abbrev pub wasm_source_of : RuntimeConfig → Program → FunctionId → Source
+wasm_source_of config program main =
+    record { program = program; main = main_call main; config = config }
+
+pub record WasmMeetsClaim {κ μ} (config : RuntimeConfig) (program : Program) (main : FunctionId)
+    (claim : Unit {0} → Claim {κ, μ}) (bytes : Bytes) : Type (κ ⊔ μ) where
+  pub loads : Loadable bytes
+  pub no_writable_code : HasNoWritableCode bytes
+  pub runs : (may_hang : HangingCalls) (start : WState closed_host)
+      → IsStart loads.wasm_mod closed_host start
+      → WasmRunsWell
+          (wasm_source_of config program main)
+          (claim tt)
+          loads.wasm_mod
+          closed_host
+          closed_observe
+          may_hang
+          start
+
+-- ## Trace and status lemmas (self-contained, axiom-free)
+
+same_parts : (a b : List Event) (x y : Event) → a ++ [ x ] ≡ b ++ [ y ] → (a ≡ b) × (x ≡ y)
+same_parts [] [] _ _ same = (refl, grind_qf)
+same_parts [] [ _ ] _ _ never = absurd grind_qf
+same_parts [] (_ ∷ _) _ _ never = absurd grind_qf
+same_parts [ _ ] [] _ _ never = absurd grind_qf
+same_parts (_ ∷ _) [] _ _ never = absurd grind_qf
+same_parts (_ ∷ a) (_ ∷ b) x y same =
+    let rest = same_parts a b x y grind_qf in (grind_qf rest.0, rest.1)
+
+only_grows : (f : ℕ → ℕ)
+    → ((time : ℕ) → f time ≤ f (suc time))
+    → (early late : ℕ) → early ≤ late
+    → f early ≤ f late
+only_grows f _ early zero order = let same : early ≡ 0 = omega in omega (ap f same)
+only_grows f grows early (suc late) order =
+    let cases : (early ≡ suc late) ⊎ (early ≤ late) = omega in
+    elim cases [
+      | inl same ↦ omega (ap f same)
+      | inr less ↦ omega (only_grows f grows early late less, grows late)
+    ]
+
+among_calls : (table : String → Option SystemCall) (Allowed : Builtin → Type 0) (trace : List Event)
+    → RequestsOnly table Allowed trace
+    → RequestsOnly table Allowed (calls_in trace)
+among_calls _ _ [] _ = tt
+among_calls table Allowed (requested _ _ ∷ rest) (first, more) =
+    (first, among_calls table Allowed rest more)
+among_calls table Allowed (_ ∷ rest) more = among_calls table Allowed rest more
+
+calls_of_calls_in : (trace : List Event) → calls_of trace ≡ calls_of (calls_in trace)
+calls_of_calls_in [] = refl
+calls_of_calls_in (requested _ _ ∷ rest) = calls_of_calls_in rest
+calls_of_calls_in (replied _ x ∷ rest) = ap (λ xs. x ∷ xs) (calls_of_calls_in rest)
+calls_of_calls_in (map_refused _ ∷ rest) = calls_of_calls_in rest
+calls_of_calls_in (spawn_refused _ ∷ rest) = calls_of_calls_in rest
+
+abbrev count_in : (Exchange → Bool) → List Event → ℕ
+count_in test trace = count test (calls_of trace)
+
+counts_more : (test : Exchange → Bool) (trace more : List Event)
+    → count_in test trace ≤ count_in test (trace ++ more)
+counts_more _ [] _ = omega
+counts_more test (replied _ _ ∷ rest) more = omega (counts_more test rest more)
+counts_more test (_ ∷ rest) more = counts_more test rest more
+
+abbrev is_request : Event → Bool
+is_request (requested _ _) = true
+is_request _ = false
+
+mod _ (Holds : List Event → Type 0) (target : Target) (me : ThreadId)
+    (with_more : (trace : List Event) (event : Event)
+      → is_request event ≡ false
+      → Holds trace
+      → Holds (trace ++ [ event ])) where
+  abbrev Has : World → Type 0
+  Has world = Holds world.trace
+
+  abbrev Gives : (A : Type 0) → A × World → Type 0
+  Gives _ result = Has result.1
+
+  after_refusals : (o : MemoryOp) (answer : MemoryAnswer o) (trace : List Event)
+      → Holds trace
+      → Holds (refusals o answer trace)
+  after_refusals (map_pages size) none trace it = with_more trace (map_refused size) refl it
+  after_refusals _ _ _ it = it
+
+  after_plain : (o : MemoryOp) (choice : MemoryChoice o) (world : World)
+      → Has world
+      → IfDone (perform_plain target me o choice world) (Gives _)
+  after_plain o _ world has =
+      grind λ (answer : MemoryAnswer o). after_refusals o answer world.trace has
+
+  after_atomic : (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (world : World)
+      → Has world
+      → IfDone (perform_atomic target me o pointer size age world) (Gives _)
+  after_atomic o pointer size age world has = grind_qf
+
+  after_filling : (buffers : List Buffer) (received : List (List ℕ)) (world : World)
+      → Has world
+      → IfDone (fill_buffers target me buffers received world) Has
+  after_filling [] _ _ has = grind_qf
+  after_filling (_ ∷ rest) _ _ has = grind (after_filling rest)
+
+  after_request : (request : Request) (choice : RequestChoice request) (world : World)
+      → Has world
+      → IfDone (perform target me request choice world) (Gives _)
+  after_request (plain o) choice world has = after_plain o choice world has
+  after_request (atomic _ o pointer size) age world has =
+      grind_qf (after_atomic o pointer size age world has,
+        after_atomic o pointer size age (before_seq_cst target me o world) has)
+  after_request (await_reply it) (received, _) world has =
+      grind (after_filling it.filled received world has, with_more)
+  after_request _ _ _ has = grind
+
+  after_performing :
+      (request : Request) (choice : RequestChoice request) (world : World)
+      {answer : RequestAnswer request} {after : World}
+      → perform target me request choice world ≡ done (answer, after)
+      → Holds world.trace
+      → Holds after.trace
+  after_performing request choice world same has =
+      when_done (Gives _) _ same (after_request request choice world has)
+
+logs_request :
+    (target : Target) (me : ThreadId) (row : Option SystemCall) (name : String)
+    (operands : List Value) (junk : ℕ → ℕ) (world : World) {it : OpenCall} {after : World}
+    → start_call target me row name operands junk world ≡ done (it, after)
+    → world.trace ++ [ requested me it.request ] ≡ after.trace
+logs_request target me row name operands junk world same =
+    when_done
+      (λ (result : OpenCall × World).
+        world.trace ++ [ requested me result.0.request ] ≡ result.1.trace)
+      _ same grind_qf
+
+either_way : (Holds : State → Type 0) (stops : Bool) (last next : State)
+    → Holds last
+    → Holds next
+    → Holds (cond stops last next)
+either_way _ true _ _ holds _ = holds
+either_way _ false _ _ _ holds = holds
+
+count_grows : (test : Exchange → Bool) {program : Program} {before after : State}
+    → Step program before after
+    → count_in test (trace_of before) ≤ count_in test (trace_of after)
+count_grows test {program} (schedules _ world me _ _ _ (performs request _ _ choice _ _ same)) =
+    after_performing (λ trace. count_in test world.trace ≤ count_in test trace)
+      program.declarations.target me
+      (λ trace event _ has. omega (has, counts_more test trace [ event ])) request choice world same
+      omega
+count_grows test {program}
+      (schedules _ world me _ _ _ (calls_platform name operands _ _ junk it _ same)) =
+    let grows =
+      subst (λ trace. count_in test world.trace ≤ count_in test trace)
+        (logs_request program.declarations.target me (program.system_calls name) name operands junk
+          world same)
+        (counts_more test world.trace _) in
+    either_way (λ state. count_in test world.trace ≤ count_in test (trace_of state)) it.row.exits _
+      _ grows grows
+count_grows test (schedules _ world _ _ _ _ (spawn_fails _ _ _)) = counts_more test world.trace _
+count_grows _ _ = omega
+
+abbrev HeldBeforeExit : (Holds : List Event → Type 0) → State → Type 0
+HeldBeforeExit Holds (halted stopped trace) =
+    (earlier : List Event) × (last : Event) × (earlier ++ [ last ] ≡ trace) × Holds earlier
+HeldBeforeExit _ _ = Unit
+
+mod _ (Holds : List Event → Type 0) where
+  no_exit_at_start : (main : Invocation) (memory : Result Memory) (state : State)
+      → start main memory ≡ some state
+      → HeldBeforeExit Holds state
+  no_exit_at_start _ impossible state never = absurd (none-ne-some state never)
+  no_exit_at_start _ _ _ same = subst (HeldBeforeExit Holds) (some-injective _ _ same) tt
+
+  before_exit : {program : Program} {before after : State}
+      → Step program before after
+      → Holds (trace_of before)
+      → HeldBeforeExit Holds before
+      → HeldBeforeExit Holds after
+  before_exit {program}
+        (schedules _ world me _ _ _ (calls_platform name operands _ _ junk it _ same)) holds _ =
+      either_way (HeldBeforeExit Holds) it.row.exits _ _ (world.trace, _,
+          logs_request program.declarations.target me (program.system_calls name) name operands junk
+            world same,
+          holds)
+        tt
+  before_exit (schedules _ _ me _ _ _ (halts thread stopped ends)) _ _ = absurd (grind_qf only ends)
+  before_exit (pauses _) _ held = held
+  before_exit _ _ _ = tt
+
+was_a_trace : (Holds : List Event → Type 0) {state : State} {status : Status} {shown : List Event}
+    → Shows state status shown
+    → Holds (trace_of state)
+    → HeldBeforeExit Holds state
+    → (trace : List Event) × Holds trace × (calls_in trace ≡ shown)
+was_a_trace _ (has_exited trace id last _) _ (earlier, final, same, holds) =
+    (earlier, holds, ap calls_in (same_parts earlier trace final (requested id last) same).0)
+was_a_trace _ {state} _ holds _ = (trace_of state, holds, refl)
+
+calls_shown : {state : State} {status : Status} {shown : List Event}
+    → Shows state status shown
+    → IsRunning state
+    → calls_of (trace_of state) ≡ calls_of shown
+calls_shown (has_exited _ _ _ _) never = absurd never
+calls_shown {state} _ _ = calls_of_calls_in (trace_of state)
+
+-- ## Core claim transfer proofs
+
+mod _ {κ μ} (claim : Claim {κ, μ}) where
+  can_show : (outcome : Outcome) (trace : List Event)
+      → MayEndAs claim outcome trace
+      → (status : Status) × (shown : List Event) × Shows (halted outcome trace) status shown
+  can_show (Outcome.returned _) trace it = (exited it.0, calls_in trace,
+      subst
+        (λ value.
+          Shows (halted (Outcome.returned value) trace) (exited it.0) (calls_in trace))
+        it.2 has_returned)
+  can_show Outcome.stopped _ it = (exited (it.2 % 256), calls_in it.0,
+      subst
+        (λ trace. Shows (halted Outcome.stopped trace) (exited (it.2 % 256)) (calls_in it.0))
+        (ap (λ last. it.0 ++ [ last ]) it.4.is_it ∙ it.3)
+        (has_exited it.0 it.4.thread it.4.request it.4.arguments))
+  can_show (Outcome.aborted _) _ _ = (_, _, has_aborted)
+  can_show Outcome.faulted _ never = absurd never.lower
+
+  abbrev EndsWell : State → Type μ
+  EndsWell (halted outcome trace) = MayEndAs claim outcome trace
+  EndsWell _ = Unit
+
+  abbrev Ensures : Status → List Event → Type μ
+  Ensures (exited code) shown = claim.ensures code shown
+  Ensures panicked _ = Lift {0, μ} (claim.may_panic ≡ true)
+  Ensures _ _ = Unit
+
+  with_same : {a b : ℕ} {before after : List Event}
+      → a ≡ b
+      → before ≡ after
+      → claim.ensures a before
+      → claim.ensures b after
+  with_same {b} {before} status events holds =
+      subst (claim.ensures b) events (subst (λ it. claim.ensures it before) status holds)
+
+  as_shown : {state : State} {status : Status} {shown : List Event}
+      → Shows state status shown
+      → EndsWell state
+      → Ensures status shown
+  as_shown (has_returned {code}) it =
+      let same : it.0 ≡ code = grind_qf only it.2 in with_same same refl it.3
+  as_shown (has_exited {code} trace id last has_code) it =
+      let (earlier, final) = same_parts it.0 trace it.1 (requested id last) it.3 in
+      let same : it.2 % 256 ≡ code % 256 =
+        grind_qf only (it.4.is_it ∙ final, has_code, it.4.arguments) in
+      with_same same (ap calls_in earlier) it.5
+  as_shown (has_aborted {kind = user_abort}) may = may
+  as_shown _ _ = tt
+
+mod _ (config : RuntimeConfig) (program : Program) (main : FunctionId) where
+  abbrev IsPossible : List Event → Type 0
+  IsPossible = MayHaveTrace (as_loaded config program) (wasm_source_of config program main).main
+
+  had_traces : (run : Run program)
+      → StartsIn (wasm_source_of config program main) (run.state 0)
+      → (time : ℕ)
+      → IsPossible (trace_of (run.state time)) × HeldBeforeExit IsPossible (run.state time)
+  had_traces run starts zero = ((_, _, starts,
+        same_steps program (as_loaded config program).statics (steps_to run 0), refl),
+      no_exit_at_start _ (wasm_source_of config program main).main _ (run.state 0) starts.1)
+  had_traces run starts (suc time) =
+      let earlier = had_traces run starts time in
+      ((_, _, starts,
+          same_steps program (as_loaded config program).statics (steps_to run (suc time)), refl),
+        before_exit _ (run.step time) earlier.0 earlier.1)
+
+  abbrev IsShown : Snapshot → Type 0
+  IsShown seen =
+      (run : Run program) × (time : ℕ) × StartsIn (wasm_source_of config program main) (run.state 0)
+      × Explains (wasm_source_of config program main) run time seen
+
+  shows_a_trace : (seen : Snapshot)
+      → IsShown seen
+      → (trace : List Event) × IsPossible trace × (calls_in trace ≡ seen.trace)
+  shows_a_trace _ (run, time, starts, explains) =
+      let had = had_traces run starts time in was_a_trace IsPossible explains.0 had.0 had.1
+
+  mod _ {Allowed : Builtin → Type 0}
+      (within : DoesOnly
+        (as_loaded config program)
+        (wasm_source_of config program main).main
+        Allowed) where
+    shown_requests :
+        (seen : Snapshot) → IsShown seen → ∥ RequestsOnly program.system_calls Allowed seen.trace ∥₁
+    shown_requests seen shown =
+        let (trace, is_possible, same) = shows_a_trace seen shown in
+        ∥∥₁_map (within.requests trace is_possible) λ asks.
+          subst (RequestsOnly program.system_calls Allowed) same
+            (among_calls program.system_calls Allowed trace asks)
+
+    shown_panic : {first last : State} {status : Status} {shown : List Event}
+        → StartsIn (wasm_source_of config program main) first
+        → Shows last status shown
+        → Steps program first last
+        → status ≡ panicked
+        → ∥ Allowed (abort user_abort) ∥₁
+    shown_panic {first} starts (has_aborted {kind = user_abort}) steps _ =
+        within.panics _ (first, starts, same_steps program (as_loaded config program).statics steps)
+    shown_panic _ _ _ never = absurd (cc only never)
+
+  shows_only : (limit : Option (Builtin → Type 0))
+      → program.system_calls ≡ bare_wasm_calls
+      → ((first : State)
+          → StartsIn (wasm_source_of config program main) first
+          → KeepsWithin (as_loaded config program) (wasm_source_of config program main).main limit)
+      → (seen : Snapshot) → ∥ IsShown seen ∥₁
+      → WasmShowsOnly limit seen
+  shows_only none _ _ _ _ = tt
+  shows_only (some _) on_wasm keeps seen shown = λ may passes.
+      (∥∥₁_elim shown ∥∥₁_prop λ it.
+          subst (λ table. ∥ RequestsOnly table (λ operation. may operation ≡ true) seen.trace ∥₁)
+            on_wasm (shown_requests (keeps _ it.2 may passes) seen it),
+        λ same. is_true _ (
+          ∥∥₁_elim shown ∥∥₁_prop λ (run, time, starts, explains).
+            shown_panic (keeps _ starts may passes) starts explains.0 (steps_to run time) same))
+
+abbrev Grants : HangingCalls → Assumptions → Type 0
+Grants may_hang assumed =
+    (name : String) (arguments : List ℕ)
+    → assumed.returns name arguments ≡ true
+    → may_hang name arguments ≡ false
+
+is_excused : (may_hang : HangingCalls) (assumed : Assumptions)
+    → Grants may_hang assumed
+    → (thread : Thread) → in_calls may_hang thread ≡ true
+    → may_block assumed thread ≡ true
+is_excused _ _ grants (at_node (op (inl (on_world (await_reply call))) _) _) hangs =
+    grind_qf only (hangs, grants call.request.name call.request.arguments)
+is_excused _ _ _ _ never = never
+
+wasm_running_is_unfinished : (s : WStatus) → s ≡ w_running → IsUnfinished (wasm_status s)
+wasm_running_is_unfinished _ eq = subst (λ st. IsUnfinished (wasm_status st)) (sym eq) tt
+
+mod _ {κ μ} (config : RuntimeConfig) (program : Program) (main : FunctionId) {claim : Claim {κ, μ}}
+    (correct : (first : State)
+      → StartsIn (wasm_source_of config program main) first
+      → IsCorrect (as_loaded config program) main claim) where
+  abbrev source : Source
+  source = wasm_source_of config program main
+
+  abbrev loaded : Program
+  loaded = as_loaded config program
+
+  ends_well : (first last : State)
+      → StartsIn source first
+      → Steps program first last
+      → ∥ EndsWell claim last ∥₁
+  ends_well first (halted outcome trace) starts steps =
+      (correct first starts).ends_well outcome trace
+        (first, starts, same_steps program loaded.statics steps)
+  ends_well _ _ _ _ = ∣ tt ∣₁
+
+  pub wasm_is_safe : IsSafe source
+  wasm_is_safe outcome trace (first, starts, steps) =
+      ∥∥₁_map (ends_well first (halted outcome trace) starts steps) (can_show claim outcome trace)
+
+  abbrev Facts : Snapshot → Type (κ ⊔ μ)
+  Facts seen =
+      ¬ (seen.status ≡ crashed)
+      × claim.always seen.trace
+      × Ensures claim seen.status seen.trace
+
+  from_mir : (seen : Snapshot) → IsShown config program main seen → ∥ Facts seen ∥₁
+  from_mir seen shown =
+      let (run, time, starts, explains) = shown in
+      let last = run.state time in
+      ∥∥₁_elim (ends_well (run.state 0) last starts (steps_to run time)) ∥∥₁_prop λ ending.
+        let (trace, is_possible, same) = shows_a_trace config program main seen shown in
+        ∥∥₁_map ((correct _ starts).always trace is_possible) λ holds.
+          (λ crashes. subst (λ status. Means status last) crashes (shows_means explains.0),
+            subst claim.always same holds, as_shown claim explains.0 ending)
+
+  keeps_claim :
+      (seen : Snapshot) → ∥ Facts seen ∥₁ → WasmShowsOnly claim.limit seen → WasmKeepsClaim claim seen
+  keeps_claim seen facts within = record {
+    has_not_crashed = λ same. ∥∥₁_elim facts ⊥_prop λ it. it.0 same;
+    may_panic = λ same.
+        is_true _
+          (∥∥₁_map facts λ it. (subst (λ status. Ensures claim status seen.trace) same it.2).lower);
+    always = ∥∥₁_map facts λ it. it.1;
+    ensures =
+        λ _ same. ∥∥₁_map facts λ it. subst (λ status. Ensures claim status seen.trace) same it.2;
+    limit = within;
+  }
+
+  must_halt : (assumed : Assumptions)
+      → claim.total ≡ some assumed
+      → (may_hang : HangingCalls) → Grants may_hang assumed
+      → {behavior : Behavior} (why : Explanation source may_hang behavior) (since : ℕ)
+      → ((time : ℕ)
+          → since ≤ time
+          → count assumed.finitely_many (calls_of (behavior time).trace)
+            ≡ count assumed.finitely_many (calls_of (behavior since).trace))
+      → ¬ ((time : ℕ) → IsRunning (why.run.state time))
+  must_halt assumed is_total may_hang grants {behavior} why since settled endless =
+      let test = assumed.finitely_many in
+      let so_far = λ (time : ℕ). count_in test (trace_of (why.run.state time)) in
+      let grows = only_grows so_far λ time. count_grows test (why.run.step time) in
+      let shown : (time : ℕ)
+          → so_far (why.clock time) ≡ count test (calls_of (behavior time).trace) =
+        λ time. ap (count test) (calls_shown (why.explains time).0 (endless (why.clock time))) in
+      on_fair_runs (correct _ why.starts) assumed is_total (same_run program loaded.statics why.run)
+        why.starts
+        (still_fair program loaded.statics _ why.run (
+          fair_with_more (in_calls may_hang) (may_block assumed)
+            (is_excused may_hang assumed grants) why.run why.is_fair))
+        (why.clock since)
+        (λ time order.
+          let (caught_up, beyond) = why.never_stops time in
+          let later = max since caught_up in
+          omega (grows (why.clock since) time order,
+            grows time (why.clock later)
+              (omega (beyond, only_grows why.clock why.never_goes_back caught_up later omega)),
+            shown later, shown since, settled later omega))
+        (never_halts why.run endless)
+
+  runs_well :
+      {m : WasmModule} {host : WHost} {observe : List HostEvent → List Event}
+      {may_hang : HangingCalls} {start : WState host}
+      → program.system_calls ≡ bare_wasm_calls
+      → WasmRunsAs source m host observe may_hang start
+      → WasmRunsWell source claim m host observe may_hang start
+  runs_well {observe} {may_hang} on_wasm runs = record {
+    is_defined = runs.is_defined;
+    preserves_mem = runs.preserves_mem;
+    keeps = λ now reached.
+        let shown = runs.is_explained now reached in
+        keeps_claim (wasm_snapshot observe now)
+          (∥∥₁_elim shown ∥∥₁_prop (from_mir (wasm_snapshot observe now))) (
+          shows_only config program main claim.limit on_wasm
+            (λ first starts. (correct first starts).keeps_limit)
+            (wasm_snapshot observe now) shown);
+    is_explained = runs.is_explained;
+    has_cause = runs.is_allowed;
+    ends = λ assumed is_total grants run since settled endless.
+        ∥∥₁_elim (runs.is_allowed run) ⊥_prop λ why.
+          must_halt assumed is_total may_hang grants why since settled (
+            keeps_termination why
+              λ time. wasm_running_is_unfinished (run.state time).status (endless time));
+  }
+
+same_bare_program : (p : Program) → with_statics [] p ≡ p
+same_bare_program p = λ i. record p { statics = append-nil p.statics i }
+
+as_loaded_none : (config : RuntimeConfig) (p : Program)
+    → config.inputs ≡ none
+    → as_loaded config p ≡ with_statics [] p
+as_loaded_none config p no_in =
+    subst (λ it. record p { statics = RattleBehavior.Behavior.all_statics it p.statics } ≡ with_statics [] p)
+      (sym no_in) (sym (same_bare_program p))
+
+pub wasm_when_started {κ μ} : {config : RuntimeConfig} {program : Program} {main : FunctionId}
+    {claim : Unit {0} → Claim {κ, μ}}
+    → config.inputs ≡ none
+    → IsCorrectForAllInputs bare_wasm_loader program main claim
+    → (first : State)
+    → StartsIn (wasm_source_of config program main) first
+    → IsCorrect (as_loaded config program) main (claim tt)
+wasm_when_started {config} {program} {main} {claim} no_in is_correct first begins =
+    let eq_p : as_loaded config program ≡ with_statics [] program =
+      as_loaded_none config program no_in in
+    let begins' = subst (λ p. RattleMachine.Machine.Starts p (main_call main) first) eq_p begins in
+    let c = is_correct.given tt (record { is_given = refl; starts = (first, begins') }) in
+    subst (λ p. IsCorrect p main (claim tt)) (sym eq_p) c
+
+-- General claim transfer theorem for Wasm32: any MIR-correct program compiled by a
+-- refinement-preserving Wasm32 compiler meets its claim on every execution.
+pub wasm_correct_meets_claim {κ μ} :
+    {config : RuntimeConfig} {program : Program} {main : FunctionId} {claim : Unit {0} → Claim {κ, μ}}
+    → IsCorrectForAllInputs bare_wasm_loader program main claim
+    → (bytes : Bytes) → WasmIsCompiledFrom config program main bytes
+    → WasmMeetsClaim config program main claim bytes
+wasm_correct_meets_claim {config} {program} {main} is_correct bytes compiled = record {
+  loads = compiled.is_executable.loads;
+  no_writable_code = compiled.is_executable.no_writable_code;
+  runs = λ may_hang start starts.
+      let correct = wasm_when_started {config = config} compiled.is_for_wasm32.2 is_correct in
+      runs_well config program main correct compiled.is_for_wasm32.1 (
+        compiled.is_executable.runs may_hang start (wasm_is_safe config program main correct) starts);
+}
+
+-- End-to-end claim transfer from `RattleGuarantees.Verified.IsVerified` to `WasmMeetsClaim`.
+pub wasm_meets_of_compiled {κ μ} :
+    {config : RuntimeConfig} {limits : CompilationConfig} {crates : List CrateCode}
+    {main : FunctionId} {claim : Unit {0} → Claim {κ, μ}}
+    → IsVerified wasm32 limits bare_wasm_calls bare_wasm_loader crates main claim
+    → (bytes : Bytes)
+    → WasmIsCompiledFrom config (link wasm32 limits bare_wasm_calls crates) main bytes
+    → WasmMeetsClaim config (link wasm32 limits bare_wasm_calls crates) main claim bytes
+wasm_meets_of_compiled verified = wasm_correct_meets_claim verified.correct

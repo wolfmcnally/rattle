@@ -21,6 +21,26 @@ sh_binary(
     visibility = ["//visibility:public"],
 )
 
+label_flag(
+    name = "antt",
+    build_setting_default = "@antt_src//:antt",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+sh_binary(
+    name = "rattle_antt",
+    srcs = ["rattle_antt.sh"],
+    visibility = ["//visibility:public"],
+)
+
+label_flag(
+    name = "std",
+    build_setting_default = "//library/std",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
 target(
     name = "target",
     build_setting_default = "x86_64-linux",
@@ -164,5 +184,18 @@ checked_logic(
     name = "checked_linux_logic",
     base = ":checked_logic",
     logic = ":linux_logic",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "checked_wasm32_logic.sources",
+    actual = ":wasm32_logic",
+    visibility = ["//visibility:public"],
+)
+
+checked_logic(
+    name = "checked_wasm32_logic",
+    base = ":checked_logic",
+    logic = ":wasm32_logic",
     visibility = ["//visibility:public"],
 )

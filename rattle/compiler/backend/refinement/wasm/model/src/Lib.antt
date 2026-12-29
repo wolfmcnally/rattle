@@ -1,0 +1,8 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Core WebAssembly 32-bit formal model for build-integrated compiler refinement proofs.
+
+pub mod Syntax
+pub mod Binary
+pub mod Validate
+pub mod Semantics

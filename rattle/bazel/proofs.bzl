@@ -13,7 +13,7 @@ load(":checked.bzl", "CHECKED_ATTRIBUTES", "actions_for")
 load(":limits.bzl", "limit_words")
 load(":logic.bzl", "LogicInfo", unchecked_logic = "logic")
 load(":malloc.bzl", "MALLOC_TUNING")
-load(":target.bzl", "run_wasm_step")
+load(":target.bzl", "is_wasm", "run_wasm_step")
 
 ProofInfo = provider(
     doc = "A proved crate.",
@@ -315,7 +315,20 @@ PROOF_ATTRIBUTES = CHECKED_ATTRIBUTES | {
 }
 
 def _checked_logic_impl(ctx):
-    logic, output = ctx.attr.logic[LogicInfo], ctx.actions.declare_directory(ctx.label.name)
+    logic = ctx.attr.logic[LogicInfo]
+    if is_wasm(ctx):
+        return [
+            DefaultInfo(files = logic.checked_libs),
+            LogicInfo(
+                bases = logic.bases,
+                checked = None,
+                checked_libs = logic.checked_libs,
+                hashes = logic.hashes,
+                roots = logic.roots,
+                sources = logic.sources,
+            ),
+        ]
+    output = ctx.actions.declare_directory(ctx.label.name)
 
     # The output is antt's cache, so with a copy of the base's it checks only the other libraries.
     bases = [_checked(ctx.attr.base).checked] if ctx.attr.base else []
@@ -327,7 +340,14 @@ def _checked_logic_impl(ctx):
     )
     return [
         DefaultInfo(files = depset([output])),
-        LogicInfo(bases = logic.bases, checked = output, hashes = logic.hashes, roots = logic.roots, sources = logic.sources),
+        LogicInfo(
+            bases = logic.bases,
+            checked = output,
+            checked_libs = logic.checked_libs,
+            hashes = logic.hashes,
+            roots = logic.roots,
+            sources = logic.sources,
+        ),
     ]
 
 checked_logic = rule(
@@ -338,6 +358,7 @@ checked_logic = rule(
         "base": attr.label(doc = "The checked_logic of a logic that this one adds to.", providers = [LogicInfo]),
         "logic": attr.label(providers = [LogicInfo]),
         "_rattle": attr.label(default = "//bazel:rattle", executable = True, cfg = "target"),
+        "_target": attr.label(default = "//bazel:target"),
     },
 )
 
@@ -420,7 +441,9 @@ def wasm_prove_crate(ctx, direct_crates, transitive_interfaces, library_crates, 
     name = crate_name(ctx)
     out_stem = "client" if is_program else name
     separate = (not is_program) or getattr(ctx.attr, "separate_contracts", False)
-    logic = ctx.attr._wasm32_logic[LogicInfo]
+    use_custom_logic = ctx.attr.logic.label != Label("//bazel:checked_logic")
+    logic = ctx.attr.logic[LogicInfo] if use_custom_logic else ctx.attr._wasm32_logic[LogicInfo]
+    logic_extra_deps = [logic.checked_libs] if use_custom_logic else []
     logic_words = _wasm_logic_words(logic)
     iface_stage, iface_words = wasm_direct_interfaces(direct_crates)
     for i_name, i_rti, i_rtc in transitive_interfaces.to_list():
@@ -487,7 +510,7 @@ def wasm_prove_crate(ctx, direct_crates, transitive_interfaces, library_crates, 
                 out_stem + ".contracts.records": records,
             },
             extra_inputs = ctx.files.srcs + specs + [logic.hashes],
-            transitive_inputs = [logic.sources] + dep_sources,
+            transitive_inputs = [logic.sources] + logic_extra_deps + dep_sources,
             progress_message = "Checking wasm32 contracts of %{label}",
         )
 
@@ -521,7 +544,7 @@ def wasm_prove_crate(ctx, direct_crates, transitive_interfaces, library_crates, 
         stage_inputs = t_stage,
         collect_outputs = {out_stem + ".theorem": theorem},
         extra_inputs = t_extra,
-        transitive_inputs = [logic.sources] + dep_sources,
+        transitive_inputs = [logic.sources] + logic_extra_deps + dep_sources,
         progress_message = "Checking wasm32 theorem of %{label}",
     )
 
@@ -545,7 +568,9 @@ def wasm_prove_crate(ctx, direct_crates, transitive_interfaces, library_crates, 
 
 def wasm_prove_and_compile(ctx, proof, direct_crates, transitive_interfaces, library_crates):
     """Links wasm32 theorems and emits a validated .wasm module."""
-    logic = ctx.attr._wasm32_logic[LogicInfo]
+    use_custom_logic = ctx.attr.logic.label != Label("//bazel:checked_logic")
+    logic = ctx.attr.logic[LogicInfo] if use_custom_logic else ctx.attr._wasm32_logic[LogicInfo]
+    logic_extra_deps = [logic.checked_libs] if use_custom_logic else []
     logic_words = _wasm_logic_words(logic)
     verdict_depth = getattr(ctx.attr, "verdict_type_depth", 128)
     flags = wasm_crate_flags(ctx, "verdict", library_crates, verdict_depth = verdict_depth)
@@ -590,7 +615,7 @@ def wasm_prove_and_compile(ctx, proof, direct_crates, transitive_interfaces, lib
         stage_inputs = stage,
         collect_outputs = {"client.wasm": wasm},
         extra_inputs = extra_inputs,
-        transitive_inputs = [logic.sources, proof.wasm_sources],
+        transitive_inputs = [logic.sources, proof.wasm_sources] + logic_extra_deps,
         progress_message = "Linking wasm32 verdict of %{label}",
     )
     return wasm

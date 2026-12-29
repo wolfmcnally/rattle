@@ -1,0 +1,93 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Model projections from runtime MIR AST structs in `wasm_lower` to `RattleLanguage.Syntax`.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.wasm_lower.types use
+    MirBinOp, MirBody, MirFunction, MirOperand, MirRvalue, MirStmt, MirTy
+use RattleLanguage.Syntax as L
+from RattleLanguage.Options use is_some
+from RattleWasmRefinement.Lowering use bool_binop_instr, u32_binop_instr, u8_binop_instr
+from std.Bool use Bool
+from std.List use List, [], map, ◌∷◌
+
+abbrev pub ty_of : MirTy → L.Ty
+ty_of MirTy.Bool = L.Ty.bool
+ty_of MirTy.U8 = L.Ty.int L.u8
+ty_of MirTy.U32 = L.Ty.int L.u32
+ty_of MirTy.Unsupported = L.Ty.unit
+
+abbrev pub operand_of : MirOperand → L.Operand
+operand_of (MirOperand.Copy l) = L.copy l
+operand_of (MirOperand.Const ty bits) = L.constant (ty_of ty) bits
+
+abbrev pub binop_of : MirBinOp → L.BinaryOp
+binop_of MirBinOp.AddWrap = L.add L.wrapping
+binop_of MirBinOp.SubWrap = L.sub L.wrapping
+binop_of MirBinOp.MulWrap = L.mul L.wrapping
+binop_of MirBinOp.BitAnd = L.BinaryOp.bit_and
+binop_of MirBinOp.BitOr = L.BinaryOp.bit_or
+binop_of MirBinOp.BitXor = L.BinaryOp.bit_xor
+binop_of MirBinOp.ShlWrap = L.shl L.wrapping
+binop_of MirBinOp.ShrWrap = L.shr L.wrapping
+binop_of MirBinOp.Eq = L.eq
+binop_of MirBinOp.Ne = L.ne
+binop_of MirBinOp.Lt = L.lt
+binop_of MirBinOp.Le = L.le
+binop_of MirBinOp.Gt = L.gt
+binop_of MirBinOp.Ge = L.ge
+binop_of MirBinOp.Unsupported = L.copy_sign
+
+abbrev pub has_u32_binop : MirBinOp → Bool
+has_u32_binop bop = is_some (u32_binop_instr (binop_of bop))
+
+abbrev pub has_u8_binop : MirBinOp → Bool
+has_u8_binop bop = is_some (u8_binop_instr (binop_of bop))
+
+abbrev pub has_bool_binop : MirBinOp → Bool
+has_bool_binop bop = is_some (bool_binop_instr (binop_of bop))
+
+abbrev pub rvalue_of : MirRvalue → L.Rvalue
+rvalue_of (MirRvalue.Use arg) = L.operand (operand_of arg)
+rvalue_of (MirRvalue.NotBool arg) = L.unary L.UnaryOp.not L.Ty.bool (operand_of arg)
+rvalue_of (MirRvalue.Binary bop ty a b) =
+    L.Rvalue.binary (binop_of bop) (ty_of ty) (operand_of a) (operand_of b)
+rvalue_of (MirRvalue.Cast from_ty to_ty arg) =
+    L.cast (ty_of from_ty) (ty_of to_ty) (operand_of arg)
+rvalue_of (MirRvalue.TruncCast from_ty to_ty arg) =
+    L.truncating_cast (ty_of from_ty) (ty_of to_ty) (operand_of arg)
+rvalue_of MirRvalue.Unsupported = L.size_of L.Ty.unit
+
+abbrev mutual
+  pub stmt_of : MirStmt → L.Statement
+  stmt_of (MirStmt.Assign dst rv) = L.assign dst (rvalue_of rv)
+  stmt_of (MirStmt.Cond c thn els) =
+      L.Statement.cond (operand_of c) (body_of thn) (body_of els)
+  stmt_of (MirStmt.Block body) = L.block (body_of body)
+  stmt_of (MirStmt.Loop body) = L.loop (body_of body)
+  stmt_of (MirStmt.Exit k) = L.exit k
+  stmt_of (MirStmt.Return arg) = L.return (operand_of arg)
+  stmt_of (MirStmt.Label id) = L.label id
+  stmt_of MirStmt.AbortUser = L.Statement.abort L.user_abort
+  stmt_of MirStmt.Unreachable = L.unreachable
+  stmt_of MirStmt.Unsupported = L.Statement.abort L.stack_overflow
+
+  pub body_of : MirBody → L.Body
+  body_of MirBody.Skip = L.skip
+  body_of (MirBody.Seq first rest) = L.seq (stmt_of first) (body_of rest)
+
+abbrev pub dummy_terms : ℕ → List L.Term
+dummy_terms zero = []
+dummy_terms (suc n) = L.type_term L.Ty.unit ∷ dummy_terms n
+
+abbrev pub func_of : MirFunction → L.Function
+func_of f = record {
+  generics = record {
+    parameter_count = f.generic_param_count;
+    terms = dummy_terms f.generic_term_count;
+  };
+  parameters = map ty_of f.parameters;
+  result = ty_of f.result;
+  variables = map ty_of f.variables;
+  body = body_of f.body;
+}

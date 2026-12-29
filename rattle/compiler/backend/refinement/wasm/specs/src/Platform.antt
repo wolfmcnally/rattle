@@ -1,0 +1,65 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Closed freestanding Wasm32 platform definitions, matching RattleStatements.Linking.Bare
+-- and RattleStatements.Linking.Launching.no_loader definitionally.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Platform use Buffer, Footprint, SystemCall
+from RattleGuarantees.Verified use Loader
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Target use is_report
+from RattleLanguage.Value use Value, int, ptr
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl
+
+abbrev pub no_buffer : Buffer
+no_buffer = record { start = null; size = 0 }
+
+abbrev pub report_footprint : (operands : List Value) → Option Footprint
+report_footprint [ ptr start, int _ (pos size) ] =
+    some (record {
+      arguments = [ size ];
+      sent = [ record { start = start; size = size } ];
+      filled = [];
+    })
+report_footprint _ = none
+
+abbrev pub is_zero : ℤ → Bool
+is_zero (pos n) = eqb n 0
+is_zero (negsuc _) = false
+
+-- Matches RattleStatements.Linking.Bare.silent_report definitionally.
+abbrev pub silent_report : SystemCall
+silent_report = record {
+  header = λ _. no_buffer;
+  list = λ _ _. no_buffer;
+  footprint = λ _ _. report_footprint;
+  accepts = λ _. true;
+  exits = false;
+  allows = λ _ call. is_zero call.result;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+-- Matches RattleStatements.Linking.Bare.bare_calls definitionally.
+abbrev pub bare_wasm_calls : (name : String) → Option SystemCall
+bare_wasm_calls name = cond (is_report name) (some silent_report) none
+
+-- Matches RattleStatements.Linking.Launching.no_loader.launcher.loader definitionally.
+abbrev pub bare_wasm_loader : Loader (Unit {0})
+bare_wasm_loader = record { may_give = λ _. true; statics = λ _. []; exports = [] }
+
+-- Freestanding Wasm32 runtime configuration (no threads, no AVX-512, no Linux launch inputs).
+abbrev pub wasm_runtime_config : (stack_size : ℕ) → RuntimeConfig
+wasm_runtime_config stack_size = record {
+  stack_size = stack_size;
+  thread_overhead = 0;
+  table_space = 0;
+  uses_avx512 = false;
+  inputs = none;
+}

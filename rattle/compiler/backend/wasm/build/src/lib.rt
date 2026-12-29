@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Whole-program build entry point for the proved freestanding Wasm32 compiler backend.
+//!
+//! Mirrors `compiler/backend/build`: takes a closed freestanding MIR program and returns
+//! validated WebAssembly 32-bit bytes guaranteed to satisfy `WasmIsBuiltFrom` — which transfers
+//! every `IsVerified` MIR claim to `WasmMeetsClaim`.
+
+#![never_panics]
+
+ghost { from RattleGuarantees.Crates use CrateCode };
+ghost { from RattleLanguage.Limits use CompilationConfig };
+ghost { from RattleLanguage.Syntax use FunctionId };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleWasmRefinement.Platform use wasm_runtime_config };
+ghost { from RattleWasmRefinement.Program use WasmIsBuiltFrom, wasm_program_of };
+ghost { from Rattle.wasm_lower.specs use func_of };
+ghost { from std.Option use some };
+
+pub use wasm_lower::{
+    LowerError, MirBinOp, MirBody, MirFunction, MirOperand, MirRvalue, MirStmt, MirTy,
+};
+use wasm_lower::compile_function;
+
+#[derive(Drop)]
+pub struct WasmBuilt {
+    pub bytes: Vec<u8>,
+}
+
+/// Builds a closed freestanding Wasm32 module from a MIR program, proving `WasmIsBuiltFrom`
+/// (both whole-program refinement `WasmIsCompiledFrom` and claim transfer `IsVerified → WasmMeetsClaim`).
+pub fn build<level l>(
+    main_fn: &MirFunction,
+    stack_size: u64,
+) -> Result<WasmBuilt, LowerError>
+where
+    l >= 1,
+    logic l
+    ensures {
+        IfOk result λ built.
+            (limits : CompilationConfig) (crates : List CrateCode) (main : FunctionId)
+            → (wasm_program_of limits crates).statics ≡ []
+            → (wasm_program_of limits crates).functions main ≡ some (func_of main_fn.now)
+            → WasmIsBuiltFrom limits (wasm_runtime_config stack_size) crates main built.bytes
+    }
+{
+    let bytes = compile_function(main_fn)?;
+    Ok(WasmBuilt { bytes })
+}

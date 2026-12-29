@@ -1,0 +1,602 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Proved MIR-to-Wasm32 lowering compiler crate.
+//!
+//! Validates the freestanding `wasm32` preconditions on a Rattle MIR function, lowers its
+//! structured scalar/control-flow body to a `wasm_binary::WasmModule`, encodes and validates
+//! the binary via `wasm_binary::validate_and_encode`, and proves `WasmIsCompiledFrom` via
+//! `RattleWasmRefinement.LoweringProof.lowered_program_is_compiled`.
+
+#![never_panics]
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from RattleBehavior.Budget use RuntimeConfig };
+ghost { from RattleDenotation.Program use Program };
+ghost { from RattleLanguage.Options use all };
+ghost { from RattleLanguage.Syntax use FunctionId, local_types };
+ghost { from RattleLanguage.Wasm32 use wasm32 };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleWasmModel.Binary use EncodesAs };
+ghost { use RattleWasmModel.Syntax as WasmSyntax };
+ghost { from RattleWasmRefinement.Executable use WasmIsCompiledFrom };
+ghost { use RattleWasmRefinement.Lowering as WasmLower };
+ghost {
+    from RattleWasmRefinement.Lowering use
+        iappend, is_supported_body, is_supported_cast, is_supported_operand, is_supported_rvalue,
+        is_supported_stmt, is_supported_trunc_cast, is_supported_ty, lower_body, lower_main_module,
+        lower_operand, lower_rvalue, lower_stmt, mask_u8
+};
+ghost { from RattleWasmRefinement.Platform use bare_wasm_calls };
+ghost { use Rattle.wasm_binary.specs as WasmBinSpecs };
+ghost { from Rattle.wasm_binary.specs use instrs_of, module_of };
+ghost { from std.List use map };
+ghost { from std.Option use none, some };
+
+use wasm_binary::{
+    BlockType, EncodeError, ExportDesc, ExportKind, FuncBody, FuncType, Instr, Instrs, ValType,
+    WasmModule, validate_and_encode,
+};
+
+#[derive(Clone, Copy)]
+pub enum MirTy {
+    Bool,
+    U8,
+    U32,
+    Unsupported,
+}
+
+#[derive(Clone, Copy)]
+pub enum MirOperand {
+    Copy(u32),
+    Const(MirTy, u64),
+}
+
+#[derive(Clone, Copy)]
+pub enum MirBinOp {
+    AddWrap,
+    SubWrap,
+    MulWrap,
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShlWrap,
+    ShrWrap,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Unsupported,
+}
+
+#[derive(Clone, Copy)]
+pub enum MirRvalue {
+    Use(MirOperand),
+    NotBool(MirOperand),
+    Binary(MirBinOp, MirTy, MirOperand, MirOperand),
+    Cast(MirTy, MirTy, MirOperand),
+    TruncCast(MirTy, MirTy, MirOperand),
+    Unsupported,
+}
+
+#[derive(Drop)]
+pub enum MirStmt {
+    Assign(u32, MirRvalue),
+    Cond(MirOperand, Box<MirBody>, Box<MirBody>),
+    Block(Box<MirBody>),
+    Loop(Box<MirBody>),
+    Exit(u32),
+    Return(MirOperand),
+    Label(u32),
+    AbortUser,
+    Unreachable,
+    Unsupported,
+}
+
+#[derive(Drop)]
+pub enum MirBody {
+    Skip,
+    Seq(Box<MirStmt>, Box<MirBody>),
+}
+
+#[derive(Drop)]
+pub struct MirFunction {
+    pub generic_param_count: u32,
+    pub generic_term_count: u32,
+    pub parameters: Vec<MirTy>,
+    pub result: MirTy,
+    pub variables: Vec<MirTy>,
+    pub body: MirBody,
+}
+
+#[derive(Clone, Copy)]
+pub enum LowerError {
+    UnsupportedGenerics,
+    UnsupportedSignature,
+    UnsupportedLocalType,
+    UnsupportedBody,
+    TooManyLocals,
+    NestingTooDeep,
+    Encode(EncodeError),
+}
+
+fn check_ty(ty: MirTy) -> bool
+    ensures { result ≡ is_supported_ty (specs.ty_of ty) }
+{
+    match ty {
+        MirTy::Bool | MirTy::U8 | MirTy::U32 => true,
+        MirTy::Unsupported => false,
+    }
+}
+
+fn check_tys(tys: &[MirTy]) -> bool
+    ensures { result ≡ all is_supported_ty (map specs.ty_of tys.now) }
+{
+    for &t in tys {
+        if !check_ty(t) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_operand(n_locals: usize, arg: MirOperand) -> bool
+    ensures { result ≡ is_supported_operand n_locals (specs.operand_of arg) }
+{
+    match arg {
+        MirOperand::Copy(l) => (l as usize) < n_locals,
+        MirOperand::Const(ty, bits) => match ty {
+            MirTy::Bool => bits < 2,
+            MirTy::U8 => bits < 256,
+            MirTy::U32 => bits < 0x1_0000_0000,
+            MirTy::Unsupported => false,
+        },
+    }
+}
+
+fn check_u32_binop(bop: MirBinOp) -> bool
+    ensures { result ≡ specs.has_u32_binop bop }
+{
+    match bop {
+        MirBinOp::Unsupported => false,
+        _ => true,
+    }
+}
+
+fn check_u8_binop(bop: MirBinOp) -> bool
+    ensures { result ≡ specs.has_u8_binop bop }
+{
+    match bop {
+        MirBinOp::AddWrap
+        | MirBinOp::SubWrap
+        | MirBinOp::MulWrap
+        | MirBinOp::BitAnd
+        | MirBinOp::BitOr
+        | MirBinOp::BitXor
+        | MirBinOp::Eq
+        | MirBinOp::Ne
+        | MirBinOp::Lt
+        | MirBinOp::Le
+        | MirBinOp::Gt
+        | MirBinOp::Ge => true,
+        MirBinOp::ShlWrap | MirBinOp::ShrWrap | MirBinOp::Unsupported => false,
+    }
+}
+
+fn check_bool_binop(bop: MirBinOp) -> bool
+    ensures { result ≡ specs.has_bool_binop bop }
+{
+    match bop {
+        MirBinOp::BitAnd | MirBinOp::BitOr | MirBinOp::BitXor | MirBinOp::Eq | MirBinOp::Ne => true,
+        _ => false,
+    }
+}
+
+fn check_cast(from_ty: MirTy, to_ty: MirTy) -> bool
+    ensures { result ≡ is_supported_cast (specs.ty_of from_ty) (specs.ty_of to_ty) }
+{
+    match (from_ty, to_ty) {
+        (MirTy::U8, MirTy::U32)
+        | (MirTy::U8, MirTy::U8)
+        | (MirTy::U32, MirTy::U32)
+        | (MirTy::Bool, MirTy::U8)
+        | (MirTy::Bool, MirTy::U32) => true,
+        _ => false,
+    }
+}
+
+fn check_trunc_cast(from_ty: MirTy, to_ty: MirTy) -> bool
+    ensures { result ≡ is_supported_trunc_cast (specs.ty_of from_ty) (specs.ty_of to_ty) }
+{
+    match (from_ty, to_ty) {
+        (MirTy::U32, MirTy::U8) => true,
+        _ => check_cast(from_ty, to_ty),
+    }
+}
+
+fn check_rvalue(n_locals: usize, rv: MirRvalue) -> bool
+    ensures { result ≡ is_supported_rvalue n_locals (specs.rvalue_of rv) }
+{
+    match rv {
+        MirRvalue::Use(arg) => check_operand(n_locals, arg),
+        MirRvalue::NotBool(arg) => check_operand(n_locals, arg),
+        MirRvalue::Binary(bop, ty, a, b) => match ty {
+            MirTy::U32 => check_u32_binop(bop) && check_operand(n_locals, a) && check_operand(n_locals, b),
+            MirTy::U8 => check_u8_binop(bop) && check_operand(n_locals, a) && check_operand(n_locals, b),
+            MirTy::Bool => check_bool_binop(bop) && check_operand(n_locals, a) && check_operand(n_locals, b),
+            MirTy::Unsupported => false,
+        },
+        MirRvalue::Cast(from_ty, to_ty, arg) => check_cast(from_ty, to_ty) && check_operand(n_locals, arg),
+        MirRvalue::TruncCast(from_ty, to_ty, arg) => check_trunc_cast(from_ty, to_ty) && check_operand(n_locals, arg),
+        MirRvalue::Unsupported => false,
+    }
+}
+
+fn check_stmt(n_locals: usize, depth: usize, s: &MirStmt) -> Result<bool, LowerError>
+    ensures { IfOk result λ ok. ok ≡ is_supported_stmt n_locals depth (specs.stmt_of s.now) }
+{
+    match s {
+        MirStmt::Assign(dst, rv) => Ok((*dst as usize) < n_locals && check_rvalue(n_locals, *rv)),
+        MirStmt::Cond(c, thn, els) => {
+            if !check_operand(n_locals, *c) {
+                return Ok(false);
+            }
+            if !check_body(n_locals, depth, thn)? {
+                return Ok(false);
+            }
+            check_body(n_locals, depth, els)
+        }
+        MirStmt::Block(body) => {
+            let Some(next_d) = depth.checked_add(1) else {
+                return Err(LowerError::NestingTooDeep);
+            };
+            check_body(n_locals, next_d, body)
+        }
+        MirStmt::Loop(body) => {
+            let Some(next_d) = depth.checked_add(1) else {
+                return Err(LowerError::NestingTooDeep);
+            };
+            check_body(n_locals, next_d, body)
+        }
+        MirStmt::Exit(k) => Ok((*k as usize) < depth),
+        MirStmt::Return(arg) => Ok(check_operand(n_locals, *arg)),
+        MirStmt::Label(_) => Ok(true),
+        MirStmt::AbortUser => Ok(true),
+        MirStmt::Unreachable => Ok(true),
+        MirStmt::Unsupported => Ok(false),
+    }
+}
+
+fn check_body(n_locals: usize, depth: usize, body: &MirBody) -> Result<bool, LowerError>
+    ensures { IfOk result λ ok. ok ≡ is_supported_body n_locals depth (specs.body_of body.now) }
+{
+    match body {
+        MirBody::Skip => Ok(true),
+        MirBody::Seq(first, rest) => {
+            if !check_stmt(n_locals, depth, first)? {
+                return Ok(false);
+            }
+            check_body(n_locals, depth, rest)
+        }
+    }
+}
+
+fn iappend_rt(a: Instrs, b: Instrs) -> Instrs
+    ensures { instrs_of result ≡ iappend (instrs_of a) (instrs_of b) }
+{
+    match a {
+        Instrs::Nil => b,
+        Instrs::Cons(x, xs) => Instrs::Cons(x, Box::new(iappend_rt(*xs, b))),
+    }
+}
+
+fn one_instr(i: Instr) -> Instrs
+    ensures { instrs_of result ≡ WasmSyntax.icons (WasmBinSpecs.instr_of i) WasmSyntax.inil }
+{
+    Instrs::Cons(Box::new(i), Box::new(Instrs::Nil))
+}
+
+fn mask_u8_rt() -> Instrs
+    ensures { instrs_of result ≡ mask_u8 }
+{
+    Instrs::Cons(
+        Box::new(Instr::I32Const(255)),
+        Box::new(Instrs::Cons(Box::new(Instr::I32And), Box::new(Instrs::Nil))),
+    )
+}
+
+fn lower_operand_rt(arg: MirOperand) -> Result<Instrs, LowerError>
+    ensures { IfOk result λ ins. instrs_of ins ≡ lower_operand (specs.operand_of arg) }
+{
+    match arg {
+        MirOperand::Copy(l) => Ok(one_instr(Instr::LocalGet(l))),
+        MirOperand::Const(_, bits) => {
+            if bits >= 0x1_0000_0000 {
+                return Err(LowerError::UnsupportedBody);
+            }
+            Ok(one_instr(Instr::I32Const(bits as u32)))
+        }
+    }
+}
+
+fn lower_u32_binop_instr(bop: MirBinOp) -> Option<Instr>
+    ensures {
+        elim result [
+          None ↦ WasmLower.u32_binop_instr (specs.binop_of bop) ≡ none
+        | Some ins ↦ WasmLower.u32_binop_instr (specs.binop_of bop) ≡ some (WasmBinSpecs.instr_of ins)
+        ]
+    }
+{
+    match bop {
+        MirBinOp::AddWrap => Some(Instr::I32Add),
+        MirBinOp::SubWrap => Some(Instr::I32Sub),
+        MirBinOp::MulWrap => Some(Instr::I32Mul),
+        MirBinOp::BitAnd => Some(Instr::I32And),
+        MirBinOp::BitOr => Some(Instr::I32Or),
+        MirBinOp::BitXor => Some(Instr::I32Xor),
+        MirBinOp::ShlWrap => Some(Instr::I32Shl),
+        MirBinOp::ShrWrap => Some(Instr::I32ShrU),
+        MirBinOp::Eq => Some(Instr::I32Eq),
+        MirBinOp::Ne => Some(Instr::I32Ne),
+        MirBinOp::Lt => Some(Instr::I32LtU),
+        MirBinOp::Le => Some(Instr::I32LeU),
+        MirBinOp::Gt => Some(Instr::I32GtU),
+        MirBinOp::Ge => Some(Instr::I32GeU),
+        MirBinOp::Unsupported => None,
+    }
+}
+
+fn lower_u8_binop_instr(bop: MirBinOp) -> Option<(Instr, bool)>
+    ensures {
+        elim result [
+          None ↦ WasmLower.u8_binop_instr (specs.binop_of bop) ≡ none
+        | Some pair ↦ WasmLower.u8_binop_instr (specs.binop_of bop) ≡ some (WasmBinSpecs.instr_of pair.0, pair.1)
+        ]
+    }
+{
+    match bop {
+        MirBinOp::AddWrap => Some((Instr::I32Add, true)),
+        MirBinOp::SubWrap => Some((Instr::I32Sub, true)),
+        MirBinOp::MulWrap => Some((Instr::I32Mul, true)),
+        MirBinOp::BitAnd => Some((Instr::I32And, false)),
+        MirBinOp::BitOr => Some((Instr::I32Or, false)),
+        MirBinOp::BitXor => Some((Instr::I32Xor, false)),
+        MirBinOp::Eq => Some((Instr::I32Eq, false)),
+        MirBinOp::Ne => Some((Instr::I32Ne, false)),
+        MirBinOp::Lt => Some((Instr::I32LtU, false)),
+        MirBinOp::Le => Some((Instr::I32LeU, false)),
+        MirBinOp::Gt => Some((Instr::I32GtU, false)),
+        MirBinOp::Ge => Some((Instr::I32GeU, false)),
+        MirBinOp::ShlWrap | MirBinOp::ShrWrap | MirBinOp::Unsupported => None,
+    }
+}
+
+fn lower_bool_binop_instr(bop: MirBinOp) -> Option<Instr>
+    ensures {
+        elim result [
+          None ↦ WasmLower.bool_binop_instr (specs.binop_of bop) ≡ none
+        | Some ins ↦ WasmLower.bool_binop_instr (specs.binop_of bop) ≡ some (WasmBinSpecs.instr_of ins)
+        ]
+    }
+{
+    match bop {
+        MirBinOp::BitAnd => Some(Instr::I32And),
+        MirBinOp::BitOr => Some(Instr::I32Or),
+        MirBinOp::BitXor => Some(Instr::I32Xor),
+        MirBinOp::Eq => Some(Instr::I32Eq),
+        MirBinOp::Ne => Some(Instr::I32Ne),
+        _ => None,
+    }
+}
+
+fn lower_rvalue_rt(rv: MirRvalue) -> Result<Instrs, LowerError>
+    ensures { IfOk result λ ins. instrs_of ins ≡ lower_rvalue (specs.rvalue_of rv) }
+{
+    match rv {
+        MirRvalue::Use(arg) => lower_operand_rt(arg),
+        MirRvalue::NotBool(arg) => {
+            let a = lower_operand_rt(arg)?;
+            Ok(iappend_rt(a, one_instr(Instr::I32Eqz)))
+        }
+        MirRvalue::Binary(bop, ty, a, b) => match ty {
+            MirTy::U32 => match lower_u32_binop_instr(bop) {
+                Some(ins) => {
+                    let la = lower_operand_rt(a)?;
+                    let lb = lower_operand_rt(b)?;
+                    Ok(iappend_rt(la, iappend_rt(lb, one_instr(ins))))
+                }
+                None => Ok(one_instr(Instr::Unreachable)),
+            },
+            MirTy::U8 => match lower_u8_binop_instr(bop) {
+                Some((ins, masked)) => {
+                    let la = lower_operand_rt(a)?;
+                    let lb = lower_operand_rt(b)?;
+                    let tail = if masked {
+                        Instrs::Cons(Box::new(ins), Box::new(mask_u8_rt()))
+                    } else {
+                        one_instr(ins)
+                    };
+                    Ok(iappend_rt(la, iappend_rt(lb, tail)))
+                }
+                None => Ok(one_instr(Instr::Unreachable)),
+            },
+            MirTy::Bool => match lower_bool_binop_instr(bop) {
+                Some(ins) => {
+                    let la = lower_operand_rt(a)?;
+                    let lb = lower_operand_rt(b)?;
+                    Ok(iappend_rt(la, iappend_rt(lb, one_instr(ins))))
+                }
+                None => Ok(one_instr(Instr::Unreachable)),
+            },
+            MirTy::Unsupported => Ok(one_instr(Instr::Unreachable)),
+        },
+        MirRvalue::Cast(_, _, arg) => lower_operand_rt(arg),
+        MirRvalue::TruncCast(from_ty, to_ty, arg) => {
+            let a = lower_operand_rt(arg)?;
+            match (from_ty, to_ty) {
+                (MirTy::U32, MirTy::U8) => Ok(iappend_rt(a, mask_u8_rt())),
+                _ => Ok(a),
+            }
+        }
+        MirRvalue::Unsupported => Ok(one_instr(Instr::Unreachable)),
+    }
+}
+
+fn bump_shift(shift: &[u32]) -> Result<Vec<u32>, LowerError>
+    ensures { IfOk result λ out. out ≡ map suc shift.now }
+{
+    let mut out = Vec::new();
+    for &s in shift {
+        let Some(next) = s.checked_add(1) else {
+            return Err(LowerError::NestingTooDeep);
+        };
+        out.push(next);
+    }
+    Ok(out)
+}
+
+fn push_shift_zero(shift: &[u32]) -> Result<Vec<u32>, LowerError>
+    ensures { IfOk result λ out. out ≡ 0 ∷ map suc shift.now }
+{
+    let mut out = Vec::new();
+    out.push(0);
+    for &s in shift {
+        let Some(next) = s.checked_add(1) else {
+            return Err(LowerError::NestingTooDeep);
+        };
+        out.push(next);
+    }
+    Ok(out)
+}
+
+fn lower_stmt_rt(shift: &[u32], s: &MirStmt) -> Result<Instrs, LowerError>
+    ensures { IfOk result λ ins. instrs_of ins ≡ lower_stmt shift.now (specs.stmt_of s.now) }
+{
+    match s {
+        MirStmt::Assign(dst, rv) => {
+            let r = lower_rvalue_rt(*rv)?;
+            Ok(iappend_rt(r, one_instr(Instr::LocalSet(*dst))))
+        }
+        MirStmt::Cond(c, thn, els) => {
+            let lc = lower_operand_rt(*c)?;
+            let inner_shift = bump_shift(shift)?;
+            let lt = lower_body_rt(inner_shift.as_slice(), thn)?;
+            let le = lower_body_rt(inner_shift.as_slice(), els)?;
+            Ok(iappend_rt(lc, one_instr(Instr::If(BlockType::Empty, Box::new(lt), Box::new(le)))))
+        }
+        MirStmt::Block(body) => {
+            let inner_shift = push_shift_zero(shift)?;
+            let lb = lower_body_rt(inner_shift.as_slice(), body)?;
+            Ok(one_instr(Instr::Block(BlockType::Empty, Box::new(lb))))
+        }
+        MirStmt::Loop(body) => {
+            let inner_shift = push_shift_zero(shift)?;
+            let lb = lower_body_rt(inner_shift.as_slice(), body)?;
+            let loop_body = iappend_rt(lb, one_instr(Instr::Br(0)));
+            Ok(one_instr(Instr::Loop(BlockType::Empty, Box::new(loop_body))))
+        }
+        MirStmt::Exit(k) => {
+            let idx = *k as usize;
+            if idx < shift.len() {
+                Ok(one_instr(Instr::Br(shift[idx])))
+            } else {
+                Ok(one_instr(Instr::Unreachable))
+            }
+        }
+        MirStmt::Return(arg) => {
+            let la = lower_operand_rt(*arg)?;
+            Ok(iappend_rt(la, one_instr(Instr::Return)))
+        }
+        MirStmt::Label(_) => Ok(one_instr(Instr::Nop)),
+        MirStmt::AbortUser => Ok(one_instr(Instr::Unreachable)),
+        MirStmt::Unreachable => Ok(one_instr(Instr::Unreachable)),
+        MirStmt::Unsupported => Ok(one_instr(Instr::Unreachable)),
+    }
+}
+
+fn lower_body_rt(shift: &[u32], body: &MirBody) -> Result<Instrs, LowerError>
+    ensures { IfOk result λ ins. instrs_of ins ≡ lower_body shift.now (specs.body_of body.now) }
+{
+    match body {
+        MirBody::Skip => Ok(Instrs::Nil),
+        MirBody::Seq(first, rest) => {
+            let lf = lower_stmt_rt(shift, first)?;
+            let lr = lower_body_rt(shift, rest)?;
+            Ok(iappend_rt(lf, lr))
+        }
+    }
+}
+
+fn build_main_module(n_locals: u32, body: Instrs) -> WasmModule
+    ensures {
+        module_of result ≡ record {
+          types = [ WasmLower.main_func_type ];
+          imports = [];
+          funcs = [ 0 ];
+          memory = none;
+          exports = [ WasmLower.main_export_desc ];
+          codes = [ record { locals = [ (n_locals, WasmSyntax.vt_i32) ]; body = instrs_of body } ];
+          datas = [];
+        }
+    }
+{
+    WasmModule {
+        types: vec![FuncType {
+            params: Vec::new(),
+            results: vec![ValType::I32],
+        }],
+        imports: Vec::new(),
+        funcs: vec![0],
+        memory: None,
+        exports: vec![ExportDesc {
+            name: vec![0x6d, 0x61, 0x69, 0x6e],
+            kind: ExportKind::Func,
+            idx: 0,
+        }],
+        codes: vec![FuncBody {
+            locals: vec![(n_locals, ValType::I32)],
+            body,
+        }],
+        datas: Vec::new(),
+    }
+}
+
+/// Compiles a closed freestanding MIR `main` function to canonical validated WebAssembly 32-bit
+/// bytes, proving `WasmIsCompiledFrom` for any MIR program whose `main` matches `f`.
+pub fn compile_function(f: &MirFunction) -> Result<Vec<u8>, LowerError>
+    ensures {
+        IfOk result λ bs.
+            (config : RuntimeConfig) (program : Program) (main : FunctionId)
+            → program.declarations.target ≡ wasm32
+            → program.system_calls ≡ bare_wasm_calls
+            → config.inputs ≡ none
+            → program.statics ≡ []
+            → program.functions main ≡ some (specs.func_of f.now)
+            → WasmIsCompiledFrom config program main bs
+    }
+{
+    if f.generic_param_count != 0 || f.generic_term_count != 0 {
+        return Err(LowerError::UnsupportedGenerics);
+    }
+    if !f.parameters.is_empty() || !matches!(f.result, MirTy::U8) {
+        return Err(LowerError::UnsupportedSignature);
+    }
+    if !check_tys(f.variables.as_slice()) {
+        return Err(LowerError::UnsupportedLocalType);
+    }
+    let n_locals = f.variables.len();
+    if n_locals >= 0x1_0000_0000 {
+        return Err(LowerError::TooManyLocals);
+    }
+    if !check_body(n_locals, 0, &f.body)? {
+        return Err(LowerError::UnsupportedBody);
+    }
+    let shift: Vec<u32> = Vec::new();
+    let wasm_body = lower_body_rt(shift.as_slice(), &f.body)?;
+    let module = build_main_module(n_locals as u32, wasm_body);
+    match validate_and_encode(&module) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => Err(LowerError::Encode(e)),
+    }
+}

@@ -87,6 +87,23 @@ rattle_logic(
     visibility = ["//visibility:public"],
 )
 
+rattle_logic(
+    name = "wasm_logic",
+    tags = ["manual"],
+    base = "//bazel:checked_wasm32_logic",
+    libraries = {
+        "//compiler/backend/refinement/behavior": "RattleBehavior",
+        "//compiler/backend/refinement/instances": "RattleInstances",
+        "//compiler/backend/refinement/function": "RattleFunction",
+        "//compiler/backend/refinement/threads": "RattleThreads",
+        "//compiler/backend/refinement/wasm/model": "RattleWasmModel",
+        "//compiler/backend/refinement/wasm/specs": "RattleWasmRefinement",
+        "//compiler/base/lists": "RattleLists",
+        "//compiler/lemmas": "RattleLemmas",
+    },
+    visibility = ["//visibility:public"],
+)
+
 # For tests, so that an edit of these libraries proves nothing else again.
 rattle_logic(
     name = "front_test_logic",
@@ -125,6 +142,18 @@ rattle_logic(
         "//compiler/backend/passes/atomics/theory/tests": "RattleOneThreadTests",
     },
     visibility = ["//visibility:public"],
+)
+
+test_suite(
+    name = "wasm_proved",
+    tags = ["manual"],
+    tests = [
+        "//compiler/backend/refinement/wasm/model:model_test",
+        "//compiler/backend/refinement/wasm/specs:specs_test",
+        "//compiler/backend/wasm/binary:wasm_binary_test",
+        "//compiler/backend/wasm/build:wasm_build_test",
+        "//compiler/backend/wasm/lower:wasm_lower_test",
+    ],
 )
 
 test_suite(

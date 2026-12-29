@@ -1,0 +1,9 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whole-program Wasm32 build specification re-exports.
+
+pub from RattleWasmRefinement.Claim use WasmMeetsClaim, wasm_meets_of_compiled
+pub from RattleWasmRefinement.Executable use WasmIsCompiledFrom
+pub from RattleWasmRefinement.Platform use bare_wasm_calls, bare_wasm_loader, wasm_runtime_config
+pub from RattleWasmRefinement.Program use
+    WasmIsBuiltFrom, mk_wasm_is_built_from, wasm_meets_any_claim, wasm_program_of

@@ -1,0 +1,11 @@
+{
+  "name": "RattleWasmModel",
+  "mounts": {
+    "collections": "../../../../../antt/port/collections",
+    "native": "../../../../../antt/lib/native",
+    "seplogic": "../../../../../antt/port/seplogic",
+    "std": "../../../../../antt/lib",
+    "text": "../../../../../antt/lib/native-text"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

@@ -33,7 +33,7 @@ projects=$(find "$work/tree" -name antt-project.json -exec cat {} +)
 for name in "${axioms[@]}"; do
   projects=${projects//"\"$name\""/}
 done
-projects=$(sed -zE 's/"axioms": *\[[,[:space:]]*\]//g' <<< "$projects")
+projects=$(tr '\n' ' ' <<< "$projects" | sed -E 's/"axioms": *\[[,[:space:]]*\]//g')
 if [[ $projects =~ axioms|\\ ]]; then
   echo "$folder: a project file can't have a backslash, or any \"axioms\" but ${axioms[*]}" >&2
   exit 1
@@ -41,7 +41,7 @@ fi
 
 mkdir "$work/cache"
 for checked; do
-  find "$PWD/$checked" -name '*.oantt' -exec ln -sft "$work/cache" {} +
+  find "$PWD/$checked" -name '*.oantt' -exec sh -c 'dir=$1; shift; for f; do ln -sf "$f" "$dir/"; done' _ "$work/cache" {} +
 done
 
 antt=$PWD/$antt
@@ -51,4 +51,4 @@ if ! said=$(cd "$work/tree" && ANTT_CACHE_DIR=$work/cache "$antt" check -j "$job
 fi
 # Only the antt that rechecks a release prints such lines.
 grep '^KERNELS' <<<"$said" >&2 || true
-find "$work/cache" -maxdepth 1 -type f -name '*.oantt' -exec mv -t "$out" {} +
+find "$work/cache" -maxdepth 1 -type f -name '*.oantt' -exec sh -c 'dir=$1; shift; for f; do mv "$f" "$dir/"; done' _ "$out" {} +

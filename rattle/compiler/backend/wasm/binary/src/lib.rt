@@ -1,0 +1,862 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Proved canonical WebAssembly 32-bit binary encoder and structural validator.
+//!
+//! Every emitted module byte vector is proved to match `RattleWasmModel.Binary.encode_module`,
+//! pass structural validation (`ValidModule` + `HasMainExport`), and uphold Harvard
+//! code/memory separation (`HasNoWritableCode`).
+
+#![never_panics]
+
+ghost {
+    from RattleWasmModel.Binary use
+        EncodesAs, encode_blocktype, encode_data_seg, encode_export, encode_func_body,
+        encode_functype, encode_import, encode_instr, encode_instrs, encode_local_group,
+        encode_memarg, encode_memlimits, encode_module, encode_name, encode_opt_section,
+        encode_s32, encode_s64, encode_section, encode_sleb_neg, encode_sleb_pos, encode_u32,
+        encode_u32_go, encode_valtype, encode_valtypes, encode_vec, wasm_magic
+};
+ghost { from RattleWasmModel.Semantics use Loadable };
+ghost { use RattleWasmModel.Syntax as WasmSyntax };
+ghost {
+    from RattleWasmModel.Validate use
+        AllDataInBounds, AllExportsValid, AllFuncTypesValid, AllImportTypesValid, ExportValid,
+        HasMainExport, HasNoWritableCode, MAX_WASM_PAGES, PAGE_SIZE, ValidMemLimits, ValidModule,
+        name_main
+};
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from native.List use get_elem? };
+ghost { from std.List use map };
+ghost { from std.Option use none, some };
+
+#[derive(Clone, Copy)]
+pub enum ValType {
+    I32,
+    I64,
+}
+
+#[derive(Clone, Copy)]
+pub enum BlockType {
+    Empty,
+    Val(ValType),
+}
+
+#[derive(Drop)]
+pub struct FuncType {
+    pub params: Vec<ValType>,
+    pub results: Vec<ValType>,
+}
+
+#[derive(Clone, Copy)]
+pub struct MemLimits {
+    pub min_pages: u32,
+    pub max_pages: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub enum ImportKind {
+    Func(u32),
+}
+
+#[derive(Drop)]
+pub struct ImportDesc {
+    pub mod_name: Vec<u8>,
+    pub field_name: Vec<u8>,
+    pub kind: ImportKind,
+}
+
+#[derive(Clone, Copy)]
+pub enum ExportKind {
+    Func,
+    Mem,
+}
+
+#[derive(Drop)]
+pub struct ExportDesc {
+    pub name: Vec<u8>,
+    pub kind: ExportKind,
+    pub idx: u32,
+}
+
+#[derive(Drop)]
+pub struct DataSeg {
+    pub offset: u32,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub enum Instrs {
+    Nil,
+    Cons(Box<Instr>, Box<Instrs>),
+}
+
+#[derive(Drop)]
+pub enum Instr {
+    Unreachable,
+    Nop,
+    Block(BlockType, Box<Instrs>),
+    Loop(BlockType, Box<Instrs>),
+    If(BlockType, Box<Instrs>, Box<Instrs>),
+    Br(u32),
+    BrIf(u32),
+    Return,
+    Call(u32),
+    Drop,
+    Select,
+    LocalGet(u32),
+    LocalSet(u32),
+    LocalTee(u32),
+    I32Load(u32, u32),
+    I32Load8U(u32, u32),
+    I64Load(u32, u32),
+    I32Store(u32, u32),
+    I32Store8(u32, u32),
+    I64Store(u32, u32),
+    MemorySize,
+    MemoryGrow,
+    I32Const(u32),
+    I64Const(u64),
+    I32Eqz,
+    I32Eq,
+    I32Ne,
+    I32LtU,
+    I32LtS,
+    I32GtU,
+    I32GtS,
+    I32LeU,
+    I32LeS,
+    I32GeU,
+    I32GeS,
+    I32Add,
+    I32Sub,
+    I32Mul,
+    I32DivU,
+    I32DivS,
+    I32RemU,
+    I32RemS,
+    I32And,
+    I32Or,
+    I32Xor,
+    I32Shl,
+    I32ShrU,
+    I32ShrS,
+    I64Add,
+    I64Sub,
+    I64Mul,
+    I64And,
+    I64Or,
+    I64Xor,
+    I64Shl,
+    I64ShrU,
+    I64ShrS,
+    I32WrapI64,
+    I64ExtendI32U,
+    I64ExtendI32S,
+}
+
+#[derive(Drop)]
+pub struct FuncBody {
+    pub locals: Vec<(u32, ValType)>,
+    pub body: Instrs,
+}
+
+#[derive(Drop)]
+pub struct WasmModule {
+    pub types: Vec<FuncType>,
+    pub imports: Vec<ImportDesc>,
+    pub funcs: Vec<u32>,
+    pub memory: Option<MemLimits>,
+    pub exports: Vec<ExportDesc>,
+    pub codes: Vec<FuncBody>,
+    pub datas: Vec<DataSeg>,
+}
+
+#[derive(Clone, Copy)]
+pub enum EncodeError {
+    FuncCodeCountMismatch,
+    InvalidImportType,
+    InvalidFuncType,
+    InvalidMemLimits,
+    InvalidExport,
+    InvalidDataBounds,
+    MissingMainExport,
+    LengthOverflow,
+}
+
+fn len_u32(n: usize) -> Result<u32, EncodeError>
+    ensures { IfOk result λ v. v ≡ n }
+{
+    match u32::try_from(n) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(EncodeError::LengthOverflow),
+    }
+}
+
+fn push_u32_go(out: &mut Vec<u8>, fuel: u8, n: u32)
+    ensures { out.new ≡ out.old ++ encode_u32_go fuel n }
+{
+    if fuel == 0 {
+        out.push((n % 128) as u8);
+    } else if 127 < n {
+        out.push(((n % 128) + 128) as u8);
+        push_u32_go(out, fuel - 1, n / 128);
+    } else {
+        out.push(n as u8);
+    }
+}
+
+pub fn push_u32(out: &mut Vec<u8>, n: u32)
+    ensures { out.new ≡ out.old ++ encode_u32 n }
+{
+    push_u32_go(out, 5, n);
+}
+
+fn push_sleb_pos(out: &mut Vec<u8>, fuel: u8, n: u64)
+    ensures { out.new ≡ out.old ++ encode_sleb_pos fuel n }
+{
+    if fuel == 0 {
+        out.push((n % 64) as u8);
+    } else if n < 64 {
+        out.push(n as u8);
+    } else {
+        out.push(((n % 128) + 128) as u8);
+        push_sleb_pos(out, fuel - 1, n / 128);
+    }
+}
+
+fn push_sleb_neg(out: &mut Vec<u8>, fuel: u8, rem_bits: u64, bits: u64)
+    requires { rem_bits ≤ 2 ^ 57 }
+    ensures { out.new ≡ out.old ++ encode_sleb_neg fuel rem_bits bits }
+{
+    if fuel == 0 {
+        out.push((bits % 128) as u8);
+    } else {
+        let byte = (bits % 128) as u8;
+        let next = bits / 128;
+        if next + 1 == rem_bits {
+            if 63 < byte {
+                out.push(byte);
+            } else {
+                out.push(byte + 128);
+                out.push(0x7f);
+            }
+        } else {
+            out.push(byte + 128);
+            push_sleb_neg(out, fuel - 1, rem_bits / 128, next);
+        }
+    }
+}
+
+pub fn push_s32(out: &mut Vec<u8>, bits: u32)
+    ensures { out.new ≡ out.old ++ encode_s32 bits }
+{
+    let w = bits as u64;
+    if w < 2147483648 {
+        push_sleb_pos(out, 5, w);
+    } else {
+        push_sleb_neg(out, 5, 33554432, w);
+    }
+}
+
+pub fn push_s64(out: &mut Vec<u8>, bits: u64)
+    ensures { out.new ≡ out.old ++ encode_s64 bits }
+{
+    if bits < 9223372036854775808 {
+        push_sleb_pos(out, 10, bits);
+    } else {
+        push_sleb_neg(out, 10, 144115188075855872, bits);
+    }
+}
+
+fn valtype_byte(v: ValType) -> u8
+    ensures { result ≡ encode_valtype (specs.valtype_of v) }
+{
+    match v {
+        ValType::I32 => 0x7f,
+        ValType::I64 => 0x7e,
+    }
+}
+
+fn blocktype_byte(bt: BlockType) -> u8
+    ensures { result ≡ encode_blocktype (specs.blocktype_of bt) }
+{
+    match bt {
+        BlockType::Empty => 0x40,
+        BlockType::Val(v) => valtype_byte(v),
+    }
+}
+
+fn push_valtypes(out: &mut Vec<u8>, ts: &[ValType])
+    ensures { out.new ≡ out.old ++ encode_valtypes (map specs.valtype_of ts.now) }
+{
+    for &t in ts {
+        out.push(valtype_byte(t));
+    }
+}
+
+fn push_functype(out: &mut Vec<u8>, ft: &FuncType) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. out.new ≡ out.old ++ encode_functype (specs.functype_of ft.now) }
+{
+    let n_params = len_u32(ft.params.len())?;
+    let n_results = len_u32(ft.results.len())?;
+    out.push(0x60);
+    push_u32(out, n_params);
+    push_valtypes(out, ft.params.as_slice());
+    push_u32(out, n_results);
+    push_valtypes(out, ft.results.as_slice());
+    Ok(())
+}
+
+fn push_name(out: &mut Vec<u8>, bs: &[u8]) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. out.new ≡ out.old ++ encode_name bs.now }
+{
+    let n = len_u32(bs.len())?;
+    push_u32(out, n);
+    out.extend_from_slice(bs);
+    Ok(())
+}
+
+fn push_import(out: &mut Vec<u8>, imp: &ImportDesc) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. out.new ≡ out.old ++ encode_import (specs.import_of imp.now) }
+{
+    push_name(out, imp.mod_name.as_slice())?;
+    push_name(out, imp.field_name.as_slice())?;
+    match imp.kind {
+        ImportKind::Func(tidx) => {
+            out.push(0x00);
+            push_u32(out, tidx);
+        }
+    }
+    Ok(())
+}
+
+fn push_memlimits(out: &mut Vec<u8>, lim: MemLimits)
+    ensures { out.new ≡ out.old ++ encode_memlimits (specs.memlimits_of lim) }
+{
+    match lim.max_pages {
+        None => {
+            out.push(0x00);
+            push_u32(out, lim.min_pages);
+        }
+        Some(mx) => {
+            out.push(0x01);
+            push_u32(out, lim.min_pages);
+            push_u32(out, mx);
+        }
+    }
+}
+
+fn push_export(out: &mut Vec<u8>, e: &ExportDesc) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. out.new ≡ out.old ++ encode_export (specs.export_of e.now) }
+{
+    push_name(out, e.name.as_slice())?;
+    match e.kind {
+        ExportKind::Func => out.push(0x00),
+        ExportKind::Mem => out.push(0x02),
+    }
+    push_u32(out, e.idx);
+    Ok(())
+}
+
+fn push_memarg(out: &mut Vec<u8>, align: u32, offset: u32)
+    ensures { out.new ≡ out.old ++ encode_memarg align offset }
+{
+    push_u32(out, align);
+    push_u32(out, offset);
+}
+
+pub fn push_instrs(out: &mut Vec<u8>, instrs: &Instrs)
+    ensures { out.new ≡ out.old ++ encode_instrs (specs.instrs_of instrs.now) }
+{
+    match instrs {
+        Instrs::Nil => {}
+        Instrs::Cons(first, rest) => {
+            push_instr(out, first);
+            push_instrs(out, rest);
+        }
+    }
+}
+
+pub fn push_instr(out: &mut Vec<u8>, instr: &Instr)
+    ensures { out.new ≡ out.old ++ encode_instr (specs.instr_of instr.now) }
+{
+    match instr {
+        Instr::Unreachable => out.push(0x00),
+        Instr::Nop => out.push(0x01),
+        Instr::Block(bt, body) => {
+            out.push(0x02);
+            out.push(blocktype_byte(*bt));
+            push_instrs(out, body);
+            out.push(0x0b);
+        }
+        Instr::Loop(bt, body) => {
+            out.push(0x03);
+            out.push(blocktype_byte(*bt));
+            push_instrs(out, body);
+            out.push(0x0b);
+        }
+        Instr::If(bt, thn, els) => {
+            out.push(0x04);
+            out.push(blocktype_byte(*bt));
+            push_instrs(out, thn);
+            match &**els {
+                Instrs::Nil => {}
+                Instrs::Cons(_, _) => {
+                    out.push(0x05);
+                    push_instrs(out, els);
+                }
+            }
+            out.push(0x0b);
+        }
+        Instr::Br(d) => {
+            out.push(0x0c);
+            push_u32(out, *d);
+        }
+        Instr::BrIf(d) => {
+            out.push(0x0d);
+            push_u32(out, *d);
+        }
+        Instr::Return => out.push(0x0f),
+        Instr::Call(f) => {
+            out.push(0x10);
+            push_u32(out, *f);
+        }
+        Instr::Drop => out.push(0x1a),
+        Instr::Select => out.push(0x1b),
+        Instr::LocalGet(i) => {
+            out.push(0x20);
+            push_u32(out, *i);
+        }
+        Instr::LocalSet(i) => {
+            out.push(0x21);
+            push_u32(out, *i);
+        }
+        Instr::LocalTee(i) => {
+            out.push(0x22);
+            push_u32(out, *i);
+        }
+        Instr::I32Load(a, o) => {
+            out.push(0x28);
+            push_memarg(out, *a, *o);
+        }
+        Instr::I64Load(a, o) => {
+            out.push(0x29);
+            push_memarg(out, *a, *o);
+        }
+        Instr::I32Load8U(a, o) => {
+            out.push(0x2d);
+            push_memarg(out, *a, *o);
+        }
+        Instr::I32Store(a, o) => {
+            out.push(0x36);
+            push_memarg(out, *a, *o);
+        }
+        Instr::I64Store(a, o) => {
+            out.push(0x37);
+            push_memarg(out, *a, *o);
+        }
+        Instr::I32Store8(a, o) => {
+            out.push(0x3a);
+            push_memarg(out, *a, *o);
+        }
+        Instr::MemorySize => {
+            out.push(0x3f);
+            out.push(0x00);
+        }
+        Instr::MemoryGrow => {
+            out.push(0x40);
+            out.push(0x00);
+        }
+        Instr::I32Const(n) => {
+            out.push(0x41);
+            push_s32(out, *n);
+        }
+        Instr::I64Const(n) => {
+            out.push(0x42);
+            push_s64(out, *n);
+        }
+        Instr::I32Eqz => out.push(0x45),
+        Instr::I32Eq => out.push(0x46),
+        Instr::I32Ne => out.push(0x47),
+        Instr::I32LtS => out.push(0x48),
+        Instr::I32LtU => out.push(0x49),
+        Instr::I32GtS => out.push(0x4a),
+        Instr::I32GtU => out.push(0x4b),
+        Instr::I32LeS => out.push(0x4c),
+        Instr::I32LeU => out.push(0x4d),
+        Instr::I32GeS => out.push(0x4e),
+        Instr::I32GeU => out.push(0x4f),
+        Instr::I32Add => out.push(0x6a),
+        Instr::I32Sub => out.push(0x6b),
+        Instr::I32Mul => out.push(0x6c),
+        Instr::I32DivS => out.push(0x6d),
+        Instr::I32DivU => out.push(0x6e),
+        Instr::I32RemS => out.push(0x6f),
+        Instr::I32RemU => out.push(0x70),
+        Instr::I32And => out.push(0x71),
+        Instr::I32Or => out.push(0x72),
+        Instr::I32Xor => out.push(0x73),
+        Instr::I32Shl => out.push(0x74),
+        Instr::I32ShrS => out.push(0x75),
+        Instr::I32ShrU => out.push(0x76),
+        Instr::I64Add => out.push(0x7c),
+        Instr::I64Sub => out.push(0x7d),
+        Instr::I64Mul => out.push(0x7e),
+        Instr::I64And => out.push(0x83),
+        Instr::I64Or => out.push(0x84),
+        Instr::I64Xor => out.push(0x85),
+        Instr::I64Shl => out.push(0x86),
+        Instr::I64ShrS => out.push(0x87),
+        Instr::I64ShrU => out.push(0x88),
+        Instr::I32WrapI64 => out.push(0xa7),
+        Instr::I64ExtendI32S => out.push(0xac),
+        Instr::I64ExtendI32U => out.push(0xad),
+    }
+}
+
+fn push_func_body(out: &mut Vec<u8>, fb: &FuncBody) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. out.new ≡ out.old ++ encode_func_body (specs.funcbody_of fb.now) }
+{
+    let mut payload = Vec::new();
+    let n_locals = len_u32(fb.locals.len())?;
+    push_u32(&mut payload, n_locals);
+    for group in fb.locals.as_slice() {
+        let (cnt, vt) = *group;
+        push_u32(&mut payload, cnt);
+        payload.push(valtype_byte(vt));
+    }
+    push_instrs(&mut payload, &fb.body);
+    payload.push(0x0b);
+    let plen = len_u32(payload.len())?;
+    push_u32(out, plen);
+    out.extend_from_slice(payload.as_slice());
+    Ok(())
+}
+
+fn push_data_seg(out: &mut Vec<u8>, seg: &DataSeg) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. out.new ≡ out.old ++ encode_data_seg (specs.dataseg_of seg.now) }
+{
+    let blen = len_u32(seg.bytes.len())?;
+    out.push(0x00);
+    out.push(0x41);
+    push_s32(out, seg.offset);
+    out.push(0x0b);
+    push_u32(out, blen);
+    out.extend_from_slice(seg.bytes.as_slice());
+    Ok(())
+}
+
+fn push_section(out: &mut Vec<u8>, sid: u8, payload: &[u8]) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. out.new ≡ out.old ++ encode_section sid payload.now }
+{
+    let plen = len_u32(payload.len())?;
+    out.push(sid);
+    push_u32(out, plen);
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+fn push_type_section(out: &mut Vec<u8>, types: &[FuncType]) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _.
+            out.new ≡ out.old ++ encode_opt_section 1 (ltb 0 (length types.now))
+                (encode_vec encode_functype (map specs.functype_of types.now))
+    }
+{
+    if !types.is_empty() {
+        let mut sec = Vec::new();
+        let n = len_u32(types.len())?;
+        push_u32(&mut sec, n);
+        for ft in types {
+            push_functype(&mut sec, ft)?;
+        }
+        push_section(out, 1, sec.as_slice())?;
+    }
+    Ok(())
+}
+
+fn push_import_section(out: &mut Vec<u8>, imports: &[ImportDesc]) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _.
+            out.new ≡ out.old ++ encode_opt_section 2 (ltb 0 (length imports.now))
+                (encode_vec encode_import (map specs.import_of imports.now))
+    }
+{
+    if !imports.is_empty() {
+        let mut sec = Vec::new();
+        let n = len_u32(imports.len())?;
+        push_u32(&mut sec, n);
+        for imp in imports {
+            push_import(&mut sec, imp)?;
+        }
+        push_section(out, 2, sec.as_slice())?;
+    }
+    Ok(())
+}
+
+fn push_func_section(out: &mut Vec<u8>, funcs: &[u32]) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _.
+            out.new ≡ out.old ++ encode_opt_section 3 (ltb 0 (length funcs.now))
+                (encode_vec encode_u32 funcs.now)
+    }
+{
+    if !funcs.is_empty() {
+        let mut sec = Vec::new();
+        let n = len_u32(funcs.len())?;
+        push_u32(&mut sec, n);
+        for &tidx in funcs {
+            push_u32(&mut sec, tidx);
+        }
+        push_section(out, 3, sec.as_slice())?;
+    }
+    Ok(())
+}
+
+fn push_memory_section(out: &mut Vec<u8>, mem: Option<MemLimits>) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _.
+            out.new ≡ out.old ++ elim (specs.opt_memlimits_of mem) [
+                none ↦ []
+              | some lim ↦ encode_section 5 ([ 0x01 ] ++ encode_memlimits lim)
+            ]
+    }
+{
+    if let Some(lim) = mem {
+        let mut sec = Vec::new();
+        sec.push(0x01);
+        push_memlimits(&mut sec, lim);
+        push_section(out, 5, sec.as_slice())?;
+    }
+    Ok(())
+}
+
+fn push_export_section(out: &mut Vec<u8>, exports: &[ExportDesc]) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _.
+            out.new ≡ out.old ++ encode_opt_section 7 (ltb 0 (length exports.now))
+                (encode_vec encode_export (map specs.export_of exports.now))
+    }
+{
+    if !exports.is_empty() {
+        let mut sec = Vec::new();
+        let n = len_u32(exports.len())?;
+        push_u32(&mut sec, n);
+        for e in exports {
+            push_export(&mut sec, e)?;
+        }
+        push_section(out, 7, sec.as_slice())?;
+    }
+    Ok(())
+}
+
+fn push_code_section(out: &mut Vec<u8>, codes: &[FuncBody]) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _.
+            out.new ≡ out.old ++ encode_opt_section 10 (ltb 0 (length codes.now))
+                (encode_vec encode_func_body (map specs.funcbody_of codes.now))
+    }
+{
+    if !codes.is_empty() {
+        let mut sec = Vec::new();
+        let n = len_u32(codes.len())?;
+        push_u32(&mut sec, n);
+        for fb in codes {
+            push_func_body(&mut sec, fb)?;
+        }
+        push_section(out, 10, sec.as_slice())?;
+    }
+    Ok(())
+}
+
+fn push_data_section(out: &mut Vec<u8>, datas: &[DataSeg]) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _.
+            out.new ≡ out.old ++ encode_opt_section 11 (ltb 0 (length datas.now))
+                (encode_vec encode_data_seg (map specs.dataseg_of datas.now))
+    }
+{
+    if !datas.is_empty() {
+        let mut sec = Vec::new();
+        let n = len_u32(datas.len())?;
+        push_u32(&mut sec, n);
+        for seg in datas {
+            push_data_seg(&mut sec, seg)?;
+        }
+        push_section(out, 11, sec.as_slice())?;
+    }
+    Ok(())
+}
+
+/// Encodes a WebAssembly 32-bit module into canonical bytes matching `RattleWasmModel.Binary.encode_module`.
+pub fn encode_module_bytes(m: &WasmModule) -> Result<Vec<u8>, EncodeError>
+    ensures { IfOk result λ bs. EncodesAs (specs.module_of m.now) bs }
+{
+    let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    push_type_section(&mut out, m.types.as_slice())?;
+    push_import_section(&mut out, m.imports.as_slice())?;
+    push_func_section(&mut out, m.funcs.as_slice())?;
+    push_memory_section(&mut out, m.memory)?;
+    push_export_section(&mut out, m.exports.as_slice())?;
+    push_code_section(&mut out, m.codes.as_slice())?;
+    push_data_section(&mut out, m.datas.as_slice())?;
+    Ok(out)
+}
+
+fn check_imports(n_types: usize, imports: &[ImportDesc]) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. AllImportTypesValid n_types (map specs.import_of imports.now) }
+{
+    for imp in imports {
+        match imp.kind {
+            ImportKind::Func(tidx) => {
+                if (tidx as usize) >= n_types {
+                    return Err(EncodeError::InvalidImportType);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_funcs(n_types: usize, funcs: &[u32]) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. AllFuncTypesValid n_types funcs.now }
+{
+    for &tidx in funcs {
+        if (tidx as usize) >= n_types {
+            return Err(EncodeError::InvalidFuncType);
+        }
+    }
+    Ok(())
+}
+
+fn check_memory(mem: Option<MemLimits>) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. ValidMemLimits (specs.opt_memlimits_of mem) }
+{
+    match mem {
+        None => Ok(()),
+        Some(lim) => {
+            if lim.min_pages > 65536 {
+                return Err(EncodeError::InvalidMemLimits);
+            }
+            match lim.max_pages {
+                None => Ok(()),
+                Some(mx) => {
+                    if lim.min_pages > mx || mx > 65536 {
+                        return Err(EncodeError::InvalidMemLimits);
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+fn check_exports(
+    n_funcs: usize,
+    mem: Option<MemLimits>,
+    exports: &[ExportDesc],
+) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _. AllExportsValid n_funcs (specs.opt_memlimits_of mem) (map specs.export_of exports.now)
+    }
+{
+    for e in exports {
+        match e.kind {
+            ExportKind::Func => {
+                if (e.idx as usize) >= n_funcs {
+                    return Err(EncodeError::InvalidExport);
+                }
+            }
+            ExportKind::Mem => {
+                if e.idx != 0 || mem.is_none() {
+                    return Err(EncodeError::InvalidExport);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_datas(mem: Option<MemLimits>, datas: &[DataSeg]) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. AllDataInBounds (specs.opt_memlimits_of mem) (map specs.dataseg_of datas.now) }
+{
+    if datas.is_empty() {
+        return Ok(());
+    }
+    let Some(lim) = mem else {
+        return Err(EncodeError::InvalidDataBounds);
+    };
+    let cap: u64 = (lim.min_pages as u64) * 65536;
+    for seg in datas {
+        let Some(end) = (seg.offset as u64).checked_add(seg.bytes.len() as u64) else {
+            return Err(EncodeError::InvalidDataBounds);
+        };
+        if end > cap {
+            return Err(EncodeError::InvalidDataBounds);
+        }
+    }
+    Ok(())
+}
+
+fn is_main_name(bs: &[u8]) -> bool
+    ensures { result ≡ true ↔ bs.now ≡ name_main }
+{
+    bs.len() == 4 && bs[0] == 0x6d && bs[1] == 0x61 && bs[2] == 0x69 && bs[3] == 0x6e
+}
+
+fn check_has_main(n_funcs: usize, exports: &[ExportDesc]) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _.
+            (e : WasmSyntax.ExportDesc) × (k : ℕ)
+            × (get_elem? (map specs.export_of exports.now) k ≡ some e)
+            × (e.name ≡ name_main) × (e.kind ≡ WasmSyntax.exp_func)
+            × (e.idx < n_funcs)
+    }
+{
+    let mut i: usize = 0;
+    while i < exports.len() {
+        let e = &exports[i];
+        if is_main_name(e.name.as_slice()) {
+            if matches!(e.kind, ExportKind::Func) && (e.idx as usize) < n_funcs {
+                return Ok(());
+            }
+        }
+        i += 1;
+    }
+    Err(EncodeError::MissingMainExport)
+}
+
+/// Validates structural well-formedness and `"main"` export presence.
+pub fn validate_module(m: &WasmModule) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. ValidModule (specs.module_of m.now) × HasMainExport (specs.module_of m.now) }
+{
+    if m.funcs.len() != m.codes.len() {
+        return Err(EncodeError::FuncCodeCountMismatch);
+    }
+    let n_types = m.types.len();
+    let Some(n_funcs) = m.imports.len().checked_add(m.funcs.len()) else {
+        return Err(EncodeError::LengthOverflow);
+    };
+    check_imports(n_types, m.imports.as_slice())?;
+    check_funcs(n_types, m.funcs.as_slice())?;
+    check_memory(m.memory)?;
+    check_exports(n_funcs, m.memory, m.exports.as_slice())?;
+    check_datas(m.memory, m.datas.as_slice())?;
+    check_has_main(n_funcs, m.exports.as_slice())?;
+    Ok(())
+}
+
+/// Validates and canonically encodes a WebAssembly 32-bit module.
+///
+/// The postcondition proves simultaneously that the returned bytes are `Loadable`,
+/// uphold Harvard code/memory separation (`HasNoWritableCode`), and match the
+/// formal canonical encoding (`EncodesAs`).
+pub fn validate_and_encode(m: &WasmModule) -> Result<Vec<u8>, EncodeError>
+    ensures {
+        IfOk result λ bs.
+            Loadable bs × HasNoWritableCode bs × EncodesAs (specs.module_of m.now) bs
+    }
+{
+    validate_module(m)?;
+    encode_module_bytes(m)
+}

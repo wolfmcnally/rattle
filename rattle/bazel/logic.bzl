@@ -10,6 +10,7 @@ LogicInfo = provider(
     fields = {
         "bases": "The `hashes` of each logic that this one adds to, at any depth.",
         "checked": "The File of antt's cache for the libraries, if they have been checked.",
+        "checked_libs": "A depset of checked antt_library directories for this logic.",
         "hashes": "The File that lists the libraries, each with a hash of its files.",
         "roots": "Each library's name and a file directly in its src/, with dependencies first.",
         "sources": "A depset of the libraries' Files.",
@@ -54,9 +55,13 @@ def _logic_impl(ctx):
         inputs = [ctx.file._script] + earlier + sources,
         outputs = [hashes],
     )
+    checked_libs = depset(
+        transitive = [target[AnttLibraryInfo].checked for target in ctx.attr.libraries.keys()] + ([base.checked_libs] if base else []),
+    )
     info = LogicInfo(
         bases = base.bases + earlier if base else [],
         checked = None,
+        checked_libs = checked_libs,
         hashes = hashes,
         roots = (base.roots if base else {}) | roots,
         sources = depset(sources, transitive = [base.sources] if base else []),

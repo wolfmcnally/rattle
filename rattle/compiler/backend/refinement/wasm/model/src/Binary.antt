@@ -1,0 +1,243 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Canonical WebAssembly 32-bit binary encoding and structural decoding.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌^◌
+from RattleWasmModel.Syntax use
+    BlockType, DataSeg, ExportDesc, FuncBody, FuncType, ImportDesc, Instr,
+    Instrs, MemLimits, ValType, WasmModule, bt_empty, bt_val, exp_func, exp_mem, icons, imp_func,
+    inil, vt_i32, vt_i64, w_block, w_br, w_br_if, w_call, w_drop, w_i32_add, w_i32_and, w_i32_const, w_i32_div_s,
+    w_i32_div_u, w_i32_eq, w_i32_eqz, w_i32_ge_s, w_i32_ge_u, w_i32_gt_s, w_i32_gt_u, w_i32_le_s,
+    w_i32_le_u, w_i32_load, w_i32_load16_s, w_i32_load16_u, w_i32_load8_s, w_i32_load8_u,
+    w_i32_lt_s, w_i32_lt_u, w_i32_mul, w_i32_ne, w_i32_or, w_i32_rem_s, w_i32_rem_u, w_i32_shl,
+    w_i32_shr_s, w_i32_shr_u, w_i32_store, w_i32_store16, w_i32_store8, w_i32_sub, w_i32_wrap_i64,
+    w_i32_xor, w_i64_add, w_i64_and, w_i64_const, w_i64_extend_i32_s, w_i64_extend_i32_u,
+    w_i64_load, w_i64_mul, w_i64_or, w_i64_shl, w_i64_shr_s, w_i64_shr_u, w_i64_store, w_i64_sub,
+    w_i64_xor, w_if, w_local_get, w_local_set, w_local_tee, w_loop, w_memory_grow, w_memory_size,
+    w_nop, w_return, w_select, w_unreachable
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+abbrev pub wasm_magic : Bytes
+wasm_magic = [ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 ]
+
+-- Unsigned LEB128 for u32 (at most 5 bytes for n < 2^32).
+abbrev pub encode_u32_go : ℕ → ℕ → Bytes
+encode_u32_go zero n = [ n % 128 ]
+encode_u32_go (suc fuel) n =
+    cond (ltb 127 n) ((n % 128 + 128) ∷ encode_u32_go fuel (n / 128)) [ n ]
+
+abbrev pub encode_u32 : ℕ → Bytes
+encode_u32 n = encode_u32_go 5 n
+
+-- Signed LEB128 for two's-complement bit patterns of width 32 (fuel 5) or 64 (fuel 10).
+-- Input `bits` is the unsigned representation in `[0, 2^32)` or `[0, 2^64)`.
+abbrev pub encode_sleb_pos : ℕ → ℕ → Bytes
+encode_sleb_pos zero n = [ n % 64 ]
+encode_sleb_pos (suc fuel) n =
+    cond (ltb n 64) [ n ] ((n % 128 + 128) ∷ encode_sleb_pos fuel (n / 128))
+
+abbrev pub encode_sleb_neg : ℕ → ℕ → ℕ → Bytes
+encode_sleb_neg zero _ bits = [ bits % 128 ]
+encode_sleb_neg (suc fuel) rem_bits bits =
+    let byte = bits % 128 in
+    let next = bits / 128 in
+    let sign_set = ltb 63 byte in
+    -- All remaining upper bits are 1 when next + 1 == rem_bits.
+    cond (eqb (next + 1) rem_bits)
+      (cond sign_set [ byte ] [ byte + 128, 0x7f ])
+      ((byte + 128) ∷ encode_sleb_neg fuel (rem_bits / 128) next)
+
+abbrev pub encode_s32 : ℕ → Bytes
+encode_s32 bits =
+    let w = bits % (2 ^ 32) in
+    cond (ltb w (2 ^ 31)) (encode_sleb_pos 5 w) (encode_sleb_neg 5 (2 ^ 25) w)
+
+abbrev pub encode_s64 : ℕ → Bytes
+encode_s64 bits =
+    let w = bits % (2 ^ 64) in
+    cond (ltb w (2 ^ 63)) (encode_sleb_pos 10 w) (encode_sleb_neg 10 (2 ^ 57) w)
+
+abbrev pub encode_valtype : ValType → ℕ
+encode_valtype vt_i32 = 0x7f
+encode_valtype vt_i64 = 0x7e
+
+abbrev pub encode_valtypes : List ValType → Bytes
+encode_valtypes [] = []
+encode_valtypes (t ∷ rest) = encode_valtype t ∷ encode_valtypes rest
+
+abbrev pub encode_blocktype : BlockType → ℕ
+encode_blocktype bt_empty = 0x40
+encode_blocktype (bt_val t) = encode_valtype t
+
+abbrev pub encode_list : {A : Type 0} → (A → Bytes) → List A → Bytes
+encode_list _ [] = []
+encode_list f (x ∷ rest) = f x ++ encode_list f rest
+
+abbrev pub encode_vec : {A : Type 0} → (A → Bytes) → List A → Bytes
+encode_vec f xs = encode_u32 (length xs) ++ encode_list f xs
+
+abbrev pub encode_functype : FuncType → Bytes
+encode_functype ft =
+    [ 0x60 ]
+      ++ encode_u32 (length ft.params) ++ encode_valtypes ft.params
+      ++ encode_u32 (length ft.results) ++ encode_valtypes ft.results
+
+abbrev pub encode_name : Bytes → Bytes
+encode_name bs = encode_u32 (length bs) ++ bs
+
+abbrev pub encode_import : ImportDesc → Bytes
+encode_import imp =
+    encode_name imp.mod_name
+      ++ encode_name imp.field_name
+      ++ elim imp.kind [ imp_func tidx ↦ [ 0x00 ] ++ encode_u32 tidx ]
+
+abbrev pub encode_memlimits : MemLimits → Bytes
+encode_memlimits lim =
+    elim lim.max_pages [
+      none ↦ [ 0x00 ] ++ encode_u32 lim.min_pages
+    | some mx ↦ [ 0x01 ] ++ encode_u32 lim.min_pages ++ encode_u32 mx
+    ]
+
+abbrev pub encode_export : ExportDesc → Bytes
+encode_export e =
+    encode_name e.name
+      ++ elim e.kind [ exp_func ↦ [ 0x00 ] | exp_mem ↦ [ 0x02 ] ]
+      ++ encode_u32 e.idx
+
+abbrev pub encode_memarg : ℕ → ℕ → Bytes
+encode_memarg align offset = encode_u32 align ++ encode_u32 offset
+
+abbrev pub instrs_empty : Instrs → Bool
+instrs_empty inil = true
+instrs_empty (icons _ _) = false
+
+abbrev mutual
+  pub encode_instrs : Instrs → Bytes
+  encode_instrs inil = []
+  encode_instrs (icons i rest) = encode_instr i ++ encode_instrs rest
+
+  pub encode_instr : Instr → Bytes
+  encode_instr w_unreachable = [ 0x00 ]
+  encode_instr w_nop = [ 0x01 ]
+  encode_instr (w_block bt body) =
+      [ 0x02, encode_blocktype bt ] ++ encode_instrs body ++ [ 0x0b ]
+  encode_instr (w_loop bt body) =
+      [ 0x03, encode_blocktype bt ] ++ encode_instrs body ++ [ 0x0b ]
+  encode_instr (w_if bt thn els) =
+      [ 0x04, encode_blocktype bt ]
+        ++ encode_instrs thn
+        ++ cond (instrs_empty els) [] ([ 0x05 ] ++ encode_instrs els)
+        ++ [ 0x0b ]
+  encode_instr (w_br d) = [ 0x0c ] ++ encode_u32 d
+  encode_instr (w_br_if d) = [ 0x0d ] ++ encode_u32 d
+  encode_instr w_return = [ 0x0f ]
+  encode_instr (w_call f) = [ 0x10 ] ++ encode_u32 f
+  encode_instr w_drop = [ 0x1a ]
+  encode_instr w_select = [ 0x1b ]
+  encode_instr (w_local_get i) = [ 0x20 ] ++ encode_u32 i
+  encode_instr (w_local_set i) = [ 0x21 ] ++ encode_u32 i
+  encode_instr (w_local_tee i) = [ 0x22 ] ++ encode_u32 i
+  encode_instr (w_i32_load a o) = [ 0x28 ] ++ encode_memarg a o
+  encode_instr (w_i64_load a o) = [ 0x29 ] ++ encode_memarg a o
+  encode_instr (w_i32_load8_s a o) = [ 0x2c ] ++ encode_memarg a o
+  encode_instr (w_i32_load8_u a o) = [ 0x2d ] ++ encode_memarg a o
+  encode_instr (w_i32_load16_s a o) = [ 0x2e ] ++ encode_memarg a o
+  encode_instr (w_i32_load16_u a o) = [ 0x2f ] ++ encode_memarg a o
+  encode_instr (w_i32_store a o) = [ 0x36 ] ++ encode_memarg a o
+  encode_instr (w_i64_store a o) = [ 0x37 ] ++ encode_memarg a o
+  encode_instr (w_i32_store8 a o) = [ 0x3a ] ++ encode_memarg a o
+  encode_instr (w_i32_store16 a o) = [ 0x3b ] ++ encode_memarg a o
+  encode_instr w_memory_size = [ 0x3f, 0x00 ]
+  encode_instr w_memory_grow = [ 0x40, 0x00 ]
+  encode_instr (w_i32_const n) = [ 0x41 ] ++ encode_s32 n
+  encode_instr (w_i64_const n) = [ 0x42 ] ++ encode_s64 n
+  encode_instr w_i32_eqz = [ 0x45 ]
+  encode_instr w_i32_eq = [ 0x46 ]
+  encode_instr w_i32_ne = [ 0x47 ]
+  encode_instr w_i32_lt_s = [ 0x48 ]
+  encode_instr w_i32_lt_u = [ 0x49 ]
+  encode_instr w_i32_gt_s = [ 0x4a ]
+  encode_instr w_i32_gt_u = [ 0x4b ]
+  encode_instr w_i32_le_s = [ 0x4c ]
+  encode_instr w_i32_le_u = [ 0x4d ]
+  encode_instr w_i32_ge_s = [ 0x4e ]
+  encode_instr w_i32_ge_u = [ 0x4f ]
+  encode_instr w_i32_add = [ 0x6a ]
+  encode_instr w_i32_sub = [ 0x6b ]
+  encode_instr w_i32_mul = [ 0x6c ]
+  encode_instr w_i32_div_s = [ 0x6d ]
+  encode_instr w_i32_div_u = [ 0x6e ]
+  encode_instr w_i32_rem_s = [ 0x6f ]
+  encode_instr w_i32_rem_u = [ 0x70 ]
+  encode_instr w_i32_and = [ 0x71 ]
+  encode_instr w_i32_or = [ 0x72 ]
+  encode_instr w_i32_xor = [ 0x73 ]
+  encode_instr w_i32_shl = [ 0x74 ]
+  encode_instr w_i32_shr_s = [ 0x75 ]
+  encode_instr w_i32_shr_u = [ 0x76 ]
+  encode_instr w_i64_add = [ 0x7c ]
+  encode_instr w_i64_sub = [ 0x7d ]
+  encode_instr w_i64_mul = [ 0x7e ]
+  encode_instr w_i64_and = [ 0x83 ]
+  encode_instr w_i64_or = [ 0x84 ]
+  encode_instr w_i64_xor = [ 0x85 ]
+  encode_instr w_i64_shl = [ 0x86 ]
+  encode_instr w_i64_shr_s = [ 0x87 ]
+  encode_instr w_i64_shr_u = [ 0x88 ]
+  encode_instr w_i32_wrap_i64 = [ 0xa7 ]
+  encode_instr w_i64_extend_i32_s = [ 0xac ]
+  encode_instr w_i64_extend_i32_u = [ 0xad ]
+
+abbrev pub encode_local_group : ℕ × ValType → Bytes
+encode_local_group g = encode_u32 g.0 ++ [ encode_valtype g.1 ]
+
+abbrev pub encode_func_body : FuncBody → Bytes
+encode_func_body fb =
+    let payload =
+        encode_vec encode_local_group fb.locals
+          ++ encode_instrs fb.body
+          ++ [ 0x0b ] in
+    encode_u32 (length payload) ++ payload
+
+abbrev pub encode_data_seg : DataSeg → Bytes
+encode_data_seg seg =
+    [ 0x00, 0x41 ]
+      ++ encode_s32 seg.offset
+      ++ [ 0x0b ]
+      ++ encode_u32 (length seg.bytes)
+      ++ seg.bytes
+
+abbrev pub encode_section : ℕ → Bytes → Bytes
+encode_section sid payload = [ sid ] ++ encode_u32 (length payload) ++ payload
+
+abbrev pub encode_opt_section : ℕ → Bool → Bytes → Bytes
+encode_opt_section sid keep payload = cond keep (encode_section sid payload) []
+
+abbrev pub encode_module : WasmModule → Bytes
+encode_module m =
+    wasm_magic
+      ++ encode_opt_section 1 (ltb 0 (length m.types)) (encode_vec encode_functype m.types)
+      ++ encode_opt_section 2 (ltb 0 (length m.imports)) (encode_vec encode_import m.imports)
+      ++ encode_opt_section 3 (ltb 0 (length m.funcs)) (encode_vec encode_u32 m.funcs)
+      ++ elim m.memory [
+           none ↦ []
+         | some lim ↦ encode_section 5 ([ 0x01 ] ++ encode_memlimits lim)
+         ]
+      ++ encode_opt_section 7 (ltb 0 (length m.exports)) (encode_vec encode_export m.exports)
+      ++ encode_opt_section 10 (ltb 0 (length m.codes)) (encode_vec encode_func_body m.codes)
+      ++ encode_opt_section 11 (ltb 0 (length m.datas)) (encode_vec encode_data_seg m.datas)
+
+-- Canonical encoding relation: bytes represent the serialized form of a WebAssembly module.
+abbrev pub EncodesAs : WasmModule → Bytes → Type 0
+EncodesAs m bs = encode_module m ≡ bs
+
+pub encodes_refl : (m : WasmModule) → EncodesAs m (encode_module m)
+encodes_refl _ = refl

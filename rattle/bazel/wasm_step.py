@@ -144,7 +144,7 @@ def main(argv: list[str]) -> int:
         if args.inputs_file is not None:
             for line in args.inputs_file.read_text(encoding="utf-8").splitlines():
                 rel = line.strip()
-                if not rel or rel in staged_sources:
+                if not rel or rel in staged_sources or rel.endswith(".oantt"):
                     continue
                 if hashes_orig is not None and rel == hashes_orig:
                     dest_rel = "inputs/logic.hashes"

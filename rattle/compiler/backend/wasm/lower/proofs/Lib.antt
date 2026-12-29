@@ -1,0 +1,150 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.wasm_lower.crate.needs {𝓁} use
+    compile_function-returns-goal, lower_stmt_rt-returns-goal
+from Rattle.wasm_lower.specs use body_of, func_of, ty_of
+from RattleWasmRefinement.Lowering use SupportedMain, lower_main_module
+from RattleWasmRefinement.LoweringProof use lowered_program_is_compiled
+from native.List use get_elem?, length
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub length_map : {A B : Type 0} (f : A → B) (xs : List A) → length (map f xs) ≡ length xs
+length_map _ [] = refl
+length_map f (_ ∷ xs) = ap suc (length_map f xs)
+
+pub nil_of_length_zero : {A : Type 0} (xs : List A) → length xs ≡ 0 → xs ≡ []
+nil_of_length_zero [] _ = refl
+nil_of_length_zero (_ ∷ _) h = absurd (omega only h)
+
+pub get_elem?_none : {A : Type 0} (xs : List A) (k : ℕ) → length xs ≤ k → get_elem? xs k ≡ none
+get_elem?_none [] zero _ = refl
+get_elem?_none [] (suc _) _ = refl
+get_elem?_none (_ ∷ _) zero h = absurd (omega only h)
+get_elem?_none (_ ∷ xs) (suc k) h = get_elem?_none xs k (omega only h)
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, length_map, get_elem?_none)
+
+pub lower_stmt_rt-returns : lower_stmt_rt-returns-goal
+lower_stmt_rt-returns known =
+    elim known.match-s.branch [
+      | inl way ↦ grind
+      | inr (inl way) ↦ grind
+      | inr (inr (inl way)) ↦ grind
+      | inr (inr (inr (inl way))) ↦ grind
+      | inr (inr (inr (inr (inl way)))) ↦
+          elim way.if-idx-len.branch [
+            | inl t ↦ grind
+            | inr f ↦
+                let is_none = get_elem?_none known.args.shift.now way.idx.result
+                  (subst (λ n. n ≤ way.idx.result) way.len.ensures.value f.if-idx-len.is) in
+                grind
+          ]
+      | inr (inr (inr (inr (inr (inl way))))) ↦ grind
+      | inr (inr (inr (inr (inr (inr (inl way)))))) ↦ grind
+      | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦ grind
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦ grind
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr way)))))))) ↦ grind
+    ]
+
+pub compile_function-returns : compile_function-returns-goal
+compile_function-returns known =
+    elim known.match-validate_and_encode.branch [
+      | inr way ↦ grind only way.value-is
+      | inl way ↦
+          let P : List ℕ → Type 0 =
+            λ bs. (config : RattleBehavior.Budget.RuntimeConfig)
+                  (program : RattleDenotation.Program.Program)
+                  (main : RattleLanguage.Syntax.FunctionId)
+                  → program.declarations.target ≡ RattleLanguage.Wasm32.wasm32
+                  → program.system_calls ≡ RattleWasmRefinement.Platform.bare_wasm_calls
+                  → config.inputs ≡ none
+                  → program.statics ≡ []
+                  → program.functions main ≡ std.Option.some (func_of known.args.f.now)
+                  → RattleWasmRefinement.Executable.WasmIsCompiledFrom config program main bs in
+          subst (λ r. RattleLemmas.Results.IfOk r P) (sym way.value-is)
+            (λ config program main tgt_w bare_c no_in no_st has_m.
+              let f_mir = func_of known.args.f.now in
+              let gp0 : f_mir.generics.parameter_count ≡ 0 =
+                known.if-generic_param_count-ne0.is in
+              let gt0 : f_mir.generics.terms ≡ [] =
+                ap Rattle.wasm_lower.specs.dummy_terms known.if-generic_term_count-ne0.is in
+              let len_p0 : length known.args.f.now.parameters ≡ 0 =
+                grind only (known.is_empty.ensures.value, known.if-not-is_empty.is) in
+              let no_p_raw : known.args.f.now.parameters ≡ [] =
+                nil_of_length_zero known.args.f.now.parameters len_p0 in
+              let no_p : f_mir.parameters ≡ [] = ap (map ty_of) no_p_raw in
+              let res_u8 : f_mir.result ≡ RattleLanguage.Syntax.Ty.int RattleLanguage.Syntax.u8 =
+                elim known.matches!match-result.branch [
+                  | inl m ↦ grind_qf only m.matches!in-U8.is
+                  | inr m ↦ absurd (cc only (known.if-not-matches.is, m.value-is))
+                ] in
+              let locs_eq : RattleLanguage.Syntax.local_types f_mir ≡ map ty_of known.args.f.now.variables =
+                ap (λ ps. ps ++ map ty_of known.args.f.now.variables) no_p in
+              let len_locs : length (RattleLanguage.Syntax.local_types f_mir) ≡ length known.args.f.now.variables =
+                ap length locs_eq ∙ length_map ty_of known.args.f.now.variables in
+              let sup_locs : RattleLanguage.Options.all RattleWasmRefinement.Lowering.is_supported_ty (RattleLanguage.Syntax.local_types f_mir) ≡ std.Bool.true =
+                subst (λ ls. RattleLanguage.Options.all RattleWasmRefinement.Lowering.is_supported_ty ls ≡ std.Bool.true)
+                  (sym locs_eq)
+                  (grind_qf only (known.as_slice.ensures.value, known.check_tys.ensures.value, known.if-not-check_tys.is)) in
+              let cb_eq : known.in_ok-check_body.field-0 ≡ RattleWasmRefinement.Lowering.is_supported_body known.len-n_locals.result 0 f_mir.body =
+                subst (λ r. RattleLemmas.Results.IfOk r (λ ok. ok ≡ RattleWasmRefinement.Lowering.is_supported_body known.len-n_locals.result 0 f_mir.body))
+                  known.in_ok-check_body.is known.check_body.ensures.value in
+              let sup_body : RattleWasmRefinement.Lowering.is_supported_body (length (RattleLanguage.Syntax.local_types f_mir)) 0 f_mir.body ≡ std.Bool.true =
+                subst (λ n. RattleWasmRefinement.Lowering.is_supported_body n 0 f_mir.body ≡ std.Bool.true)
+                  (known.len-n_locals.ensures.value ∙ sym len_locs)
+                  (sym cb_eq ∙ known.if-not-check_body.is) in
+              let sup : SupportedMain config program main f_mir = record {
+                target_is_wasm32 = tgt_w;
+                calls_are_bare = bare_c;
+                no_inputs = no_in;
+                no_statics = no_st;
+                has_main = has_m;
+                no_generic_params = gp0;
+                no_generic_terms = gt0;
+                no_params = no_p;
+                result_is_u8 = res_u8;
+                locals_supported = sup_locs;
+                body_supported = sup_body;
+              } in
+              let body_eq : Rattle.wasm_binary.specs.instrs_of known.in_ok-wasm_body.field-0 ≡ RattleWasmRefinement.Lowering.lower_body [] f_mir.body =
+                let lb_ok = subst (λ r. RattleLemmas.Results.IfOk r (λ ins. Rattle.wasm_binary.specs.instrs_of ins ≡ RattleWasmRefinement.Lowering.lower_body known.as_slice-2.result.now f_mir.body))
+                  known.in_ok-wasm_body.is known.lower_body_rt-wasm_body.ensures.value in
+                lb_ok ∙ ap (λ sh. RattleWasmRefinement.Lowering.lower_body sh f_mir.body)
+                  (known.as_slice-2.ensures.value ∙ known.new-shift.ensures.value) in
+              let mod_eq : Rattle.wasm_binary.specs.module_of known.build_main_module-module.result ≡ lower_main_module f_mir =
+                known.build_main_module-module.ensures.value
+                ∙ ap (λ n. record {
+                      types = [ RattleWasmRefinement.Lowering.main_func_type ];
+                      imports = [];
+                      funcs = [ 0 ];
+                      memory = none;
+                      exports = [ RattleWasmRefinement.Lowering.main_export_desc ];
+                      codes = [ record { locals = [ (n, RattleWasmModel.Syntax.vt_i32) ]; body = Rattle.wasm_binary.specs.instrs_of known.in_ok-wasm_body.field-0 } ];
+                      datas = [];
+                    }) (known.len-n_locals.ensures.value ∙ sym len_locs)
+                ∙ ap (λ b. record {
+                      types = [ RattleWasmRefinement.Lowering.main_func_type ];
+                      imports = [];
+                      funcs = [ 0 ];
+                      memory = none;
+                      exports = [ RattleWasmRefinement.Lowering.main_export_desc ];
+                      codes = [ record { locals = [ (length (RattleLanguage.Syntax.local_types f_mir), RattleWasmModel.Syntax.vt_i32) ]; body = b } ];
+                      datas = [];
+                    }) body_eq in
+              let vae_ok = subst (λ r. RattleLemmas.Results.IfOk r (λ bs.
+                    RattleWasmModel.Semantics.Loadable bs
+                    × RattleWasmModel.Validate.HasNoWritableCode bs
+                    × RattleWasmModel.Binary.EncodesAs (Rattle.wasm_binary.specs.module_of known.build_main_module-module.result) bs))
+                  way.in-Ok.is known.validate_and_encode.ensures.value in
+              let enc : RattleWasmModel.Binary.EncodesAs (lower_main_module f_mir) way.in-Ok.field-0 =
+                subst (λ m. RattleWasmModel.Binary.EncodesAs m way.in-Ok.field-0) mod_eq vae_ok.2 in
+              lowered_program_is_compiled sup enc)
+    ]

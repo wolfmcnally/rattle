@@ -1,0 +1,128 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Abstract syntax of the Core WebAssembly 32-bit target subset.
+
+from Prim.Native.Nat use ℕ
+from std.List use List
+from std.Option use Option
+
+pub data ValType : Type 0 where
+  vt_i32 : ValType
+  vt_i64 : ValType
+
+pub data BlockType : Type 0 where
+  bt_empty : BlockType
+  bt_val : ValType → BlockType
+
+pub record FuncType : Type 0 where
+  pub params : List ValType
+  pub results : List ValType
+
+pub record MemLimits : Type 0 where
+  pub min_pages : ℕ
+  pub max_pages : Option ℕ
+
+pub data ImportKind : Type 0 where
+  imp_func : (type_idx : ℕ) → ImportKind
+
+pub record ImportDesc : Type 0 where
+  pub mod_name : List ℕ
+  pub field_name : List ℕ
+  pub kind : ImportKind
+
+pub data ExportKind : Type 0 where
+  exp_func : ExportKind
+  exp_mem : ExportKind
+
+pub record ExportDesc : Type 0 where
+  pub name : List ℕ
+  pub kind : ExportKind
+  pub idx : ℕ
+
+pub record DataSeg : Type 0 where
+  pub offset : ℕ
+  pub bytes : List ℕ
+
+mutual
+  pub data Instrs : Type 0 where
+    inil : Instrs
+    icons : Instr → Instrs → Instrs
+
+  pub data Instr : Type 0 where
+    w_unreachable : Instr
+    w_nop : Instr
+    w_block : BlockType → Instrs → Instr
+    w_loop : BlockType → Instrs → Instr
+    w_if : BlockType → Instrs → Instrs → Instr
+    w_br : ℕ → Instr
+    w_br_if : ℕ → Instr
+    w_return : Instr
+    w_call : ℕ → Instr
+    w_drop : Instr
+    w_select : Instr
+    w_local_get : ℕ → Instr
+    w_local_set : ℕ → Instr
+    w_local_tee : ℕ → Instr
+    w_i32_load : ℕ → ℕ → Instr
+    w_i32_load8_u : ℕ → ℕ → Instr
+    w_i32_load8_s : ℕ → ℕ → Instr
+    w_i32_load16_u : ℕ → ℕ → Instr
+    w_i32_load16_s : ℕ → ℕ → Instr
+    w_i64_load : ℕ → ℕ → Instr
+    w_i32_store : ℕ → ℕ → Instr
+    w_i32_store8 : ℕ → ℕ → Instr
+    w_i32_store16 : ℕ → ℕ → Instr
+    w_i64_store : ℕ → ℕ → Instr
+    w_memory_size : Instr
+    w_memory_grow : Instr
+    w_i32_const : ℕ → Instr
+    w_i64_const : ℕ → Instr
+    w_i32_eqz : Instr
+    w_i32_eq : Instr
+    w_i32_ne : Instr
+    w_i32_lt_u : Instr
+    w_i32_lt_s : Instr
+    w_i32_gt_u : Instr
+    w_i32_gt_s : Instr
+    w_i32_le_u : Instr
+    w_i32_le_s : Instr
+    w_i32_ge_u : Instr
+    w_i32_ge_s : Instr
+    w_i32_add : Instr
+    w_i32_sub : Instr
+    w_i32_mul : Instr
+    w_i32_div_u : Instr
+    w_i32_div_s : Instr
+    w_i32_rem_u : Instr
+    w_i32_rem_s : Instr
+    w_i32_and : Instr
+    w_i32_or : Instr
+    w_i32_xor : Instr
+    w_i32_shl : Instr
+    w_i32_shr_u : Instr
+    w_i32_shr_s : Instr
+    w_i64_add : Instr
+    w_i64_sub : Instr
+    w_i64_mul : Instr
+    w_i64_and : Instr
+    w_i64_or : Instr
+    w_i64_xor : Instr
+    w_i64_shl : Instr
+    w_i64_shr_u : Instr
+    w_i64_shr_s : Instr
+    w_i32_wrap_i64 : Instr
+    w_i64_extend_i32_u : Instr
+    w_i64_extend_i32_s : Instr
+
+pub record FuncBody : Type 0 where
+  pub locals : List (ℕ × ValType)
+  pub body : Instrs
+
+pub record WasmModule : Type 0 where
+  pub types : List FuncType
+  pub imports : List ImportDesc
+  pub funcs : List ℕ
+  pub memory : Option MemLimits
+  pub exports : List ExportDesc
+  pub codes : List FuncBody
+  pub datas : List DataSeg

@@ -1,0 +1,51 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whole-program build contract for Wasm32: `WasmIsBuiltFrom`, mirroring
+-- `Rattle.codegen.specs.Program.IsBuiltFrom`.
+
+from Prim.Native.Nat use ℕ
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use Claim
+from RattleGuarantees.Verified use IsVerified
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Wasm32 use wasm32
+from RattleWasmModel.Binary use Bytes
+from RattleWasmRefinement.Claim use WasmMeetsClaim, wasm_meets_of_compiled
+from RattleWasmRefinement.Executable use WasmIsCompiledFrom
+from RattleWasmRefinement.Platform use bare_wasm_calls, bare_wasm_loader
+from std.List use List
+
+abbrev pub wasm_program_of : CompilationConfig → List CrateCode → Program
+wasm_program_of limits = link wasm32 limits bare_wasm_calls
+
+-- The general whole-program theorem ensured by the proved Wasm32 compiler backend.
+pub record WasmIsBuiltFrom (limits : CompilationConfig) (config : RuntimeConfig)
+    (crates : List CrateCode) (main : ℕ) (bytes : Bytes) : Type 1 where
+  -- What is proved of the MIR holds of the emitted WebAssembly module.
+  pub meets : (claim : Unit {0} → Claim {0, 0})
+      → IsVerified wasm32 limits bare_wasm_calls bare_wasm_loader crates main claim
+      → WasmMeetsClaim config (wasm_program_of limits crates) main claim bytes
+  -- If the MIR never faults, the emitted WebAssembly module does only what MIR allows.
+  pub is_compiled :
+      WasmIsCompiledFrom config (wasm_program_of limits crates) main bytes
+
+-- Construct `WasmIsBuiltFrom` directly from `WasmIsCompiledFrom` via `wasm_meets_of_compiled`.
+pub mk_wasm_is_built_from : {limits : CompilationConfig} {config : RuntimeConfig}
+    {crates : List CrateCode} {main : ℕ} {bytes : Bytes}
+    → WasmIsCompiledFrom config (wasm_program_of limits crates) main bytes
+    → WasmIsBuiltFrom limits config crates main bytes
+mk_wasm_is_built_from compiled = record {
+  meets = λ _ verified. wasm_meets_of_compiled verified _ compiled;
+  is_compiled = compiled;
+}
+
+-- Universe-polymorphic lift: any claim at arbitrary universe levels (κ, μ) transfers too.
+pub wasm_meets_any_claim {κ μ} : {limits : CompilationConfig} {config : RuntimeConfig}
+    {crates : List CrateCode} {main : ℕ} {bytes : Bytes}
+    {claim : Unit {0} → Claim {κ, μ}}
+    → WasmIsBuiltFrom limits config crates main bytes
+    → IsVerified wasm32 limits bare_wasm_calls bare_wasm_loader crates main claim
+    → WasmMeetsClaim config (wasm_program_of limits crates) main claim bytes
+wasm_meets_any_claim built verified = wasm_meets_of_compiled verified _ built.is_compiled

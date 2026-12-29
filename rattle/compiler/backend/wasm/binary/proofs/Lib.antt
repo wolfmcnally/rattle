@@ -1,0 +1,37 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.wasm_binary.crate.needs {𝓁} use check_has_main-returns-then-idx-n_funcs-goal
+from Rattle.wasm_binary.specs use export_of
+from native.List use get_elem?
+from std.List use List, [], append-nil, append_assoc, map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+pub get_elem?_map : {A B : Type 0} (f : A → B) (xs : List A) (k : ℕ) (x : A)
+    → get_elem? xs k ≡ some x
+    → get_elem? (map f xs) k ≡ some (f x)
+get_elem?_map _ [] zero _ never = absurd (cc only never)
+get_elem?_map _ [] (suc _) _ never = absurd (cc only never)
+get_elem?_map f (y ∷ _) zero x eq = grind_qf only eq
+get_elem?_map f (_ ∷ rest) (suc k) x eq = get_elem?_map f rest k x eq
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, get_elem?_map)
+
+pub check_has_main-returns-then-idx-n_funcs : check_has_main-returns-then-idx-n_funcs-goal
+check_has_main-returns-then-idx-n_funcs known =
+    let e = known.element-exports.value in
+    let k = known.loop-i.i in
+    let at_k = get_elem?_map export_of known.args.exports.now k e known.element-exports.is in
+    let is_name = sym known.as_slice.ensures.value ∙ (known.is_main_name.ensures.value).0 known.if-is_main_name.is in
+    (export_of e, k, at_k, is_name,
+      elim known.matches!match-kind.branch [
+        | inl way ↦ grind_qf only way.matches!in-Func.is
+        | inr way ↦ absurd (cc only (known.matches!if.is, way.value-is))
+      ],
+      known.if-idx-n_funcs.is)

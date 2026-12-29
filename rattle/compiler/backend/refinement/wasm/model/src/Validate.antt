@@ -1,0 +1,82 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Structural validation and Harvard code/memory separation for WebAssembly modules.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleWasmModel.Binary use Bytes, EncodesAs
+from RattleWasmModel.Syntax use
+    DataSeg, ExportDesc, ImportDesc, MemLimits, WasmModule, exp_func, exp_mem, imp_func
+from native.List use get_elem?, length
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub PAGE_SIZE : ℕ
+PAGE_SIZE = 65536
+
+abbrev pub MAX_WASM_PAGES : ℕ
+MAX_WASM_PAGES = 65536
+
+abbrev pub AllImportTypesValid : ℕ → List ImportDesc → Type 0
+AllImportTypesValid _ [] = Unit
+AllImportTypesValid n_types (imp ∷ rest) =
+    elim imp.kind [ imp_func tidx ↦ tidx < n_types ] × AllImportTypesValid n_types rest
+
+abbrev pub AllFuncTypesValid : ℕ → List ℕ → Type 0
+AllFuncTypesValid _ [] = Unit
+AllFuncTypesValid n_types (tidx ∷ rest) = (tidx < n_types) × AllFuncTypesValid n_types rest
+
+abbrev pub ValidMemLimits : Option MemLimits → Type 0
+ValidMemLimits none = Unit
+ValidMemLimits (some lim) =
+    (lim.min_pages ≤ MAX_WASM_PAGES)
+    × elim lim.max_pages [
+        none ↦ Unit
+      | some mx ↦ (lim.min_pages ≤ mx) × (mx ≤ MAX_WASM_PAGES)
+      ]
+
+abbrev pub ExportValid : ℕ → Option MemLimits → ExportDesc → Type 0
+ExportValid n_funcs mem e =
+    elim e.kind [
+      exp_func ↦ e.idx < n_funcs
+    | exp_mem ↦ (e.idx ≡ 0) × ((lim : MemLimits) × (mem ≡ some lim))
+    ]
+
+abbrev pub AllExportsValid : ℕ → Option MemLimits → List ExportDesc → Type 0
+AllExportsValid _ _ [] = Unit
+AllExportsValid n_funcs mem (e ∷ rest) =
+    ExportValid n_funcs mem e × AllExportsValid n_funcs mem rest
+
+abbrev pub AllDataInBounds : Option MemLimits → List DataSeg → Type 0
+AllDataInBounds _ [] = Unit
+AllDataInBounds none (_ ∷ _) = ⊥
+AllDataInBounds (some lim) (seg ∷ rest) =
+    (seg.offset + length seg.bytes ≤ lim.min_pages * PAGE_SIZE)
+    × AllDataInBounds (some lim) rest
+
+-- Module structural well-formedness (WebAssembly Core validation subset).
+pub record ValidModule (m : WasmModule) : Type 0 where
+  pub funcs_match_codes : length m.funcs ≡ length m.codes
+  pub imports_valid : AllImportTypesValid (length m.types) m.imports
+  pub funcs_valid : AllFuncTypesValid (length m.types) m.funcs
+  pub memory_valid : ValidMemLimits m.memory
+  pub exports_valid :
+      AllExportsValid (length m.imports + length m.funcs) m.memory m.exports
+  pub data_valid : AllDataInBounds m.memory m.datas
+
+-- WebAssembly enforces Harvard separation: code sections live outside linear memory
+-- and cannot be mutated by any linear-memory store.
+pub record HasNoWritableCode (bytes : Bytes) : Type 0 where
+  pub wasm_mod : WasmModule
+  pub encoded : EncodesAs wasm_mod bytes
+  pub valid : ValidModule wasm_mod
+
+-- Standard ASCII bytes for the exported entry point `"main"`.
+abbrev pub name_main : Bytes
+name_main = [ 0x6d, 0x61, 0x69, 0x6e ]
+
+abbrev pub HasMainExport : WasmModule → Type 0
+HasMainExport m =
+    (e : ExportDesc) × (k : ℕ) × (get_elem? m.exports k ≡ some e)
+    × (e.name ≡ name_main) × (e.kind ≡ exp_func)
+    × (e.idx < length m.imports + length m.funcs)
