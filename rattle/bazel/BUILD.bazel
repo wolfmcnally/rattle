@@ -1,6 +1,7 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load(":limits.bzl", "LIMITS", "limit")
 load(":logic.bzl", "logic")
 load(":proofs.bzl", "checked_logic")
@@ -14,6 +15,12 @@ label_flag(
     visibility = ["//visibility:public"],
 )
 
+sh_binary(
+    name = "rattle_wasm",
+    srcs = ["rattle_wasm.sh"],
+    visibility = ["//visibility:public"],
+)
+
 target(
     name = "target",
     build_setting_default = "x86_64-linux",
@@ -23,6 +30,12 @@ target(
 filegroup(
     name = "no_wasm_tools",
     srcs = [],
+    visibility = ["//visibility:public"],
+)
+
+sh_binary(
+    name = "rattle_wasm_tools",
+    srcs = ["wasm_tools.sh"],
     visibility = ["//visibility:public"],
 )
 
