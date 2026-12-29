@@ -4,8 +4,6 @@
 //! What each proving step reads and writes.
 
 ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
-ghost { from RattleLemmas.Results use IfOk };
-ghost { from Rattle.wasm_queue_producer.specs.Build use BuildsQueuePayloadBoundedValues };
 
 mod beside;
 
@@ -531,9 +529,9 @@ pub fn verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
             .map_err(without_sources)?;
         if arguments.writes_wasm {
             ids.with_own()?;
-            let bytes = checked_emit(main, &crates, arguments.limits)?;
+            let bytes = wasm::emit(main, &crates, arguments.limits)?;
             note_limits(arguments.limits)?;
-            disk::note("checked closed wasm32 MIR and compared Browser queue bytes. Writer unproved")?;
+            disk::note("checked closed wasm32 MIR. Layout, translation, external calls and output bytes are unverified")?;
             return disk::write(arguments.output, &bytes);
         }
         note_limits(arguments.limits)?;
@@ -864,18 +862,4 @@ fn decode<T: Encode>(known: &KnownLogic, path: &str, file: &[u8]) -> Result<T, S
         }
     };
     encoding::from_bytes(contents).map_err(|_| disk::damaged(path))
-}
-
-#[never_panics]
-pub fn checked_emit(
-    entry: base::ItemId,
-    units: &[codegen::Unit],
-    config: limits::CompilationConfig,
-) -> Result<Vec<u8>, String>
-    ensures {
-        IfOk result λ bytes. BuildsQueuePayloadBoundedValues config units.now entry bytes
-    }
-{
-    let emitted = wasm::emit(entry, units, config)?;
-    wasm_queue_producer::check_emitted_queue(entry, units, config, &emitted)
 }

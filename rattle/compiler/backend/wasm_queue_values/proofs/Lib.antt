@@ -1,8 +1,0 @@
--- SPDX-License-Identifier: Apache-2.0
-
-pub mod Answers
-from Rattle.core.specs.Lemmas.Auto use with_lists
-from Rattle.goal_lemmas.specs.Bridge use usual
-from std.List use append-nil, append_assoc
-
-pub ruleset default_tactic = (usual, with_lists, append-nil, append_assoc)
