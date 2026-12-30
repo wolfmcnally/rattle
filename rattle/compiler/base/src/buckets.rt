@@ -92,6 +92,7 @@ impl Buckets {
 fn bucket_of(count: usize, id: ItemId) -> usize
     ensures value { result ≡ bucket_of count id }
     ensures small { result < 0x1_0000_0000 }
+    ensures empty { count ≡ 0 → result ≡ 0 }
     ensures within { 0 < count → result < count }
 {
     // With no more buckets than this, the product fits, and a later id has no earlier bucket.

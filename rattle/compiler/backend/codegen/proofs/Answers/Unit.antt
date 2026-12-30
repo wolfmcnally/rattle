@@ -7,12 +7,14 @@ from Prim use omega
 from Prim.Native.Nat use ◌-◌
 from Rattle.base.contracts {𝓁} use name-Name-read-Hidden
 use Rattle.codegen.crate.needs {𝓁} as goal
-from Rattle.codegen.specs.Lemmas.Joining use at_is_in
 from Rattle.encoding.contracts {𝓁} use encoder-Encoder-read-Hidden
 from Rattle.encoding.specs.Lemmas.Rules use formats
 use Rattle.goal_lemmas.specs.Loops as loops
+from RattleLists.Members use in_at
+from native.List use get_elem?-eq-get_or
 from std.List use ◌∷◌
-from std.Path use ◌≡◌
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
 
 pub unit-find-returns-then-to_bits-to_bits :
     ⦃hidden-0 : name-Name-read-Hidden⦄ → goal.unit-find-returns-then-to_bits-to_bits-goal
@@ -25,7 +27,8 @@ unit-find-returns-then-to_bits-to_bits generics known =
     let found-test = loops.counted_inside found-loop found-same found-steps in
     let found-item =
       loops.counted_item found-loop found-same found-steps known.in-Some.field-0.now in
-    (at_is_in _ _ _ found-test found-item, omega)
+    (in_at known.args.items.now _ (get_elem?-eq-get_or known.args.items.now _ found-test
+      ∙ ap some (sym found-item)), omega)
 
 pub unit-find-loop-found-preserved :
     ⦃hidden-0 : name-Name-read-Hidden⦄ → goal.unit-find-loop-found-preserved-goal

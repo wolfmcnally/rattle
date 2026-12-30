@@ -125,10 +125,11 @@ impl Numbers {
         ensures value { result ≡ number_at self.now.are_wide self.now.words index }
         ensures small { result < 2 ^ 32 }
     {
+        // Select the column before narrowing to a possibly 32-bit usize.
         if self.are_wide {
-            (self.words.get(index / 2) >> (index % 2 * 32) as u32) as usize % 0x1_0000_0000
+            ((self.words.get(index / 2) >> (index % 2 * 32) as u32) % 0x1_0000_0000) as usize
         } else {
-            (self.words.get(index / 4) >> (index % 4 * 16) as u32) as usize % 0x1_0000
+            ((self.words.get(index / 4) >> (index % 4 * 16) as u32) % 0x1_0000) as usize
         }
     }
 

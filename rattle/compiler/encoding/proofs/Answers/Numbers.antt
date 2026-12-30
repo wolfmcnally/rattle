@@ -8,6 +8,7 @@ use Rattle.encoding.crate.needs {𝓁} as goal
 from Rattle.encoding.specs.Lemmas.Filling use four_more, two_more
 from Rattle.encoding.specs.Numbers use AreBelow, number_at, number_below
 from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
+from RattleLanguage.Target use address_space
 from RattleLanguage.Proofs.Usable.Lists use get_or_at
 from RattleLemmas.Proofs.Lists.Appending use length-push
 from RattleLists.Cases use below_or_beyond
@@ -73,8 +74,8 @@ numbers-in_twos-loop-word-preserved known =
     let words = known.loop-word.words in
     let word = known.loop-word.word in
     let (count, earlier) = known.loop-word.invariant in
-    let next : (word + 1) % 2 ^ 64 ≡ word + 1 = grind_qf in
-    rw (known.wide_words.address_space, next, known.push.ensures.value)
+    let next : (word + 1) % address_space known.target ≡ word + 1 = grind usual in
+    rw (next, known.push.ensures.value)
       (rw (length-push words _, count) refl,
         rw (← count) (
           two_more words known.args.numbers.now _ grind_qf grind_qf grind_qf
@@ -85,8 +86,8 @@ numbers-in_fours-loop-word-preserved known =
     let words = known.loop-word.words in
     let word = known.loop-word.word in
     let (count, earlier) = known.loop-word.invariant in
-    let next : (word + 1) % 2 ^ 64 ≡ word + 1 = grind_qf in
-    rw (known.wide_words.address_space, next, known.push.ensures.value)
+    let next : (word + 1) % address_space known.target ≡ word + 1 = grind usual in
+    rw (next, known.push.ensures.value)
       (rw (length-push words _, count) refl,
         rw (← count) (
           four_more words known.args.numbers.now _ known.requires grind_qf

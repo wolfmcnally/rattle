@@ -10,7 +10,7 @@ ghost { from std.List use List as prelude_List_ };
 use crate::bytes::{Reader, Writer};
 use crate::pack::{Pack, Parse};
 use crate::pending::Pending;
-use crate::raw::RawList;
+use crate::raw::{RawList, add_counts};
 use base::checked::to_u32;
 use std::fmt;
 use std::marker::Model;
@@ -197,7 +197,7 @@ fn write_slice<'a, T: Pack<'a>>(slice: &[T], out: &mut Writer)
     if count == 0 {
         return out.write_byte(0);
     }
-    to_u32(count as usize + 1).write(out);
+    add_counts(count, 1).write(out);
 
     let start = out.as_bytes().len();
     out.append(&[0, 0, 0, 0]);

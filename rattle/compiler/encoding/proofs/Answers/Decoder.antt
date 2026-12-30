@@ -95,6 +95,11 @@ pub decoder-impl-Decoder-a-read_long_bytes-returns-in_err-len :
 unfolding long_byte_string
 decoder-impl-Decoder-a-read_long_bytes-returns-in_err-len known = grind formats
 
+pub decoder-impl-Decoder-a-read_long_bytes-returns-then-len-len :
+    goal.decoder-impl-Decoder-a-read_long_bytes-returns-then-len-len-goal
+unfolding long_byte_string raw_bytes
+decoder-impl-Decoder-a-read_long_bytes-returns-then-len-len known = grind formats
+
 pub decoder-impl-Decoder-a-read_long_bytes-returns :
     goal.decoder-impl-Decoder-a-read_long_bytes-returns-goal
 unfolding long_byte_string

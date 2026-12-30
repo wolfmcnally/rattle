@@ -11,6 +11,7 @@ from Rattle.encoding.specs.Lemmas.Paging use
     is_at_in_whole, lies_in_rows, mirrors_front, mirrors_more, mirrors_nothing
 from Rattle.encoding.specs.Words use words_in, words_of
 from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
+from RattleLanguage.Target use address_space
 from RattleLemmas.Proofs.Quantifiers use Contains-append_left, Contains-push
 from RattleLemmas.Proofs.Rules use common_steps, elements
 from native.List use get_elem?, length
@@ -86,8 +87,8 @@ pub paged-impl-Finder-repeated-loop-row-preserved :
     goal.paged-impl-Finder-repeated-loop-row-preserved-goal
 paged-impl-Finder-repeated-loop-row-preserved known =
     let row = known.loop-row.row in
-    let next : (row + 1) % 2 ^ 64 ≡ row + 1 = grind_qf in
-    rw (known.wide_words.address_space, next)
+    let next : (row + 1) % address_space known.target ≡ row + 1 = grind usual in
+    rw (next)
       λ at key within one other.
         let cases : (at + 1 < row) ⊎ (at + 1 ≡ row) = omega only within in
         elim known.if-key-word_in.branch [

@@ -68,8 +68,9 @@ impl SourceFile {
         requires { IsPiece self.now (shift origin span) }
         ensures { result.now ≡ text_at self.now (shift origin span) }
     {
+        let text = self.as_str();
         let start = origin as usize + span.start() as usize;
-        &self.text.as_str()[start..start + span.len() as usize]
+        &text[start..start + span.len() as usize]
     }
 
     /// The text of a span, unless it leaves the file or splits a character.
@@ -77,8 +78,14 @@ impl SourceFile {
         ensures found { IsSome result ↔ IsPiece self.now (shift origin span) }
         ensures text { IfSome result λ it. it.now ≡ text_at self.now (shift origin span) }
     {
-        let start = origin as usize + span.start() as usize;
-        self.text.get(start..start + span.len() as usize)
+        let text = self.as_str();
+        // An out-of-file span can extend beyond a 32-bit address space.
+        let start = origin as u64 + span.start() as u64;
+        let end = start + span.len() as u64;
+        if end > text.len() as u64 {
+            return None;
+        }
+        text.get(start as usize..end as usize)
     }
 
     /// The line on which a span starts, or the last line if it starts past the end.
@@ -101,10 +108,10 @@ impl SourceFile {
         ensures text { result.now ≡ take (origin + span.start) self.now }
         ensures fits { length result.now ≤ MAX_FILE_BYTES }
     {
-        let offset = origin as usize + span.start() as usize;
+        let offset = origin as u64 + span.start() as u64;
         let bytes = self.text.as_bytes();
-        if offset < bytes.len() {
-            &bytes[..offset]
+        if offset < bytes.len() as u64 {
+            &bytes[..offset as usize]
         } else {
             bytes
         }

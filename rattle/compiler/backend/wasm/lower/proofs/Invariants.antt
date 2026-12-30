@@ -17,7 +17,7 @@ abbrev pub check_tys : check_tys-given
 check_tys = record {
   loop-t = λ now.
       all is_supported_ty (map ty_of now.t-iterator)
-      ≡ all is_supported_ty (map ty_of now.args.tys.now);
+      ≡ all is_supported_ty (map ty_of now.args.tys);
 }
 
 abbrev pub bump_shift : bump_shift-given

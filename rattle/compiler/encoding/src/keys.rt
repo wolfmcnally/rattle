@@ -270,7 +270,7 @@ fn first_from(keys: &[u64], start: usize, words: usize, bucket: usize) -> usize
 #[inline(always)]
 fn bucket_in(words: usize, key: u64) -> usize
     ensures value { result ≡ spec.bucket_of words key }
-    ensures small { result < 2 ^ 32 }
+    ensures small { result < 0xffff_ffff }
 {
     let buckets = (words.min(0x7fff_ffff) * 2).saturating_sub(1) as u64;
     ((key / HALF).wrapping_mul(buckets) / HALF) as usize

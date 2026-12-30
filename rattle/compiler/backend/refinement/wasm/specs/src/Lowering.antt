@@ -99,10 +99,16 @@ labels_weight_drop (x ∷ xs) (suc d) lbl h =
 -- 2. Supported freestanding MIR subset and canonical Wasm32 lowering
 -- =============================================================================
 
+-- The front end allocates scratch locals even for a literal return.
+-- Their layouts must exist. Operand and operation checks below stay separate.
 abbrev pub is_supported_ty : Ty → Bool
 is_supported_ty Ty.bool = true
 is_supported_ty (Ty.int u8) = true
 is_supported_ty (Ty.int u32) = true
+is_supported_ty Ty.unit = true
+is_supported_ty Ty.usize = true
+is_supported_ty Ty.raw_pointer = true
+is_supported_ty Ty.non_null = true
 is_supported_ty _ = false
 
 abbrev pub is_supported_operand : ℕ → Operand → Bool

@@ -46,3 +46,19 @@ theorem_test(
     size = "small",
     crate = ":codegen",
 )
+
+# Both targets consume exactly the same packed MIR and crate contracts.
+exports_files(
+    [
+        "src/unit.rt",
+        "src/wasm.rt",
+        "specs/Crate.antt",
+        "specs/Formats.antt",
+        "specs/Formats/Unit.antt",
+        "specs/Formats/UnitNamed.antt",
+        "specs/Types/Unit.antt",
+        "proofs/Answers/Unit.antt",
+        "proofs/Invariants/Unit.antt",
+    ],
+    visibility = ["//compiler/backend/codegen/wasm:__pkg__"],
+)

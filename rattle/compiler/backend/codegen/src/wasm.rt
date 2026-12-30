@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The crate input shared with native code generation, without the native backend.
+
+#![targets("wasm32")]
+#![total(derives)]
+
+mod unit;
+
+pub use unit::{Named, Part, Unit, without_body};

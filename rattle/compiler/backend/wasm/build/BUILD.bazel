@@ -12,8 +12,11 @@ rattle_library(
     visibility = ["//compiler:__subpackages__"],
     deps = [
         "//bazel:std",
-        "//compiler/backend/wasm/binary:wasm_binary",
+        "//compiler/backend/codegen/wasm:codegen",
         "//compiler/backend/wasm/lower:wasm_lower",
+        "//compiler/base",
+        "//compiler/limits",
+        "//compiler/mir",
     ],
 )
 

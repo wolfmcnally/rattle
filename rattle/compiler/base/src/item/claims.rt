@@ -48,8 +48,9 @@ pub fn claims() -> Result<Vec<Claim>, NoClaims> {
 /// The first entry's claim, and the words after it.
 fn split_claim(words: &[u64]) -> Option<(Claim, &[u64])> {
     let (&[parent, len], after) = words.split_first_chunk::<HEAD_WORDS>()?;
-    let (packed, rest) = after.split_at_checked((len as usize).div_ceil(8))?;
-    let name = unpacked(packed, len as usize);
+    let len = usize::try_from(len).ok()?;
+    let (packed, rest) = after.split_at_checked(len.div_ceil(8))?;
+    let name = unpacked(packed, len);
     let id = ItemId::from_bits(hash_with(parent, &name));
     Some((
         (id, (ItemId::from_bits(parent), IdVec::from_vec(name))),

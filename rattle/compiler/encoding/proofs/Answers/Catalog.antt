@@ -10,6 +10,7 @@ from Rattle.encoding.specs.Lemmas.Cataloging use
     Any-append_left, continues_run, finds_repeats, has_later, has_new, links_more, mirrors_one,
     reaches_cases, reaches_nothing, starts_run
 from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
+from RattleLanguage.Target use address_space
 from RattleLemmas.Proofs.Quantifiers use
     All-push, Any-push, Contains-append_left, Contains-append_right, Contains-push
 from RattleLemmas.Proofs.Rules use common_steps, elements
@@ -72,8 +73,8 @@ catalog-table-impl-Table-add_file-loop-row-preserved known =
     let keys = known.args.finder.now.keys.keys in
     let (kept, had, keyed, last) = known.loop-row.invariant in
     let is_key = known.key-key.ensures.value in
-    let next : (row + 1) % 2 ^ 64 ≡ row + 1 = grind_qf in
-    rw (known.wide_words.address_space, next)
+    let next : (row + 1) % address_space known.target ≡ row + 1 = grind usual in
+    rw (next)
       (elim known.if-not-eq.branch [
         | inl way ↦
             let more = way.insert.ensures in
@@ -175,8 +176,8 @@ pub catalog-impl-Catalog-a-add_from-loop-row-preserved :
 catalog-impl-Catalog-a-add_from-loop-row-preserved known =
     let at = known.loop-row.row in
     let (adds, earlier) = known.loop-row.invariant in
-    let next : (at + 1) % 2 ^ 64 ≡ at + 1 = grind_qf in
-    rw (known.wide_words.address_space, next, known.push.ensures.value)
+    let next : (at + 1) % address_space known.target ≡ at + 1 = grind usual in
+    rw (next, known.push.ensures.value)
       ((λ all.
             All-push (IsRowOf known.args.self.now.files known.args.key) _ _ (adds.0 all)
               (grind usual),
@@ -193,8 +194,8 @@ pub catalog-impl-Catalog-a-new-files-preserved :
 catalog-impl-Catalog-a-new-files-preserved known =
     let number = known.files.number in
     let (files, pages, earlier) = known.files.invariant in
-    let next : (number + 1) % 2 ^ 64 ≡ number + 1 = grind_qf in
-    rw (known.wide_words.address_space, next, known.push.ensures.value, known.push-2.ensures.value)
+    let next : (number + 1) % address_space known.target ≡ number + 1 = grind usual in
+    rw (next, known.push.ensures.value, known.push-2.ensures.value)
       (grind only (elements, files), grind only (elements, pages),
         λ at file is.
           let cases : (at < number) ⊎ (at ≡ number) = grind only (elements, files, is) in
@@ -219,8 +220,8 @@ pub catalog-impl-Catalog-a-new-others-preserved :
 catalog-impl-Catalog-a-new-others-preserved known =
     let number = known.others.number in
     let earlier = known.others.invariant.0 in
-    let next : (number + 1) % 2 ^ 64 ≡ number + 1 = grind_qf in
-    rw (known.wide_words.address_space, next)
+    let next : (number + 1) % address_space known.target ≡ number + 1 = grind usual in
+    rw (next)
       (λ at file within is.
           let cases : (at < number) ⊎ (at ≡ number) = omega only within in
           elim known.after-if-number-longest.branch [
@@ -301,10 +302,10 @@ pub catalog-impl-Catalog-a-add_within_files-loop-number-preserved :
 catalog-impl-Catalog-a-add_within_files-loop-number-preserved known =
     let at = known.loop-number.number in
     let (keeps, earlier) = known.loop-number.invariant in
-    let next : (at + 1) % 2 ^ 64 ≡ at + 1 = grind_qf in
+    let next : (at + 1) % address_space known.target ≡ at + 1 = grind usual in
     let longer : known.borrow-append-2.new ≡ known.loop-number.keys ++ known.repeated.result =
       grind usual in
-    rw (known.wide_words.address_space, next, longer)
+    rw (next, longer)
       (λ key was. Contains-append_left _ _ key (keeps key was),
         λ number first second key within before one other.
           let cases : (number < at) ⊎ (number ≡ at) = omega only within in
@@ -324,13 +325,13 @@ pub catalog-impl-Catalog-a-add_also_in_longest-loop-index-preserved :
 catalog-impl-Catalog-a-add_also_in_longest-loop-index-preserved known =
     let index = known.loop-index.index in
     let (keeps, earlier) = known.loop-index.invariant in
-    let next : (index + 1) % 2 ^ 64 ≡ index + 1 = grind_qf in
+    let next : (index + 1) % address_space known.target ≡ index + 1 = grind usual in
     let grows : KeepsKeys known.loop-index.keys known.after-match-key_at.keys = λ key was.
       elim known.after-match-key_at.branch [
         | inl way ↦ rw (way.keys-is, way.push.ensures.value) (Contains-append_left _ _ key was)
         | inr way ↦ rw way.keys-is was
       ] in
-    rw (known.wide_words.address_space, next) (λ key was. grows key (keeps key was),
+    rw (next) (λ key was. grows key (keeps key was),
         λ first key (at, link, within, is_link, is_first) leads shared.
           let cases : (at < index) ⊎ (at ≡ index) = omega only within in
           elim cases [

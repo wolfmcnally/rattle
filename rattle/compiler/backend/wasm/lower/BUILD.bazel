@@ -13,6 +13,7 @@ rattle_library(
     deps = [
         "//bazel:std",
         "//compiler/backend/wasm/binary:wasm_binary",
+        "//compiler/mir",
     ],
 )
 

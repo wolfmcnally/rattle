@@ -1,0 +1,38 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.codegen.specs.Crate use as_static, code_of, function_entry, selected
+from Rattle.mir.specs.Items use function_of
+use Rattle.wasm_build.crate.given {𝓁} as goal
+from RattleGuarantees.Crates use all_code, with_id
+from RattleLanguage.Syntax use Function
+from std.List use List, [], map, ◌++◌
+from std.Option use none as None, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub check_declarations : goal.check_declarations-given
+check_declarations = record {
+  loop-item = λ now. selected as_static now.item-iterator ≡ selected as_static now.items.now;
+}
+
+abbrev pub lookup : goal.lookup-given
+lookup = record {
+  loop-item = λ now. (tail : List (ℕ × Function)) →
+      with_id (map function_entry now.item-iterator ++ tail) now.main
+      ≡ with_id (map function_entry now.items.now ++ tail) now.main;
+}
+
+abbrev pub entry : goal.entry-given
+entry = record {
+  loop-unit = λ now.
+      let rest = all_code (map code_of now.unit-iterator) in
+      let linked = all_code (map code_of now.crates.now) in
+      (linked.statics ≡ rest.statics) ×
+      (with_id linked.functions now.main ≡ elim now.found [
+        Some f ↦ Some (function_of f.now)
+      | None ↦ with_id rest.functions now.main
+      ]);
+}

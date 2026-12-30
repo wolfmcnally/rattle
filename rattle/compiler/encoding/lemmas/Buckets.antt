@@ -23,6 +23,13 @@ fits words key small =
       mul-le-mul {n₂ = 0xffff_ffff} {m₂ = 0xffff_ffff} (omega only small) omega in
     omega only most
 
+pub has_successor : (words key : ℕ) → key < 2 ^ 64 → bucket_of words key < 0xffff_ffff
+unfolding bucket_of
+has_successor words key small =
+    let most : key / 2 ^ 32 * count_of words ≤ 0xffff_ffff * 0xffff_ffff =
+      mul-le-mul {n₂ = 0xffff_ffff} {m₂ = 0xffff_ffff} (omega only small) omega in
+    rw (mod-eq_of_lt (fits words key small)) (omega only most)
+
 rises : (words x y : ℕ) → x ≤ y → y < 2 ^ 64 → bucket_of words x ≤ bucket_of words y
 unfolding bucket_of
 rises words x y ordered small =

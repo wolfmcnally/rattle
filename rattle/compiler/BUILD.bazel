@@ -4,6 +4,12 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:proofs.bzl", "rattle_logic")
 
+config_setting(
+    name = "wasm32",
+    flag_values = {"//bazel:target": "wasm32"},
+    visibility = ["//compiler:__subpackages__"],
+)
+
 rattle_logic(
     name = "front_logic",
     tags = ["manual"],
@@ -87,10 +93,25 @@ rattle_logic(
     visibility = ["//visibility:public"],
 )
 
+# Shared MIR contracts use list membership through the table model. They do
+# not depend on the target's lowering, which changes independently.
+rattle_logic(
+    name = "wasm_front_logic",
+    tags = ["manual"],
+    base = "//bazel:checked_wasm32_logic",
+    libraries = {
+        "//compiler/backend/abi/layout/usable": "RattleUsable",
+        "//compiler/backend/abi/tables/model": "RattleTables",
+        "//compiler/base/lists": "RattleLists",
+        "//compiler/lemmas": "RattleLemmas",
+    },
+    visibility = ["//compiler:__subpackages__"],
+)
+
 rattle_logic(
     name = "wasm_logic",
     tags = ["manual"],
-    base = "//bazel:checked_wasm32_logic",
+    base = ":wasm_front_logic",
     libraries = {
         "//compiler/backend/refinement/behavior": "RattleBehavior",
         "//compiler/backend/refinement/instances": "RattleInstances",
@@ -98,8 +119,6 @@ rattle_logic(
         "//compiler/backend/refinement/threads": "RattleThreads",
         "//compiler/backend/refinement/wasm/model": "RattleWasmModel",
         "//compiler/backend/refinement/wasm/specs": "RattleWasmRefinement",
-        "//compiler/base/lists": "RattleLists",
-        "//compiler/lemmas": "RattleLemmas",
     },
     visibility = ["//visibility:public"],
 )
@@ -148,11 +167,19 @@ test_suite(
     name = "wasm_proved",
     tags = ["manual"],
     tests = [
+        "//compiler/backend/codegen/wasm:codegen_test",
         "//compiler/backend/refinement/wasm/model:model_test",
         "//compiler/backend/refinement/wasm/specs:specs_test",
         "//compiler/backend/wasm/binary:wasm_binary_test",
         "//compiler/backend/wasm/build:wasm_build_test",
         "//compiler/backend/wasm/lower:wasm_lower_test",
+        "//compiler/base/stack:stack_test",
+        "//compiler/base:base_test",
+        "//compiler/encoding:encoding_test",
+        "//compiler/lemmas/goals:goal_lemmas_test",
+        "//compiler/lemmas/std:std_lemmas_test",
+        "//compiler/limits:limits_test",
+        "//compiler/mir:mir_test",
     ],
 )
 

@@ -8,42 +8,95 @@
 
 #![never_panics]
 
-ghost { from RattleGuarantees.Crates use CrateCode };
-ghost { from RattleLanguage.Limits use CompilationConfig };
-ghost { from RattleLanguage.Syntax use FunctionId };
+ghost { from Rattle.codegen.specs.Crate use as_static, code_of, function_entry, selected };
+ghost { from Rattle.mir.specs.Items use function_of };
+ghost { from RattleGuarantees.Crates use all_code, with_id };
+ghost { from RattleLanguage.Syntax use Function };
 ghost { from RattleLemmas.Results use IfOk };
 ghost { from RattleWasmRefinement.Platform use wasm_runtime_config };
-ghost { from RattleWasmRefinement.Program use WasmIsBuiltFrom, wasm_program_of };
-ghost { from Rattle.wasm_lower.specs use func_of };
+ghost { from RattleWasmRefinement.Program use WasmIsBuiltFrom };
+ghost { from std.List use map };
 ghost { from std.Option use some };
 
-pub use wasm_lower::{
-    LowerError, MirBinOp, MirBody, MirFunction, MirOperand, MirRvalue, MirStmt, MirTy,
-};
+use base::ItemId;
+use codegen::{Named, Unit};
+use limits::CompilationConfig;
+use mir::{Declaration, PackedDeclaration, PackedFunction};
+pub use wasm_lower::LowerError;
 use wasm_lower::compile_function;
+
+#[derive(Clone, Copy)]
+pub struct Program<'a> {
+    pub crates: &'a [Unit],
+    pub main: ItemId,
+    pub limits: CompilationConfig,
+    pub stack_size: u64,
+}
 
 #[derive(Drop)]
 pub struct WasmBuilt {
     pub bytes: Vec<u8>,
 }
 
-/// Builds a closed freestanding Wasm32 module from a MIR program, proving `WasmIsBuiltFrom`
-/// (both whole-program refinement `WasmIsCompiledFrom` and claim transfer `IsVerified → WasmMeetsClaim`).
-pub fn build<level l>(
-    main_fn: &MirFunction,
-    stack_size: u64,
-) -> Result<WasmBuilt, LowerError>
+fn check_declarations(items: &[Named<PackedDeclaration>]) -> Result<(), LowerError>
+    ensures { IfOk result λ _. selected as_static items.now ≡ [] }
+{
+    for item in items {
+        if matches!(item.item().get(), Declaration::Static(_)) {
+            return Err(LowerError::UnsupportedStatic);
+        }
+    }
+    Ok(())
+}
+
+// Linking uses the first matching id in crate order. The tail represents later crates.
+fn lookup(items: &[Named<PackedFunction>], main: ItemId) -> Option<&PackedFunction>
+    ensures {
+        (tail : List (ℕ × Function)) →
+          with_id (map function_entry items.now ++ tail) main ≡
+            elim result [
+              Some f ↦ some (function_of f.now)
+            | None ↦ with_id tail main
+            ]
+    }
+{
+    for item in items {
+        if item.id().to_bits() == main.to_bits() {
+            return Some(item.item());
+        }
+    }
+    None
+}
+
+fn entry(crates: &[Unit], main: ItemId) -> Result<&PackedFunction, LowerError>
+    ensures {
+        IfOk result λ f.
+            let linked = all_code (map code_of crates.now) in
+            (linked.statics ≡ []) × (with_id linked.functions main ≡ some (function_of f.now))
+    }
+{
+    let mut found = None;
+    for unit in crates {
+        check_declarations(unit.declarations())?;
+        if found.is_none() {
+            found = lookup(unit.functions(), main);
+        }
+    }
+    found.ok_or(LowerError::MissingMain)
+}
+
+/// Build only from the verdict's ordered units. The caller supplies no substitute body.
+pub fn build<level l>(program: Program<'_>) -> Result<WasmBuilt, LowerError>
 where
     l >= 1,
     logic l
     ensures {
         IfOk result λ built.
-            (limits : CompilationConfig) (crates : List CrateCode) (main : FunctionId)
-            → (wasm_program_of limits crates).statics ≡ []
-            → (wasm_program_of limits crates).functions main ≡ some (func_of main_fn.now)
-            → WasmIsBuiltFrom limits (wasm_runtime_config stack_size) crates main built.bytes
+            WasmIsBuiltFrom program.limits (wasm_runtime_config program.stack_size)
+                (map code_of program.crates.now) program.main built.bytes
     }
 {
-    let bytes = compile_function(main_fn)?;
+    let main = entry(program.crates, program.main)?;
+    let bytes = compile_function(main.get())?;
     Ok(WasmBuilt { bytes })
 }

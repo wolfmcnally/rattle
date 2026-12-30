@@ -16,8 +16,18 @@ ghost { from RattleLemmas.Tests use IsTrue };
 use crate::bytes::{Reader, Writer};
 use crate::pack::{Pack, take_u32};
 use crate::pending::Pending;
-use base::checked::to_u32;
 use std::marker::Model;
+
+/// Counts are u32 on disk. A 32-bit host cannot use usize as a wider accumulator.
+#[inline]
+pub(crate) fn add_counts(count: u32, more: u32) -> u32
+    ensures { result ≡ count + more }
+{
+    match count.checked_add(more) {
+        Some(sum) => sum,
+        None => base::table_is_full(),
+    }
+}
 
 #[derive(Drop)]
 pub(crate) struct RawList<'a> {
@@ -112,7 +122,7 @@ impl<'a> RawList<'a> {
         if self.count == 0 && self.input.rest().len() == 0 {
             return out.write_byte(0);
         }
-        to_u32(self.count as usize + 1).write(out);
+        add_counts(self.count, 1).write(out);
         out.write_counted(self.input.rest());
     }
 
@@ -211,7 +221,7 @@ impl RawBuf {
         ensures writes { Writes T-Parse.parser element.now self.old.bytes self.new.bytes }
         ensures spells { Spells T-Parse.shape self.old.bytes self.new.bytes }
     {
-        self.count = to_u32(self.count as usize + 1);
+        self.count = add_counts(self.count, 1);
         element.write(&mut self.out);
     }
 
@@ -220,7 +230,7 @@ impl RawBuf {
     pub(crate) fn start_element(&mut self)
         ensures { (self.new.count ≡ self.old.count + 1) × (self.new.bytes ≡ self.old.bytes) }
     {
-        self.count = to_u32(self.count as usize + 1);
+        self.count = add_counts(self.count, 1);
     }
 
     #[inline]
@@ -228,7 +238,7 @@ impl RawBuf {
         ensures count { self.new.count ≡ self.old.count + 1 }
         ensures writes { Writes byte tag self.old.bytes self.new.bytes }
     {
-        self.count = to_u32(self.count as usize + 1);
+        self.count = add_counts(self.count, 1);
         self.out.write_byte(tag);
     }
 
@@ -252,7 +262,7 @@ impl RawBuf {
         if part.count == 0 && part.out.as_bytes().len() == 0 {
             return self.out.write_byte(0);
         }
-        to_u32(part.count as usize + 1).write(&mut self.out);
+        add_counts(part.count, 1).write(&mut self.out);
         self.out.move_counted(&mut part.out);
         part.count = 0;
     }
@@ -262,7 +272,7 @@ impl RawBuf {
         ensures appends { self.new.bytes ≡ self.old.bytes ++ later.old.bytes }
         ensures empties { later.new ≡ empty_raw }
     {
-        self.count = to_u32(self.count as usize + later.count as usize);
+        self.count = add_counts(self.count, later.count);
         self.out.move_in(&mut later.out);
         later.count = 0;
     }

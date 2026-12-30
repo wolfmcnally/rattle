@@ -3,7 +3,7 @@
 
 //! The types that every pass shares.
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "wasm32")]
 #![total]
 
 mod boxed;

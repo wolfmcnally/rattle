@@ -355,7 +355,7 @@ impl Finder {
         }
     {
         let end = self.start_of(page.checked_add(1)?)?;
-        Some(end.checked_sub(self.start_of(page)?)? as usize)
+        usize::try_from(end.checked_sub(self.start_of(page)?)?).ok()
     }
 
     /// The keys that several rows have.
@@ -490,24 +490,25 @@ impl Pages {
         let page = place as usize / PAGE_WORDS;
         match self.starts.get(page) {
             Some(&UNREAD) => Lookup::Unread(page),
-            Some(&start) => self.record_at(start as usize + place as usize % PAGE_WORDS),
+            Some(&start) => self.record_at(start as u64 + (place as usize % PAGE_WORDS) as u64),
             None => Lookup::Damaged,
         }
     }
 
-    fn record_at(&self, at: usize) -> Lookup<'_>
+    fn record_at(&self, at: u64) -> Lookup<'_>
         ensures {
             (words : List ℕ) → spec.IsAt (words_in self.now.bytes) at words → spec.Gives result words
         }
     {
         let rows = self.bytes.as_chunks::<8>().0;
-        if at >= rows.len() {
+        if at >= rows.len() as u64 {
             return Lookup::Damaged;
         }
-        let (len, (_, rest)) = (word_in(rows, at), rows.split_at(at + 1));
-        match rest.split_at_checked(len as usize) {
-            Some((record, _)) => Lookup::Found(record),
-            None => Lookup::Damaged,
+        let (len, (_, rest)) = (word_in(rows, at as usize), rows.split_at(at as usize + 1));
+        if len > rest.len() as u64 {
+            Lookup::Damaged
+        } else {
+            Lookup::Found(rest.split_at(len as usize).0)
         }
     }
 

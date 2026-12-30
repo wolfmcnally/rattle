@@ -332,7 +332,7 @@ impl<'a> Catalog<'a> {
         let finder = self.files.get(run.file)?.finder;
         let (start, end) = (finder.start_of(run.first)?, finder.start_of(run.end)?);
         let len = end.checked_sub(start)?;
-        if end > limit || run.file >= self.pages.len() {
+        if end > limit || len > usize::MAX as u64 || run.file >= self.pages.len() {
             return None;
         }
         Some((start, self.pages[run.file].room(len as usize)?))

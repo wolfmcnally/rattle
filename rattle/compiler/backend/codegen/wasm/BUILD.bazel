@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_library")
+load("//tests:defs.bzl", "theorem_test")
+
+rattle_library(
+    name = "codegen",
+    logic = "//compiler:wasm_front_logic",
+    root = "//compiler/backend/codegen:src/wasm.rt",
+    srcs = [
+        "//compiler/backend/codegen:src/unit.rt",
+        "//compiler/backend/codegen:src/wasm.rt",
+    ],
+    specs = glob(["specs/*.antt"]) + [
+        "//compiler/backend/codegen:specs/Crate.antt",
+        "//compiler/backend/codegen:specs/Formats.antt",
+        "//compiler/backend/codegen:specs/Formats/Unit.antt",
+        "//compiler/backend/codegen:specs/Formats/UnitNamed.antt",
+        "//compiler/backend/codegen:specs/Types/Unit.antt",
+    ],
+    proofs = glob(["proofs/*.antt"]) + [
+        "//compiler/backend/codegen:proofs/Answers/Unit.antt",
+        "//compiler/backend/codegen:proofs/Invariants/Unit.antt",
+    ],
+    visibility = ["//compiler:__subpackages__"],
+    deps = [
+        "//bazel:std",
+        "//compiler/base",
+        "//compiler/encoding",
+        "//compiler/lemmas/goals:goal_lemmas",
+        "//compiler/lemmas/std:std_lemmas",
+        "//compiler/mir",
+    ],
+)
+
+theorem_test(
+    name = "codegen_test",
+    size = "small",
+    tags = ["manual"],
+    visibility = ["//compiler:__pkg__"],
+    crate = ":codegen",
+)

@@ -161,6 +161,9 @@ impl<'a> Decoder<'a> {
         ensures { Reads long_byte_string (option_copied (result_ok result)) self.old self.new }
     {
         let len = u64::decode(self)?;
+        if len > self.len() as u64 {
+            return Err(self.error(DecodeErrorKind::UnexpectedEnd));
+        }
         self.read_raw(len as usize)
     }
 
