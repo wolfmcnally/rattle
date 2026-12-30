@@ -988,7 +988,10 @@ fn validate_structure(m: &WasmModule) -> Result<(), EncodeError>
 
 /// Validates structural well-formedness and `"main"` export presence.
 pub fn validate_module(m: &WasmModule) -> Result<(), EncodeError>
-    ensures { IfOk result λ _. ValidModule (specs.module_of m.now) × HasMainExport (specs.module_of m.now) }
+    ensures {
+        IfOk result λ _. ValidModule (specs.module_of m.now)
+          × HasMainExport (specs.module_of m.now) × (m.now.command ≡ none)
+    }
 {
     validate_structure(m)?;
     if m.command.is_some() {
@@ -1080,7 +1083,9 @@ fn check_start(m: &WasmModule, entry: usize) -> Result<(), EncodeError>
 
 /// Check a command against the proc_exit slot allocated by the importer.
 pub fn validate_and_encode_command(m: &WasmModule, exit: usize) -> Result<Vec<u8>, EncodeError>
-    ensures { IfOk result λ bs. Command.CommandLoad (specs.module_of m.now) bs }
+    ensures {
+        IfOk result λ bs. (load : Command.CommandLoad (specs.module_of m.now) bs) × (load.exit_idx ≡ exit)
+    }
 {
     validate_structure(m)?;
     if m.command.is_none() || m.memory.is_none() {

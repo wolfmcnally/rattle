@@ -7,8 +7,12 @@ from Prim.Native.Nat use suc, zero, ℕ
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
 from Rattle.wasm_binary.crate.needs {𝓁} use
-    check_has_main-returns-then-idx-n_funcs-goal, check_unique-returns-goal, check_start-returns-goal
-from Rattle.wasm_binary.specs use export_of, import_of, funcbody_of
+    check_has_main-returns-then-idx-n_funcs-goal, check_unique-returns-goal, check_start-returns-goal,
+    validate_and_encode_command-returns-goal
+from Rattle.wasm_binary.specs use export_of, import_of, funcbody_of, module_of
+from RattleLemmas.Proofs.Results use IfOk_weaken
+from RattleWasmModel.Binary use EncodesAs
+from RattleWasmRefinement.Command use CommandLoad
 from native.List use get_elem?, length-map
 from std.List use List, [], append-nil, append_assoc, map, ◌∷◌
 from std.Logic use inl, inr
@@ -24,6 +28,31 @@ get_elem?_map f (y ∷ _) zero x eq = grind_qf only eq
 get_elem?_map f (_ ∷ rest) (suc k) x eq = get_elem?_map f rest k x eq
 
 pub ruleset default_tactic = (auto, append-nil, append_assoc, get_elem?_map)
+
+pub validate_and_encode_command-returns : validate_and_encode_command-returns-goal
+validate_and_encode_command-returns known =
+    let m = module_of known.args.m.now in
+    let start = rw known.in_ok-check_start.is at known.check_start.ensures.value in
+    let exit = rw known.in_ok-check_exit.is at known.check_exit.ensures.value in
+    IfOk_weaken known.encode_module_bytes.result
+      {P = EncodesAs m}
+      {Q = λ bs. (load : CommandLoad m bs) × (load.exit_idx ≡ known.args.exit)}
+      known.encode_module_bytes.ensures.value λ bs encoded.
+        (record {
+          encoded = encoded;
+          valid = rw known.in_ok-validate_structure.is at known.validate_structure.ensures.value;
+          metadata = grind only (known.is_none.ensures.value, known.if-is_none.is);
+          entry = known.in_ok-entry.field-0;
+          body = start.1.0;
+          exports = rw (known.in_ok-entry.is, known.as_slice.ensures.value) at known.command_entry-entry.ensures.value;
+          signature = start.0;
+          defined = start.1.1;
+          memory = grind only (known.is_none-else-is_none.ensures.value, known.if-is_none-else-is_none.is);
+          exit_idx = known.args.exit;
+          exit_import = exit.0;
+          exit_type = exit.1;
+          unique = rw (known.in_ok-check_unique.is, known.as_slice-2.ensures.value) at known.check_unique.ensures.value;
+        }, refl)
 
 pub check_unique-returns : check_unique-returns-goal
 check_unique-returns known i d got name =

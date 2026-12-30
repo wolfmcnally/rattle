@@ -22,7 +22,7 @@ from std.Bool use Bool, false, true
 from std.List use List, [], map, reverse, ◌∷◌
 from std.Logic use inl, ◌⊎◌
 from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Path use ap, refl, ◌≡◌
 
 abbrev pub start_name : Bytes
 start_name = [ 95, 115, 116, 97, 114, 116 ]
@@ -200,8 +200,8 @@ close_name = [ 102, 100, 95, 99, 108, 111, 115, 101 ]
 abbrev close_sig : FuncType
 close_sig = record { params = [ vt_i32 ]; results = [ vt_i32 ] }
 
-abbrev example : WasmModule
-example = record {
+abbrev command_with : ℕ → WasmModule
+command_with arg = record {
   types = [ close_sig, exit_sig, void_entry ];
   imports = [
     record { mod_name = wasi; field_name = close_name; kind = imp_func 0 },
@@ -215,10 +215,13 @@ example = record {
   exports = command_exports start_name 2;
   codes = [ record {
     locals = [];
-    body = icons (w_i32_const 42) (icons (w_call 0) (icons (w_call 1) (icons w_unreachable inil)));
+    body = icons (w_i32_const arg) (icons (w_call 0) (icons (w_call 1) (icons w_unreachable inil)));
   } ];
   datas = [];
 }
+
+abbrev example : WasmModule
+example = command_with 42
 
 abbrev wire : Bytes
 wire = [
@@ -241,19 +244,22 @@ unique_exit zero d got name = absurd (grind_qf only (got, name.1))
 unique_exit (suc zero) d got name = refl
 unique_exit (suc (suc i)) d got name = absurd (cc only got)
 
+abbrev valid_command : (arg : ℕ) → ValidModule (command_with arg)
+valid_command _ = record {
+  funcs_match_codes = refl;
+  imports_valid = (omega, (omega, tt));
+  funcs_valid = (omega, tt);
+  table_valid = (omega, tt);
+  command_valid = refl;
+  memory_valid = (omega, (omega, omega));
+  exports_valid = (omega, ((refl, (_, refl)), tt));
+  data_valid = tt;
+}
+
 abbrev load_example : CommandLoad example wire
 load_example = record {
   encoded = refl;
-  valid = record {
-    funcs_match_codes = refl;
-    imports_valid = (omega, (omega, tt));
-    funcs_valid = (omega, tt);
-    table_valid = (omega, tt);
-    command_valid = refl;
-    memory_valid = (omega, (omega, omega));
-    exports_valid = (omega, ((refl, (_, refl)), tt));
-    data_valid = tt;
-  };
+  valid = valid_command 42;
   metadata = (_, refl);
   entry = 2;
   body = _;
@@ -266,6 +272,12 @@ load_example = record {
   exit_type = refl;
   unique = unique_exit;
 }
+
+-- The changed instruction still validates, but its immediate differs on the wire.
+changed_argument : ValidModule (command_with 43) × (EncodesAs (command_with 43) wire → ⊥)
+changed_argument = (valid_command 43, λ same.
+    let byte : some 43 ≡ some 42 = ap (λ bs. get_elem? bs 159) same in
+    cc only byte)
 
 missing_memory : ValidModule (record example { memory = none }) → ⊥
 missing_memory valid = valid.command_valid
