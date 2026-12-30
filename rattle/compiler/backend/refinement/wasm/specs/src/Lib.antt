@@ -9,3 +9,4 @@ pub mod Program
 pub mod Simulation
 pub mod Lowering
 pub mod LoweringProof
+pub mod Command

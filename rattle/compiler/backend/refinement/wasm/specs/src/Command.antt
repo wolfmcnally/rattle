@@ -1,0 +1,362 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A command enters through a defined void _start, never the closed i32 main.
+-- This is a contract for the modeled sections. The production global, name,
+-- table and element sections are outside the current encoder.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use Allows, HangingCalls, IsSafe, Snapshot, Source, exited
+from RattleDenotation.Platform use Event, SystemRequest, replied, requested
+from RattleIntegers.Integer use pos
+from RattleLanguage.Wasm32 use wasm32
+from RattleWasmModel.Binary use Bytes, EncodesAs
+from RattleWasmModel.Semantics use
+    HostEvent, WFrame, WHost, WMem, WMemInBounds, WState, WStatus, WStep, WVal, W32, func_body_of, func_type_of,
+    init_frame, init_memory, step_call_import, step_i32_const, val_type, vi32,
+    w_exited, w_overflowed, w_running, w_stuck
+from RattleWasmModel.Syntax use
+    ExportDesc, FuncBody, FuncType, ImportDesc, Instrs, MemLimits, WasmModule, exp_func,
+    exp_mem, icons, imp_func, inil, vt_i32, w_call, w_i32_const, w_return, w_unreachable
+from RattleWasmModel.Validate use ValidModule, name_main
+from RattleWasmRefinement.Executable use WasmMayShow, wasm_ledger, wasm_status
+from native.List use get_elem?, length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], map, reverse, ◌∷◌
+from std.Logic use inl, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub start_name : Bytes
+start_name = [ 95, 115, 116, 97, 114, 116 ]
+
+abbrev pub command_exports : Bytes → ℕ → List ExportDesc
+command_exports name idx = [
+    record { name = name; kind = exp_func; idx = idx },
+    record { name = [ 109, 101, 109, 111, 114, 121 ]; kind = exp_mem; idx = 0 }
+  ]
+
+abbrev pub void_entry : FuncType
+void_entry = record { params = []; results = [] }
+
+abbrev pub wasi : Bytes
+wasi = [ 119, 97, 115, 105, 95, 115, 110, 97, 112, 115, 104, 111, 116, 95, 112, 114, 101, 118, 105, 101, 119, 49 ]
+
+abbrev pub exit_name : Bytes
+exit_name = [ 112, 114, 111, 99, 95, 101, 120, 105, 116 ]
+
+abbrev pub exit_sig : FuncType
+exit_sig = record { params = [ vt_i32 ]; results = [] }
+
+abbrev pub is_exit : ImportDesc → Type 0
+is_exit d = (d.mod_name ≡ wasi) × (d.field_name ≡ exit_name)
+
+pub record CommandLoad (m : WasmModule) (bytes : Bytes) : Type 0 where
+  pub encoded : EncodesAs m bytes
+  pub valid : ValidModule m
+  pub entry : ℕ
+  pub body : FuncBody
+  pub exports : m.exports ≡ command_exports start_name entry
+  pub signature : func_type_of m entry ≡ some void_entry
+  pub defined : func_body_of m entry ≡ some body
+  pub memory : (limits : MemLimits) × (m.memory ≡ some limits)
+  pub exit_idx : ℕ
+  pub exit_import : (d : ImportDesc) × (get_elem? m.imports exit_idx ≡ some d) × is_exit d
+  pub exit_type : func_type_of m exit_idx ≡ some exit_sig
+  pub unique : (i : ℕ) (d : ImportDesc) → get_elem? m.imports i ≡ some d → is_exit d → i ≡ exit_idx
+
+abbrev pub initial : {m : WasmModule} {bytes : Bytes} → CommandLoad m bytes → (h : WHost) → WState h
+initial {m} load h = record {
+  status = w_running;
+  frames = [ init_frame load.entry void_entry load.body [] ];
+  mem = init_memory m.memory m.datas;
+  host_state = h.init;
+  trace = [];
+}
+
+-- Link by slot, namespace, field and signature. The binding and the meaning
+-- of the services are trusted inputs. A returning service may retain buffer
+-- contents in its state for the source observation.
+pub record Service : Type 0 where
+  pub namespace : Bytes
+  pub field : Bytes
+  pub sig : FuncType
+
+pub record Interface (h : WHost) : Type 0 where
+  pub services : List Service
+  pub request : ℕ → List WVal → WState h → Option SystemRequest
+  pub observe : WState h → List Event
+  -- Hosted wrappers return normally after checking zero. WASI wrappers exit.
+  pub returns_void : Bool
+
+pub record Linked {m : WasmModule} {bytes : Bytes} (load : CommandLoad m bytes)
+    (h : WHost) (api : Interface h) : Type 0 where
+  pub count : length api.services ≡ length m.imports
+  pub matches : (i : ℕ) (d : ImportDesc) → get_elem? m.imports i ≡ some d
+      → (ft : FuncType) × (func_type_of m i ≡ some ft)
+      × (get_elem? api.services i ≡ some (record { namespace = d.mod_name; field = d.field_name; sig = ft }))
+  pub replies : (i : ℕ) (args : List WVal) (mem : WMem) (hs : h.State) (res : List WVal) (mem' : WMem) (hs' : h.State)
+      → h.Call i args mem hs (some (res, mem', hs'))
+      → (i < length m.imports) × (¬ (i ≡ load.exit_idx))
+      × (func_type_of m i ≡ some (record { params = map val_type args; results = map val_type res }))
+
+abbrev pub ordinary : WStatus → Type 0
+ordinary (w_exited _) = ⊥
+ordinary _ = Unit
+
+-- Keep the raw exit argument. Like the source, count only returning
+-- exchanges in the trace, and project to a byte only at observation.
+abbrev pub finish : {h : WHost} → WState h → ℕ → WState h
+finish s n = record s { frames = []; status = w_exited n }
+
+pub data CommandStep (m : WasmModule) (exit_idx : ℕ) (h : WHost) (normal : Bool)
+    : WState h → WState h → Type 0 where
+  guest : {s t : WState h} → WStep m h s t → ordinary t.status → CommandStep m exit_idx h normal s t
+  proc_exit : {s : WState h} {fr : WFrame} {rest : List WFrame} {tail : Instrs} {n : ℕ} {stk : List WVal}
+      → s.status ≡ w_running → s.frames ≡ fr ∷ rest
+      → fr.code ≡ icons (w_call exit_idx) tail → fr.stack ≡ vi32 n ∷ stk → n < W32
+      → CommandStep m exit_idx h normal s (finish s n)
+  normal_exit : {s : WState h} {fr : WFrame}
+      → normal ≡ true → s.status ≡ w_running → s.frames ≡ [ fr ]
+      → fr.ret_arity ≡ 0 → fr.stack ≡ []
+      → ((fr.code ≡ inil) × (fr.labels ≡ [])) ⊎ ((tail : Instrs) × (fr.code ≡ icons w_return tail))
+      → CommandStep m exit_idx h normal s (finish s 0)
+
+abbrev pub snapshot : {h : WHost} → Interface h → WState h → Snapshot
+snapshot api s = record {
+  status = elim s.status [ w_exited n ↦ exited (n % 256) | _ ↦ wasm_status s.status ];
+  trace = api.observe s;
+  ledger = wasm_ledger;
+}
+
+-- A pending import is not progress by itself. Only a typed request that
+-- the source permits to hang can wait in place of an ordinary response.
+abbrev pub Waiting : (m : WasmModule) → ℕ → {h : WHost} → Interface h → HangingCalls → WState h → Type 0
+Waiting m exit_idx api may_hang s =
+    (fr : WFrame) × (rest : List WFrame) × (tail : Instrs) × (i : ℕ) × (ft : FuncType)
+    × (args : List WVal) × (req : SystemRequest)
+    × (s.frames ≡ fr ∷ rest) × (fr.code ≡ icons (w_call i) tail)
+    × (i < length m.imports) × (¬ (i ≡ exit_idx)) × (func_type_of m i ≡ some ft)
+    × (length ft.params ≤ length fr.stack)
+    × (args ≡ reverse (take (length ft.params) fr.stack))
+    × (map val_type args ≡ ft.params)
+    × (api.request i args s ≡ some req) × (may_hang req.name req.arguments ≡ true)
+
+mod _ (m : WasmModule) (exit_idx : ℕ) (h : WHost) (api : Interface h)
+    (may_hang : HangingCalls) (start : WState h) where
+  pub data Reach : WState h → Type 0 where
+    begin : Reach start
+    advance : {s t : WState h} → Reach s → CommandStep m exit_idx h api.returns_void s t → Reach t
+
+  pub record Run : Type 0 where
+    pub state : ℕ → WState h
+    pub starts : state 0 ≡ start
+    pub steps : (t : ℕ) →
+        (CommandStep m exit_idx h api.returns_void (state t) (state (suc t)))
+        ⊎ (((¬ ((state t).status ≡ w_running)) ⊎ Waiting m exit_idx api may_hang (state t))
+            × (state (suc t) ≡ state t))
+
+  pub record RunsAs (source : Source) : Type 0 where
+    pub defined : (s : WState h) → Reach s → ¬ (s.status ≡ w_stuck)
+    pub bounded : (s : WState h) → Reach s → WMemInBounds m s
+    pub progress : (s : WState h) → Reach s → s.status ≡ w_running →
+        ((t : WState h) × CommandStep m exit_idx h api.returns_void s t × (¬ (t.status ≡ w_overflowed)))
+        ⊎ Waiting m exit_idx api may_hang s
+    pub explained : (s : WState h) → Reach s → WasmMayShow source (snapshot api s)
+    pub allowed : (run : Run) → Allows source may_hang (λ time. snapshot api (run.state time))
+
+-- The compiler must establish this for the chosen source and host binding.
+-- A load or one execution alone does not establish the source obligations.
+pub record CommandExecutable (source : Source) (bytes : Bytes) (h : WHost)
+    (api : Interface h) : Type 0 where
+  pub target : source.program.declarations.target ≡ wasm32
+  pub wasm_mod : WasmModule
+  pub load : CommandLoad wasm_mod bytes
+  pub linked : Linked load h api
+  pub runs : (may_hang : HangingCalls) → IsSafe source
+      → RunsAs wasm_mod load.exit_idx h api may_hang (initial load h) source
+
+-- A concrete command forwards fd_close's result to proc_exit. The literal
+-- wire image is also loadable by an independent WebAssembly engine.
+abbrev close_name : Bytes
+close_name = [ 102, 100, 95, 99, 108, 111, 115, 101 ]
+
+abbrev close_sig : FuncType
+close_sig = record { params = [ vt_i32 ]; results = [ vt_i32 ] }
+
+abbrev example : WasmModule
+example = record {
+  types = [ close_sig, exit_sig, void_entry ];
+  imports = [
+    record { mod_name = wasi; field_name = close_name; kind = imp_func 0 },
+    record { mod_name = wasi; field_name = exit_name; kind = imp_func 1 }
+  ];
+  funcs = [ 2 ];
+  memory = some (record { min_pages = 1; max_pages = some 1 });
+  exports = command_exports start_name 2;
+  codes = [ record {
+    locals = [];
+    body = icons (w_i32_const 42) (icons (w_call 0) (icons (w_call 1) (icons w_unreachable inil)));
+  } ];
+  datas = [];
+}
+
+abbrev wire : Bytes
+wire = [
+    0, 97, 115, 109, 1, 0, 0, 0, 1, 13, 3, 96, 1, 127, 1, 127,
+    96, 1, 127, 0, 96, 0, 0, 2, 70, 2, 22, 119, 97, 115, 105, 95,
+    115, 110, 97, 112, 115, 104, 111, 116, 95, 112, 114, 101, 118, 105, 101, 119,
+    49, 8, 102, 100, 95, 99, 108, 111, 115, 101, 0, 0, 22, 119, 97, 115,
+    105, 95, 115, 110, 97, 112, 115, 104, 111, 116, 95, 112, 114, 101, 118, 105,
+    101, 119, 49, 9, 112, 114, 111, 99, 95, 101, 120, 105, 116, 0, 1, 3,
+    2, 1, 2, 5, 4, 1, 1, 1, 1, 7, 19, 2, 6, 95, 115, 116,
+    97, 114, 116, 0, 2, 6, 109, 101, 109, 111, 114, 121, 2, 0, 10, 11,
+    1, 9, 0, 65, 42, 16, 0, 16, 1, 0, 11
+  ]
+
+unique_exit : (i : ℕ) (d : ImportDesc) → get_elem? example.imports i ≡ some d → is_exit d → i ≡ 1
+unique_exit zero d got name = absurd (grind_qf only (got, name.1))
+unique_exit (suc zero) d got name = refl
+unique_exit (suc (suc i)) d got name = absurd (cc only got)
+
+abbrev load_example : CommandLoad example wire
+load_example = record {
+  encoded = refl;
+  valid = record {
+    funcs_match_codes = refl;
+    imports_valid = (omega, (omega, tt));
+    funcs_valid = (omega, tt);
+    memory_valid = (omega, (omega, omega));
+    exports_valid = (omega, ((refl, (_, refl)), tt));
+    data_valid = tt;
+  };
+  entry = 2;
+  body = _;
+  exports = refl;
+  signature = refl;
+  defined = refl;
+  memory = (_, refl);
+  exit_idx = 1;
+  exit_import = (_, refl, (refl, refl));
+  exit_type = refl;
+  unique = unique_exit;
+}
+
+-- No choice of entry index makes a closed main export a command.
+wrong_entry : (bytes : Bytes) →
+    CommandLoad (record example { exports = command_exports name_main 2 }) bytes → ⊥
+wrong_entry bytes load = cc only load.exports
+
+abbrev example_host : WHost
+example_host = record {
+  State = Unit;
+  init = tt;
+  Call = λ i args mem hs out.
+      (i ≡ 0) × (args ≡ [ vi32 42 ]) × (out ≡ some ([ vi32 8 ], mem, hs))
+      × (mem.pages ≤ mem.max_pages);
+  preserves_pages = λ i args mem hs res mem' hs' reply.
+      (grind_qf only reply.2, grind_qf only (reply.2, reply.3), cc only reply.2);
+}
+
+abbrev close_request : ℕ → SystemRequest
+close_request fd = record { name = "fd_close"; arguments = [ fd ]; sent = [] }
+
+abbrev example_events : List HostEvent → List Event
+example_events [] = []
+example_events (e ∷ rest) =
+    elim e.args [
+      vi32 fd ∷ _ ↦ elim e.results [
+        vi32 result ∷ _ ↦ requested 0 (close_request fd)
+            ∷ replied 0 (record { request = close_request fd; received = []; result = pos result })
+            ∷ example_events rest
+      | _ ↦ example_events rest
+      ]
+    | _ ↦ example_events rest
+    ]
+
+abbrev example_api : Interface example_host
+example_api = record {
+  services = [
+    record { namespace = wasi; field = close_name; sig = close_sig },
+    record { namespace = wasi; field = exit_name; sig = exit_sig }
+  ];
+  request = λ _ _ _. none;
+  observe = λ s. example_events s.trace;
+  returns_void = false;
+}
+
+example_link : Linked load_example example_host example_api
+example_link = record {
+  count = refl;
+  matches = match_import;
+  replies = λ i args mem hs res mem' hs' reply.
+      let returned : res ≡ [ vi32 8 ] = cc only reply.2 in
+      (omega reply.0, λ e. omega (e, reply.0), rw (reply.0, reply.1, returned) refl);
+}
+  where
+    match_import : (i : ℕ) (d : ImportDesc) → get_elem? example.imports i ≡ some d
+        → (ft : FuncType) × (func_type_of example i ≡ some ft)
+        × (get_elem? example_api.services i ≡ some (record { namespace = d.mod_name; field = d.field_name; sig = ft }))
+    match_import zero d got = (close_sig, refl, cc only got)
+    match_import (suc zero) d got = (exit_sig, refl, cc only got)
+    match_import (suc (suc i)) d got = absurd (cc only got)
+
+abbrev start : WState example_host
+start = initial load_example example_host
+
+abbrev ready : WState example_host
+ready = record start {
+  frames = [ record {
+    fn_idx = 2; ret_arity = 0; locals = []; labels = [];
+    stack = [ vi32 42 ]; code = icons (w_call 0) (icons (w_call 1) (icons w_unreachable inil));
+  } ];
+}
+
+abbrev answered : WState example_host
+answered = record ready {
+  frames = [ record {
+    fn_idx = 2; ret_arity = 0; locals = []; labels = [];
+    stack = [ vi32 8 ]; code = icons (w_call 1) (icons w_unreachable inil);
+  } ];
+  trace = [ record { import_idx = 0; args = [ vi32 42 ]; results = [ vi32 8 ] } ];
+}
+
+abbrev ExampleStep : WState example_host → WState example_host → Type 0
+ExampleStep = CommandStep example load_example.exit_idx example_host example_api.returns_void
+
+argument_step : ExampleStep start ready
+argument_step = guest (step_i32_const {n = 42} refl refl refl) tt
+
+reply_step : ExampleStep ready answered
+reply_step = guest (step_call_import {callee = 0} {ft = close_sig} {res = [ vi32 8 ]}
+    {mem' = ready.mem} {hs' = tt} refl refl refl omega refl omega (refl, refl, refl, omega)) tt
+
+exit_step : ExampleStep answered (finish answered 8)
+exit_step = proc_exit refl refl refl refl omega
+
+-- Any successful exit from the actual call site must use the value on the
+-- operand stack, regardless of the proof chosen for the transition.
+exit_result : (s : WState example_host) (n : ℕ) → ExampleStep answered s
+    → s.status ≡ w_exited n → n ≡ 8
+exit_result s n (guest _ ok) status = absurd (rw status at ok)
+exit_result s n (proc_exit _ frames _ stack _) status = cc only (frames, stack, status)
+exit_result s n (normal_exit p _ _ _ _ _) status = absurd (cc only p)
+
+example_execution : Reach example 1 example_host example_api (λ _ _. false) start (finish answered 8)
+example_execution = advance (advance (advance begin argument_step) reply_step) exit_step
+
+example_observation : snapshot example_api (finish answered 8) ≡ record {
+  status = exited 8;
+  trace = [
+    requested 0 (close_request 42),
+    replied 0 (record { request = close_request 42; received = []; result = pos 8 })
+  ];
+  ledger = wasm_ledger;
+}
+example_observation = refl
+
+-- The hosted wrapper consumes the status itself and falls off the end.
+hosted_return : (s : WState example_host) (fr : WFrame)
+    → s.status ≡ w_running → s.frames ≡ [ fr ] → fr.ret_arity ≡ 0 → fr.stack ≡ []
+    → fr.code ≡ inil → fr.labels ≡ []
+    → CommandStep example 1 example_host true s (finish s 0)
+hosted_return s fr running frames arity empty done labels =
+    normal_exit refl running frames arity empty (inl (done, labels))
