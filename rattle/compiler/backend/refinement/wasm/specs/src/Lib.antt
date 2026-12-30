@@ -12,5 +12,6 @@ pub mod LoweringProof
 pub mod Command
 pub mod Storage
 pub mod Memory
+pub mod Hosted
 pub mod Calls
 pub mod ByteSearch

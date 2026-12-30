@@ -5,7 +5,7 @@
 
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌≤◌
 from Prim.Native.String use String
-from RattleBehavior.Budget use Resource, RuntimeConfig, Usage, asks, bytes_for, thread_size, usage
+from RattleBehavior.Budget use Resource, RuntimeConfig, Usage, asks_by, bytes_for, thread_size_by, usage_by
 from RattleDenotation.Operations use Builtin, Invocation
 from RattleDenotation.Platform use
     Event, SystemRequest, calls_in, map_refused, requested, spawn_refused
@@ -51,11 +51,11 @@ pub record Snapshot : Type 0 where
 abbrev pub Behavior : Type 0
 Behavior = (time : ℕ) → Snapshot
 
-abbrev pub refusals_in : (has_size counts_spawn : ℕ → Bool) → List Event → ℕ
-refusals_in _ _ [] = 0
-refusals_in has_size counts_spawn (first ∷ rest) =
-    refusals_in has_size counts_spawn rest + elim first [
-      | map_refused size ↦ cond (ltb 0 (bytes_for size) && has_size (bytes_for size)) 1 0
+abbrev pub refusals_in_by : (ℕ → ℕ) → (has_size counts_spawn : ℕ → Bool) → List Event → ℕ
+refusals_in_by _ _ _ [] = 0
+refusals_in_by charge has_size counts_spawn (first ∷ rest) =
+    refusals_in_by charge has_size counts_spawn rest + elim first [
+      | map_refused size ↦ cond (ltb 0 (charge size) && has_size (charge size)) 1 0
       | spawn_refused asked ↦ cond (counts_spawn asked) 1 0
       | _ ↦ 0
     ]
@@ -65,22 +65,35 @@ at_most most size = leb size most
 
 -- Which refused spawns need a reason. One that is too large to ask Linux for, with its overhead,
 -- needs none.
-abbrev pub takes_at_most : RuntimeConfig → (most asked : ℕ) → Bool
-takes_at_most config most asked =
-    ltb 0 (bytes_for (asked + config.thread_overhead)) && at_most most (thread_size config asked)
+abbrev pub takes_at_most_by : (ℕ → ℕ) → RuntimeConfig → (most asked : ℕ) → Bool
+takes_at_most_by charge config most asked =
+    ltb 0 (charge (asked + config.thread_overhead)) && at_most most (thread_size_by charge config asked)
 
 -- The executable may be partway through the next step of each thread that is awake.
+abbrev pub all_asks_by : (ℕ → ℕ) → RuntimeConfig → (sleeps : ThreadId → Bool) → List Thread → Resource → ℕ
+all_asks_by _ _ _ [] _ = 0
+all_asks_by charge config sleeps (first ∷ rest) resource =
+    cond (sleeps 0) 0 (asks_by charge config first resource)
+    + all_asks_by charge config (λ id. sleeps (suc id)) rest resource
+
+abbrev pub MayAskBy : (ℕ → ℕ) → RuntimeConfig → State → (earlier asked : Usage) → Type 0
+MayAskBy charge config (running threads world) earlier asked =
+    (resource : Resource)
+    → asked resource ≤ earlier resource + all_asks_by charge config (is_asleep world) threads resource
+MayAskBy _ _ (halted _ _) _ _ = Unit
+
+
+abbrev pub refusals_in : (has_size counts_spawn : ℕ → Bool) → List Event → ℕ
+refusals_in = refusals_in_by bytes_for
+
+abbrev pub takes_at_most : RuntimeConfig → (most asked : ℕ) → Bool
+takes_at_most = takes_at_most_by bytes_for
+
 abbrev pub all_asks : RuntimeConfig → (sleeps : ThreadId → Bool) → List Thread → Resource → ℕ
-all_asks _ _ [] _ = 0
-all_asks config sleeps (first ∷ rest) resource =
-    cond (sleeps 0) 0 (asks config first resource)
-    + all_asks config (λ id. sleeps (suc id)) rest resource
+all_asks = all_asks_by bytes_for
 
 abbrev pub MayAsk : RuntimeConfig → State → (earlier asked : Usage) → Type 0
-MayAsk config (running threads world) earlier asked =
-    (resource : Resource)
-    → asked resource ≤ earlier resource + all_asks config (is_asleep world) threads resource
-MayAsk _ (halted _ _) _ _ = Unit
+MayAsk = MayAskBy bytes_for
 
 abbrev pub status_for : AbortKind → Status
 status_for user_abort = panicked
@@ -128,32 +141,41 @@ mod _ (source : Source) where
   abbrev pub StartsIn : State → Type 0
   StartsIn = Starts (as_loaded source.config source.program) source.main
 
-  abbrev pub Explains : Run source.program → (time : ℕ) → Snapshot → Type 0
-  Explains run time seen =
+  abbrev pub ExplainsBy : (ℕ → ℕ) → Run source.program → (time : ℕ) → Snapshot → Type 0
+  ExplainsBy charge run time seen =
       Shows (run.state time) seen.status seen.trace
-      × MayAsk source.config (run.state time) (usage source.config run time) seen.ledger.asked
+      × MayAskBy charge source.config (run.state time) (usage_by charge source.config run time) seen.ledger.asked
       -- For each map that MIR was refused, the executable was refused one of the same size.
       × ((has_size : ℕ → Bool)
-          → refusals_in has_size (λ _. false) (trace_of (run.state time))
+          → refusals_in_by charge has_size (λ _. false) (trace_of (run.state time))
             ≤ seen.ledger.refused_maps has_size)
       -- For each spawn, it was refused a thread, or a further map no larger than the spawn may take.
       × ((most : ℕ)
-          → refusals_in (at_most most) (takes_at_most source.config most)
+          → refusals_in_by charge (at_most most) (takes_at_most_by charge source.config most)
               (trace_of (run.state time))
             ≤ seen.ledger.refused_maps (at_most most) + seen.ledger.refused_threads)
 
   -- A fair run of MIR that looks the same. It may go faster or slower, but it can't stand still.
-  pub record Explanation (may_hang : HangingCalls) (behavior : Behavior) : Type 0 where
+  pub record ExplanationBy (charge : ℕ → ℕ) (may_hang : HangingCalls) (behavior : Behavior) : Type 0 where
     pub run : Run source.program
     pub starts : StartsIn (run.state 0)
     pub is_fair : IsFair (in_calls may_hang) run
     pub clock : (time : ℕ) → ℕ
     pub never_goes_back : (time : ℕ) → clock time ≤ clock (suc time)
     pub never_stops : (target : ℕ) → (time : ℕ) × target ≤ clock time
-    pub explains : (time : ℕ) → Explains run (clock time) (behavior time)
+    pub explains : (time : ℕ) → ExplainsBy charge run (clock time) (behavior time)
+
+  abbrev pub AllowsBy : (ℕ → ℕ) → HangingCalls → Behavior → Type 0
+  AllowsBy charge may_hang behavior = ∥ ExplanationBy charge may_hang behavior ∥₁
+
+  abbrev pub Explains : Run source.program → (time : ℕ) → Snapshot → Type 0
+  Explains = ExplainsBy bytes_for
+
+  abbrev pub Explanation : HangingCalls → Behavior → Type 0
+  Explanation = ExplanationBy bytes_for
 
   abbrev pub Allows : HangingCalls → Behavior → Type 0
-  Allows may_hang behavior = ∥ Explanation may_hang behavior ∥₁
+  Allows = AllowsBy bytes_for
 
   -- On some run, some thread gets to this operation.
   pub record MayReach (operation : Builtin) : Type 0 where

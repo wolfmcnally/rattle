@@ -3,25 +3,32 @@
 -- A command enters through a defined void _start, never the closed i32 main.
 -- The command metadata binds both the immutable page floor and function names.
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌%◌, ◌<◌, ◌≤◌
-from RattleBehavior.Behavior use Allows, HangingCalls, IsSafe, Snapshot, Source, exited
-from RattleDenotation.Platform use Event, SystemRequest, replied, requested
+from RattleBehavior.Behavior use AllowsBy, ExplainsBy, HangingCalls, IsSafe, Ledger, Snapshot, Source, StartsIn, Shows, exited, has_returned
+from RattleBehavior.Budget use mapped_bytes, unmappings
+from RattleDenotation.Platform use Event, Exchange, SystemRequest, replied, requested
 from RattleIntegers.Integer use pos
-from RattleLanguage.Wasm32 use wasm32
+from RattleMachine.Machine use halted, returned
+from RattleLanguage.Value use Value, fits, to_bits
+from RattleLanguage.Syntax use i32, u8
+use RattleMachine.Fairness as Mir
+use RattleWasmRefinement.Hosted as Hosted
+from RattleWasmRefinement.Hosted use Account, Binding, Inputs, Sites, charge, hosted_program_of, hosted_wasm32
+from text.TextBytes use bytes as utf8
 from RattleWasmModel.Binary use Bytes, EncodesAs
 from RattleWasmModel.Semantics use
     HostEvent, WFrame, WHost, WMem, WMemInBounds, WState, WStatus, WStep, WVal, W32, func_body_of, func_type_of,
-    init_frame, init_memory, step_call_import, step_i32_const, val_type, vi32,
+    init_frame, init_memory, step_call_import, step_i32_const, step_local_get, step_memory_grow_ok, zero_mem, write_byte, val_type, vi32,
     w_exited, w_overflowed, w_running
 from RattleWasmModel.Syntax use
     ExportDesc, FuncBody, FuncType, ImportDesc, Instrs, MemLimits, WasmModule, exp_func,
-    exp_mem, icons, imp_func, inil, vt_i32, w_call, w_i32_const, w_return, w_unreachable
+    exp_mem, icons, imp_func, inil, vt_i32, w_call, w_i32_const, w_local_get, w_memory_grow, w_return, w_unreachable
 from RattleWasmModel.Validate use ValidModule, name_main
-from RattleWasmRefinement.Executable use WasmMayShow, wasm_ledger, wasm_status
+from RattleWasmRefinement.Executable use wasm_ledger, wasm_status
 from native.List use get_elem?, length, take
 from std.Bool use Bool, false, true
-from std.List use List, [], map, reverse, ◌∷◌
-from std.Logic use inl, ◌⊎◌
-from std.Option use Option, none, some
+from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, ◌≡◌
 
 abbrev pub start_name : Bytes
@@ -120,11 +127,39 @@ pub data CommandStep (m : WasmModule) (exit_idx : ℕ) (h : WHost) (normal : Boo
       → ((fr.code ≡ inil) × (fr.labels ≡ [])) ⊎ ((tail : Instrs) × (fr.code ≡ icons w_return tail))
       → CommandStep m exit_idx h normal s (finish s 0)
 
-abbrev pub snapshot : {h : WHost} → Interface h → WState h → Snapshot
-snapshot api s = record {
+-- Every resolved declaration names its actual import and vice versa.
+abbrev pub imports_as : Binding → Service
+imports_as b = record { namespace = wasi; field = utf8 b.name; sig = Hosted.signature b }
+
+pub record Imports (i : Inputs) (services : List Service) (exit_idx : ℕ) : Type 0 where
+  pub resolves : Hosted.Resolved i
+  pub typed : (n id : ℕ) (b : Binding) → get_elem? i.bindings n ≡ some (id, b)
+      → (get_elem? services b.slot ≡ some (imports_as b))
+        × (Hosted.exits b.result ≡ true → b.slot ≡ exit_idx)
+        × (b.slot ≡ exit_idx → Hosted.exits b.result ≡ true)
+  pub bound : (slot : ℕ) (service : Service) → get_elem? services slot ≡ some service
+      → (n id : ℕ) × (b : Binding) × (get_elem? i.bindings n ≡ some (id, b)) × (b.slot ≡ slot)
+
+-- A returning import contributes one request and reply. The trusted
+-- interface retains buffer contents, but cannot omit an exchange or
+-- rename a write. Exit requests are handled by Shows.has_exited.
+abbrev pub observed : {h : WHost} → Interface h → WState h → WState h → Type 0
+observed api s t =
+    ((t.trace ≡ s.trace) × (api.observe t ≡ api.observe s))
+    ⊎ ((e : HostEvent) × (x : Exchange) × (b : Service)
+        × (t.trace ≡ s.trace ++ [ e ])
+        × (get_elem? api.services e.import_idx ≡ some b)
+        × (utf8 x.request.name ≡ b.field)
+        × (api.request e.import_idx e.args s ≡ some x.request)
+        × (fits i32 x.result ≡ true)
+        × ((word : ℕ) × (e.results ≡ [ vi32 word ]) × (word % W32 ≡ to_bits i32 x.result))
+        × (api.observe t ≡ api.observe s ++ [ requested 0 x.request, replied 0 x ]))
+
+abbrev pub snapshot : {h : WHost} → Interface h → Ledger → WState h → Snapshot
+snapshot api ledger s = record {
   status = elim s.status [ w_exited n ↦ exited (n % 256) | _ ↦ wasm_status s.status ];
   trace = api.observe s;
-  ledger = wasm_ledger;
+  ledger = ledger;
 }
 
 abbrev pub MayWait : {h : WHost} → Interface h → HangingCalls → ℕ → List WVal → WState h → Type 0
@@ -159,6 +194,33 @@ pub data Reach (m : WasmModule) (exit_idx : ℕ) (h : WHost) (normal : Bool) (st
   advance : {s t : WState h} → Reach m exit_idx h normal start s
       → CommandStep m exit_idx h normal s t → Reach m exit_idx h normal start t
 
+abbrev initial_account : Account
+initial_account = record { ledger = wasm_ledger; active = none }
+
+abbrev pub progress_account : {h : WHost} → Sites → Account → WState h → WState h → Account
+progress_account sites a s t = elim s.frames [
+  | [] ↦ a
+  | fr ∷ rest ↦ Hosted.advance_account a (Hosted.site sites fr) fr (length rest) s.mem (Hosted.top t.frames)
+]
+
+abbrev pub checked_step : {h : WHost} → Sites → ℕ → Account → WState h → WState h → Type 0
+checked_step sites floor a s t = elim s.frames [
+  | [] ↦ ⊥
+  | fr ∷ rest ↦ Hosted.valid floor a (Hosted.site sites fr) fr (length rest) s.mem t.mem
+      (Hosted.top t.frames)
+      × (elim (progress_account sites a s t).active [
+        | none ↦ Unit
+        | some q ↦ (caller : WFrame) × (get_elem? (reverse t.frames) q.depth ≡ some caller)
+            × (caller.fn_idx ≡ q.owner.fn_idx)
+      ])
+]
+
+mod _ {m : WasmModule} {exit_idx : ℕ} {h : WHost} {normal : Bool} {start : WState h} where
+  abbrev pub account : (sites : Sites) → {s : WState h}
+      → Reach m exit_idx h normal start s → Account
+  account _ begin = initial_account
+  account sites {s = t} (advance {s} path _) = progress_account sites (account sites path) s t
+
 mod _ (m : WasmModule) (exit_idx : ℕ) (h : WHost) (api : Interface h)
     (may_hang : HangingCalls) (start : WState h) where
   abbrev reached : WState h → Type 0
@@ -172,25 +234,46 @@ mod _ (m : WasmModule) (exit_idx : ℕ) (h : WHost) (api : Interface h)
         ⊎ (((¬ ((state t).status ≡ w_running)) ⊎ Waiting m exit_idx api may_hang (state t))
             × (state (suc t) ≡ state t))
 
-  pub record RunsAs (source : Source) : Type 0 where
+  abbrev pub through : Sites → Run → ℕ → Account
+  through _ _ zero = initial_account
+  through sites run (suc time) =
+      let earlier = through sites run time in
+      elim (run.steps time) [
+        | inl _ ↦ progress_account sites earlier (run.state time) (run.state (suc time))
+        | inr _ ↦ earlier
+      ]
+
+  pub record RunsAs (source : Source) (sites : Sites) : Type 0 where
     pub bounded : (s : WState h) → reached s → WMemInBounds m s
     pub progress : (s : WState h) → reached s → s.status ≡ w_running →
         ((t : WState h) × CommandStep m exit_idx h api.returns_void s t × (¬ (t.status ≡ w_overflowed)))
         ⊎ Waiting m exit_idx api may_hang s
-    pub explained : (s : WState h) → reached s → WasmMayShow source (snapshot api s)
-    pub allowed : (run : Run) → Allows source may_hang (λ time. snapshot api (run.state time))
+    pub explained : (s : WState h) (path : reached s)
+        → ∥ ((mir : Mir.Run source.program) × (time : ℕ) × StartsIn source (mir.state 0)
+          × ExplainsBy source charge mir time (snapshot api (account sites path).ledger s)) ∥₁
+    pub allowed : (run : Run) → AllowsBy source charge may_hang
+        (λ time. snapshot api (through sites run time).ledger (run.state time))
 
 -- The compiler must establish this for the chosen source and host binding.
 -- A load or one execution alone does not establish the source obligations.
 pub record CommandExecutable (source : Source) (bytes : Bytes) (h : WHost)
     (api : Interface h) (may_hang : HangingCalls) : Type 0 where
-  pub target : source.program.declarations.target ≡ wasm32
+  pub inputs : Inputs
+  pub program : source.program ≡ hosted_program_of inputs
+  pub target : source.program.declarations.target ≡ hosted_wasm32
   pub wasm_mod : WasmModule
   pub load : CommandLoad wasm_mod bytes
   pub linked : Linked load h api
+  pub imports : Imports inputs api.services load.exit_idx
+  pub sites : Sites
+  pub empty : api.observe (initial load h) ≡ []
+  pub sound : (s t : WState h)
+      (path : Reach wasm_mod load.exit_idx h api.returns_void (initial load h) s)
+      → CommandStep wasm_mod load.exit_idx h api.returns_void s t
+      → checked_step sites load.memory.0.min_pages (account sites path) s t × observed api s t
   pub responsive : Responsive wasm_mod load.exit_idx api may_hang
   pub runs : IsSafe source
-      → RunsAs wasm_mod load.exit_idx h api may_hang (initial load h) source
+      → RunsAs wasm_mod load.exit_idx h api may_hang (initial load h) source sites
 
 -- A concrete command forwards fd_close's result to proc_exit. The literal
 -- wire image is also loadable by an independent WebAssembly engine.
@@ -332,7 +415,7 @@ example_api = record {
     record { namespace = wasi; field = close_name; sig = close_sig },
     record { namespace = wasi; field = exit_name; sig = exit_sig }
   ];
-  request = λ _ _ _. none;
+  request = λ _ args _. elim args [ vi32 fd ∷ _ ↦ some (close_request fd) | _ ↦ none ];
   observe = λ s. example_events s.trace;
   returns_void = false;
 }
@@ -415,7 +498,7 @@ exit_result s n (normal_exit p _ _ _ _ _) status = absurd (cc only p)
 example_execution : Reach example 1 example_host false start (finish answered 8)
 example_execution = advance (advance (advance begin argument_step) reply_step) exit_step
 
-example_observation : snapshot example_api (finish answered 8) ≡ record {
+example_observation : snapshot example_api (account (λ _ _. Hosted.outside) example_execution).ledger (finish answered 8) ≡ record {
   status = exited 8;
   trace = [
     requested 0 (close_request 42),
@@ -423,6 +506,7 @@ example_observation : snapshot example_api (finish answered 8) ≡ record {
   ];
   ledger = wasm_ledger;
 }
+unfolding example_execution
 example_observation = refl
 
 -- The hosted wrapper consumes the status itself and falls off the end.
@@ -434,5 +518,150 @@ checked = record answered {
 hosted_return : CommandStep example 1 example_host true checked (finish checked 0)
 hosted_return = normal_exit refl refl refl refl refl (inl (refl, refl))
 
-hosted_status : (snapshot (record example_api { returns_void = true }) (finish checked 0)).status ≡ exited 0
+hosted_status : (snapshot (record example_api { returns_void = true }) wasm_ledger (finish checked 0)).status ≡ exited 0
 hosted_status = refl
+
+tracks_reply : observed example_api ready answered
+tracks_reply = inr (record { import_idx = 0; args = [ vi32 42 ]; results = [ vi32 8 ] },
+    record { request = close_request 42; received = []; result = pos 8 },
+    record { namespace = wasi; field = close_name; sig = close_sig },
+    refl, refl, refl, refl, refl, (8, refl, refl), refl)
+
+-- Dropping a completed import is invalid even for a service with no
+-- output buffers. A diagnostic write cannot disappear from the trace.
+no_filter : observed (record example_api { observe = λ _. [] }) ready answered → ⊥
+no_filter (inl (unchanged, _)) = cc only unchanged
+no_filter (inr (_, _, _, _, _, _, _, _, _, lost)) = cc only lost
+
+-- Use the same local reads for size and result at distinct sites.
+abbrev sites : Hosted.Operation → Sites
+sites kind _ (icons (w_local_get zero) _) = Hosted.begin_request kind
+sites _ _ (icons (w_local_get _) _) = Hosted.complete
+sites _ _ _ = Hosted.outside
+
+abbrev point : WMem → Instrs → List WVal → WState example_host
+point m code stack = record start {
+  mem = m;
+  frames = [ record (entry_frame stack code) {
+    locals = [ vi32 1, vi32 0, vi32 65536 ];
+  } ];
+}
+
+abbrev asking : WMem → WState example_host
+asking m = point m (icons (w_local_get 0) (icons w_memory_grow inil)) []
+
+abbrev growing : WMem → WState example_host
+growing m = point m (icons w_memory_grow inil) [ vi32 1 ]
+
+abbrev pending : Hosted.Operation → WMem → Account
+pending op m = progress_account (sites op) initial_account (asking m) (growing m)
+
+abbrev room : WMem
+room = zero_mem 1 2
+
+abbrev larger : WMem
+larger = zero_mem 2 2
+
+abbrev taken : WMem
+taken = write_byte larger 1 1
+
+abbrev grown : WState example_host
+grown = point larger inil [ vi32 1 ]
+
+abbrev growth_path : Reach example 1 example_host false (asking room) grown
+growth_path = advance (advance begin (guest (step_local_get {idx = 0} {v = vi32 1}
+    refl refl refl refl) tt))
+    (guest (step_memory_grow_ok {delta = 1} refl refl refl refl omega) tt)
+
+abbrev paid : Account
+paid = account (sites Hosted.mapping) growth_path
+
+one_charge : (paid.ledger.asked mapped_bytes ≡ 65536)
+    × checked_step (sites Hosted.mapping) 1 initial_account (asking room) (growing room)
+    × checked_step (sites Hosted.mapping) 1 (pending Hosted.mapping room) (growing room) grown
+one_charge = (refl,
+    ((refl, (0, _, refl, refl, omega), refl), (_, refl, refl)),
+    ((_, refl, (refl, refl), refl, refl, tt, (_, refl),
+      (1, 1, [], refl, (omega, omega, omega, λ bad. absurd (omega bad), λ i h b. absurd (omega (h, b))),
+       omega, refl, inr (refl, refl))), (_, refl, refl)))
+
+no_unpaid_growth : checked_step (λ _ _. Hosted.outside) 1 initial_account (growing room) grown → ⊥
+no_unpaid_growth bad = cc only bad.0.1
+
+abbrev finish_map : Hosted.Operation → WMem → Account → Account
+finish_map kind m a = progress_account (sites kind) a
+    (point m (icons (w_local_get 1) inil) []) (point m inil [ vi32 0 ])
+
+abbrev denied_once : Account → Account
+denied_once a = finish_map Hosted.mapping taken
+    (progress_account (sites Hosted.mapping) a (asking taken) (growing taken))
+
+two_refusals :
+    let result = denied_once (denied_once initial_account) in
+    (result.ledger.refused_maps (λ _. true) ≡ 2) × (result.ledger.asked mapped_bytes ≡ 131072)
+two_refusals = (refl, refl)
+
+abbrev refusal : Hosted.Operation → WMem → Type 0
+refusal kind m = checked_step (sites kind) 1 (pending kind m)
+    (point m (icons (w_local_get 1) inil) []) (point m inil [ vi32 0 ])
+
+full : (first : ℕ) → ¬ Hosted.available taken 1 first 1
+full first (low, high, _, _, clear) =
+    let here : first ≡ 1 = omega (low, high) in
+    let zero_byte = clear 0 omega (omega here) in
+    false_byte (rw here at zero_byte)
+  where
+    false_byte : taken.bytes 1 ≡ 0 → ⊥
+    false_byte bad = omega bad
+
+refusal_ok : refusal Hosted.mapping taken
+refusal_ok = ((_, refl, (refl, refl), refl, (1, inil, refl, refl, omega),
+    (refl, tt, inr (refl, full))), tt)
+
+no_fabrication : refusal Hosted.mapping larger → ⊥
+no_fabrication ((q, same, _, _, _, result), _) =
+    let match_q = some-injective _ _ same in
+    let outcome = rw (← match_q) at result in
+    elim outcome.2 [
+      | inl bad ↦ cc only bad
+      | inr (_, impossible) ↦ impossible 1 (omega, omega, omega, λ e. absurd (omega e), λ _ _ _. refl)
+    ]
+
+abbrev remapping : Hosted.Operation
+remapping = Hosted.moving 2 0
+
+keep_old : Hosted.marked taken 1 1 1
+keep_old = (omega, λ i bound. let same : i ≡ 0 = omega bound in rw same)
+
+failed_move : refusal remapping taken
+    × ((finish_map remapping taken (pending remapping taken)).ledger.refused_maps (λ _. true) ≡ 0)
+    × ((finish_map remapping taken (pending remapping taken)).ledger.asked unmappings ≡ 0)
+failed_move = (((_, refl, (refl, refl), refl, (1, inil, refl, refl, omega),
+    (refl, (1, 1, refl, refl, omega, omega, omega, keep_old, keep_old), inr (refl, full))), tt),
+    refl, refl)
+
+-- The selected page has to be free on entry and marked on return.
+success : (a : Account) → (a ≡ paid) ⊎ (a ≡ pending Hosted.mapping larger)
+    → Hosted.valid 1 a Hosted.complete
+      (record (entry_frame [] (icons (w_local_get 2) inil)) { locals = [ vi32 1, vi32 0, vi32 65536 ] })
+      0 taken taken 65536
+success _ (inl same) = rw same
+    (_, refl, (refl, refl), refl, (2, inil, refl, refl, omega),
+      (refl, tt, refl, (omega, omega, omega, λ e. absurd (omega e), λ _ _ _. refl), keep_old))
+success _ (inr same) = rw same
+    (_, refl, (refl, refl), refl, (2, inil, refl, refl, omega),
+      (refl, tt, refl, (omega, omega, omega, λ e. absurd (omega e), λ _ _ _. refl), keep_old))
+
+no_second_entry : checked_step (sites Hosted.mapping) 1 (pending remapping room)
+    (asking room) (growing room) → ⊥
+no_second_entry duplicate = cc only duplicate.0.0
+
+abbrev diagnostic : Exchange
+diagnostic = record {
+  request = record { name = "fd_write"; arguments = [ 2 ]; sent = [ [ 65 ] ] };
+  received = []; result = pos 0;
+}
+
+extra_write : (trace : List Event) → Shows (halted (returned (Value.int u8 (pos 0))) [])
+    (exited 0) trace → trace ≡ [ requested 0 diagnostic.request, replied 0 diagnostic ] → ⊥
+extra_write _ has_returned bad = cc only bad

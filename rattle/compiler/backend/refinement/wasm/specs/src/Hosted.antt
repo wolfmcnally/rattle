@@ -1,0 +1,726 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Hosted programs keep the freestanding ABI. Only these two capabilities
+-- change, and the foreign table cannot shadow a linked definition.
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use IsSafe, Ledger, Shows, Source, Status, has_aborted, has_returned
+from RattleBehavior.Budget use Resource, bytes_for, mapped_bytes, unmappings
+from RattleDenotation.Context use Context, has_type, have_types
+from RattleDenotation.Denotation use and_then, finish_with, or_fault, returned_value, run_body
+from RattleDenotation.Expressions use update
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Operations use
+    Invocation, await_reply, call, for_frame, on_world, plain, reserve, system_call
+from RattleDenotation.Platform use Event, OpenCall, SystemCall
+from RattleDenotation.Program use Program, enter
+from RattleGuarantees.Crates use CrateCode, link, with_id
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use range
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.MemoryOp use map_pages
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use
+    Body, Function, Intrinsic, Statement, Ty, addr, arm, assign, constant, copy, function, i32, i64,
+    i8, intrinsic, local_types, otherwise, return, skip, switch, u32, u64, u8, ◌⨾◌
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete, Declarations, same_type, scalar, variants_of
+from RattleLanguage.Value use Pointer, Value, byte, no_provenance, to_bits
+from RattleLanguage.Wasm32 use wasm32
+from RattleMachine.History use Access, collide, empty_history, learn
+from RattleMachine.Machine use
+    Outcome, State, Step, StepBy, Steps, calls_platform, cleans_up, ending, exhausts, first_step,
+    halted, halts, misuses_platform, moves, no_steps, pauses, performs, returned, running,
+    schedules, violates, wakes_up
+from RattleMachine.Thread use
+    Caller, Computation, Thread, ThreadStep, at_node, calls, new_thread, reserves, returns
+from RattleMachine.World use RequestChoice, World, perform, start_call
+from RattleMemory.Memory use Memory, new_block, pages, pointer_into
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleMemory.ThreadLocals use cleanup
+from RattleTrees.Node use fault, op, ret
+from RattleTrees.Proofs.Tree use node-bind, pure-bind, root-node, trigger-bind
+from RattleTrees.Tree use node, pure, root, ◌>>=◌
+from RattleWasmModel.Semantics use W32, WFrame, WMem, WVal, vi32
+from RattleWasmModel.Syntax use
+    FuncType, Instrs, ValType, icons, vt_i32, vt_i64, w_local_get, w_memory_grow, w_nop
+from RattleWasmModel.Validate use PAGE_SIZE
+from RattleWasmRefinement.Memory use Ref
+from RattleWasmRefinement.Platform use silent_report, wasm_runtime_config
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb, ltb-eq-true_iff
+from native.List use get_elem?, get_or, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub hosted_wasm32 : Target
+hosted_wasm32 = record wasm32 { has_mapping = true; has_system_calls = true }
+
+abbrev pub page_count : ℕ → ℕ
+page_count size = (max 1 size + 65535) / PAGE_SIZE
+
+abbrev pub charge : ℕ → ℕ
+charge size = cond (leb (page_count size) 65535) (page_count size * PAGE_SIZE) 0
+
+page_edges :
+    (charge 0 ≡ 65536)
+    × (charge 1 ≡ 65536)
+    × (charge 65536 ≡ 65536)
+    × (charge 65537 ≡ 131072)
+    × (charge 4294901760 ≡ 4294901760)
+    × (charge 4294901761 ≡ 0)
+    × (bytes_for 1 ≡ 4096)
+page_edges = (refl, refl, refl, refl, refl, refl, refl)
+
+pub record Borrow (mem : Memory) (p : Pointer) (word : WVal) (size align : ℕ) (writes : Bool)
+    : Type 0 where
+  pub block : ℕ
+  pub live : Ref mem block size p word
+  pub nonnull : 0 < p.address
+  pub positive : 0 < align
+  pub aligned : p.address % align ≡ 0
+  pub permitted : writes ≡ true → live.2.owner.writable ≡ true
+
+pub data Reply : Type 0 where
+  signed unsigned : Reply
+  stops : Concrete → Reply
+
+abbrev pub result_type : Reply → Concrete
+result_type signed = scalar (Ty.int i32)
+result_type unsigned = scalar (Ty.int u32)
+result_type (stops ty) = ty
+
+abbrev pub exits : Reply → Bool
+exits (stops _) = true
+exits _ = false
+
+abbrev pub resume : Reply → ℤ → Computation
+resume signed z = pure (Value.int i32 z)
+resume unsigned z = pure (Value.int u32 (pos (to_bits i32 z)))
+resume (stops _) _ = node fault
+
+negative_reply : resume unsigned (negsuc 0) ≡ pure (Value.int u32 (pos 4294967295))
+negative_reply = refl
+
+-- Resolve only the integer and address ABI used by the service boundary.
+abbrev parameter : Ty → Bool
+parameter (Ty.int u8) = true
+parameter (Ty.int i8) = true
+parameter (Ty.int u32) = true
+parameter (Ty.int i32) = true
+parameter (Ty.int u64) = true
+parameter (Ty.int i64) = true
+parameter Ty.raw_pointer = true
+parameter Ty.non_null = true
+parameter Ty.bool = true
+parameter Ty.usize = true
+parameter Ty.isize = true
+parameter _ = false
+
+abbrev width : Ty → ValType
+width (Ty.int u64) = vt_i64
+width (Ty.int i64) = vt_i64
+width _ = vt_i32
+
+pub record Binding : Type 0 where
+  pub name : String
+  pub slot : ℕ
+  pub params : List Ty
+  pub result : Reply
+
+abbrev pub signature : Binding → FuncType
+signature b = record { params = map width b.params; results = cond (exits b.result) [] [ vt_i32 ] }
+
+abbrev pub Table : Type 0
+Table = List (ℕ × Binding)
+
+abbrev pub dispatch : Declarations → Option Binding → List Value → Concrete → Computation
+dispatch _ none _ _ = node fault
+dispatch d (some b) args result =
+    cond
+      (same_type result (result_type b.result)
+        && have_types (record { declarations = d; environment = [] }) args b.params)
+      (node (op (inl (system_call b.name args)) (resume b.result))) (node fault)
+
+pub record Inputs : Type 0 where
+  pub limits : CompilationConfig
+  pub units : List CrateCode
+  pub services : String → Option SystemCall
+  pub bindings : Table
+
+abbrev linked : Inputs → Program
+linked i = link hosted_wasm32 i.limits i.services i.units
+
+abbrev pub hosted_program_of : Inputs → Program
+hosted_program_of i = record (linked i) {
+  foreign = λ id. dispatch (linked i).declarations (with_id i.bindings id);
+}
+
+abbrev valid_result : Declarations → Reply → Type 0
+valid_result d (stops ty) = variants_of d ty ≡ some []
+valid_result _ _ = Unit
+
+-- The frontend supplies resolved declarations. CrateCode itself carries
+-- bodies only, so agreement with that input is an explicit premise.
+pub record Resolved (i : Inputs) : Type 0 where
+  pub distinct : (a b id : ℕ) (x y : Binding)
+      → get_elem? i.bindings a ≡ some (id, x)
+      → get_elem? i.bindings b ≡ some (id, y)
+      → a ≡ b
+  pub declared : (n id : ℕ) (b : Binding)
+      → get_elem? i.bindings n ≡ some (id, b)
+      → ((linked i).functions id ≡ none)
+        × ((k : ℕ) (t : Ty) → get_elem? b.params k ≡ some t → parameter t ≡ true)
+        × valid_result (linked i).declarations b.result
+        × ((row : SystemCall) × (i.services b.name ≡ some row) × (row.exits ≡ exits b.result))
+
+-- A site identifies a point in a defined body by the function and
+-- remaining instruction sequence. An allocator runs synchronously.
+-- The map inside remap is part of one request, including on refusal.
+pub data Operation : Type 0 where
+  mapping : Operation
+  moving releasing : (address_local length_local : ℕ) → Operation
+
+pub data Site : Type 0 where
+  outside : Site
+  begin_request : Operation → Site
+  growth complete : Site
+
+abbrev pub Sites : Type 0
+Sites = ℕ → Instrs → Site
+
+pub data Growth : Type 0 where
+  fresh granted denied : Growth
+
+pub record Request : Type 0 where
+  pub operation : Operation
+  pub size : ℕ
+  pub owner : WFrame
+  pub depth : ℕ
+  pub before : WMem
+  pub grew : Growth
+
+pub record Account : Type 0 where
+  pub ledger : Ledger
+  pub active : Option Request
+
+abbrev cost : Operation → ℕ → Resource → ℕ
+cost (releasing _ _) _ _ = 0
+cost _ size mapped_bytes = charge size
+cost _ _ _ = 0
+
+abbrev refused : Operation → Bool → Bool
+refused mapping failure = failure
+refused _ _ = false
+
+abbrev frees : Operation → Bool → ℕ
+frees mapping _ = 0
+frees (moving _ _) failure = cond failure 0 1
+frees (releasing _ _) _ = 1
+
+abbrev released : ℕ → Resource → ℕ
+released n unmappings = n
+released _ _ = 0
+
+abbrev word : WVal → ℕ
+word (vi32 n) = n % W32
+word _ = 0
+
+abbrev pub top : List WFrame → ℕ
+top (fr ∷ _) = word (get_or fr.stack 0 (vi32 0))
+top [] = 0
+
+abbrev pub site : Sites → WFrame → Site
+site _ (record { code = icons w_memory_grow _; .. }) = growth
+site sites fr = sites fr.fn_idx fr.code
+
+abbrev pub advance_account : Account → Site → WFrame → ℕ → WMem → ℕ → Account
+advance_account a (begin_request kind) fr depth m n = record {
+  ledger = record a.ledger { asked = λ r. a.ledger.asked r + cost kind n r };
+  active =
+      some (record {
+        operation = kind;
+        owner = fr;
+        size = n;
+        depth = depth;
+        before = m;
+        grew = fresh;
+      });
+}
+advance_account a growth _ _ _ n = record a {
+  active = elim a.active [
+    | none ↦ none
+    | some q ↦ some (record q { grew = cond (eqb n (W32 - 1)) denied granted })
+  ];
+}
+advance_account a complete _ _ _ n = elim a.active [
+  | none ↦ a
+  | some q ↦
+      let failure = eqb n 0 in
+      record {
+        active = none;
+        ledger = record a.ledger {
+          asked = λ r. a.ledger.asked r + released (frees q.operation failure) r;
+          refused_maps = λ counts.
+              a.ledger.refused_maps counts
+              + cond
+                  (refused q.operation failure && counts (charge q.size) && leb 1 (charge q.size)) 1
+                  0;
+        };
+      }
+]
+advance_account a outside _ _ _ _ = a
+
+-- One byte in the first page records ownership of each heap page.
+-- An uncommitted tail is available, irrespective of its unobserved bytes.
+abbrev pub available : WMem → ℕ → ℕ → ℕ → Type 0
+available m floor first count =
+    (floor ≤ first)
+    × (first + count ≤ m.max_pages)
+    × (first + count ≤ 65535)
+    × (count ≡ 32 → first % 32 ≡ 0)
+    × ((i : ℕ) → i < count → first + i < m.pages → m.bytes (first + i) ≡ 0)
+
+abbrev pub marked : WMem → ℕ → ℕ → ℕ → Type 0
+marked m first count flag =
+    (first + count ≤ m.pages) × ((i : ℕ) → i < count → m.bytes (first + i) ≡ flag)
+
+abbrev old_range : Request → ℕ → ℕ → ℕ → WMem → ℕ → Type 0
+old_range q floor p k after flag =
+    (first size : ℕ) × (get_elem? q.owner.locals p ≡ some (vi32 (first * PAGE_SIZE)))
+    × (get_elem? q.owner.locals k ≡ some (vi32 size))
+    × (0 < size)
+    × (size < W32)
+    × (floor ≤ first)
+    × marked q.before first (page_count size) 1
+    × marked after first (page_count size) flag
+
+abbrev retained : Request → ℕ → WMem → ℕ → Type 0
+retained q floor after flag = elim q.operation [
+  | mapping ↦ Unit
+  | moving p k ↦ old_range q floor p k after flag
+  | releasing p k ↦ old_range q floor p k after flag
+]
+
+abbrev pub outcome : Request → ℕ → WMem → ℕ → Type 0
+outcome q floor after n =
+    let count = page_count q.size in
+    elim q.operation [
+      | releasing _ _ ↦ (q.grew ≡ fresh) × (after.pages ≡ q.before.pages) × retained q floor after 0
+      | _ ↦ elim (eqb n 0) [
+        | true ↦
+            (after.pages ≡ q.before.pages)
+            × retained q floor after 1
+            × ((q.grew ≡ denied)
+                ⊎ ((q.grew ≡ fresh) × ((first : ℕ) → ¬ available q.before floor first count)))
+        | false ↦
+            (elim q.grew [
+              | granted ↦ after.pages ≡ n / PAGE_SIZE + count
+              | fresh ↦ after.pages ≡ q.before.pages
+              | denied ↦ ⊥
+            ])
+            × retained q floor after 0
+            × (n % PAGE_SIZE ≡ 0)
+            × available q.before floor (n / PAGE_SIZE) count
+            × marked after (n / PAGE_SIZE) count 1
+      ]
+    ]
+
+abbrev in_frame : Request → WFrame → ℕ → Type 0
+in_frame q fr depth = (fr.fn_idx ≡ q.owner.fn_idx) × (depth ≡ q.depth)
+
+abbrev read_word : WFrame → ℕ → Type 0
+read_word fr n =
+    (i : ℕ) × (tail : Instrs) × (fr.code ≡ icons (w_local_get i) tail)
+    × (get_elem? fr.locals i ≡ some (vi32 n))
+    × (n < W32)
+
+-- Even a failed grow has to be for the uncovered portion of a
+-- possible allocation. A null result by itself proves nothing.
+abbrev pub valid : ℕ → Account → Site → WFrame → ℕ → WMem → WMem → ℕ → Type 0
+valid _ _ outside _ _ m after _ = after.pages ≡ m.pages
+valid _ a (begin_request _) fr _ m after n =
+    (a.active ≡ none) × read_word fr n × (after.pages ≡ m.pages)
+valid floor a growth fr depth m after n =
+    (q : Request) × (a.active ≡ some q)
+    × in_frame q fr depth
+    × (q.grew ≡ fresh)
+    × (m.pages ≡ q.before.pages)
+    × (elim q.operation [ releasing _ _ ↦ ⊥ | _ ↦ Unit ])
+    × ((tail : Instrs) × (fr.code ≡ icons w_memory_grow tail))
+    × ((first delta : ℕ) × (stk : List WVal) × (fr.stack ≡ vi32 delta ∷ stk)
+        × available q.before floor first (page_count q.size)
+        × (0 < delta % W32)
+        × (first + page_count q.size ≡ m.pages + delta % W32)
+        × (((n ≡ W32 - 1) × (after.pages ≡ m.pages))
+            ⊎ ((n ≡ m.pages) × (after.pages ≡ first + page_count q.size))))
+valid floor a complete fr depth m after n =
+    (q : Request) × (a.active ≡ some q)
+    × in_frame q fr depth
+    × (after.pages ≡ m.pages)
+    × (elim q.operation [
+      | releasing _ _ ↦ (tail : Instrs) × (fr.code ≡ icons w_nop tail)
+      | _ ↦ read_word fr n
+    ])
+    × outcome q floor after n
+
+-- Safety for a finite, single-threaded witness. Count real steps only.
+-- Quantify over every choice of placement, reply and unspecified byte.
+abbrev succeeds : {A : Type 0} → Result A → (A → Type 0) → Type 0
+succeeds impossible _ = Unit
+succeeds undefined _ = ⊥
+succeeds (done a) k = k a
+
+abbrev Shown : Outcome → List Event → Type 0
+Shown result events =
+    (status : Status) × (trace : List Event) × Shows (halted result events) status trace
+
+mod _ (program : Program) where
+  abbrev ready : ℕ → Thread → World → Type 0
+  ready (suc n) (at_node (op (inr inv) next) cs) w =
+      ready n (at_node (root (enter program inv)) (next ∷ cs)) w
+  ready (suc n) (at_node (op (inl (reserve _)) next) cs) w = ready n (at_node (root (next tt)) cs) w
+  ready (suc n) (at_node (op (inl (on_world req)) next) cs) w =
+      (c : RequestChoice req)
+      → succeeds (perform program.declarations.target 0 req c w)
+          λ ans. (ans.1.sleepers ≡ []) × ready n (at_node (root (next ans.0)) cs) ans.1
+  ready (suc n) (at_node (op (inl (system_call name args)) next) cs) w =
+      (junk : ℕ → ℕ)
+      → succeeds
+          (start_call program.declarations.target 0 (program.system_calls name) name args junk w)
+          λ ans.
+            (ans.0.row.exits ≡ false)
+            × (ans.1.sleepers ≡ [])
+            × ready n (at_node (op (inl (on_world (await_reply ans.0))) next) cs) ans.1
+  ready (suc n) (at_node (ret v) (k ∷ cs)) w = ready n (at_node (root (k v)) cs) w
+  ready (suc _) (at_node (ret v) []) w =
+      Shown (returned v) w.trace × ((id : ℕ) → bind (get_elem? w.memory id) (cleanup 0 id) ≡ none)
+  ready _ _ _ = ⊥
+
+  abbrev OK : State → Type 0
+  OK (running [ t ] w) = (w.sleepers ≡ []) × (n : ℕ) × ready n t w
+  OK (halted result events) = Shown result events
+  OK _ = ⊥
+
+  local_step :
+      {t u : Thread} (w : World) (n : ℕ) → ThreadStep program t u → ready (suc n) t w → ready n u w
+  local_step _ _ (calls _ _ _) r = r
+  local_step _ _ (reserves _ _ _) r = r
+  local_step _ _ (returns _ _ _) r = r
+  local_step _ _ _ r = absurd r
+
+  at_end : (w : World) (n : ℕ) (t : Thread) (o : Outcome)
+      → ending 0 t ≡ some o
+      → ready (suc n) t w
+      → Shown o w.trace
+  at_end w _ (at_node (ret v) []) o eq ok =
+      subst (λ x. Shown x w.trace) (some-injective _ _ eq) ok.0
+  at_end _ _ (at_node (op (inl (RattleDenotation.Operations.abort _)) _) _) _ _ bad = absurd bad
+  at_end _ _ (at_node fault _) _ _ bad = absurd bad
+  at_end _ _ _ o bad _ = absurd (none-ne-some o bad)
+
+  scheduled : (only : Thread) (w : World) {t : Thread} {after : State}
+      → StepBy program [ only ] w 0 t after
+      → OK (running [ t ] w)
+      → OK after
+  scheduled _ _ _ (_, zero, bad) = absurd bad
+  scheduled _ w (moves step) (awake, suc n, ok) = (awake, n, local_step w n step ok)
+  scheduled _ w (halts t o eq) (_, suc n, ok) = at_end w n t o eq ok
+  scheduled _ _ (performs req next cs c ans after eq) (_, suc n, ok) =
+      let good = rw eq at (ok c) in (good.0, n, good.1)
+  scheduled _ _ (violates _ _ _ c eq) (_, suc _, ok) = absurd (rw eq at (ok c))
+  scheduled _ _ (calls_platform _ _ k cs junk it after eq) (_, suc n, ok) =
+      let good = rw eq at (ok junk) in
+      subst
+        (λ b. OK (
+          cond b (halted RattleMachine.Machine.stopped after.trace)
+            (running [ at_node (op (inl (on_world (await_reply it))) k) cs ] after)))
+        (sym good.0) (good.1, n, good.2)
+  scheduled _ _ (misuses_platform _ _ _ _ junk eq) (_, suc _, ok) = absurd (rw eq at (ok junk))
+  scheduled _ _ (exhausts _ _) _ = (_, _, has_aborted)
+  scheduled _ _ (cleans_up _ id o eq) (_, suc _, ok) = absurd (none-ne-some o (sym (ok.1 id) ∙ eq))
+  scheduled _ _ _ (_, suc _, bad) = absurd bad
+
+  one_step : {a b : State} → Step program a b → OK a → OK b
+  one_step (schedules [ only ] w zero t found _ step) ok =
+      scheduled only w step (subst (λ it. OK (running [ it ] w)) (some-injective only t found) ok)
+  one_step (schedules [ _ ] _ (suc _) t bad _ _) _ = absurd (none-ne-some t bad)
+  one_step (wakes_up [ _ ] w id asleep) ok = absurd (false≢true (rw ok.0 at asleep))
+  one_step (pauses _) ok = ok
+  one_step _ bad = absurd bad
+
+  many : {a b : State} → Steps program a b → OK a → OK b
+  many (no_steps _) ok = ok
+  many (first_step step rest) ok = many rest (one_step step ok)
+
+-- A linked caller sends one freshly mapped byte only at the chosen
+-- address. Refusal and every other placement return before the call.
+abbrev send : Binding
+send = record {
+  name = "send";
+  slot = 0;
+  params = [ Ty.raw_pointer, Ty.int u32 ];
+  result = unsigned;
+}
+
+abbrev remaining : Body
+remaining =
+    assign 1 (intrinsic addr [ copy 0 ])
+    ⨾ switch (copy 1) (
+        arm [ 65536 ]
+          (Statement.call 2 (function 7 []) [ copy 0, constant (Ty.int u32) 1 ]
+            ⨾ return (constant (Ty.int u8) 0)
+            ⨾ skip)
+          (otherwise (return (constant (Ty.int u8) 1) ⨾ skip)))
+    ⨾ skip
+
+abbrev main_body : Function
+main_body = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [];
+  result = Ty.int u8;
+  variables = [ Ty.raw_pointer, Ty.int u32, Ty.int u32 ];
+  body = assign 0 (intrinsic Intrinsic.map_pages [ constant (Ty.int u32) 1 ]) ⨾ remaining;
+}
+
+abbrev example : Inputs
+example = record {
+  limits = record { max_type_depth = 2 };
+  units = [
+    record {
+      types = [];
+      impls = [];
+      functions = [ (3, main_body) ];
+      statics = [];
+      thread_locals = [];
+    },
+  ];
+  services = λ _. some silent_report;
+  bindings = [ (7, send) ];
+}
+
+abbrev source : Source
+source = record {
+  program = hosted_program_of example;
+  main = call (record { id = 3; generic_args = [] }) [] (scalar (Ty.int u8));
+  config = wasm_runtime_config 0;
+}
+
+abbrev context : Context
+context = record { declarations = source.program.declarations; environment = [] }
+
+abbrev after_map : Option Pointer → Computation
+after_map answer =
+    let types = local_types main_body in
+    ((or_fault (elim answer [ some p ↦ some (Value.ptr p) | none ↦ some (Value.ptr null) ])
+        >>= finish_with context types (get_elem? []) 0)
+      >>= and_then (run_body context types remaining))
+    >>= λ out. or_fault (returned_value context (Ty.int u8) out)
+
+enters :
+    enter source.program source.main
+    ≡ node (
+        op
+          (inl (reserve for_frame))
+          λ _. node (op (inl (on_world (plain (map_pages 1)))) after_map))
+enters = simp (pure-bind, trigger-bind, node-bind)
+
+on_refusal : after_map none ≡ pure (Value.int u8 (pos 1))
+on_refusal = simp pure-bind
+
+by_cases : {Goal : Type 0} (test : Bool) → (test ≡ true → Goal) → (test ≡ false → Goal) → Goal
+by_cases true if_so _ = if_so refl
+by_cases false _ if_not = if_not refl
+
+other_address : (a : ℕ)
+    → a + 1 < W32
+    → eqb a 65536 ≡ false
+    → after_map (some (pointer_into 0 a)) ≡ pure (Value.int u8 (pos 1))
+other_address a bound other =
+    let small : a < W32 = omega bound in
+    let pointer : has_type context (Value.ptr (pointer_into 0 a)) Ty.raw_pointer ≡ true =
+      let lo : leb 0 a ≡ true = grind_qf in
+      let hi : ltb a W32 ≡ true = (ltb-eq-true_iff _ _).1 small in rw (lo, hi) in
+    let integer : RattleLanguage.Value.fits u32 (pos a) ≡ true =
+      let ok : (leb (0 + 0) (a + 0) && leb (a + 0) (4294967295 + 0)) ≡ true = grind_qf small in
+      ok in
+    let bits : to_bits u32 (pos a) ≡ a = mod-eq_of_lt small in
+    simp (pure-bind, pointer, integer, bits, other)
+
+abbrev world : World
+world = record { memory = []; history = empty_history; sleepers = []; trace = [] }
+
+abbrev mapped : ℕ → World
+mapped a =
+    let it : Access = record {
+      location = record { block = 0; addresses = range a 1 };
+      writes = true;
+      is_atomic = false;
+    } in
+    record world {
+      history = learn 0 (eqb 0) (record empty_history {
+        accesses = [ it ];
+        messages = λ other. cond (collide other it.location) [] [];
+      });
+      memory = [ new_block pages (range a 1) λ _. byte 0 no_provenance ];
+    }
+
+abbrev args : List Value
+args = [ Value.ptr (pointer_into 0 65536), Value.int u32 (pos 1) ]
+
+abbrev invoke : Invocation
+invoke = call (record { id = 7; generic_args = [] }) args (scalar (Ty.int u32))
+
+abbrev next : Caller
+next result =
+    let types = local_types main_body in
+    let ls =
+      update (update (get_elem? []) 0 (Value.ptr (pointer_into 0 65536))) 1
+        (Value.int u32 (pos 65536)) in
+    ((finish_with context types ls 2 result
+        >>= and_then (run_body context types (return (constant (Ty.int u8) 0) ⨾ skip)))
+      >>= and_then (run_body context types skip))
+    >>= λ out. or_fault (returned_value context (Ty.int u8) out)
+
+sends : after_map (some (pointer_into 0 65536)) ≡ node (op (inr invoke) next)
+sends = simp (pure-bind, trigger-bind, node-bind)
+
+finished : next (Value.int u32 (pos 0)) ≡ pure (Value.int u8 (pos 0))
+finished = simp pure-bind
+
+reply_safe : (junk : ℕ → ℕ)
+    → succeeds
+        (start_call hosted_wasm32 0 (some silent_report) "send" args junk (mapped 65536))
+        λ ans.
+          (ans.0.row.exits ≡ false)
+          × (ans.1.sleepers ≡ [])
+          × ready source.program 4
+              (at_node (op (inl (on_world (await_reply ans.0))) (resume unsigned)) [ next, pure ])
+              ans.1
+reply_safe _ = (refl, refl, λ c. accepted _ _ _ c.0 c.1)
+  where
+    accepted :
+        (h : RattleMachine.History.History) (events : List Event)
+        (it : RattleDenotation.Platform.SystemRequest) (bs : List (List ℕ)) (z : ℤ)
+        → succeeds
+            (perform hosted_wasm32 0
+              (await_reply (record { row = silent_report; request = it; filled = [] }))
+              (bs, z)
+              (record (mapped 65536) { history = h; trace = events }))
+            λ ans.
+              (ans.1.sleepers ≡ [])
+              × ready source.program 3 (at_node (root (resume unsigned ans.0)) [ next, pure ]) ans.1
+    accepted h _ _ [] (pos zero) = (refl,
+        rw (root-node _, finished, root-node _, root-node _)
+          ((_, _, has_returned), elim [ zero ↦ refl | suc _ ↦ refl ]))
+    accepted h _ _ [] (pos (suc k)) =
+        by_cases (RattleLanguage.Value.fits i32 (pos (suc k)))
+          (λ ok. let neq : eqb (suc k) 0 ≡ false = grind_qf in rw (ok, neq) tt) λ bad. rw bad tt
+    accepted h _ _ [] (negsuc k) =
+        by_cases (RattleLanguage.Value.fits i32 (negsuc k)) (λ ok. rw ok tt) λ bad. rw bad tt
+    accepted h _ _ (_ ∷ bs) _ = let neq : eqb (suc (length bs)) 0 ≡ false = grind_qf in rw neq tt
+
+sent_byte : (junk : ℕ → ℕ)
+    → (it : OpenCall) × (w : World) × (start_call hosted_wasm32 0
+          (some silent_report)
+          "send" args junk
+          (mapped 65536)
+        ≡ done (it, w))
+      × (it.request.sent ≡ [ [ 0 ] ])
+sent_byte _ = (_, _, refl, refl)
+
+at_address : (a : ℕ)
+    → a + 1 < W32
+    → ready source.program 7
+        (at_node (root (after_map (some (pointer_into 0 a)))) [ pure ])
+        (mapped a)
+at_address a small =
+    by_cases (eqb a 65536)
+      (λ ok.
+        rw ((eqb-eq-true_iff _ _).0 ok, sends, root-node _, root-node _, root-node _) reply_safe)
+      λ other.
+        rw (other_address a small other, root-node _, root-node _)
+          ((_, _, has_returned), elim [ zero ↦ refl | suc _ ↦ refl ])
+
+all_maps : (c : Option ℕ)
+    → succeeds (perform hosted_wasm32 0 (plain (map_pages 1)) c world) λ ans.
+      (ans.1.sleepers ≡ [])
+      × ready source.program 7 (at_node (root (after_map ans.0)) [ pure ]) ans.1
+all_maps none = (refl, rw (on_refusal, root-node _, root-node _) ((_, _, has_returned), λ _. refl))
+all_maps (some a) =
+    by_cases (ltb 0 a && eqb (a % 65536) 0)
+      (λ aligned.
+        by_cases (ltb (a + 1) W32)
+          (λ fits. rw (aligned, fits) (refl, at_address a ((ltb-eq-true_iff _ _).0 fits)))
+          λ beyond. rw (aligned, beyond) tt)
+      λ bad. rw bad tt
+
+initial : OK source.program (running [ new_thread source.main ] world)
+initial = (refl, 10, rw (enters, root-node _, root-node _) all_maps)
+
+safe : IsSafe source
+safe outcome events (first, (placement, eq), steps) =
+    ∣ many source.program steps (subst (OK source.program) (some-injective _ _ eq) initial) ∣₁
+
+resolved : Resolved example
+resolved = record { distinct = unique; declared = declaration }
+  where
+    unique : (a b id : ℕ) (x y : Binding)
+        → get_elem? example.bindings a ≡ some (id, x)
+        → get_elem? example.bindings b ≡ some (id, y)
+        → a ≡ b
+    unique zero zero _ _ _ _ _ = refl
+    unique (suc _) _ _ _ _ e _ = absurd (cc only e)
+    unique _ (suc _) _ _ _ _ e = absurd (cc only e)
+
+    parameters : (k : ℕ) (t : Ty) → get_elem? send.params k ≡ some t → parameter t ≡ true
+    parameters zero t e = rw (← some-injective Ty.raw_pointer t e)
+    parameters (suc zero) t e = rw (← some-injective (Ty.int u32) t e)
+    parameters (suc (suc _)) _ e = absurd (cc only e)
+
+    declaration : (n id : ℕ) (b : Binding)
+        → get_elem? example.bindings n ≡ some (id, b)
+        → ((linked example).functions id ≡ none)
+          × ((k : ℕ) (t : Ty) → get_elem? b.params k ≡ some t → parameter t ≡ true)
+          × valid_result (linked example).declarations b.result
+          × ((row : SystemCall) × (example.services b.name ≡ some row)
+              × (row.exits ≡ exits b.result))
+    declaration zero id b e =
+        let ident : id ≡ 7 = cc only e in
+        let bound : b ≡ send = cc only e in
+        rw (ident, bound) (refl, parameters, tt, (silent_report, refl, refl))
+    declaration (suc _) _ _ e = absurd (cc only e)
+
+live_byte : Borrow (mapped 65536).memory (pointer_into 0 65536) (vi32 65536) 1 1 false
+live_byte = record {
+  block = 0;
+  live = (refl, refl,
+      record {
+        owner = new_block pages (range 65536 1) λ _. byte 0 no_provenance;
+        found = refl;
+        live = refl;
+        lower = omega;
+        upper = omega;
+        clear = refl;
+        address = omega;
+        end = omega;
+      });
+  nonnull = omega;
+  positive = omega;
+  aligned = refl;
+  permitted = λ _. refl;
+}
+
+stale : Borrow (mapped 65536).memory (pointer_into 1 65536) (vi32 65536) 1 1 false → ⊥
+stale b = let id : b.block ≡ 1 = cc only b.live.0 in none-ne-some _ (rw id at b.live.2.found)
+
+bad_result : dispatch context.declarations (some send) args (scalar (Ty.int i32)) ≡ node fault
+bad_result = refl
+
+wrong_name :
+    dispatch context.declarations (with_id example.bindings 8) args (scalar (Ty.int u32))
+    ≡ node fault
+wrong_name = refl
