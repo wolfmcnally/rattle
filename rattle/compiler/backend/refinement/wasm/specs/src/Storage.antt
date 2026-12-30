@@ -1,0 +1,399 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Typed homes for a single activation. Offsets belong to the function,
+-- the aligned base to this invocation. Scratch registers may be interleaved.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌^◌, ◌<◌, ◌≤◌
+from RattleDenotation.Expressions use Locals, update
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Value use fits-from_bits, to_bits-from_bits
+from RattleLanguage.Syntax use Function, IntTy, Ty, i8, local_types, skip, u8, u32, u64
+from RattleLanguage.Types use array_of, scalar, simd_of
+from RattleLanguage.Value use Value, Values, fits, from_bits, next_value, no_values, to_bits
+from RattleWasmModel.Binary use Bytes
+from RattleWasmModel.Semantics use
+    W32, WMem, WVal, mem_size, sign_extend, val_type, vi32, vi64, write_byte, write_bytes, zero_mem
+from RattleWasmModel.Syntax use ValType, vt_i32, vt_i64
+from RattleWasmModel.Validate use MAX_WASM_PAGES
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Home : Type 0 where
+  empty : Home
+  reg : ℕ → ValType → Home
+  slot : (offset size : ℕ) → Home
+
+pub data Payload : Type 0 where
+  nothing : Payload
+  word : WVal → Payload
+  block : Bytes → Payload
+
+pub record Store : Type 0 where
+  pub locals : List WVal
+  pub mem : WMem
+
+abbrev pub apart : Home → Home → Type 0
+apart (reg i _) (reg j _) = i ≢ j
+apart (slot a n) (slot b k) = (a + n ≤ b) ⊎ (b + k ≤ a)
+apart _ _ = Unit {0}
+
+abbrev pub byte_kind : IntTy → Type 0
+byte_kind k = (k ≡ u8) ⊎ (k ≡ i8)
+
+abbrev pub byte_slot : IntTy → ℕ → ℕ → Type 0
+byte_slot k n size = byte_kind k × ((n ≡ 16) ⊎ (n ≡ 32)) × (size ≡ n)
+
+-- Pointer declarations reserve registers. No initialized pointer is
+-- represented here because the address alone cannot account for provenance.
+abbrev pub placed : Ty → Home → Type 0
+placed Ty.unit empty = Unit {0}
+placed Ty.bool (reg _ vt_i32) = Unit {0}
+placed Ty.usize (reg _ vt_i32) = Unit {0}
+placed Ty.raw_pointer (reg _ vt_i32) = Unit {0}
+placed Ty.non_null (reg _ vt_i32) = Unit {0}
+placed (Ty.int u32) (reg _ vt_i32) = Unit {0}
+placed (Ty.int k) (reg _ vt_i32) = byte_kind k
+placed (Ty.int u64) (reg _ vt_i64) = Unit {0}
+placed (Ty.array (Ty.int k) n) (slot _ size) = byte_slot k n size
+placed (Ty.simd (Ty.int k) n) (slot a size) =
+    byte_slot k n size × (a % n ≡ 0)
+placed _ _ = ⊥
+
+abbrev pub within : ℕ → ℕ → Home → Type 0
+within _ _ empty = Unit {0}
+within count _ (reg i _) = (0 < i) × (i < count)
+within _ size (slot a n) = a + n ≤ size
+
+pub record Layout (types : List Ty) : Type 0 where
+  pub home : ℕ → Home
+  pub count : ℕ
+  pub size : ℕ
+  pub count_ok : count < W32
+  pub each : (i : ℕ) (t : Ty) → get_elem? types i ≡ some t
+      → placed t (home i) × within count size (home i)
+  pub separate : (i j : ℕ) (t u : Ty) → get_elem? types i ≡ some t
+      → get_elem? types j ≡ some u → i ≢ j → apart (home i) (home j)
+
+abbrev pub lanes : IntTy → Values → Bytes → Type 0
+lanes _ no_values [] = Unit {0}
+lanes k (next_value v vs) (b ∷ bs) =
+    ((z : ℤ) × (v ≡ Value.int k z) × (fits k z ≡ true) × (b ≡ to_bits k z)) × lanes k vs bs
+lanes _ _ _ = ⊥
+
+abbrev pub represents : Ty → Value → Payload → Type 0
+represents Ty.unit Value.unit nothing = Unit {0}
+represents Ty.bool (Value.bool b) (word w) = w ≡ vi32 (cond b 1 0)
+represents Ty.usize (Value.int u32 z) (word w) = (fits u32 z ≡ true) × (w ≡ vi32 (to_bits u32 z))
+represents (Ty.int u32) (Value.int u32 z) (word w) = (fits u32 z ≡ true) × (w ≡ vi32 (to_bits u32 z))
+represents (Ty.int u8) (Value.int u8 z) (word w) = (fits u8 z ≡ true) × (w ≡ vi32 (to_bits u8 z))
+represents (Ty.int i8) (Value.int i8 z) (word w) = (fits i8 z ≡ true) × (w ≡ vi32 (sign_extend 8 32 (to_bits i8 z)))
+represents (Ty.int u64) (Value.int u64 z) (word w) = (fits u64 z ≡ true) × (w ≡ vi64 (to_bits u64 z))
+represents (Ty.array (Ty.int k) n) (Value.aggregate ty zero vs) (block bs) =
+    (ty ≡ array_of (scalar (Ty.int k)) n) × (length bs ≡ n) × lanes k vs bs
+represents (Ty.simd (Ty.int k) n) (Value.aggregate ty zero vs) (block bs) =
+    (ty ≡ simd_of (scalar (Ty.int k)) n) × (length bs ≡ n) × lanes k vs bs
+represents _ _ _ = ⊥
+
+abbrev pub read_bytes : WMem → ℕ → ℕ → Bytes
+read_bytes m a zero = []
+read_bytes m a (suc n) = m.bytes a ∷ read_bytes m (a + 1) n
+
+-- Layout.each and Related.count put every declared register in range,
+-- so the default in get_or is unreachable for those lookups.
+abbrev pub load : ℕ → Store → Home → Payload
+load _ _ empty = nothing
+load _ s (reg i _) = word (get_or s.locals i (vi32 0))
+load base s (slot a n) = block (read_bytes s.mem (base + a) n)
+
+-- The caller supplies matches for the destination and payload. The
+-- only admitted write without a storage effect is the unit case.
+abbrev pub put : ℕ → Store → Home → Payload → Store
+put _ s (reg i _) (word w) = record s { locals = set s.locals i w }
+put base s (slot a _) (block bs) = record s { mem = write_bytes s.mem (base + a) bs }
+put _ s _ _ = s
+
+abbrev pub bounded : Bytes → Type 0
+bounded bs = all (λ b. ltb b 256) bs ≡ true
+
+abbrev pub matches : Home → Payload → Type 0
+matches empty nothing = Unit {0}
+matches (reg _ t) (word w) = val_type w ≡ t
+matches (slot _ n) (block bs) = (length bs ≡ n) × bounded bs
+matches _ _ = ⊥
+
+-- A write can change neither memory limits nor a byte outside its interval.
+limits : (m : WMem) (a : ℕ) (bs : Bytes)
+    → ((write_bytes m a bs).pages ≡ m.pages) × ((write_bytes m a bs).max_pages ≡ m.max_pages)
+limits _ _ [] = (refl, refl)
+limits m a (b ∷ bs) = limits (write_byte m a b) (a + 1) bs
+
+away : (m : WMem) (a i : ℕ) (bs : Bytes)
+    → (i < a) ⊎ (a + length bs ≤ i) → (write_bytes m a bs).bytes i ≡ m.bytes i
+away _ _ _ [] _ = refl
+away m a i (b ∷ bs) outside =
+    let neq : i ≢ a = elim outside [ inl l ↦ omega l | inr r ↦ omega r ] in
+    let tail : (i < a + 1) ⊎ (a + 1 + length bs ≤ i) =
+        elim outside [ inl l ↦ inl (omega l) | inr r ↦ inr (omega r) ] in
+    let miss : eqb i a ≡ false = grind only neq in
+    away (write_byte m a b) (a + 1) i bs tail ∙ ap (λ c. cond c (b % 256) (m.bytes i)) miss
+
+read_back : (m : WMem) (a : ℕ) (bs : Bytes) → bounded bs
+    → read_bytes (write_bytes m a bs) a (length bs) ≡ bs
+read_back _ _ [] _ = refl
+read_back m a (b ∷ bs) ok =
+    let small : b < 256 = grind only ok in
+    let rest : bounded bs = grind only ok in
+    let m' = write_byte m a b in
+    let head : (write_bytes m' (a + 1) bs).bytes a ≡ b =
+        away m' (a + 1) a bs (inl omega) ∙ (grind only small) in
+    rw (head, read_back m' (a + 1) bs rest) refl
+
+read_away : (m : WMem) (a i n : ℕ) (bs : Bytes)
+    → (i + n ≤ a) ⊎ (a + length bs ≤ i)
+    → read_bytes (write_bytes m a bs) i n ≡ read_bytes m i n
+read_away _ _ _ zero _ _ = refl
+read_away m a i (suc n) bs outside =
+    let left : (i < a) ⊎ (a + length bs ≤ i) =
+        elim outside [ inl l ↦ inl (omega l) | inr r ↦ inr r ] in
+    let tail : (i + 1 + n ≤ a) ⊎ (a + length bs ≤ i + 1) =
+        elim outside [ inl l ↦ inl (omega l) | inr r ↦ inr (omega r) ] in
+    rw (away m a i bs left, read_away m a (i + 1) n bs tail) refl
+
+pub read_put : (base : ℕ) (s : Store) (h : Home) (p : Payload) {size : ℕ}
+    → within (length s.locals) size h → matches h p → load base (put base s h p) h ≡ p
+read_put _ _ empty nothing _ _ = refl
+read_put _ s (reg i _) (word w) bound _ =
+    ap word (get_or-set_same s.locals i w (vi32 0) bound.1)
+read_put base s (slot a n) (block bs) _ (len, ok) =
+    ap block (ap (read_bytes (write_bytes s.mem (base + a) bs) (base + a)) (sym len)
+      ∙ read_back s.mem (base + a) bs ok)
+read_put _ _ _ _ _ bad = absurd bad
+
+pub read_other : (base : ℕ) (s : Store) (h other : Home) (p : Payload)
+    → matches h p → apart h other → load base (put base s h p) other ≡ load base s other
+read_other _ s (reg i _) (reg j _) (word w) _ neq =
+    ap word (get_or-set-ne s.locals i j w (vi32 0) neq)
+read_other base s (slot a n) (slot b k) (block bs) (len, _) sep =
+    let disjoint : (base + b + k ≤ base + a) ⊎ (base + a + length bs ≤ base + b) =
+        elim sep [ inl l ↦ inr (omega (l, len)) | inr r ↦ inl (omega r) ] in
+    ap block (read_away s.mem (base + a) (base + b) k bs disjoint)
+read_other _ _ (reg _ _) (slot _ _) (word _) _ _ = refl
+read_other _ _ (slot _ _) (reg _ _) (block _) _ _ = refl
+read_other _ _ empty _ _ _ _ = refl
+read_other _ _ _ empty _ _ _ = refl
+read_other _ _ _ _ _ bad _ = absurd bad
+
+-- The same layout can be used again after a write. Its dynamic part
+-- accounts for all declared registers, including unused scratch locals.
+pub record Related {types : List Ty} (l : Layout types) (base : ℕ) (ml : Locals) (s : Store) : Type 0 where
+  pub count : length s.locals ≡ l.count
+  pub has_base : 0 < l.count
+  pub base_register : load base s (reg 0 vt_i32) ≡ word (vi32 base)
+  pub next_frame : base + l.size < W32
+  pub aligned : base % 32 ≡ 0
+  pub frame : base + l.size ≤ mem_size s.mem
+  pub pages : s.mem.pages ≤ s.mem.max_pages
+  pub limit : s.mem.max_pages ≤ MAX_WASM_PAGES
+  pub typed : (i : ℕ) (t : Ty) → get_elem? types i ≡ some t
+      → matches (l.home i) (load base s (l.home i))
+  pub holds : (i : ℕ) (v : Value) → ml i ≡ some v
+      → (t : Ty) × (get_elem? types i ≡ some t) × represents t v (load base s (l.home i))
+
+dimensions : (base : ℕ) (s : Store) (h : Home) (p : Payload)
+    → let after = put base s h p in
+      (length after.locals ≡ length s.locals) × (after.mem.pages ≡ s.mem.pages)
+        × (after.mem.max_pages ≡ s.mem.max_pages)
+dimensions _ s (reg i _) (word w) = (length-set s.locals i w, refl, refl)
+dimensions base s (slot a _) (block bs) =
+    let (pages, limit) = limits s.mem (base + a) bs in (refl, pages, limit)
+dimensions _ _ _ _ = (refl, refl, refl)
+
+base_apart : (count size : ℕ) (h : Home) → within count size h → apart h (reg 0 vt_i32)
+base_apart _ _ empty _ = tt
+base_apart _ _ (reg i _) bound = omega bound.0
+base_apart _ _ (slot _ _) _ = tt
+
+pub assign_local : {types : List Ty} {l : Layout types} {base : ℕ} {ml : Locals} {s : Store}
+    → Related l base ml s → (dst : ℕ) (t : Ty) (v : Value) (p : Payload)
+    → get_elem? types dst ≡ some t → represents t v p → matches (l.home dst) p
+    → Related l base (update ml dst v) (put base s (l.home dst) p)
+assign_local {types} {l} {base} {ml} {s} before dst t v p declared rep ok =
+    let h = l.home dst in
+    let after = put base s h p in
+    let (len, pg, mx) = dimensions base s h p in
+    let bound = subst (λ n. within n l.size h) (sym before.count) (l.each dst t declared).1 in
+    let here = read_put base s h p {size = l.size} bound ok in
+    let other = λ (i : ℕ) (u : Ty) (d : get_elem? types i ≡ some u) (diff : i ≢ dst).
+          read_other base s h (l.home i) p ok (l.separate dst i t u declared d (λ e. diff (sym e))) in
+    record {
+      count = len ∙ before.count;
+      has_base = before.has_base;
+      base_register = read_other base s h (reg 0 vt_i32) p ok
+          (base_apart l.count l.size h (l.each dst t declared).1) ∙ before.base_register;
+      next_frame = before.next_frame;
+      aligned = before.aligned;
+      frame = rw pg before.frame;
+      pages = rw (pg, mx) before.pages;
+      limit = rw mx before.limit;
+      typed = λ i u d.
+        let cases : (i ≡ dst) ⊎ (i ≢ dst) = omega in
+        elim cases [
+          inl same ↦ subst (λ j. matches (l.home j) (load base after (l.home j))) (sym same)
+            (subst (matches h) (sym here) ok)
+        | inr diff ↦ subst (matches (l.home i)) (sym (other i u d diff)) (before.typed i u d)
+        ];
+      holds = λ i val hit.
+        let cases : (i ≡ dst) ⊎ (i ≢ dst) = omega in
+        elim cases [
+          inl same ↦
+            let yes : eqb i dst ≡ true = grind only same in
+            let hit1 : some v ≡ some val = subst (λ b. cond b (some v) (ml i) ≡ some val) yes hit in
+            let eq : v ≡ val = grind_qf only hit1 in
+            let at_i = ap (λ j. load base after (l.home j)) same ∙ here in
+            (t, ap (get_elem? types) same ∙ declared,
+                subst (λ x. represents t x (load base after (l.home i))) eq
+                  (subst (represents t v) (sym at_i) rep))
+        | inr diff ↦
+            let no : eqb i dst ≡ false = grind only diff in
+            let hit1 : ml i ≡ some val = subst (λ b. cond b (some v) (ml i) ≡ some val) no hit in
+            let (u, d, old) = before.holds i val hit1 in
+            (u, d, subst (represents u val) (sym (other i u d diff)) old)
+        ];
+    }
+
+abbrev pub FrameLayout : Function → Type 0
+FrameLayout f = Layout (local_types f)
+
+-- Adjacent array and vector ending exactly at the frame limit, with
+-- register zero reserved for the base and register one for a wide mask.
+abbrev array_ty : Ty
+array_ty = Ty.array (Ty.int u8) 16
+
+abbrev vector_ty : Ty
+vector_ty = Ty.simd (Ty.int i8) 32
+
+abbrev example : Function
+example = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [ array_ty ];
+  result = Ty.unit;
+  variables = [ vector_ty, Ty.int u64 ];
+  body = skip;
+}
+
+abbrev home_of : ℕ → Home
+home_of zero = slot 16 16
+home_of (suc zero) = slot 32 32
+home_of (suc (suc i)) = reg (suc i) vt_i64
+
+placed_example : (i : ℕ) (t : Ty) → get_elem? (local_types example) i ≡ some t
+    → placed t (home_of i) × within 2 64 (home_of i)
+placed_example zero t d =
+    let eq : array_ty ≡ t = cc only d in
+    (subst (λ u. placed u (home_of 0)) eq (inl refl, inl refl, refl), omega)
+placed_example (suc zero) t d =
+    let eq : vector_ty ≡ t = cc only d in
+    (subst (λ u. placed u (home_of 1)) eq ((inr refl, inr refl, refl), refl), omega)
+placed_example (suc (suc zero)) t d =
+    let eq : (Ty.int u64) ≡ t = cc only d in
+    (subst (λ u. placed u (home_of 2)) eq tt, (omega, omega))
+placed_example (suc (suc (suc _))) _ d = absurd (cc only d)
+
+separated : (i j : ℕ) → i ≢ j → apart (home_of i) (home_of j)
+separated zero zero neq = absurd (neq refl)
+separated zero (suc zero) _ = inl omega
+separated (suc zero) zero _ = inr omega
+separated (suc zero) (suc zero) neq = absurd (neq refl)
+separated (suc (suc i)) (suc (suc j)) neq = λ eq. neq (ap suc eq)
+separated _ _ _ = tt
+
+count_bound : 2 < W32
+count_bound = omega
+
+abbrev layout : FrameLayout example
+layout = record {
+  home = home_of; count = 2; size = 64; count_ok = count_bound;
+  each = placed_example; separate = λ i j _ _ _ _. separated i j;
+}
+
+abbrev start : Store
+start = record { locals = [ vi32 32, vi64 0 ]; mem = zero_mem 1 1 }
+
+initial_types : (i : ℕ) (t : Ty) → get_elem? (local_types example) i ≡ some t
+    → matches (home_of i) (load 32 start (home_of i))
+initial_types zero _ _ = (refl, refl)
+initial_types (suc zero) _ _ = (refl, refl)
+initial_types (suc (suc zero)) _ _ = refl
+initial_types (suc (suc (suc _))) _ d = absurd (cc only d)
+
+initial : Related layout 32 (λ _. none) start
+initial = record {
+  count = refl; has_base = omega; base_register = refl; next_frame = omega;
+  aligned = refl; frame = omega; pages = omega; limit = omega;
+  typed = initial_types; holds = λ _ _ bad. absurd (cc only bad);
+}
+
+abbrev fields : IntTy → Bytes → Values
+fields _ [] = no_values
+fields k (b ∷ bs) = next_value (Value.int k (from_bits k b)) (fields k bs)
+
+fields_ok : (k : IntTy) (bs : Bytes) → byte_kind k → bounded bs → lanes k (fields k bs) bs
+fields_ok _ [] _ _ = tt
+fields_ok k (b ∷ bs) kind ok =
+    let small : b < 256 = grind only ok in
+    let rest : bounded bs = grind only ok in
+    let width_ok : b < 2 ^ RattleLanguage.Value.width k =
+        elim kind [ inl u ↦ rw u small | inr i ↦ rw i small ] in
+    ((from_bits k b, refl, fits-from_bits k b width_ok, sym (to_bits-from_bits k b width_ok)),
+      fields_ok k bs kind rest)
+
+abbrev unsigned : Bytes
+unsigned = [ 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 254 ]
+
+abbrev signed : Bytes
+signed = [ 128, 255, 0, 127, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+           16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 129 ]
+
+abbrev array_value : Value
+array_value = Value.aggregate (array_of (scalar (Ty.int u8)) 16) 0 (fields u8 unsigned)
+
+abbrev vector_value : Value
+vector_value = Value.aggregate (simd_of (scalar (Ty.int i8)) 32) 0 (fields i8 signed)
+
+abbrev mask : ℕ
+mask = 9223372036854775809
+
+abbrev mask_value : Value
+mask_value = Value.int u64 (pos mask)
+
+abbrev filled : Store
+filled = put 32 (put 32 (put 32 start (home_of 0) (block unsigned))
+    (home_of 2) (word (vi64 mask))) (home_of 1) (block signed)
+
+mixed : Related layout 32
+    (update (update (update (λ _. none) 0 array_value) 2 mask_value) 1 vector_value) filled
+mixed =
+    let a = assign_local initial 0 array_ty array_value (block unsigned) refl
+        (refl, refl, fields_ok u8 unsigned (inl refl) refl) (refl, refl) in
+    let m = assign_local a 2 (Ty.int u64) mask_value (word (vi64 mask)) refl (refl, refl) refl in
+    assign_local m 1 vector_ty vector_value (block signed) refl
+        (refl, refl, fields_ok i8 signed (inr refl) refl) (refl, refl)
+
+boundary : (filled.mem.bytes 63 ≡ 254) × (filled.mem.bytes 64 ≡ 128)
+    × (filled.mem.bytes 95 ≡ 129) × (load 32 filled (home_of 2) ≡ word (vi64 mask))
+boundary = (refl, refl, refl, refl)
+
+negative_byte : represents (Ty.int i8) (Value.int i8 (negsuc 127)) (word (vi32 4294967168))
+negative_byte = (refl, refl)
+
+truncated : represents (Ty.int u64) mask_value (word (vi64 1)) → ⊥
+truncated bad = cc only bad.1
+
+overlap : apart (slot 17 16) (home_of 1) → ⊥
+overlap (inl l) = omega l
+overlap (inr r) = omega r
