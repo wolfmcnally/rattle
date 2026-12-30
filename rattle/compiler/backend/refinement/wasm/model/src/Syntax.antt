@@ -101,6 +101,8 @@ mutual
     w_i32_shl : Instr
     w_i32_shr_u : Instr
     w_i32_shr_s : Instr
+    w_i32_rotl : Instr
+    w_i32_rotr : Instr
     w_i64_eq : Instr
     w_i64_ne : Instr
     w_i64_lt_s : Instr
@@ -120,6 +122,8 @@ mutual
     w_i64_shl : Instr
     w_i64_shr_u : Instr
     w_i64_shr_s : Instr
+    w_i64_rotl : Instr
+    w_i64_rotr : Instr
     w_i32_wrap_i64 : Instr
     w_i64_extend_i32_u : Instr
     w_i64_extend_i32_s : Instr

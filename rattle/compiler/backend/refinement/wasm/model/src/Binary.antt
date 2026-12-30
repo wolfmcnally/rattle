@@ -10,10 +10,10 @@ from RattleWasmModel.Syntax use
     w_i32_div_u, w_i32_eq, w_i32_eqz, w_i32_ge_s, w_i32_ge_u, w_i32_gt_s, w_i32_gt_u, w_i32_le_s,
     w_i32_le_u, w_i32_load, w_i32_load16_s, w_i32_load16_u, w_i32_load8_s, w_i32_load8_u,
     w_i32_lt_s, w_i32_lt_u, w_i32_mul, w_i32_ne, w_i32_or, w_i32_rem_s, w_i32_rem_u, w_i32_shl,
-    w_i32_shr_s, w_i32_shr_u, w_i32_store, w_i32_store16, w_i32_store8, w_i32_sub, w_i32_wrap_i64,
+    w_i32_rotl, w_i32_rotr, w_i32_shr_s, w_i32_shr_u, w_i32_store, w_i32_store16, w_i32_store8, w_i32_sub, w_i32_wrap_i64,
     w_i32_xor, w_i64_add, w_i64_eq, w_i64_ne, w_i64_lt_s, w_i64_lt_u, w_i64_gt_s,
     w_i64_gt_u, w_i64_le_s, w_i64_le_u, w_i64_ge_s, w_i64_ge_u, w_i64_and, w_i64_const, w_i64_extend_i32_s, w_i64_extend_i32_u,
-    w_i64_load, w_i64_mul, w_i64_or, w_i64_shl, w_i64_shr_s, w_i64_shr_u, w_i64_store, w_i64_sub,
+    w_i64_load, w_i64_mul, w_i64_or, w_i64_shl, w_i64_rotl, w_i64_rotr, w_i64_shr_s, w_i64_shr_u, w_i64_store, w_i64_sub,
     w_i64_xor, w_if, w_local_get, w_local_set, w_local_tee, w_loop, w_memory_grow, w_memory_size,
     w_nop, w_return, w_select, w_unreachable
 from native.Bool use eqb, ltb
@@ -194,6 +194,8 @@ abbrev mutual
   encode_instr w_i32_shl = [ 0x74 ]
   encode_instr w_i32_shr_s = [ 0x75 ]
   encode_instr w_i32_shr_u = [ 0x76 ]
+  encode_instr w_i32_rotl = [ 0x77 ]
+  encode_instr w_i32_rotr = [ 0x78 ]
   encode_instr w_i64_add = [ 0x7c ]
   encode_instr w_i64_sub = [ 0x7d ]
   encode_instr w_i64_mul = [ 0x7e ]
@@ -203,6 +205,8 @@ abbrev mutual
   encode_instr w_i64_shl = [ 0x86 ]
   encode_instr w_i64_shr_s = [ 0x87 ]
   encode_instr w_i64_shr_u = [ 0x88 ]
+  encode_instr w_i64_rotl = [ 0x89 ]
+  encode_instr w_i64_rotr = [ 0x8a ]
   encode_instr w_i32_wrap_i64 = [ 0xa7 ]
   encode_instr w_i64_extend_i32_s = [ 0xac ]
   encode_instr w_i64_extend_i32_u = [ 0xad ]

@@ -11,10 +11,10 @@ from RattleWasmModel.Syntax use
     w_br_if, w_call, w_drop, w_i32_add, w_i32_and, w_i32_const, w_i32_div_s, w_i32_div_u, w_i32_eq,
     w_i32_eqz, w_i32_ge_s, w_i32_ge_u, w_i32_gt_s, w_i32_gt_u, w_i32_le_s, w_i32_le_u, w_i32_load,
     w_i32_load8_u, w_i32_lt_s, w_i32_lt_u, w_i32_mul, w_i32_ne, w_i32_or, w_i32_rem_s, w_i32_rem_u,
-    w_i32_shl, w_i32_shr_s, w_i32_shr_u, w_i32_store, w_i32_store8, w_i32_sub, w_i32_wrap_i64,
+    w_i32_shl, w_i32_rotl, w_i32_rotr, w_i32_shr_s, w_i32_shr_u, w_i32_store, w_i32_store8, w_i32_sub, w_i32_wrap_i64,
     w_i32_xor, w_i64_add, w_i64_eq, w_i64_ne, w_i64_lt_s, w_i64_lt_u, w_i64_gt_s,
     w_i64_gt_u, w_i64_le_s, w_i64_le_u, w_i64_ge_s, w_i64_ge_u, w_i64_and, w_i64_const, w_i64_extend_i32_s, w_i64_extend_i32_u,
-    w_i64_load, w_i64_mul, w_i64_or, w_i64_shl, w_i64_shr_s, w_i64_shr_u, w_i64_store, w_i64_sub,
+    w_i64_load, w_i64_mul, w_i64_or, w_i64_shl, w_i64_rotl, w_i64_rotr, w_i64_shr_s, w_i64_shr_u, w_i64_store, w_i64_sub,
     w_i64_xor, w_if, w_local_get, w_local_set, w_local_tee, w_loop, w_memory_grow, w_memory_size,
     w_nop, w_return, w_select, w_unreachable
 from RattleWasmModel.Validate use HasMainExport, MAX_WASM_PAGES, PAGE_SIZE, ValidModule, name_main
@@ -146,6 +146,14 @@ i32_rem_s_opt a b =
        let res = cond neg_x ((W32 - r) % W32) r in
        some (res % W32))
 
+-- Split at the wrap point. A complementary left rotation gives the right
+-- rotation, including the full-width split for a zero count.
+abbrev rotl : ℕ → ℕ → ℕ → ℕ
+rotl bits a shift =
+    let x = a % (2 ^ bits) in
+    let split = 2 ^ (bits - shift) in
+    (x % split) * (2 ^ shift) + x / split
+
 abbrev pub eval_i32_binop : Instr → ℕ → ℕ → Option ℕ
 eval_i32_binop w_i32_eq a b = some (cond (eqb (a % W32) (b % W32)) 1 0)
 eval_i32_binop w_i32_ne a b = some (cond (eqb (a % W32) (b % W32)) 0 1)
@@ -170,6 +178,8 @@ eval_i32_binop w_i32_xor a b = some (bit_xor (a % W32) (b % W32) % W32)
 eval_i32_binop w_i32_shl a b = some (((a % W32) * (2 ^ (b % 32))) % W32)
 eval_i32_binop w_i32_shr_u a b = some ((a % W32) / (2 ^ (b % 32)))
 eval_i32_binop w_i32_shr_s a b = some (i32_shr_s_u a b)
+eval_i32_binop w_i32_rotl a b = some (rotl 32 a (b % 32))
+eval_i32_binop w_i32_rotr a b = some (rotl 32 a (32 - b % 32))
 eval_i32_binop _ _ _ = none
 
 abbrev pub is_i32_div_op : Instr → Bool
@@ -211,6 +221,8 @@ eval_i64_binop w_i64_shr_s a b =
     some (vi64 (cond (ltb x W64_SIGN)
       (x / (2 ^ s))
       (let q = (W64 - x + (2 ^ s - 1)) / (2 ^ s) in (W64 - q) % W64)))
+eval_i64_binop w_i64_rotl a b = some (vi64 (rotl 64 a (b % 64)))
+eval_i64_binop w_i64_rotr a b = some (vi64 (rotl 64 a (64 - b % 64)))
 eval_i64_binop _ _ _ = none
 
 -- Observable external host interaction (for trusted WASI / JS host imports).

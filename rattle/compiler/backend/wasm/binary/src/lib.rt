@@ -104,6 +104,14 @@ pub enum Comparison {
     GeU,
 }
 
+#[derive(Clone, Copy)]
+pub enum Rotation {
+    I32Left,
+    I32Right,
+    I64Left,
+    I64Right,
+}
+
 #[derive(Drop)]
 pub enum Instr {
     Unreachable,
@@ -154,6 +162,7 @@ pub enum Instr {
     I32Shl,
     I32ShrU,
     I32ShrS,
+    Rotate(Rotation),
     I64Compare(Comparison),
     I64Add,
     I64Sub,
@@ -409,6 +418,17 @@ fn push_i64_compare(out: &mut Vec<u8>, op: Comparison)
     }
 }
 
+fn push_rotation(out: &mut Vec<u8>, op: Rotation)
+    ensures { out.new ≡ out.old ++ encode_instr (specs.rotation_of op) }
+{
+    match op {
+        Rotation::I32Left => out.push(0x77),
+        Rotation::I32Right => out.push(0x78),
+        Rotation::I64Left => out.push(0x89),
+        Rotation::I64Right => out.push(0x8a),
+    }
+}
+
 pub fn push_instr(out: &mut Vec<u8>, instr: &Instr)
     ensures { out.new ≡ out.old ++ encode_instr (specs.instr_of instr.now) }
 {
@@ -531,6 +551,7 @@ pub fn push_instr(out: &mut Vec<u8>, instr: &Instr)
         Instr::I32Shl => out.push(0x74),
         Instr::I32ShrS => out.push(0x75),
         Instr::I32ShrU => out.push(0x76),
+        Instr::Rotate(op) => push_rotation(out, *op),
         Instr::I64Compare(op) => push_i64_compare(out, *op),
         Instr::I64Add => out.push(0x7c),
         Instr::I64Sub => out.push(0x7d),

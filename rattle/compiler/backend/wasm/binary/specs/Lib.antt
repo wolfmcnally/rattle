@@ -6,7 +6,7 @@
 from Prim.Native.Nat use ℕ
 from Rattle.wasm_binary.types use
     BlockType, DataSeg, ExportDesc, ExportKind, FuncBody, FuncType, ImportDesc, ImportKind, Comparison, Instr,
-    Instrs, MemLimits, ValType, WasmModule
+    Instrs, MemLimits, Rotation, ValType, WasmModule
 use RattleWasmModel.Syntax as S
 from std.List use List, [], map, ◌∷◌
 from std.Option use Option, none, some
@@ -74,6 +74,12 @@ i64_compare_of Comparison.LeU = S.w_i64_le_u
 i64_compare_of Comparison.GeS = S.w_i64_ge_s
 i64_compare_of Comparison.GeU = S.w_i64_ge_u
 
+abbrev pub rotation_of : Rotation → S.Instr
+rotation_of Rotation.I32Left = S.w_i32_rotl
+rotation_of Rotation.I32Right = S.w_i32_rotr
+rotation_of Rotation.I64Left = S.w_i64_rotl
+rotation_of Rotation.I64Right = S.w_i64_rotr
+
 abbrev mutual
   pub instrs_of : Instrs → S.Instrs
   instrs_of Instrs.Nil = S.inil
@@ -128,6 +134,7 @@ abbrev mutual
   instr_of Instr.I32Shl = S.w_i32_shl
   instr_of Instr.I32ShrU = S.w_i32_shr_u
   instr_of Instr.I32ShrS = S.w_i32_shr_s
+  instr_of (Instr.Rotate op) = rotation_of op
   instr_of (Instr.I64Compare op) = i64_compare_of op
   instr_of Instr.I64Add = S.w_i64_add
   instr_of Instr.I64Sub = S.w_i64_sub

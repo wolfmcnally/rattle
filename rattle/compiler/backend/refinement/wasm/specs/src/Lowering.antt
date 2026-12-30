@@ -27,8 +27,8 @@ from RattleTrees.Node use ret, ◌⊕◌
 from RattleTrees.Tree use Tree, iterate, pure, step, ◌>>=◌
 from RattleTrees.Proofs.Tree use again, bind_assoc, iterate_unfold, pure-bind, step-bind
 from RattleWasmModel.Semantics use WFrame, WLabel, WState, WStep, WVal, closed_host, eval_i32_binop, i32_sub_u, replace_frame, step_block, step_br_block, step_br_if_false, step_br_if_true_block, step_br_if_true_loop, step_br_loop, step_call_defined, step_call_import, step_drop, step_end_frame_inner, step_end_frame_main, step_end_label, step_extend_s, step_extend_u, step_i32_binop, step_i32_const, step_i32_div_trap, step_i32_eqz, step_i64_binop, step_i64_const, step_if, step_load8_u, step_load_i32, step_load_i32_trap, step_load_i64, step_local_get, step_local_set, step_local_tee, step_loop, step_memory_grow_fail, step_memory_grow_ok, step_memory_size, step_nop, step_return_inner, step_return_main, step_select, step_stack_overflow, step_store8, step_store_i32, step_store_i32_trap, step_store_i64, step_unreachable, step_wrap, vi32, W32
-from RattleWasmModel.Syntax use ExportDesc, FuncBody, FuncType, Instr, Instrs, WasmModule, bt_empty, exp_func, icons, inil, vt_i32, w_block, w_br, w_br_if, w_call, w_drop, w_i32_add, w_i32_and, w_i32_const, w_i32_div_s, w_i32_div_u, w_i32_eq, w_i32_eqz, w_i32_ge_s, w_i32_ge_u, w_i32_gt_s, w_i32_gt_u, w_i32_le_s, w_i32_le_u, w_i32_load, w_i32_load16_s, w_i32_load16_u, w_i32_load8_s, w_i32_load8_u, w_i32_lt_s, w_i32_lt_u, w_i32_mul, w_i32_ne, w_i32_or, w_i32_rem_s, w_i32_rem_u, w_i32_shl, w_i32_shr_s, w_i32_shr_u, w_i32_store, w_i32_store16, w_i32_store8, w_i32_sub, w_i32_wrap_i64, w_i32_xor, w_i64_add, w_i64_eq, w_i64_ne, w_i64_lt_s, w_i64_lt_u, w_i64_gt_s,
-    w_i64_gt_u, w_i64_le_s, w_i64_le_u, w_i64_ge_s, w_i64_ge_u, w_i64_and, w_i64_const, w_i64_extend_i32_s, w_i64_extend_i32_u, w_i64_load, w_i64_mul, w_i64_or, w_i64_shl, w_i64_shr_s, w_i64_shr_u, w_i64_store, w_i64_sub, w_i64_xor, w_if, w_local_get, w_local_set, w_local_tee, w_loop, w_memory_grow, w_memory_size, w_nop, w_return, w_select, w_unreachable
+from RattleWasmModel.Syntax use ExportDesc, FuncBody, FuncType, Instr, Instrs, WasmModule, bt_empty, exp_func, icons, inil, vt_i32, w_block, w_br, w_br_if, w_call, w_drop, w_i32_add, w_i32_and, w_i32_const, w_i32_div_s, w_i32_div_u, w_i32_eq, w_i32_eqz, w_i32_ge_s, w_i32_ge_u, w_i32_gt_s, w_i32_gt_u, w_i32_le_s, w_i32_le_u, w_i32_load, w_i32_load16_s, w_i32_load16_u, w_i32_load8_s, w_i32_load8_u, w_i32_lt_s, w_i32_lt_u, w_i32_mul, w_i32_ne, w_i32_or, w_i32_rem_s, w_i32_rem_u, w_i32_shl, w_i32_rotl, w_i32_rotr, w_i32_shr_s, w_i32_shr_u, w_i32_store, w_i32_store16, w_i32_store8, w_i32_sub, w_i32_wrap_i64, w_i32_xor, w_i64_add, w_i64_eq, w_i64_ne, w_i64_lt_s, w_i64_lt_u, w_i64_gt_s,
+    w_i64_gt_u, w_i64_le_s, w_i64_le_u, w_i64_ge_s, w_i64_ge_u, w_i64_and, w_i64_const, w_i64_extend_i32_s, w_i64_extend_i32_u, w_i64_load, w_i64_mul, w_i64_or, w_i64_shl, w_i64_rotl, w_i64_rotr, w_i64_shr_s, w_i64_shr_u, w_i64_store, w_i64_sub, w_i64_xor, w_if, w_local_get, w_local_set, w_local_tee, w_loop, w_memory_grow, w_memory_size, w_nop, w_return, w_select, w_unreachable
 from RattleWasmModel.Validate use HasMainExport, ValidModule, name_main
 from RattleWasmRefinement.Platform use bare_wasm_calls
 from native.Bits use eq_of_test_bit-eq
@@ -443,6 +443,8 @@ pure_instr_weight _ w_i32_div_s _ _ bad = absurd (cc only bad)
 pure_instr_weight _ w_i32_rem_u _ _ bad = absurd (cc only bad)
 pure_instr_weight _ w_i32_rem_s _ _ bad = absurd (cc only bad)
 pure_instr_weight _ w_i32_shr_s _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i32_rotl _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i32_rotr _ _ bad = absurd (cc only bad)
 pure_instr_weight _ w_i64_eq _ _ bad = absurd (cc only bad)
 pure_instr_weight _ w_i64_ne _ _ bad = absurd (cc only bad)
 pure_instr_weight _ w_i64_lt_s _ _ bad = absurd (cc only bad)
@@ -462,6 +464,8 @@ pure_instr_weight _ w_i64_xor _ _ bad = absurd (cc only bad)
 pure_instr_weight _ w_i64_shl _ _ bad = absurd (cc only bad)
 pure_instr_weight _ w_i64_shr_u _ _ bad = absurd (cc only bad)
 pure_instr_weight _ w_i64_shr_s _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i64_rotl _ _ bad = absurd (cc only bad)
+pure_instr_weight _ w_i64_rotr _ _ bad = absurd (cc only bad)
 pure_instr_weight _ w_i32_wrap_i64 _ _ bad = absurd (cc only bad)
 pure_instr_weight _ w_i64_extend_i32_u _ _ bad = absurd (cc only bad)
 pure_instr_weight _ w_i64_extend_i32_s _ _ bad = absurd (cc only bad)
@@ -571,6 +575,8 @@ pure_step_det {st} {fr} {ins} {code'} {stk'} frs code ok (step_i32_binop {fr = f
     binop_agrees w_i32_rem_u _ _ _ _ o _ = absurd (cc only o)
     binop_agrees w_i32_rem_s _ _ _ _ o _ = absurd (cc only o)
     binop_agrees w_i32_shr_s _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i32_rotl _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i32_rotr _ _ _ _ o _ = absurd (cc only o)
     binop_agrees w_i64_eq _ _ _ _ o _ = absurd (cc only o)
     binop_agrees w_i64_ne _ _ _ _ o _ = absurd (cc only o)
     binop_agrees w_i64_lt_s _ _ _ _ o _ = absurd (cc only o)
@@ -590,6 +596,8 @@ pure_step_det {st} {fr} {ins} {code'} {stk'} frs code ok (step_i32_binop {fr = f
     binop_agrees w_i64_shl _ _ _ _ o _ = absurd (cc only o)
     binop_agrees w_i64_shr_u _ _ _ _ o _ = absurd (cc only o)
     binop_agrees w_i64_shr_s _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i64_rotl _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_i64_rotr _ _ _ _ o _ = absurd (cc only o)
     binop_agrees w_i32_wrap_i64 _ _ _ _ o _ = absurd (cc only o)
     binop_agrees w_i64_extend_i32_u _ _ _ _ o _ = absurd (cc only o)
     binop_agrees w_i64_extend_i32_s _ _ _ _ o _ = absurd (cc only o)
@@ -635,6 +643,8 @@ pure_step_det {fr} {ins} {stk'} frs code ok (step_i64_binop {fr = f0} {op = bop}
     no_i64 w_i64_shl _ o = cc only o
     no_i64 w_i64_shr_u _ o = cc only o
     no_i64 w_i64_shr_s _ o = cc only o
+    no_i64 w_i64_rotl _ o = cc only o
+    no_i64 w_i64_rotr _ o = cc only o
     no_i64 _ e _ = cc only e
 pure_step_det {fr} frs code ok (step_unreachable _ f2 c2) =
     absurd (grind_qf only (frs, f2, code, c2, ok))
