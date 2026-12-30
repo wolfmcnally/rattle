@@ -439,7 +439,9 @@ fn build_main_module(n_locals: u32, body: Instrs) -> WasmModule
           types = [ WasmLower.main_func_type ];
           imports = [];
           funcs = [ 0 ];
+          table = [];
           memory = none;
+          command = none;
           exports = [ WasmLower.main_export_desc ];
           codes = [ record { locals = [ (n_locals, WasmSyntax.vt_i32) ]; body = instrs_of body } ];
           datas = [];
@@ -453,7 +455,9 @@ fn build_main_module(n_locals: u32, body: Instrs) -> WasmModule
         }],
         imports: Vec::new(),
         funcs: vec![0],
+        table: Vec::new(),
         memory: None,
+        command: None,
         exports: vec![ExportDesc {
             name: vec![0x6d, 0x61, 0x69, 0x6e],
             kind: ExportKind::Func,

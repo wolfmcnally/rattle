@@ -5,9 +5,11 @@ mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero, ℕ
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.wasm_binary.crate.needs {𝓁} use check_has_main-returns-then-idx-n_funcs-goal
-from Rattle.wasm_binary.specs use export_of
-from native.List use get_elem?
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from Rattle.wasm_binary.crate.needs {𝓁} use
+    check_has_main-returns-then-idx-n_funcs-goal, check_unique-returns-goal, check_start-returns-goal
+from Rattle.wasm_binary.specs use export_of, import_of, funcbody_of
+from native.List use get_elem?, length-map
 from std.List use List, [], append-nil, append_assoc, map, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, some
@@ -22,6 +24,20 @@ get_elem?_map f (y ∷ _) zero x eq = grind_qf only eq
 get_elem?_map f (_ ∷ rest) (suc k) x eq = get_elem?_map f rest k x eq
 
 pub ruleset default_tactic = (auto, append-nil, append_assoc, get_elem?_map)
+
+pub check_unique-returns : check_unique-returns-goal
+check_unique-returns known i d got name =
+    let imports = known.args.imports.now in
+    let bound = at_bound (map import_of imports) i got in
+    known.loop-i.invariant.1 i d
+      (omega only (bound, length-map imports import_of, known.len.ensures.value, known.loop-i-test.is)) got name
+
+pub check_start-returns : check_start-returns-goal
+check_start-returns known =
+    let bodies = known.args.m.now.codes in
+    let body = has_some bodies known.in-Some.field-0 (omega only (known.len-2.ensures.value, known.if-idx-len.is)) in
+    let at_idx = get_elem?_map funcbody_of bodies known.in-Some.field-0 body.0 body.1 in
+    (grind default_tactic, (funcbody_of body.0, grind (default_tactic, at_idx)))
 
 pub check_has_main-returns-then-idx-n_funcs : check_has_main-returns-then-idx-n_funcs-goal
 check_has_main-returns-then-idx-n_funcs known =

@@ -1,8 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- A command enters through a defined void _start, never the closed i32 main.
--- This is a contract for the modeled sections. The production global, name,
--- table and element sections are outside the current encoder.
+-- The command metadata binds both the immutable page floor and function names.
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌%◌, ◌<◌, ◌≤◌
 from RattleBehavior.Behavior use Allows, HangingCalls, IsSafe, Snapshot, Source, exited
 from RattleDenotation.Platform use Event, SystemRequest, replied, requested
@@ -52,6 +51,7 @@ is_exit d = (d.mod_name ≡ wasi) × (d.field_name ≡ exit_name)
 pub record CommandLoad (m : WasmModule) (bytes : Bytes) : Type 0 where
   pub encoded : EncodesAs m bytes
   pub valid : ValidModule m
+  pub metadata : (names : List Bytes) × (m.command ≡ some names)
   pub entry : ℕ
   pub body : FuncBody
   pub exports : m.exports ≡ command_exports start_name entry
@@ -208,7 +208,10 @@ example = record {
     record { mod_name = wasi; field_name = exit_name; kind = imp_func 1 }
   ];
   funcs = [ 2 ];
-  memory = some (record { min_pages = 1; max_pages = some 1 });
+  table = [ 2 ];
+  -- A floor of 64 distinguishes signed from unsigned LEB128.
+  memory = some (record { min_pages = 64; max_pages = some 65535 });
+  command = some [ start_name ];
   exports = command_exports start_name 2;
   codes = [ record {
     locals = [];
@@ -225,9 +228,12 @@ wire = [
     49, 8, 102, 100, 95, 99, 108, 111, 115, 101, 0, 0, 22, 119, 97, 115,
     105, 95, 115, 110, 97, 112, 115, 104, 111, 116, 95, 112, 114, 101, 118, 105,
     101, 119, 49, 9, 112, 114, 111, 99, 95, 101, 120, 105, 116, 0, 1, 3,
-    2, 1, 2, 5, 4, 1, 1, 1, 1, 7, 19, 2, 6, 95, 115, 116,
-    97, 114, 116, 0, 2, 6, 109, 101, 109, 111, 114, 121, 2, 0, 10, 11,
-    1, 9, 0, 65, 42, 16, 0, 16, 1, 0, 11
+    2, 1, 2, 4, 5, 1, 112, 1, 2, 2, 5, 6, 1, 1, 64, 255,
+    255, 3, 6, 7, 1, 127, 0, 65, 192, 0, 11, 7, 19, 2, 6, 95,
+    115, 116, 97, 114, 116, 0, 2, 6, 109, 101, 109, 111, 114, 121, 2, 0,
+    9, 7, 1, 0, 65, 1, 11, 1, 2, 10, 11, 1, 9, 0, 65, 42,
+    16, 0, 16, 1, 0, 11, 0, 16, 4, 110, 97, 109, 101, 1, 9, 1,
+    2, 6, 95, 115, 116, 97, 114, 116
   ]
 
 unique_exit : (i : ℕ) (d : ImportDesc) → get_elem? example.imports i ≡ some d → is_exit d → i ≡ 1
@@ -242,10 +248,13 @@ load_example = record {
     funcs_match_codes = refl;
     imports_valid = (omega, (omega, tt));
     funcs_valid = (omega, tt);
+    table_valid = (omega, tt);
+    command_valid = refl;
     memory_valid = (omega, (omega, omega));
     exports_valid = (omega, ((refl, (_, refl)), tt));
     data_valid = tt;
   };
+  metadata = (_, refl);
   entry = 2;
   body = _;
   exports = refl;
@@ -257,6 +266,15 @@ load_example = record {
   exit_type = refl;
   unique = unique_exit;
 }
+
+missing_memory : ValidModule (record example { memory = none }) → ⊥
+missing_memory valid = valid.command_valid
+
+wrong_count : ValidModule (record example { command = some [] }) → ⊥
+wrong_count valid = cc only valid.command_valid
+
+bad_slot : ValidModule (record example { table = [ 3 ] }) → ⊥
+bad_slot valid = omega only valid.table_valid.0
 
 -- No choice of entry index makes a closed main export a command.
 wrong_entry : (bytes : Bytes) →

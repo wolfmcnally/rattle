@@ -54,11 +54,18 @@ AllDataInBounds (some lim) (seg ∷ rest) =
     (seg.offset + length seg.bytes ≤ lim.min_pages * PAGE_SIZE)
     × AllDataInBounds (some lim) rest
 
+abbrev pub ValidCommand : Option (List Bytes) → Option MemLimits → ℕ → Type 0
+ValidCommand none _ _ = Unit
+ValidCommand (some _) none _ = ⊥
+ValidCommand (some names) (some _) count = length names ≡ count
+
 -- Module structural well-formedness (WebAssembly Core validation subset).
 pub record ValidModule (m : WasmModule) : Type 0 where
   pub funcs_match_codes : length m.funcs ≡ length m.codes
   pub imports_valid : AllImportTypesValid (length m.types) m.imports
   pub funcs_valid : AllFuncTypesValid (length m.types) m.funcs
+  pub table_valid : AllFuncTypesValid (length m.imports + length m.funcs) m.table
+  pub command_valid : ValidCommand m.command m.memory (length m.funcs)
   pub memory_valid : ValidMemLimits m.memory
   pub exports_valid :
       AllExportsValid (length m.imports + length m.funcs) m.memory m.exports

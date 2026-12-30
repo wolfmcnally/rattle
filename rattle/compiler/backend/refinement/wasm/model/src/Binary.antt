@@ -20,7 +20,7 @@ from native.Bool use eqb, ltb
 from native.List use length
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use none, some
+from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
 abbrev pub Bytes : Type 0
@@ -236,19 +236,50 @@ encode_section sid payload = [ sid ] ++ encode_u32 (length payload) ++ payload
 abbrev pub encode_opt_section : ℕ → Bool → Bytes → Bytes
 encode_opt_section sid keep payload = cond keep (encode_section sid payload) []
 
+-- Function pointers start at one. The null slot is never initialized.
+abbrev pub encode_table : List ℕ → Bytes
+encode_table table =
+    let size = encode_u32 (length table + 1) in
+    encode_opt_section 4 (ltb 0 (length table)) ([ 1, 0x70, 1 ] ++ size ++ size)
+
+abbrev pub encode_elements : List ℕ → Bytes
+encode_elements table =
+    encode_opt_section 9 (ltb 0 (length table))
+      ([ 1, 0, 0x41, 1, 0x0b ] ++ encode_vec encode_u32 table)
+
+abbrev pub encode_floor : Option (List Bytes) → Option MemLimits → Bytes
+encode_floor none _ = []
+encode_floor (some _) none = []
+encode_floor (some _) (some lim) =
+    encode_section 6 ([ 1, 0x7f, 0, 0x41 ] ++ encode_s32 lim.min_pages ++ [ 0x0b ])
+
+abbrev pub encode_names : ℕ → List Bytes → Bytes
+encode_names _ [] = []
+encode_names i (name ∷ rest) = encode_u32 i ++ encode_name name ++ encode_names (i + 1) rest
+
+abbrev pub encode_command_names : ℕ → Option (List Bytes) → Bytes
+encode_command_names _ none = []
+encode_command_names i (some names) =
+    encode_section 0 (encode_name [ 110, 97, 109, 101 ]
+      ++ encode_section 1 (encode_u32 (length names) ++ encode_names i names))
+
 abbrev pub encode_module : WasmModule → Bytes
 encode_module m =
     wasm_magic
       ++ encode_opt_section 1 (ltb 0 (length m.types)) (encode_vec encode_functype m.types)
       ++ encode_opt_section 2 (ltb 0 (length m.imports)) (encode_vec encode_import m.imports)
       ++ encode_opt_section 3 (ltb 0 (length m.funcs)) (encode_vec encode_u32 m.funcs)
+      ++ encode_table m.table
       ++ elim m.memory [
            none ↦ []
          | some lim ↦ encode_section 5 ([ 0x01 ] ++ encode_memlimits lim)
          ]
+      ++ encode_floor m.command m.memory
       ++ encode_opt_section 7 (ltb 0 (length m.exports)) (encode_vec encode_export m.exports)
+      ++ encode_elements m.table
       ++ encode_opt_section 10 (ltb 0 (length m.codes)) (encode_vec encode_func_body m.codes)
       ++ encode_opt_section 11 (ltb 0 (length m.datas)) (encode_vec encode_data_seg m.datas)
+      ++ encode_command_names (length m.imports) m.command
 
 -- Canonical encoding relation: bytes represent the serialized form of a WebAssembly module.
 abbrev pub EncodesAs : WasmModule → Bytes → Type 0

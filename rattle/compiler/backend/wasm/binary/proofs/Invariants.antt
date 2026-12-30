@@ -6,18 +6,21 @@ mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.wasm_binary.crate.given {𝓁} use
     check_datas-given, check_exports-given, check_funcs-given, check_has_main-given,
-    check_imports-given, push_code_section-given, push_data_section-given,
-    push_export_section-given, push_func_body-given, push_func_section-given,
+    check_imports-given, check_unique-given, push_code_section-given, push_data_section-given,
+    push_export_section-given, push_func_body-given, push_indices-given, push_names-given,
     push_import_section-given, push_type_section-given, push_valtypes-given
 from Rattle.wasm_binary.specs use
     dataseg_of, export_of, funcbody_of, functype_of, import_of, local_group_of,
     opt_memlimits_of, valtype_of
 from RattleWasmModel.Binary use
     encode_data_seg, encode_export, encode_func_body, encode_functype, encode_import,
-    encode_list, encode_local_group, encode_u32, encode_valtypes, encode_vec
+    encode_list, encode_names, encode_local_group, encode_u32, encode_valtypes, encode_vec
 from RattleWasmModel.Validate use
     AllDataInBounds, AllExportsValid, AllFuncTypesValid, AllImportTypesValid
-from native.List use length
+from native.List use get_elem?, length
+from RattleWasmRefinement.Command use is_exit
+from RattleWasmModel.Syntax use ImportDesc
+from std.Option use some
 from std.List use map, ◌++◌
 from std.Path use ◌≡◌
 
@@ -49,11 +52,18 @@ push_import_section = record {
       ≡ encode_vec encode_import (map import_of now.args.imports.now);
 }
 
-abbrev pub push_func_section : push_func_section-given
-push_func_section = record {
-  loop-tidx = λ now.
-      now.sec ++ encode_list encode_u32 now.tidx-iterator
-      ≡ encode_vec encode_u32 now.args.funcs.now;
+abbrev pub push_indices : push_indices-given
+push_indices = record {
+  loop-idx = λ now.
+      now.out.old ++ encode_list encode_u32 now.idx-iterator
+      ≡ now.args.out.old ++ encode_vec encode_u32 now.args.indices.now;
+}
+
+abbrev pub push_names : push_names-given
+push_names = record {
+  loop-name = λ now.
+      now.entries ++ encode_names now.i now.name-iterator
+      ≡ encode_u32 (length now.names.now) ++ encode_names now.args.first now.names.now;
 }
 
 abbrev pub push_export_section : push_export_section-given
@@ -103,6 +113,14 @@ check_datas = record {
   loop-seg = λ now.
       AllDataInBounds (opt_memlimits_of now.args.mem) (map dataseg_of now.seg-iterator)
       → AllDataInBounds (opt_memlimits_of now.args.mem) (map dataseg_of now.args.datas.now);
+}
+
+abbrev pub check_unique : check_unique-given
+check_unique = record {
+  loop-i = λ now. (now.i ≤ length now.args.imports.now)
+    × ((k : ℕ) (d : ImportDesc) → k < now.i
+       → get_elem? (map import_of now.args.imports.now) k ≡ some d
+       → is_exit d → k ≡ now.args.exit);
 }
 
 abbrev pub check_has_main : check_has_main-given

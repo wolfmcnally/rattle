@@ -136,7 +136,10 @@ pub record WasmModule : Type 0 where
   pub types : List FuncType
   pub imports : List ImportDesc
   pub funcs : List ℕ
+  pub table : List ℕ
   pub memory : Option MemLimits
+  -- Commands carry a page-floor global and a name for every defined function.
+  pub command : Option (List (List ℕ))
   pub exports : List ExportDesc
   pub codes : List FuncBody
   pub datas : List DataSeg

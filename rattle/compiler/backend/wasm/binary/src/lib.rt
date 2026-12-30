@@ -2,21 +2,23 @@
 
 //! Proved canonical WebAssembly 32-bit binary encoder and structural validator.
 //!
-//! Every emitted module byte vector is proved to match `RattleWasmModel.Binary.encode_module`,
-//! pass structural validation (`ValidModule` + `HasMainExport`), and uphold Harvard
-//! code/memory separation (`HasNoWritableCode`).
+//! The encoder proves byte equality with `RattleWasmModel.Binary.encode_module`.
+//! The checked entry points also establish structural validity and the selected
+//! export contract. Instruction typing and host behavior are separate obligations.
 
 #![never_panics]
 
 ghost {
     from RattleWasmModel.Binary use
-        EncodesAs, encode_blocktype, encode_data_seg, encode_export, encode_func_body,
+        EncodesAs, encode_table, encode_elements, encode_floor, encode_command_names,
+        encode_blocktype, encode_data_seg, encode_export, encode_func_body,
         encode_functype, encode_import, encode_instr, encode_instrs, encode_local_group,
         encode_memarg, encode_memlimits, encode_module, encode_name, encode_opt_section,
         encode_s32, encode_s64, encode_section, encode_sleb_neg, encode_sleb_pos, encode_u32,
         encode_u32_go, encode_valtype, encode_valtypes, encode_vec, wasm_magic
 };
-ghost { from RattleWasmModel.Semantics use Loadable };
+ghost { from RattleWasmModel.Semantics use Loadable, func_type_of, func_body_of };
+ghost { use RattleWasmRefinement.Command as Command };
 ghost { use RattleWasmModel.Syntax as WasmSyntax };
 ghost {
     from RattleWasmModel.Validate use
@@ -189,7 +191,11 @@ pub struct WasmModule {
     pub types: Vec<FuncType>,
     pub imports: Vec<ImportDesc>,
     pub funcs: Vec<u32>,
+    /// Function indices in pointer order. Slot zero stays null.
+    pub table: Vec<u32>,
     pub memory: Option<MemLimits>,
+    /// A command emits the memory floor and one UTF-8 name per definition.
+    pub command: Option<Vec<Vec<u8>>>,
     pub exports: Vec<ExportDesc>,
     pub codes: Vec<FuncBody>,
     pub datas: Vec<DataSeg>,
@@ -204,6 +210,7 @@ pub enum EncodeError {
     InvalidExport,
     InvalidDataBounds,
     MissingMainExport,
+    InvalidCommand,
     LengthOverflow,
 }
 
@@ -648,6 +655,16 @@ fn push_import_section(out: &mut Vec<u8>, imports: &[ImportDesc]) -> Result<(), 
     Ok(())
 }
 
+fn push_indices(out: &mut Vec<u8>, indices: &[u32]) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. out.new ≡ out.old ++ encode_vec encode_u32 indices.now }
+{
+    push_u32(out, len_u32(indices.len())?);
+    for &idx in indices {
+        push_u32(out, idx);
+    }
+    Ok(())
+}
+
 fn push_func_section(out: &mut Vec<u8>, funcs: &[u32]) -> Result<(), EncodeError>
     ensures {
         IfOk result λ _.
@@ -657,12 +674,73 @@ fn push_func_section(out: &mut Vec<u8>, funcs: &[u32]) -> Result<(), EncodeError
 {
     if !funcs.is_empty() {
         let mut sec = Vec::new();
-        let n = len_u32(funcs.len())?;
-        push_u32(&mut sec, n);
-        for &tidx in funcs {
-            push_u32(&mut sec, tidx);
-        }
+        push_indices(&mut sec, funcs)?;
         push_section(out, 3, sec.as_slice())?;
+    }
+    Ok(())
+}
+
+fn push_table(out: &mut Vec<u8>, table: &[u32]) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. out.new ≡ out.old ++ encode_table table.now }
+{
+    if !table.is_empty() {
+        let Some(size) = len_u32(table.len())?.checked_add(1) else {
+            return Err(EncodeError::LengthOverflow);
+        };
+        let mut sec = vec![1, 0x70, 1];
+        push_u32(&mut sec, size);
+        push_u32(&mut sec, size);
+        push_section(out, 4, sec.as_slice())?;
+    }
+    Ok(())
+}
+
+fn push_elements(out: &mut Vec<u8>, table: &[u32]) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. out.new ≡ out.old ++ encode_elements table.now }
+{
+    if !table.is_empty() {
+        let mut sec = vec![1, 0, 0x41, 1, 0x0b];
+        push_indices(&mut sec, table)?;
+        push_section(out, 9, sec.as_slice())?;
+    }
+    Ok(())
+}
+
+fn push_floor(out: &mut Vec<u8>, m: &WasmModule) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _. out.new ≡ out.old ++ encode_floor m.now.command (specs.opt_memlimits_of m.now.memory)
+    }
+{
+    if m.command.is_some() {
+        let Some(lim) = m.memory else {
+            return Err(EncodeError::InvalidCommand);
+        };
+        let mut sec = vec![1, 0x7f, 0, 0x41];
+        push_s32(&mut sec, lim.min_pages);
+        sec.push(0x0b);
+        push_section(out, 6, sec.as_slice())?;
+    }
+    Ok(())
+}
+
+fn push_names(out: &mut Vec<u8>, first: usize, command: &Option<Vec<Vec<u8>>>) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. out.new ≡ out.old ++ encode_command_names first command.now }
+{
+    if let Some(names) = command {
+        let mut entries = Vec::new();
+        push_u32(&mut entries, len_u32(names.len())?);
+        let mut i = len_u32(first)?;
+        for name in names.as_slice() {
+            push_u32(&mut entries, i);
+            push_name(&mut entries, name.as_slice())?;
+            let Some(next) = i.checked_add(1) else {
+                return Err(EncodeError::LengthOverflow);
+            };
+            i = next;
+        }
+        let mut sec = vec![4, 110, 97, 109, 101];
+        push_section(&mut sec, 1, entries.as_slice())?;
+        push_section(out, 0, sec.as_slice())?;
     }
     Ok(())
 }
@@ -750,10 +828,14 @@ pub fn encode_module_bytes(m: &WasmModule) -> Result<Vec<u8>, EncodeError>
     push_type_section(&mut out, m.types.as_slice())?;
     push_import_section(&mut out, m.imports.as_slice())?;
     push_func_section(&mut out, m.funcs.as_slice())?;
+    push_table(&mut out, m.table.as_slice())?;
     push_memory_section(&mut out, m.memory)?;
+    push_floor(&mut out, m)?;
     push_export_section(&mut out, m.exports.as_slice())?;
+    push_elements(&mut out, m.table.as_slice())?;
     push_code_section(&mut out, m.codes.as_slice())?;
     push_data_section(&mut out, m.datas.as_slice())?;
+    push_names(&mut out, m.imports.len(), &m.command)?;
     Ok(out)
 }
 
@@ -880,9 +962,8 @@ fn check_has_main(n_funcs: usize, exports: &[ExportDesc]) -> Result<(), EncodeEr
     Err(EncodeError::MissingMainExport)
 }
 
-/// Validates structural well-formedness and `"main"` export presence.
-pub fn validate_module(m: &WasmModule) -> Result<(), EncodeError>
-    ensures { IfOk result λ _. ValidModule (specs.module_of m.now) × HasMainExport (specs.module_of m.now) }
+fn validate_structure(m: &WasmModule) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. ValidModule (specs.module_of m.now) }
 {
     if m.funcs.len() != m.codes.len() {
         return Err(EncodeError::FuncCodeCountMismatch);
@@ -896,8 +977,120 @@ pub fn validate_module(m: &WasmModule) -> Result<(), EncodeError>
     check_memory(m.memory)?;
     check_exports(n_funcs, m.memory, m.exports.as_slice())?;
     check_datas(m.memory, m.datas.as_slice())?;
+    check_funcs(n_funcs, m.table.as_slice())?;
+    if let Some(names) = &m.command {
+        if m.memory.is_none() || names.len() != m.funcs.len() {
+            return Err(EncodeError::InvalidCommand);
+        }
+    }
+    Ok(())
+}
+
+/// Validates structural well-formedness and `"main"` export presence.
+pub fn validate_module(m: &WasmModule) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. ValidModule (specs.module_of m.now) × HasMainExport (specs.module_of m.now) }
+{
+    validate_structure(m)?;
+    if m.command.is_some() {
+        return Err(EncodeError::InvalidCommand);
+    }
+    let Some(n_funcs) = m.imports.len().checked_add(m.funcs.len()) else {
+        return Err(EncodeError::LengthOverflow);
+    };
     check_has_main(n_funcs, m.exports.as_slice())?;
     Ok(())
+}
+
+fn is_exit(imp: &ImportDesc) -> bool
+    ensures { result ≡ true ↔ Command.is_exit (specs.import_of imp.now) }
+{
+    imp.mod_name.as_slice() == b"wasi_snapshot_preview1" && imp.field_name.as_slice() == b"proc_exit"
+}
+
+fn check_unique(imports: &[ImportDesc], exit: usize) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _. (i : ℕ) (d : WasmSyntax.ImportDesc)
+            → get_elem? (map specs.import_of imports.now) i ≡ some d
+            → Command.is_exit d → i ≡ exit
+    }
+{
+    let mut i = 0usize;
+    while i < imports.len() {
+        if i != exit && is_exit(&imports[i]) {
+            return Err(EncodeError::InvalidCommand);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn check_exit(m: &WasmModule, exit: usize) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _.
+          ((d : WasmSyntax.ImportDesc) × (get_elem? (specs.module_of m.now).imports exit ≡ some d) × Command.is_exit d)
+          × (func_type_of (specs.module_of m.now) exit ≡ some Command.exit_sig)
+    }
+{
+    let Some(imp) = m.imports.get(exit) else { return Err(EncodeError::InvalidCommand); };
+    if !is_exit(imp) {
+        return Err(EncodeError::InvalidCommand);
+    }
+    let ImportKind::Func(tidx) = imp.kind;
+    let Some(sig) = m.types.get(tidx as usize) else { return Err(EncodeError::InvalidCommand); };
+    if sig.params.len() != 1 || !matches!(sig.params[0], ValType::I32) || !sig.results.is_empty() {
+        return Err(EncodeError::InvalidCommand);
+    }
+    Ok(())
+}
+
+fn command_entry(exports: &[ExportDesc]) -> Result<usize, EncodeError>
+    ensures { IfOk result λ idx. map specs.export_of exports.now ≡ Command.command_exports Command.start_name idx }
+{
+    if exports.len() != 2 {
+        return Err(EncodeError::InvalidCommand);
+    }
+    let entry = &exports[0];
+    let mem = &exports[1];
+    if entry.name.as_slice() != b"_start" || !matches!(entry.kind, ExportKind::Func)
+        || mem.name.as_slice() != b"memory" || !matches!(mem.kind, ExportKind::Mem) || mem.idx != 0
+    {
+        return Err(EncodeError::InvalidCommand);
+    }
+    Ok(entry.idx as usize)
+}
+
+fn check_start(m: &WasmModule, entry: usize) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _.
+          (func_type_of (specs.module_of m.now) entry ≡ some Command.void_entry)
+          × ((body : WasmSyntax.FuncBody) × (func_body_of (specs.module_of m.now) entry ≡ some body))
+    }
+{
+    let Some(idx) = entry.checked_sub(m.imports.len()) else { return Err(EncodeError::InvalidCommand); };
+    if idx >= m.codes.len() {
+        return Err(EncodeError::InvalidCommand);
+    }
+    let Some(&tidx) = m.funcs.get(idx) else { return Err(EncodeError::InvalidCommand); };
+    let Some(sig) = m.types.get(tidx as usize) else { return Err(EncodeError::InvalidCommand); };
+    if !sig.params.is_empty() || !sig.results.is_empty() {
+        return Err(EncodeError::InvalidCommand);
+    }
+    Ok(())
+}
+
+/// Check a command against the proc_exit slot allocated by the importer.
+pub fn validate_and_encode_command(m: &WasmModule, exit: usize) -> Result<Vec<u8>, EncodeError>
+    ensures { IfOk result λ bs. Command.CommandLoad (specs.module_of m.now) bs }
+{
+    validate_structure(m)?;
+    if m.command.is_none() || m.memory.is_none() {
+        return Err(EncodeError::InvalidCommand);
+    }
+    let entry = command_entry(m.exports.as_slice())?;
+    check_start(m, entry)?;
+    check_exit(m, exit)?;
+    check_unique(m.imports.as_slice(), exit)?;
+    encode_module_bytes(m)
 }
 
 /// Validates and canonically encodes a WebAssembly 32-bit module.

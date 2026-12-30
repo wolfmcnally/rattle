@@ -89,7 +89,9 @@ compile_function-returns known =
                       types = [ RattleWasmRefinement.Lowering.main_func_type ];
                       imports = [];
                       funcs = [ 0 ];
+                      table = [];
                       memory = none;
+                      command = none;
                       exports = [ RattleWasmRefinement.Lowering.main_export_desc ];
                       codes = [ record { locals = [ (n, RattleWasmModel.Syntax.vt_i32) ]; body = Rattle.wasm_binary.specs.instrs_of known.in_ok-wasm_body.field-0 } ];
                       datas = [];
@@ -98,7 +100,9 @@ compile_function-returns known =
                       types = [ RattleWasmRefinement.Lowering.main_func_type ];
                       imports = [];
                       funcs = [ 0 ];
+                      table = [];
                       memory = none;
+                      command = none;
                       exports = [ RattleWasmRefinement.Lowering.main_export_desc ];
                       codes = [ record { locals = [ (length (RattleLanguage.Syntax.local_types f_mir), RattleWasmModel.Syntax.vt_i32) ]; body = b } ];
                       datas = [];
