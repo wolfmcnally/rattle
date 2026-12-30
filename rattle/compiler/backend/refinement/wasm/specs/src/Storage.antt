@@ -16,8 +16,8 @@ from RattleWasmModel.Semantics use
 from RattleWasmModel.Syntax use ValType, vt_i32, vt_i64
 from RattleWasmModel.Validate use MAX_WASM_PAGES
 from native.Bool use eqb, ltb
-from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-set, set
-from std.Bool use cond, false, true
+from native.List use drop, get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use none, some
@@ -94,9 +94,9 @@ represents (Ty.int u8) (Value.int u8 z) (word w) = (fits u8 z ≡ true) × (w �
 represents (Ty.int i8) (Value.int i8 z) (word w) = (fits i8 z ≡ true) × (w ≡ vi32 (sign_extend 8 32 (to_bits i8 z)))
 represents (Ty.int u64) (Value.int u64 z) (word w) = (fits u64 z ≡ true) × (w ≡ vi64 (to_bits u64 z))
 represents (Ty.array (Ty.int k) n) (Value.aggregate ty zero vs) (block bs) =
-    (ty ≡ array_of (scalar (Ty.int k)) n) × (length bs ≡ n) × lanes k vs bs
+    (ty ≡ array_of (scalar (Ty.int k)) n) × byte_slot k n (length bs) × lanes k vs bs
 represents (Ty.simd (Ty.int k) n) (Value.aggregate ty zero vs) (block bs) =
-    (ty ≡ simd_of (scalar (Ty.int k)) n) × (length bs ≡ n) × lanes k vs bs
+    (ty ≡ simd_of (scalar (Ty.int k)) n) × byte_slot k n (length bs) × lanes k vs bs
 represents _ _ _ = ⊥
 
 abbrev pub read_bytes : WMem → ℕ → ℕ → Bytes
@@ -269,7 +269,7 @@ assign_local {types} {l} {base} {ml} {s} before dst t v p declared rep ok =
 abbrev pub FrameLayout : Function → Type 0
 FrameLayout f = Layout (local_types f)
 
--- Adjacent array and vector ending exactly at the frame limit, with
+-- A byte-aligned array and a vector ending exactly at the frame limit, with
 -- register zero reserved for the base and register one for a wide mask.
 abbrev array_ty : Ty
 array_ty = Ty.array (Ty.int u8) 16
@@ -282,60 +282,113 @@ example = record {
   generics = record { parameter_count = 0; terms = [] };
   parameters = [ array_ty ];
   result = Ty.unit;
-  variables = [ vector_ty, Ty.int u64 ];
+  variables = [
+    vector_ty, Ty.int u64, Ty.int i8, Ty.bool, Ty.int u8,
+    -- Scratch declarations appended by the MIR emitter.
+    Ty.non_null, Ty.non_null, Ty.usize, Ty.int u32, Ty.unit, Ty.raw_pointer, Ty.non_null, Ty.non_null
+  ];
   body = skip;
 }
 
-abbrev home_of : ℕ → Home
-home_of zero = slot 16 16
-home_of (suc zero) = slot 32 32
-home_of (suc (suc i)) = reg (suc i) vt_i64
+abbrev start : Store
+start = record {
+  locals = [ vi32 32, vi64 0, vi32 0, vi32 0, vi32 0, vi32 0, vi32 0,
+             vi32 0, vi32 0, vi32 0, vi32 0, vi32 0, vi32 0 ];
+  mem = zero_mem 1 1;
+}
 
-placed_example : (i : ℕ) (t : Ty) → get_elem? (local_types example) i ≡ some t
-    → placed t (home_of i) × within 2 64 (home_of i)
-placed_example zero t d =
-    let eq : array_ty ≡ t = cc only d in
-    (subst (λ u. placed u (home_of 0)) eq (inl refl, inl refl, refl), omega)
-placed_example (suc zero) t d =
-    let eq : vector_ty ≡ t = cc only d in
-    (subst (λ u. placed u (home_of 1)) eq ((inr refl, inr refl, refl), refl), omega)
-placed_example (suc (suc zero)) t d =
-    let eq : (Ty.int u64) ≡ t = cc only d in
-    (subst (λ u. placed u (home_of 2)) eq tt, (omega, omega))
-placed_example (suc (suc (suc _))) _ d = absurd (cc only d)
+abbrev register : ℕ → Bool → Home
+register i unused = cond unused empty (reg (suc i) (cond (eqb i 0) vt_i64 vt_i32))
+
+abbrev home_of : ℕ → Home
+home_of zero = slot 15 16
+home_of (suc zero) = slot 32 32
+home_of (suc (suc i)) = register i (eqb i 8)
+
+-- Check the concrete declarations once, then project the evidence at
+-- the requested MIR index without a case tree for every pair of locals.
+abbrev At : ℕ → Ty → Type 0
+At i t = (placed t (home_of i) × within 13 64 (home_of i))
+    × matches (home_of i) (load 32 start (home_of i))
+
+abbrev Each : ℕ → List Ty → Type 0
+Each _ [] = Unit {0}
+Each i (t ∷ ts) = At i t × Each (suc i) ts
+
+at_index : (ts : List Ty) (first i : ℕ) (t : Ty) → Each first ts
+    → get_elem? ts i ≡ some t → At (first + i) t
+at_index [] _ _ _ _ bad = absurd (cc only bad)
+at_index (u ∷ _) first zero t (here, _) d =
+    let eq : u ≡ t = cc only d in
+    let id : first ≡ first + 0 = omega in
+    subst (λ j. At j t) id (subst (At first) eq here)
+at_index (_ ∷ ts) first (suc i) t (_, rest) d =
+    let id : suc first + i ≡ first + suc i = omega in
+    subst (λ j. At j t) id (at_index ts (suc first) i t rest d)
+
+checked : Each 0 (local_types example)
+checked =
+    let end : Each 10 (drop 10 (local_types example)) =
+        (((tt, tt), tt),
+        (((tt, (omega, omega)), refl),
+        (((tt, (omega, omega)), refl),
+        (((tt, (omega, omega)), refl),
+        tt)))) in
+    let scratch : Each 6 (drop 6 (local_types example)) =
+        (((tt, (omega, omega)), refl),
+        (((tt, (omega, omega)), refl),
+        (((tt, (omega, omega)), refl),
+        (((tt, (omega, omega)), refl),
+        end)))) in
+    ((((inl refl, inl refl, refl), omega), (refl, refl)),
+    (((((inr refl, inr refl, refl), refl), omega), (refl, refl)),
+    (((tt, (omega, omega)), refl),
+    (((inr refl, (omega, omega)), refl),
+    (((tt, (omega, omega)), refl),
+    (((inl refl, (omega, omega)), refl),
+    scratch))))))
+
+check_at : (i : ℕ) (t : Ty) → get_elem? (local_types example) i ≡ some t → At i t
+check_at i t d =
+    let id : 0 + i ≡ i = omega in
+    subst (λ j. At j t) id (at_index (local_types example) 0 i t checked d)
+
+distinct : (i j : ℕ) (a b : Bool) → i ≢ j → apart (register i a) (register j b)
+distinct _ _ false false neq = omega neq
+distinct _ _ _ _ _ = tt
+
+outside : (i a n : ℕ) (b : Bool)
+    → apart (slot a n) (register i b) × apart (register i b) (slot a n)
+outside _ _ _ true = (tt, tt)
+outside _ _ _ false = (tt, tt)
 
 separated : (i j : ℕ) → i ≢ j → apart (home_of i) (home_of j)
 separated zero zero neq = absurd (neq refl)
 separated zero (suc zero) _ = inl omega
 separated (suc zero) zero _ = inr omega
 separated (suc zero) (suc zero) neq = absurd (neq refl)
-separated (suc (suc i)) (suc (suc j)) neq = λ eq. neq (ap suc eq)
-separated _ _ _ = tt
+separated zero (suc (suc j)) _ = (outside j 15 16 (eqb j 8)).0
+separated (suc zero) (suc (suc j)) _ = (outside j 32 32 (eqb j 8)).0
+separated (suc (suc i)) zero _ = (outside i 15 16 (eqb i 8)).1
+separated (suc (suc i)) (suc zero) _ = (outside i 32 32 (eqb i 8)).1
+separated (suc (suc i)) (suc (suc j)) neq =
+    distinct i j (eqb i 8) (eqb j 8) (λ e. neq (ap suc (ap suc e)))
 
-count_bound : 2 < W32
+count_bound : 13 < W32
 count_bound = omega
 
 abbrev layout : FrameLayout example
 layout = record {
-  home = home_of; count = 2; size = 64; count_ok = count_bound;
-  each = placed_example; separate = λ i j _ _ _ _. separated i j;
+  home = home_of; count = 13; size = 64; count_ok = count_bound;
+  each = λ i t d. (check_at i t d).0;
+  separate = λ i j _ _ _ _. separated i j;
 }
-
-abbrev start : Store
-start = record { locals = [ vi32 32, vi64 0 ]; mem = zero_mem 1 1 }
-
-initial_types : (i : ℕ) (t : Ty) → get_elem? (local_types example) i ≡ some t
-    → matches (home_of i) (load 32 start (home_of i))
-initial_types zero _ _ = (refl, refl)
-initial_types (suc zero) _ _ = (refl, refl)
-initial_types (suc (suc zero)) _ _ = refl
-initial_types (suc (suc (suc _))) _ d = absurd (cc only d)
 
 initial : Related layout 32 (λ _. none) start
 initial = record {
   count = refl; has_base = omega; base_register = refl; next_frame = omega;
   aligned = refl; frame = omega; pages = omega; limit = omega;
-  typed = initial_types; holds = λ _ _ bad. absurd (cc only bad);
+  typed = λ i t d. (check_at i t d).1; holds = λ _ _ bad. absurd (cc only bad);
 }
 
 abbrev fields : IntTy → Bytes → Values
@@ -379,17 +432,42 @@ mixed : Related layout 32
     (update (update (update (λ _. none) 0 array_value) 2 mask_value) 1 vector_value) filled
 mixed =
     let a = assign_local initial 0 array_ty array_value (block unsigned) refl
-        (refl, refl, fields_ok u8 unsigned (inl refl) refl) (refl, refl) in
+        (refl, (inl refl, inl refl, refl), fields_ok u8 unsigned (inl refl) refl) (refl, refl) in
     let m = assign_local a 2 (Ty.int u64) mask_value (word (vi64 mask)) refl (refl, refl) refl in
     assign_local m 1 vector_ty vector_value (block signed) refl
-        (refl, refl, fields_ok i8 signed (inr refl) refl) (refl, refl)
+        (refl, (inr refl, inr refl, refl), fields_ok i8 signed (inr refl) refl) (refl, refl)
 
-boundary : (filled.mem.bytes 63 ≡ 254) × (filled.mem.bytes 64 ≡ 128)
+boundary : (filled.mem.bytes 62 ≡ 254) × (filled.mem.bytes 64 ≡ 128)
     × (filled.mem.bytes 95 ≡ 129) × (load 32 filled (home_of 2) ≡ word (vi64 mask))
 boundary = (refl, refl, refl, refl)
 
 negative_byte : represents (Ty.int i8) (Value.int i8 (negsuc 127)) (word (vi32 4294967168))
 negative_byte = (refl, refl)
+
+-- Exercise both register widths and an empty home after the slot writes.
+scalar_writes : (ml : Locals) × (s : Store) × Related layout 32 ml s
+    × (load 32 s (home_of 3) ≡ word (vi32 4294967168))
+    × (load 32 s (home_of 4) ≡ word (vi32 1))
+    × (load 32 s (home_of 5) ≡ word (vi32 255))
+    × (load 32 s (home_of 8) ≡ word (vi32 4294967295))
+    × (load 32 s (home_of 9) ≡ word (vi32 42))
+    × (ml 10 ≡ some Value.unit) × (s.mem.bytes 64 ≡ 128)
+scalar_writes =
+    let a = assign_local mixed 3 (Ty.int i8) (Value.int i8 (negsuc 127))
+        (word (vi32 4294967168)) refl negative_byte refl in
+    let b = assign_local a 4 Ty.bool (Value.bool true) (word (vi32 1)) refl refl refl in
+    let c = assign_local b 5 (Ty.int u8) (Value.int u8 (pos 255)) (word (vi32 255)) refl (refl, refl) refl in
+    let d = assign_local c 8 Ty.usize (Value.int u32 (pos 4294967295))
+        (word (vi32 4294967295)) refl (refl, refl) refl in
+    let e = assign_local d 9 (Ty.int u32) (Value.int u32 (pos 42)) (word (vi32 42)) refl (refl, refl) refl in
+    let f = assign_local e 10 Ty.unit Value.unit nothing refl tt tt in
+    (_, _, f, refl, refl, refl, refl, refl, refl, refl)
+
+wrong_byte : represents array_ty array_value (block (set unsigned 0 0)) → ⊥
+wrong_byte (_, _, ((z, same, _, bits), _)) =
+    let eq : z ≡ pos 255 = cc only same in
+    let clash : 0 ≡ to_bits u8 (pos 255) = bits ∙ ap (to_bits u8) eq in
+    cc only clash
 
 truncated : represents (Ty.int u64) mask_value (word (vi64 1)) → ⊥
 truncated bad = cc only bad.1
