@@ -90,6 +90,20 @@ pub enum Instrs {
     Cons(Box<Instr>, Box<Instrs>),
 }
 
+#[derive(Clone, Copy)]
+pub enum Comparison {
+    Eq,
+    Ne,
+    LtS,
+    LtU,
+    GtS,
+    GtU,
+    LeS,
+    LeU,
+    GeS,
+    GeU,
+}
+
 #[derive(Drop)]
 pub enum Instr {
     Unreachable,
@@ -140,6 +154,7 @@ pub enum Instr {
     I32Shl,
     I32ShrU,
     I32ShrS,
+    I64Compare(Comparison),
     I64Add,
     I64Sub,
     I64Mul,
@@ -377,6 +392,23 @@ pub fn push_instrs(out: &mut Vec<u8>, instrs: &Instrs)
     }
 }
 
+fn push_i64_compare(out: &mut Vec<u8>, op: Comparison)
+    ensures { out.new ≡ out.old ++ encode_instr (specs.i64_compare_of op) }
+{
+    match op {
+        Comparison::Eq => out.push(0x51),
+        Comparison::Ne => out.push(0x52),
+        Comparison::LtS => out.push(0x53),
+        Comparison::LtU => out.push(0x54),
+        Comparison::GtS => out.push(0x55),
+        Comparison::GtU => out.push(0x56),
+        Comparison::LeS => out.push(0x57),
+        Comparison::LeU => out.push(0x58),
+        Comparison::GeS => out.push(0x59),
+        Comparison::GeU => out.push(0x5a),
+    }
+}
+
 pub fn push_instr(out: &mut Vec<u8>, instr: &Instr)
     ensures { out.new ≡ out.old ++ encode_instr (specs.instr_of instr.now) }
 {
@@ -499,6 +531,7 @@ pub fn push_instr(out: &mut Vec<u8>, instr: &Instr)
         Instr::I32Shl => out.push(0x74),
         Instr::I32ShrS => out.push(0x75),
         Instr::I32ShrU => out.push(0x76),
+        Instr::I64Compare(op) => push_i64_compare(out, *op),
         Instr::I64Add => out.push(0x7c),
         Instr::I64Sub => out.push(0x7d),
         Instr::I64Mul => out.push(0x7e),

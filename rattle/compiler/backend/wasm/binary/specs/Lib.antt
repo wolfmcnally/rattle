@@ -5,7 +5,7 @@
 
 from Prim.Native.Nat use ℕ
 from Rattle.wasm_binary.types use
-    BlockType, DataSeg, ExportDesc, ExportKind, FuncBody, FuncType, ImportDesc, ImportKind, Instr,
+    BlockType, DataSeg, ExportDesc, ExportKind, FuncBody, FuncType, ImportDesc, ImportKind, Comparison, Instr,
     Instrs, MemLimits, ValType, WasmModule
 use RattleWasmModel.Syntax as S
 from std.List use List, [], map, ◌∷◌
@@ -62,6 +62,18 @@ dataseg_of seg = record {
   bytes = seg.bytes;
 }
 
+abbrev pub i64_compare_of : Comparison → S.Instr
+i64_compare_of Comparison.Eq = S.w_i64_eq
+i64_compare_of Comparison.Ne = S.w_i64_ne
+i64_compare_of Comparison.LtS = S.w_i64_lt_s
+i64_compare_of Comparison.LtU = S.w_i64_lt_u
+i64_compare_of Comparison.GtS = S.w_i64_gt_s
+i64_compare_of Comparison.GtU = S.w_i64_gt_u
+i64_compare_of Comparison.LeS = S.w_i64_le_s
+i64_compare_of Comparison.LeU = S.w_i64_le_u
+i64_compare_of Comparison.GeS = S.w_i64_ge_s
+i64_compare_of Comparison.GeU = S.w_i64_ge_u
+
 abbrev mutual
   pub instrs_of : Instrs → S.Instrs
   instrs_of Instrs.Nil = S.inil
@@ -116,6 +128,7 @@ abbrev mutual
   instr_of Instr.I32Shl = S.w_i32_shl
   instr_of Instr.I32ShrU = S.w_i32_shr_u
   instr_of Instr.I32ShrS = S.w_i32_shr_s
+  instr_of (Instr.I64Compare op) = i64_compare_of op
   instr_of Instr.I64Add = S.w_i64_add
   instr_of Instr.I64Sub = S.w_i64_sub
   instr_of Instr.I64Mul = S.w_i64_mul

@@ -12,7 +12,8 @@ from RattleWasmModel.Syntax use
     w_i32_eqz, w_i32_ge_s, w_i32_ge_u, w_i32_gt_s, w_i32_gt_u, w_i32_le_s, w_i32_le_u, w_i32_load,
     w_i32_load8_u, w_i32_lt_s, w_i32_lt_u, w_i32_mul, w_i32_ne, w_i32_or, w_i32_rem_s, w_i32_rem_u,
     w_i32_shl, w_i32_shr_s, w_i32_shr_u, w_i32_store, w_i32_store8, w_i32_sub, w_i32_wrap_i64,
-    w_i32_xor, w_i64_add, w_i64_and, w_i64_const, w_i64_extend_i32_s, w_i64_extend_i32_u,
+    w_i32_xor, w_i64_add, w_i64_eq, w_i64_ne, w_i64_lt_s, w_i64_lt_u, w_i64_gt_s,
+    w_i64_gt_u, w_i64_le_s, w_i64_le_u, w_i64_ge_s, w_i64_ge_u, w_i64_and, w_i64_const, w_i64_extend_i32_s, w_i64_extend_i32_u,
     w_i64_load, w_i64_mul, w_i64_or, w_i64_shl, w_i64_shr_s, w_i64_shr_u, w_i64_store, w_i64_sub,
     w_i64_xor, w_if, w_local_get, w_local_set, w_local_tee, w_loop, w_memory_grow, w_memory_size,
     w_nop, w_return, w_select, w_unreachable
@@ -178,21 +179,38 @@ is_i32_div_op w_i32_rem_u = true
 is_i32_div_op w_i32_rem_s = true
 is_i32_div_op _ = false
 
-abbrev pub eval_i64_binop : Instr → ℕ → ℕ → Option ℕ
-eval_i64_binop w_i64_add a b = some ((a % W64 + b % W64) % W64)
-eval_i64_binop w_i64_sub a b = some ((a % W64 + W64 - b % W64) % W64)
-eval_i64_binop w_i64_mul a b = some (((a % W64) * (b % W64)) % W64)
-eval_i64_binop w_i64_and a b = some (bit_and (a % W64) (b % W64) % W64)
-eval_i64_binop w_i64_or a b = some (bit_or (a % W64) (b % W64) % W64)
-eval_i64_binop w_i64_xor a b = some (bit_xor (a % W64) (b % W64) % W64)
-eval_i64_binop w_i64_shl a b = some (((a % W64) * (2 ^ (b % 64))) % W64)
-eval_i64_binop w_i64_shr_u a b = some ((a % W64) / (2 ^ (b % 64)))
+abbrev pub i64_lt_s_b : ℕ → ℕ → Bool
+i64_lt_s_b a b =
+    let x = (a % W64 + W64_SIGN) % W64 in
+    let y = (b % W64 + W64_SIGN) % W64 in
+    ltb x y
+
+-- Comparisons consume i64 operands but push an i32 condition.
+abbrev pub eval_i64_binop : Instr → ℕ → ℕ → Option WVal
+eval_i64_binop w_i64_eq a b = some (vi32 (cond (eqb (a % W64) (b % W64)) 1 0))
+eval_i64_binop w_i64_ne a b = some (vi32 (cond (eqb (a % W64) (b % W64)) 0 1))
+eval_i64_binop w_i64_lt_u a b = some (vi32 (cond (ltb (a % W64) (b % W64)) 1 0))
+eval_i64_binop w_i64_lt_s a b = some (vi32 (cond (i64_lt_s_b a b) 1 0))
+eval_i64_binop w_i64_gt_u a b = some (vi32 (cond (ltb (b % W64) (a % W64)) 1 0))
+eval_i64_binop w_i64_gt_s a b = some (vi32 (cond (i64_lt_s_b b a) 1 0))
+eval_i64_binop w_i64_le_u a b = some (vi32 (cond (leb (a % W64) (b % W64)) 1 0))
+eval_i64_binop w_i64_le_s a b = some (vi32 (cond (not (i64_lt_s_b b a)) 1 0))
+eval_i64_binop w_i64_ge_u a b = some (vi32 (cond (leb (b % W64) (a % W64)) 1 0))
+eval_i64_binop w_i64_ge_s a b = some (vi32 (cond (not (i64_lt_s_b a b)) 1 0))
+eval_i64_binop w_i64_add a b = some (vi64 ((a % W64 + b % W64) % W64))
+eval_i64_binop w_i64_sub a b = some (vi64 ((a % W64 + W64 - b % W64) % W64))
+eval_i64_binop w_i64_mul a b = some (vi64 (((a % W64) * (b % W64)) % W64))
+eval_i64_binop w_i64_and a b = some (vi64 (bit_and (a % W64) (b % W64) % W64))
+eval_i64_binop w_i64_or a b = some (vi64 (bit_or (a % W64) (b % W64) % W64))
+eval_i64_binop w_i64_xor a b = some (vi64 (bit_xor (a % W64) (b % W64) % W64))
+eval_i64_binop w_i64_shl a b = some (vi64 (((a % W64) * (2 ^ (b % 64))) % W64))
+eval_i64_binop w_i64_shr_u a b = some (vi64 ((a % W64) / (2 ^ (b % 64))))
 eval_i64_binop w_i64_shr_s a b =
     let x = a % W64 in
     let s = b % 64 in
-    some (cond (ltb x W64_SIGN)
+    some (vi64 (cond (ltb x W64_SIGN)
       (x / (2 ^ s))
-      (let q = (W64 - x + (2 ^ s - 1)) / (2 ^ s) in (W64 - q) % W64))
+      (let q = (W64 - x + (2 ^ s - 1)) / (2 ^ s) in (W64 - q) % W64)))
 eval_i64_binop _ _ _ = none
 
 -- Observable external host interaction (for trusted WASI / JS host imports).
@@ -393,14 +411,14 @@ pub data WStep (m : WasmModule) (host : WHost) : WState host → WState host →
       → eval_i32_binop op a b ≡ none
       → WStep m host st (record st { status = w_trapped })
 
-  step_i64_binop : {st : WState host} {fr : WFrame} {rest : List WFrame} {op : Instr} {a b res : ℕ} {stk : List WVal} {code' : Instrs}
+  step_i64_binop : {st : WState host} {fr : WFrame} {rest : List WFrame} {op : Instr} {a b : ℕ} {res : WVal} {stk : List WVal} {code' : Instrs}
       → st.status ≡ w_running
       → st.frames ≡ fr ∷ rest
       → fr.code ≡ icons op code'
       → fr.stack ≡ vi64 b ∷ vi64 a ∷ stk
       → eval_i64_binop op a b ≡ some res
       → WStep m host st
-          (replace_frame st (record fr { stack = vi64 res ∷ stk; code = code' }) rest)
+          (replace_frame st (record fr { stack = res ∷ stk; code = code' }) rest)
 
   step_wrap : {st : WState host} {fr : WFrame} {rest : List WFrame} {a : ℕ} {stk : List WVal} {code' : Instrs}
       → st.status ≡ w_running
