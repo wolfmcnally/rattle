@@ -6,7 +6,8 @@
 from Prim.Native.Nat use ℕ
 from Rattle.wasm_binary.types use
     BlockType, DataSeg, ExportDesc, ExportKind, FuncBody, FuncType, ImportDesc, ImportKind, Comparison, Instr,
-    Instrs, MemLimits, Rotation, ValType, WasmModule
+    Instrs, MemLimits, Rotation, ValType, WasmModule, Numeric,
+    Wide, FloatCompare, FloatUnary, FloatBinary, Convert
 use RattleWasmModel.Syntax as S
 from std.List use List, [], map, ◌∷◌
 from std.Option use Option, none, some
@@ -14,6 +15,8 @@ from std.Option use Option, none, some
 abbrev pub valtype_of : ValType → S.ValType
 valtype_of ValType.I32 = S.vt_i32
 valtype_of ValType.I64 = S.vt_i64
+valtype_of ValType.F32 = S.vt_f32
+valtype_of ValType.F64 = S.vt_f64
 
 abbrev pub blocktype_of : BlockType → S.BlockType
 blocktype_of BlockType.Empty = S.bt_empty
@@ -80,6 +83,82 @@ rotation_of Rotation.I32Right = S.w_i32_rotr
 rotation_of Rotation.I64Left = S.w_i64_rotl
 rotation_of Rotation.I64Right = S.w_i64_rotr
 
+abbrev pub wide_of : Wide → S.Numeric
+wide_of Wide.I64Eqz = S.n_i64_eqz
+wide_of Wide.I32Clz = S.n_i32_clz
+wide_of Wide.I32Ctz = S.n_i32_ctz
+wide_of Wide.I64Clz = S.n_i64_clz
+wide_of Wide.I64Ctz = S.n_i64_ctz
+wide_of Wide.I64Popcnt = S.n_i64_popcnt
+wide_of Wide.I64DivS = S.n_i64_div_s
+wide_of Wide.I64DivU = S.n_i64_div_u
+wide_of Wide.I64RemS = S.n_i64_rem_s
+wide_of Wide.I64RemU = S.n_i64_rem_u
+
+abbrev pub float_compare_of : FloatCompare → S.Numeric
+float_compare_of FloatCompare.F32Eq = S.n_f32_eq
+float_compare_of FloatCompare.F32Ne = S.n_f32_ne
+float_compare_of FloatCompare.F32Lt = S.n_f32_lt
+float_compare_of FloatCompare.F32Gt = S.n_f32_gt
+float_compare_of FloatCompare.F32Le = S.n_f32_le
+float_compare_of FloatCompare.F32Ge = S.n_f32_ge
+float_compare_of FloatCompare.F64Eq = S.n_f64_eq
+float_compare_of FloatCompare.F64Ne = S.n_f64_ne
+float_compare_of FloatCompare.F64Lt = S.n_f64_lt
+float_compare_of FloatCompare.F64Gt = S.n_f64_gt
+float_compare_of FloatCompare.F64Le = S.n_f64_le
+float_compare_of FloatCompare.F64Ge = S.n_f64_ge
+
+abbrev pub float_unary_of : FloatUnary → S.Numeric
+float_unary_of FloatUnary.F32Abs = S.n_f32_abs
+float_unary_of FloatUnary.F32Neg = S.n_f32_neg
+float_unary_of FloatUnary.F32Floor = S.n_f32_floor
+float_unary_of FloatUnary.F32Sqrt = S.n_f32_sqrt
+float_unary_of FloatUnary.F64Abs = S.n_f64_abs
+float_unary_of FloatUnary.F64Neg = S.n_f64_neg
+float_unary_of FloatUnary.F64Ceil = S.n_f64_ceil
+float_unary_of FloatUnary.F64Floor = S.n_f64_floor
+float_unary_of FloatUnary.F64Nearest = S.n_f64_nearest
+float_unary_of FloatUnary.F64Sqrt = S.n_f64_sqrt
+
+abbrev pub float_binary_of : FloatBinary → S.Numeric
+float_binary_of FloatBinary.F32Add = S.n_f32_add
+float_binary_of FloatBinary.F32Sub = S.n_f32_sub
+float_binary_of FloatBinary.F32Mul = S.n_f32_mul
+float_binary_of FloatBinary.F32Div = S.n_f32_div
+float_binary_of FloatBinary.F64Add = S.n_f64_add
+float_binary_of FloatBinary.F64Sub = S.n_f64_sub
+float_binary_of FloatBinary.F64Mul = S.n_f64_mul
+float_binary_of FloatBinary.F64Div = S.n_f64_div
+float_binary_of FloatBinary.F64Max = S.n_f64_max
+float_binary_of FloatBinary.F64Copysign = S.n_f64_copysign
+
+abbrev pub convert_of : Convert → S.Numeric
+convert_of Convert.I32TruncF64S = S.n_i32_trunc_f64_s
+convert_of Convert.I32TruncF64U = S.n_i32_trunc_f64_u
+convert_of Convert.I64TruncF64S = S.n_i64_trunc_f64_s
+convert_of Convert.F32ConvertI64S = S.n_f32_convert_i64_s
+convert_of Convert.F32ConvertI64U = S.n_f32_convert_i64_u
+convert_of Convert.F32DemoteF64 = S.n_f32_demote_f64
+convert_of Convert.F64ConvertI64S = S.n_f64_convert_i64_s
+convert_of Convert.F64ConvertI64U = S.n_f64_convert_i64_u
+convert_of Convert.F64PromoteF32 = S.n_f64_promote_f32
+convert_of Convert.I32ReinterpretF32 = S.n_i32_reinterpret_f32
+convert_of Convert.I64ReinterpretF64 = S.n_i64_reinterpret_f64
+convert_of Convert.F32ReinterpretI32 = S.n_f32_reinterpret_i32
+convert_of Convert.F64ReinterpretI64 = S.n_f64_reinterpret_i64
+
+abbrev pub numeric_of : Numeric → S.Instr
+numeric_of (Numeric.Rotate op) = rotation_of op
+numeric_of (Numeric.I64Compare op) = i64_compare_of op
+numeric_of (Numeric.F32Const n) = S.w_numeric (S.n_f32_const n)
+numeric_of (Numeric.F64Const n) = S.w_numeric (S.n_f64_const n)
+numeric_of (Numeric.Integer op) = S.w_numeric (wide_of op)
+numeric_of (Numeric.CompareFloat op) = S.w_numeric (float_compare_of op)
+numeric_of (Numeric.Unary op) = S.w_numeric (float_unary_of op)
+numeric_of (Numeric.Binary op) = S.w_numeric (float_binary_of op)
+numeric_of (Numeric.Conversion op) = S.w_numeric (convert_of op)
+
 abbrev mutual
   pub instrs_of : Instrs → S.Instrs
   instrs_of Instrs.Nil = S.inil
@@ -108,6 +187,7 @@ abbrev mutual
   instr_of (Instr.I64Store a o) = S.w_i64_store a o
   instr_of Instr.MemorySize = S.w_memory_size
   instr_of Instr.MemoryGrow = S.w_memory_grow
+  instr_of (Instr.Number op) = numeric_of op
   instr_of (Instr.I32Const n) = S.w_i32_const n
   instr_of (Instr.I64Const n) = S.w_i64_const n
   instr_of Instr.I32Eqz = S.w_i32_eqz
@@ -134,8 +214,6 @@ abbrev mutual
   instr_of Instr.I32Shl = S.w_i32_shl
   instr_of Instr.I32ShrU = S.w_i32_shr_u
   instr_of Instr.I32ShrS = S.w_i32_shr_s
-  instr_of (Instr.Rotate op) = rotation_of op
-  instr_of (Instr.I64Compare op) = i64_compare_of op
   instr_of Instr.I64Add = S.w_i64_add
   instr_of Instr.I64Sub = S.w_i64_sub
   instr_of Instr.I64Mul = S.w_i64_mul

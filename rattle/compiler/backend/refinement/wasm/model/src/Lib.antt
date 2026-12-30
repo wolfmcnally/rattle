@@ -5,4 +5,5 @@
 pub mod Syntax
 pub mod Binary
 pub mod Validate
+pub mod Numerics
 pub mod Semantics

@@ -1,6 +1,8 @@
 {
   "name": "RattleWasmModel",
   "mounts": {
+    "RattleIeee": "../../../../../logic/semantics/ieee",
+    "RattleIntegers": "../../../../../logic/semantics/integers",
     "collections": "../../../../../antt/port/collections",
     "native": "../../../../../antt/lib/native",
     "seplogic": "../../../../../antt/port/seplogic",

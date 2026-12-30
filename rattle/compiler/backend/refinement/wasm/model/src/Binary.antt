@@ -3,6 +3,7 @@
 -- Canonical WebAssembly 32-bit binary encoding and structural decoding.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌^◌
+use RattleWasmModel.Syntax as S
 from RattleWasmModel.Syntax use
     BlockType, DataSeg, ExportDesc, FuncBody, FuncType, ImportDesc, Instr,
     Instrs, MemLimits, ValType, WasmModule, bt_empty, bt_val, exp_func, exp_mem, icons, imp_func,
@@ -69,6 +70,8 @@ encode_s64 bits =
 abbrev pub encode_valtype : ValType → ℕ
 encode_valtype vt_i32 = 0x7f
 encode_valtype vt_i64 = 0x7e
+encode_valtype S.vt_f32 = 0x7d
+encode_valtype S.vt_f64 = 0x7c
 
 abbrev pub encode_valtypes : List ValType → Bytes
 encode_valtypes [] = []
@@ -120,12 +123,76 @@ abbrev pub instrs_empty : Instrs → Bool
 instrs_empty inil = true
 instrs_empty (icons _ _) = false
 
+abbrev pub little_endian : ℕ → ℕ → Bytes
+little_endian zero _ = []
+little_endian (suc k) n = n % 256 ∷ little_endian k (n / 256)
+
+abbrev pub encode_numeric : S.Numeric → Bytes
+encode_numeric (S.n_f32_const n) = 0x43 ∷ little_endian 4 n
+encode_numeric (S.n_f64_const n) = 0x44 ∷ little_endian 8 n
+encode_numeric S.n_i64_eqz = [ 0x50 ]
+encode_numeric S.n_i32_clz = [ 0x67 ]
+encode_numeric S.n_i32_ctz = [ 0x68 ]
+encode_numeric S.n_i64_clz = [ 0x79 ]
+encode_numeric S.n_i64_ctz = [ 0x7a ]
+encode_numeric S.n_i64_popcnt = [ 0x7b ]
+encode_numeric S.n_i64_div_s = [ 0x7f ]
+encode_numeric S.n_i64_div_u = [ 0x80 ]
+encode_numeric S.n_i64_rem_s = [ 0x81 ]
+encode_numeric S.n_i64_rem_u = [ 0x82 ]
+encode_numeric S.n_f32_eq = [ 0x5b ]
+encode_numeric S.n_f32_ne = [ 0x5c ]
+encode_numeric S.n_f32_lt = [ 0x5d ]
+encode_numeric S.n_f32_gt = [ 0x5e ]
+encode_numeric S.n_f32_le = [ 0x5f ]
+encode_numeric S.n_f32_ge = [ 0x60 ]
+encode_numeric S.n_f64_eq = [ 0x61 ]
+encode_numeric S.n_f64_ne = [ 0x62 ]
+encode_numeric S.n_f64_lt = [ 0x63 ]
+encode_numeric S.n_f64_gt = [ 0x64 ]
+encode_numeric S.n_f64_le = [ 0x65 ]
+encode_numeric S.n_f64_ge = [ 0x66 ]
+encode_numeric S.n_f32_abs = [ 0x8b ]
+encode_numeric S.n_f32_neg = [ 0x8c ]
+encode_numeric S.n_f32_floor = [ 0x8e ]
+encode_numeric S.n_f32_sqrt = [ 0x91 ]
+encode_numeric S.n_f64_abs = [ 0x99 ]
+encode_numeric S.n_f64_neg = [ 0x9a ]
+encode_numeric S.n_f64_ceil = [ 0x9b ]
+encode_numeric S.n_f64_floor = [ 0x9c ]
+encode_numeric S.n_f64_nearest = [ 0x9e ]
+encode_numeric S.n_f64_sqrt = [ 0x9f ]
+encode_numeric S.n_f32_add = [ 0x92 ]
+encode_numeric S.n_f32_sub = [ 0x93 ]
+encode_numeric S.n_f32_mul = [ 0x94 ]
+encode_numeric S.n_f32_div = [ 0x95 ]
+encode_numeric S.n_f64_add = [ 0xa0 ]
+encode_numeric S.n_f64_sub = [ 0xa1 ]
+encode_numeric S.n_f64_mul = [ 0xa2 ]
+encode_numeric S.n_f64_div = [ 0xa3 ]
+encode_numeric S.n_f64_max = [ 0xa5 ]
+encode_numeric S.n_f64_copysign = [ 0xa6 ]
+encode_numeric S.n_i32_trunc_f64_s = [ 0xaa ]
+encode_numeric S.n_i32_trunc_f64_u = [ 0xab ]
+encode_numeric S.n_i64_trunc_f64_s = [ 0xb0 ]
+encode_numeric S.n_f32_convert_i64_s = [ 0xb4 ]
+encode_numeric S.n_f32_convert_i64_u = [ 0xb5 ]
+encode_numeric S.n_f32_demote_f64 = [ 0xb6 ]
+encode_numeric S.n_f64_convert_i64_s = [ 0xb9 ]
+encode_numeric S.n_f64_convert_i64_u = [ 0xba ]
+encode_numeric S.n_f64_promote_f32 = [ 0xbb ]
+encode_numeric S.n_i32_reinterpret_f32 = [ 0xbc ]
+encode_numeric S.n_i64_reinterpret_f64 = [ 0xbd ]
+encode_numeric S.n_f32_reinterpret_i32 = [ 0xbe ]
+encode_numeric S.n_f64_reinterpret_i64 = [ 0xbf ]
+
 abbrev mutual
   pub encode_instrs : Instrs → Bytes
   encode_instrs inil = []
   encode_instrs (icons i rest) = encode_instr i ++ encode_instrs rest
 
   pub encode_instr : Instr → Bytes
+  encode_instr (S.w_numeric op) = encode_numeric op
   encode_instr w_unreachable = [ 0x00 ]
   encode_instr w_nop = [ 0x01 ]
   encode_instr (w_block bt body) =
@@ -287,3 +354,13 @@ EncodesAs m bs = encode_module m ≡ bs
 
 pub encodes_refl : (m : WasmModule) → EncodesAs m (encode_module m)
 encodes_refl _ = refl
+
+-- Add a half step to the binary32 table shift, then inspect the rounded bits.
+pub half_step_bytes :
+    encode_instrs
+      (icons (S.w_numeric (S.n_f32_const 0x46c00000))
+      (icons (S.w_numeric (S.n_f32_const 0x3b400000))
+      (icons (S.w_numeric S.n_f32_add)
+      (icons (S.w_numeric S.n_i32_reinterpret_f32) inil))))
+    ≡ [ 0x43, 0, 0, 0xc0, 0x46, 0x43, 0, 0, 0x40, 0x3b, 0x92, 0xbc ]
+half_step_bytes = refl

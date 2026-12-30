@@ -1,0 +1,525 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Byte search at the vector-operation boundary. The scalar Wasm operations
+-- see bytes, including when MIR compares signed integers. Both comparisons
+-- return signed lanes. A mask, in contrast, observes only their top bits.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Action, Context, gives, has_type
+from RattleDenotation.Denotation use normally, run_actions, run_statement
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Vectors use
+    Plan, becomes_bytes, bitmask, for_lanes, lane_of, plan_for, top_bit
+from RattleIntegers.Integer use eqb_ℤ, pos, ℤ
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl, fits-from_bits, to_bits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Rvalue, Ty, VectorOp, all_ones_if, binary, copy, each_lane, from_array, i8,
+    to_bitmask, u64, u8
+from RattleLanguage.Types use array_of, scalar, simd_of
+from RattleLanguage.Value use
+    Value, Values, fits, from_bits, from_values, next_value, no_values, to_bits, to_values
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use pure, ◌>>=◌
+from RattleWasmModel.Binary use Bytes
+from RattleWasmModel.Semantics use
+    W32, WFrame, WHost, WMem, WState, WStep, WVal, eval_i32_binop, mem_size, replace_frame,
+    step_extend_u, step_load8_u, step_store8, vi32, vi64, w_running, write_byte, write_bytes
+from RattleWasmModel.Syntax use
+    Instrs, WasmModule, icons, vt_i32, vt_i64, w_i32_eq, w_i32_load8_u, w_i32_mul, w_i32_or,
+    w_i32_shl, w_i32_shr_u, w_i32_store8, w_i64_extend_i32_u
+from RattleWasmRefinement.Storage use
+    Home, Layout, Payload, Related, Store, assign_local, block, bounded, byte_kind, byte_slot,
+    lanes, load, matches, placed, put, read_bytes, read_other, reg, represents, slot, word
+from native.Bits use mul-two-pow-bit_or, test_bit, test_bit-suc, test_bit-zero, zero-test_bit
+from native.Bool use eqb, leb
+from native.List use get_elem?, get_or, length, length-replicate, replicate
+from native.Nat use pow-suc
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Consume the highest lane first. The unconsumed suffix has at most
+-- 31 bits when shifted, so neither shift nor OR discards a bit.
+abbrev pub collect : Bytes → Option ℕ
+collect [] = some 0
+collect (b ∷ bs) = bind (collect bs) λ high.
+    bind (eval_i32_binop w_i32_shl high 1)
+      λ shifted. bind (eval_i32_binop w_i32_shr_u b 7) λ low. eval_i32_binop w_i32_or shifted low
+
+digit : (b high : ℕ)
+    → b < 256
+    → high < 2 ^ 31
+    → eval_i32_binop w_i32_or (high * 2) (b / 128) ≡ some (cond (leb 128 b) 1 0 + 2 * high)
+digit b high small room =
+    let join = mul-two-pow-bit_or 1 high (b / 128) (omega only small) in
+    let sh : high * 2 % W32 ≡ high * 2 = omega in
+    let lo : b / 128 % W32 ≡ b / 128 = omega in
+    rw (sh, lo, join) (ap some (grind_qf only (small, room)))
+
+abbrev pub signs : Bytes → List Bool
+signs [] = []
+signs (b ∷ bs) = leb 128 b ∷ signs bs
+
+-- This also covers every bit past the end of the vector.
+pub mask_bit : (bs : Bytes) (i : ℕ) → test_bit (bitmask (signs bs)) i ≡ get_or (signs bs) i false
+mask_bit [] i = zero-test_bit i
+mask_bit (b ∷ bs) zero = rw test_bit-zero (grind_qf only)
+mask_bit (b ∷ bs) (suc i) =
+    let half : bitmask (signs (b ∷ bs)) / 2 ≡ bitmask (signs bs) = grind_qf only in
+    rw (test_bit-suc, half) (mask_bit bs i)
+
+pub collect_bits : (bs : Bytes)
+    → bounded bs
+    → length bs ≤ 32
+    → (collect bs ≡ some (bitmask (signs bs))) × (bitmask (signs bs) < 2 ^ length bs)
+collect_bits [] _ _ = (refl, omega)
+collect_bits (b ∷ bs) ok size =
+    let tail : bounded bs = grind_qf only ok in
+    let small : b < 256 = grind_qf only ok in
+    let (found, bound) = collect_bits bs tail (omega only size) in
+    let high = bitmask (signs bs) in
+    let few : length bs ≤ 31 = omega only size in
+    let room : high < 2 ^ 31 =
+      omega only (bound, native.Nat.pow-le-pow_right {n = 2} (omega only) few) in
+    let shift : high % W32 * 2 % W32 ≡ high * 2 = omega only room in
+    let low : b % W32 / 128 ≡ b / 128 = omega only small in
+    (rw (found, shift, low) (digit b high small room), grind_qf only (bound, pow-suc 2 (length bs)))
+
+-- Source reads use the declared type, not a type inferred from the byte
+-- count. In particular the two inputs of equality must have the same kind.
+abbrev payload_bounded : Payload → Type 0
+payload_bounded (block bs) = bounded bs
+payload_bounded _ = Unit {0}
+
+from_home : (h : Home) (p : Payload) → matches h p → payload_bounded p
+from_home (slot _ _) (block _) ok = ok.1
+from_home _ (block _) bad = absurd bad
+from_home _ _ _ = tt
+
+pub record Input (ml : Locals) (i : ℕ) (t : Ty) (v : Value) (p : Payload) : Type 0 where
+  pub read : ml i ≡ some v
+  pub stored : represents t v p
+  pub ok : payload_bounded p
+
+pub read_input : {types : List Ty} {l : Layout types} {base : ℕ} {ml : Locals} {s : Store}
+    → Related l base ml s
+    → (i : ℕ) (t : Ty) (v : Value) → get_elem? types i ≡ some t
+    → ml i ≡ some v
+    → Input ml i t v (load base s (l.home i))
+read_input {l} before i t v declared read =
+    let (u, found, rep) = before.holds i v read in
+    record {
+      read = read;
+      stored = subst (λ ty. represents ty v _) (cc only (found, declared)) rep;
+      ok = from_home (l.home i) _ (before.typed i t declared);
+    }
+
+-- A slot is a list of raw bytes. The checked frame bounds the effective
+-- address, and the typed slot rules out a change on truncation by load8_u.
+byte_at : (mem : WMem) (a n i : ℕ)
+    → bounded (read_bytes mem a n)
+    → i < n
+    → get_elem? (read_bytes mem a n) i ≡ some (mem.bytes (a + i) % 256)
+byte_at _ _ zero _ _ bad = absurd (omega only bad)
+byte_at mem a (suc _) zero ok _ =
+    let small : mem.bytes a < 256 = grind_qf only ok in
+    let id : a + 0 ≡ a = omega in rw id (ap some (omega only small))
+byte_at mem a (suc n) (suc i) ok inside =
+    let same : a + suc i ≡ a + 1 + i = omega in
+    rw same (byte_at mem (a + 1) n i (grind_qf only ok) (omega only inside))
+
+mod _ (m : WasmModule) (host : WHost) (st : WState host) (fr : WFrame) (rest : List WFrame)
+    (stk : List WVal) (code : Instrs) (running : st.status ≡ w_running)
+    (frames : st.frames ≡ fr ∷ rest) where
+  pub load_lane : {types : List Ty} {l : Layout types} {base : ℕ} {ml : Locals}
+      → Related l base ml (record { locals = fr.locals; mem = st.mem })
+      → (src : ℕ) (t : Ty) (off n i : ℕ) → get_elem? types src ≡ some t
+      → l.home src ≡ slot off n
+      → i < n
+      → fr.code ≡ icons (w_i32_load8_u 0 (off + i)) code
+      → fr.stack ≡ vi32 base ∷ stk
+      → (b : ℕ) × (get_elem? (read_bytes st.mem (base + off) n) i ≡ some b)
+        × WStep m host st (replace_frame st (record fr { stack = vi32 b ∷ stk; code = code }) rest)
+  load_lane {l} {base} before src t off n i declared home inside next stack =
+      let fit : off + n ≤ l.size = rw home at (l.each src t declared).1 in
+      let ok = rw home at (before.typed src t declared) in
+      let address : base % W32 + (off + i) ≡ base + off + i = omega only before.next_frame in
+      (_, rw address (byte_at st.mem (base + off) n i ok.1 inside),
+        step_load8_u running frames next stack (omega only (address, fit, inside, before.frame)))
+
+  -- The head store leaves exactly the tail of Storage.put to perform.
+  pub store_lane : (base off r : ℕ) (tail : Bytes)
+      → base < W32
+      → base + off + 1 + length tail ≤ mem_size st.mem
+      → fr.code ≡ icons (w_i32_store8 0 off) code
+      → fr.stack ≡ vi32 r ∷ vi32 base ∷ stk
+      → let next = record st {
+        frames = record fr { stack = stk; code = code } ∷ rest;
+        mem = write_byte st.mem (base + off) (r % 256);
+      } in
+        (WStep m host st next)
+        × (write_bytes next.mem (base + off + 1) tail
+            ≡ (put base
+                (record { locals = fr.locals; mem = st.mem })
+                (slot off (suc (length tail)))
+                (block (r % 256 ∷ tail))).mem)
+  store_lane base off r tail small room next stack =
+      let id : base % W32 ≡ base = omega only small in
+      let step : WStep m host st (record st {
+        frames = record fr { stack = stk; code = code } ∷ rest;
+        mem = write_byte st.mem (base % W32 + off) (r % 256);
+      }) =
+        step_store8 running frames next stack (omega only (room, id)) in
+      (rw id at step, refl)
+
+-- An operation gives its result through the original MIR plan. In particular
+-- a successful plan alone would not rule out a fault in one of its actions.
+pub record Effect (found : Option Plan) (t : Ty) (p : Payload) : Type 0 where
+  pub plan : Plan
+  pub selected : found ≡ some plan
+  pub values : List Value
+  pub ran : run_actions plan.lanes ≡ pure values
+  pub stored : represents t (plan.result values) p
+  pub fits_home : (h : Home) → placed t h → matches h p
+
+-- As in finish_with, the destination layout must admit the result. The
+-- frame relation does not itself establish source type-layout limits.
+pub commit_result : {types : List Ty} {l : Layout types} {base : ℕ} {ml : Locals} {s : Store}
+    → Related l base ml s
+    → (dst : ℕ) (t : Ty) (p : Payload) → get_elem? types dst ≡ some t
+    → (c : Context) (op : VectorOp) → becomes_bytes op ≡ none
+    → (effect : Effect (plan_for c ml t 0 op) t p)
+    → has_type c (effect.plan.result effect.values) t ≡ true
+    → let after = update ml dst (effect.plan.result effect.values) in
+      (run_statement c types (RattleLanguage.Syntax.vector dst op) ml ≡ pure (normally after))
+      × Related l base after (put base s (l.home dst) p)
+      × ((j : ℕ) (u : Ty)
+          → get_elem? types j ≡ some u
+          → j ≢ dst
+          → load base (put base s (l.home dst) p) (l.home j) ≡ load base s (l.home j))
+commit_result {l} {base} {s} before dst t p declared c op plain effect typed =
+    let ok = effect.fits_home (l.home dst) (l.each dst t declared).0 in
+    (rw (plain, declared) (simp (pure-bind, effect.selected, effect.ran, typed)),
+      assign_local before dst t (effect.plan.result effect.values) p declared effect.stored ok,
+      λ j u d diff.
+        read_other base s (l.home dst) (l.home j) p ok
+          (l.separate dst j t u declared d λ e. diff (sym e)))
+
+given : (vs : List Value) → run_actions (map gives vs) ≡ pure vs
+given [] = refl
+given (v ∷ vs) =
+    pure-bind v (λ x. run_actions (map gives vs) >>= λ xs. pure (x ∷ xs))
+    ∙ ap (λ rest. rest >>= λ xs. pure (v ∷ xs)) (given vs)
+    ∙ pure-bind vs λ xs. pure (v ∷ xs)
+
+abbrev pub vector : IntTy → ℕ → Ty
+vector k n = Ty.simd (Ty.int k) n
+
+abbrev pub packed : IntTy → ℕ → Values → Value
+packed k n vs = Value.aggregate (simd_of (scalar (Ty.int k)) n) 0 vs
+
+vector_home : (k : IntTy) (n : ℕ) (bs : Bytes)
+    → length bs ≡ n
+    → bounded bs
+    → (h : Home) → placed (vector k n) h
+    → matches h (block bs)
+vector_home _ _ _ len ok (slot _ _) placement = (len ∙ sym placement.0.2, ok)
+vector_home _ _ _ _ _ _ bad = absurd bad
+
+pub from_bytes :
+    (c : Context) (ml : Locals) (src : ℕ) (k : IntTy) (n : ℕ) (vs : Values) (bs : Bytes)
+    → Input ml src
+        (Ty.array (Ty.int k) n)
+        (Value.aggregate (array_of (scalar (Ty.int k)) n) 0 vs)
+        (block bs)
+    → Effect (plan_for c ml (vector k n) 0 (from_array (copy src))) (vector k n) (block bs)
+from_bytes c ml src k n vs bs source = record {
+  plan = record { lanes = []; result = λ _. packed k n vs };
+  selected = rw source.read refl;
+  values = [];
+  ran = refl;
+  stored = (refl, source.stored.1, source.stored.2);
+  fits_home = vector_home k n bs source.stored.1.2 source.ok;
+}
+
+-- Unlike equality outputs, a mask input need not be canonical. In particular
+-- 0x80 contributes a one and 0x7f contributes a zero.
+abbrev flag : Value → Option Bool
+flag (Value.bool b) = some b
+flag v = top_bit v
+
+read_signs :
+    (vs : Values) (bs : Bytes) → lanes i8 vs bs → traverse flag (from_values vs) ≡ some (signs bs)
+read_signs no_values [] _ = refl
+read_signs (next_value v vs) (b ∷ bs) ((z, is, _, bits), rest) =
+    rw (is, bits, read_signs vs bs rest) refl
+read_signs no_values (_ ∷ _) bad = absurd bad
+read_signs (next_value _ _) [] bad = absurd bad
+
+count_signs : (bs : Bytes) → length (signs bs) ≡ length bs
+count_signs [] = refl
+count_signs (_ ∷ bs) = ap suc (count_signs bs)
+
+wide_home : (n : ℕ) (h : Home) → placed (Ty.int u64) h → matches h (word (vi64 n))
+wide_home _ (reg _ vt_i64) _ = refl
+wide_home _ (reg _ vt_i32) bad = elim bad [
+  | inl eq ↦ absurd (cc only eq)
+  | inr eq ↦ absurd (cc only eq)
+]
+wide_home _ _ bad = absurd bad
+
+pub to_mask : (c : Context) (ml : Locals) (src n : ℕ) (vs : Values) (bs : Bytes)
+    → Input ml src (vector i8 n) (packed i8 n vs) (block bs)
+    → let mask = bitmask (signs bs) in
+      (collect bs ≡ some mask)
+      × (mask < 2 ^ n)
+      × (mask < W32)
+      × Effect
+          (plan_for c ml (Ty.int u64) 0 (to_bitmask (copy src)))
+          (Ty.int u64)
+          (word (vi64 mask))
+to_mask c ml src n vs bs source =
+    let shape = source.stored.1 in
+    let size : length bs ≤ 32 = elim shape.1 [
+      | inl eq ↦ omega only (eq, shape.2)
+      | inr eq ↦ omega only (eq, shape.2)
+    ] in
+    let (done, bound) = collect_bits bs source.ok size in
+    let mask = bitmask (signs bs) in
+    let small : mask < W32 =
+      omega only (bound, native.Nat.pow-le-pow_right {n = 2} (omega only) size) in
+    let enough : leb (length (signs bs)) 64 ≡ true = grind_qf only (count_signs bs, size) in
+    (done, rw (← shape.2) bound, small,
+      record {
+        plan = record { lanes = []; result = λ _. Value.int u64 (pos mask) };
+        selected = rw (source.read, read_signs vs bs source.stored.2, enough) refl;
+        values = [];
+        ran = refl;
+        stored = (grind_qf only small, ap vi64 (grind_qf only small));
+        fits_home = wide_home mask;
+      })
+
+pub extend_mask :
+    (m : WasmModule) (host : WHost) (st : WState host) (fr : WFrame) (rest : List WFrame)
+    (stk : List WVal) (code : Instrs) (mask : ℕ)
+    → mask < W32
+    → st.status ≡ w_running
+    → st.frames ≡ fr ∷ rest
+    → fr.code ≡ icons w_i64_extend_i32_u code
+    → fr.stack ≡ vi32 mask ∷ stk
+    → WStep m host st (replace_frame st (record fr { stack = vi64 mask ∷ stk; code = code }) rest)
+extend_mask m host st fr rest stk code mask small running frames next stack =
+    let same : mask % W32 ≡ mask = omega only small in
+    subst
+      (λ x.
+        WStep m host st (replace_frame st (record fr { stack = vi64 x ∷ stk; code = code }) rest))
+      same (step_extend_u running frames next stack)
+
+-- The register holds a sign-extended i8, but store8 retains only its low byte.
+pub low_byte : (k : IntTy) (z : ℤ) (r : ℕ)
+    → byte_kind k
+    → represents (Ty.int k) (Value.int k z) (word (vi32 r))
+    → (fits k z ≡ true) × (r % 256 ≡ to_bits k z)
+low_byte k z r kind =
+    elim kind
+      as (λ _.
+        represents (Ty.int k) (Value.int k z) (word (vi32 r))
+        → (fits k z ≡ true) × (r % 256 ≡ to_bits k z)) [
+          | inl e ↦ rw e λ rep. (rep.0, grind_qf only (rep.1, to_bits-lt u8 z))
+          | inr e ↦ rw e λ rep. (rep.0, grind_qf only (rep.1, to_bits-lt i8 z))
+        ]
+
+fill : (k : IntTy) (z : ℤ) (r n : ℕ)
+    → fits k z ≡ true
+    → r % 256 ≡ to_bits k z
+    → lanes k (to_values (replicate n (Value.int k z))) (replicate n (r % 256))
+      × bounded (replicate n (r % 256))
+unfolding replicate
+fill _ _ _ zero _ _ = (tt, refl)
+fill k z r (suc n) fit bits =
+    let (rest, ok) = fill k z r n fit bits in (((z, refl, fit, bits), rest), grind_qf only ok)
+
+constant_lanes : (n : ℕ) (v : Value) → for_lanes n (λ _. gives v) ≡ map gives (replicate n v)
+unfolding replicate
+constant_lanes zero _ = refl
+constant_lanes (suc n) v = ap (λ rest. gives v ∷ rest) (constant_lanes n v)
+
+pub broadcast : (c : Context) (ml : Locals) (src : ℕ) (k : IntTy) (n : ℕ) (z : ℤ) (r : ℕ)
+    → Input ml src (Ty.int k) (Value.int k z) (word (vi32 r))
+    → byte_slot k n n
+    → Effect
+        (plan_for c ml (vector k n) 0 (each_lane (Rvalue.operand (copy src))))
+        (vector k n)
+        (block (replicate n (r % 256)))
+broadcast c ml src k n z r source shape =
+    let (fit, bits) = low_byte k z r shape.0 source.stored in
+    let (stored, ok) = fill k z r n fit bits in
+    let vs = replicate n (Value.int k z) in
+    let len = length-replicate n (r % 256) in
+    record {
+      plan = record { lanes = map gives vs; result = λ xs. packed k n (to_values xs) };
+      selected = rw (source.read, constant_lanes n (Value.int k z)) refl;
+      values = vs;
+      ran = given vs;
+      stored = (refl, (shape.0, shape.1, len), stored);
+      fits_home = vector_home k n _ len ok;
+    }
+
+-- i32.eq yields 0 or 1. Multiplication by 255 makes the signed result
+-- lane required by all_ones_if, even for unsigned source vectors.
+abbrev pub compare : Bytes → Bytes → Option Bytes
+compare [] [] = some []
+compare (a ∷ left) (b ∷ right) = bind (eval_i32_binop w_i32_eq a b) λ same.
+    bind (eval_i32_binop w_i32_mul same 255)
+      λ mask. bind (compare left right) λ rest. some (mask % 256 ∷ rest)
+compare _ _ = none
+
+abbrev mark : Bool → ℕ
+mark same = cond same 255 0
+
+abbrev answer : Bool → Value
+answer same = Value.int i8 (from_bits i8 (mark same))
+
+same_byte : (k : IntTy) (x y : ℤ)
+    → byte_kind k
+    → fits k x ≡ true
+    → fits k y ≡ true
+    → eqb_ℤ x y ≡ eqb (to_bits k x) (to_bits k y)
+same_byte k x y kind = elim kind [
+  | inl e ↦ rw e λ a b. grind_qf only (a, b)
+  | inr e ↦ rw e λ a b. grind_qf only (a, b)
+]
+
+abbrev test : IntTy → ℕ → ℕ → Rvalue
+test k a b = binary BinaryOp.eq (Ty.int k) (copy a) (copy b)
+
+abbrev action_at : Context → Locals → IntTy → ℕ → ℕ → ℕ → ℕ → Option Action
+action_at c ml k a b n i =
+    bind (RattleDenotation.Vectors.in_lane c ml (vector i8 n) 0 (test k a b) n i)
+      (RattleDenotation.Vectors.as_all_ones (Ty.int i8))
+
+one_test : (c : Context) (ml : Locals) (k : IntTy) (a b n i : ℕ) (x y : ℤ)
+    → byte_kind k
+    → fits k x ≡ true
+    → fits k y ≡ true
+    → bind (ml a) (lane_of n i) ≡ some (Value.int k x)
+    → bind (ml b) (lane_of n i) ≡ some (Value.int k y)
+    → action_at c ml k a b n i ≡ gives (answer (eqb (to_bits k x) (to_bits k y)))
+one_test c ml k a b n i x y kind fit other left right =
+    rw (left, right, eqb_IntTy_refl k, fit, eqb_IntTy_refl k, same_byte k x y kind fit other) refl
+
+count_lanes :
+    (k : IntTy) (vs : Values) (bs : Bytes) → lanes k vs bs → length (from_values vs) ≡ length bs
+count_lanes _ no_values [] _ = refl
+count_lanes k (next_value _ vs) (_ ∷ bs) (_, rest) = ap suc (count_lanes k vs bs rest)
+count_lanes _ no_values (_ ∷ _) bad = absurd bad
+count_lanes _ (next_value _ _) [] bad = absurd bad
+
+read_lane : (ml : Locals) (k : IntTy) (a n : ℕ) (vs : Values) (bs : Bytes)
+    → ml a ≡ some (packed k n vs)
+    → length bs ≡ n
+    → lanes k vs bs
+    → (i : ℕ) → bind (ml a) (lane_of n i) ≡ get_elem? (from_values vs) i
+read_lane ml k a n vs bs read len input i =
+    let counted : eqb (length (from_values vs)) n ≡ true =
+      grind_qf only (count_lanes k vs bs input, len) in
+    rw (read, counted) refl
+
+-- Keep the two input lists and the MIR action index in lockstep. Equal
+-- lengths come from the declared vector types, not from truncating a zip.
+abbrev Compared : ℕ → (ℕ → Option Action) → Bytes → Bytes → Type 0
+Compared n act left right =
+    (vs : List Value) × (bs : Bytes) × (for_lanes n act ≡ map gives vs)
+    × (compare left right ≡ some bs)
+    × (length bs ≡ n)
+    × bounded bs
+    × lanes i8 (to_values vs) bs
+
+compare_lanes : (k : IntTy) (n : ℕ) (act : ℕ → Option Action) (xs ys : Values) (left right : Bytes)
+    → length left ≡ n
+    → length right ≡ n
+    → lanes k xs left
+    → lanes k ys right
+    → bounded left
+    → bounded right
+    → ((i : ℕ) (x y : ℤ)
+        → fits k x ≡ true
+        → fits k y ≡ true
+        → get_elem? (from_values xs) i ≡ some (Value.int k x)
+        → get_elem? (from_values ys) i ≡ some (Value.int k y)
+        → act i ≡ gives (answer (eqb (to_bits k x) (to_bits k y))))
+    → Compared n act left right
+compare_lanes _ zero _ _ _ [] [] _ _ _ _ _ _ _ = ([], [], refl, refl, refl, refl, tt)
+compare_lanes _ zero _ _ _ (_ ∷ _) _ bad _ _ _ _ _ _ = absurd (omega only bad)
+compare_lanes _ zero _ _ _ [] (_ ∷ _) _ bad _ _ _ _ _ = absurd (omega only bad)
+compare_lanes _ (suc _) _ _ _ [] _ bad _ _ _ _ _ _ = absurd (omega only bad)
+compare_lanes _ (suc _) _ _ _ _ [] _ bad _ _ _ _ _ = absurd (omega only bad)
+compare_lanes _ (suc _) _ no_values _ (_ ∷ _) (_ ∷ _) _ _ bad _ _ _ _ = absurd bad
+compare_lanes _ (suc _) _ _ no_values (_ ∷ _) (_ ∷ _) _ _ _ bad _ _ _ = absurd bad
+compare_lanes k (suc n) act (next_value v xs) (next_value w ys) (a ∷ left) (b ∷ right) len size
+      ((x, vx, fx, ax), xl) ((y, wy, fy, by), yr) ok good each =
+    let (vs, bs, actions, done, counted, bound, stored) =
+      compare_lanes k n (λ i. act (suc i)) xs ys left right (omega only len) (omega only size) xl yr
+        (grind_qf only ok) (grind_qf only good) λ i. each (suc i) in
+    let same = eqb a b in
+    let first : act 0 ≡ gives (answer same) =
+      rw (ax, by) (each 0 x y fx fy (ap some vx) (ap some wy)) in
+    let small : a % W32 ≡ a = grind_qf only ok in
+    let other : b % W32 ≡ b = grind_qf only good in
+    let bit : mark same < 256 = grind_qf only in
+    (answer same ∷ vs, mark same ∷ bs, ap₂ (λ h t. h ∷ t) first actions,
+      rw (done, small, other) (ap (λ h. some (h ∷ bs)) (grind_qf only)), ap suc counted,
+      grind_qf only (bound, bit),
+      ((from_bits i8 (mark same), refl, fits-from_bits i8 _ bit, sym (to_bits-from_bits i8 _ bit)),
+      stored))
+
+pub equality :
+    (c : Context) (ml : Locals) (a b : ℕ) (k : IntTy) (n : ℕ) (xs ys : Values) (left right : Bytes)
+    → Input ml a (vector k n) (packed k n xs) (block left)
+    → Input ml b (vector k n) (packed k n ys) (block right)
+    → (bs : Bytes) × (compare left right ≡ some bs)
+      × Effect
+          (plan_for c ml
+            (vector i8 n)
+            0
+            (all_ones_if (binary BinaryOp.eq (Ty.int k) (copy a) (copy b))))
+          (vector i8 n)
+          (block bs)
+equality c ml a b k n xs ys left right xsrc ysrc =
+    let (_, shape, xl) = xsrc.stored in
+    let (_, other, yr) = ysrc.stored in
+    let first = read_lane ml k a n xs left xsrc.read shape.2 xl in
+    let second = read_lane ml k b n ys right ysrc.read other.2 yr in
+    let (vs, bs, actions, done, counted, bound, stored) =
+      compare_lanes k n (action_at c ml k a b n) xs ys left right shape.2 other.2 xl yr xsrc.ok
+        ysrc.ok
+        λ i x y fx fy vx wy.
+          one_test c ml k a b n i x y shape.0 fx fy (first i ∙ vx) (second i ∙ wy) in
+    (bs, done,
+      record {
+        plan = record { lanes = map gives vs; result = λ values. packed i8 n (to_values values) };
+        selected = rw actions refl;
+        values = vs;
+        ran = given vs;
+        stored = (refl, (inr refl, shape.1, counted), stored);
+        fits_home = vector_home i8 n bs counted bound;
+      })
+
+-- Lane zero is the least significant bit. Distinguish a true byte from
+-- the scalar 1, and a sign test from a nonzero test.
+short_search :
+    let input = [ 128, 127, 128, 0, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 128 ] in
+    let hits = [ 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255 ] in
+    (compare input (replicate 16 (0xffffff80 % 256)) ≡ some hits) × (collect hits ≡ some 0x8005)
+unfolding replicate
+short_search = (refl, refl)
+
+long_search :
+    let input = [ 255, 127, 128, 0, 254, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 255, 255, 127, 128, 0, 254,
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 255, 255 ] in
+    (bind (compare input (replicate 32 255)) collect ≡ some 0xc0018001)
+    × (collect input ≡ some 0xc0158015)
+unfolding replicate
+long_search = (refl, refl)

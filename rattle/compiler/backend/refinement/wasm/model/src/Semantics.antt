@@ -5,6 +5,9 @@
 
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleWasmModel.Binary use Bytes, EncodesAs
+pub from RattleWasmModel.Numerics use WVal, vi32, vi64, vf32, vf64
+from RattleWasmModel.Numerics use eval_numeric, produces, trap
+from RattleWasmModel.Syntax use Numeric, vt_f32, vt_f64, w_numeric
 from RattleWasmModel.Syntax use
     BlockType, DataSeg, ExportDesc, FuncBody, FuncType, Instr, Instrs, MemLimits, ValType,
     WasmModule, bt_empty, bt_val, exp_func, icons, imp_func, inil, vt_i32, vt_i64, w_block, w_br,
@@ -38,17 +41,17 @@ W32_SIGN = 2 ^ 31
 abbrev pub W64_SIGN : ℕ
 W64_SIGN = 2 ^ 63
 
-pub data WVal : Type 0 where
-  vi32 : ℕ → WVal
-  vi64 : ℕ → WVal
-
 abbrev pub default_val : ValType → WVal
 default_val vt_i32 = vi32 0
 default_val vt_i64 = vi64 0
+default_val vt_f32 = vf32 0
+default_val vt_f64 = vf64 0
 
 abbrev pub val_type : WVal → ValType
 val_type (vi32 _) = vt_i32
 val_type (vi64 _) = vt_i64
+val_type (vf32 _) = vt_f32
+val_type (vf64 _) = vt_f64
 
 abbrev pub block_arity : BlockType → ℕ
 block_arity bt_empty = 0
@@ -421,6 +424,20 @@ pub data WStep (m : WasmModule) (host : WHost) : WState host → WState host →
       → fr.stack ≡ vi32 b ∷ vi32 a ∷ stk
       → is_i32_div_op op ≡ true
       → eval_i32_binop op a b ≡ none
+      → WStep m host st (record st { status = w_trapped })
+
+  step_numeric : {st : WState host} {fr : WFrame} {rest : List WFrame} {op : Numeric} {code' : Instrs} {stack : List WVal}
+      → st.status ≡ w_running
+      → st.frames ≡ fr ∷ rest
+      → fr.code ≡ icons (w_numeric op) code'
+      → produces (eval_numeric op fr.stack) stack
+      → WStep m host st (replace_frame st (record fr { stack = stack; code = code' }) rest)
+
+  step_numeric_trap : {st : WState host} {fr : WFrame} {rest : List WFrame} {op : Numeric} {code' : Instrs}
+      → st.status ≡ w_running
+      → st.frames ≡ fr ∷ rest
+      → fr.code ≡ icons (w_numeric op) code'
+      → eval_numeric op fr.stack ≡ trap
       → WStep m host st (record st { status = w_trapped })
 
   step_i64_binop : {st : WState host} {fr : WFrame} {rest : List WFrame} {op : Instr} {a b : ℕ} {res : WVal} {stk : List WVal} {code' : Instrs}
@@ -831,6 +848,8 @@ wstep_preserves_mem _ _ _ _ mem_ok (step_local_tee _ _ _ _ _) = mem_ok
 wstep_preserves_mem _ _ _ _ mem_ok (step_i32_eqz _ _ _ _) = mem_ok
 wstep_preserves_mem _ _ _ _ mem_ok (step_i32_binop _ _ _ _ _) = mem_ok
 wstep_preserves_mem _ _ _ _ mem_ok (step_i32_div_trap _ _ _ _ _ _) = mem_ok
+wstep_preserves_mem _ _ _ _ mem_ok (step_numeric _ _ _ _) = mem_ok
+wstep_preserves_mem _ _ _ _ mem_ok (step_numeric_trap _ _ _ _) = mem_ok
 wstep_preserves_mem _ _ _ _ mem_ok (step_i64_binop _ _ _ _ _) = mem_ok
 wstep_preserves_mem _ _ _ _ mem_ok (step_wrap _ _ _ _) = mem_ok
 wstep_preserves_mem _ _ _ _ mem_ok (step_extend_u _ _ _ _) = mem_ok

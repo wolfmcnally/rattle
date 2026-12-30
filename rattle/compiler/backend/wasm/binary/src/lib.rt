@@ -13,6 +13,7 @@ ghost {
         EncodesAs, encode_table, encode_elements, encode_floor, encode_command_names,
         encode_blocktype, encode_data_seg, encode_export, encode_func_body,
         encode_functype, encode_import, encode_instr, encode_instrs, encode_local_group,
+        encode_numeric, little_endian,
         encode_memarg, encode_memlimits, encode_module, encode_name, encode_opt_section,
         encode_s32, encode_s64, encode_section, encode_sleb_neg, encode_sleb_pos, encode_u32,
         encode_u32_go, encode_valtype, encode_valtypes, encode_vec, wasm_magic
@@ -35,6 +36,8 @@ ghost { from std.Option use none, some };
 pub enum ValType {
     I32,
     I64,
+    F32,
+    F64,
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +117,94 @@ pub enum Rotation {
     I64Right,
 }
 
+#[derive(Clone, Copy)]
+pub enum Wide {
+    I64Eqz,
+    I32Clz,
+    I32Ctz,
+    I64Clz,
+    I64Ctz,
+    I64Popcnt,
+    I64DivS,
+    I64DivU,
+    I64RemS,
+    I64RemU,
+}
+
+#[derive(Clone, Copy)]
+pub enum FloatCompare {
+    F32Eq,
+    F32Ne,
+    F32Lt,
+    F32Gt,
+    F32Le,
+    F32Ge,
+    F64Eq,
+    F64Ne,
+    F64Lt,
+    F64Gt,
+    F64Le,
+    F64Ge,
+}
+
+#[derive(Clone, Copy)]
+pub enum FloatUnary {
+    F32Abs,
+    F32Neg,
+    F32Floor,
+    F32Sqrt,
+    F64Abs,
+    F64Neg,
+    F64Ceil,
+    F64Floor,
+    F64Nearest,
+    F64Sqrt,
+}
+
+#[derive(Clone, Copy)]
+pub enum FloatBinary {
+    F32Add,
+    F32Sub,
+    F32Mul,
+    F32Div,
+    F64Add,
+    F64Sub,
+    F64Mul,
+    F64Div,
+    F64Max,
+    F64Copysign,
+}
+
+#[derive(Clone, Copy)]
+pub enum Convert {
+    I32TruncF64S,
+    I32TruncF64U,
+    I64TruncF64S,
+    F32ConvertI64S,
+    F32ConvertI64U,
+    F32DemoteF64,
+    F64ConvertI64S,
+    F64ConvertI64U,
+    F64PromoteF32,
+    I32ReinterpretF32,
+    I64ReinterpretF64,
+    F32ReinterpretI32,
+    F64ReinterpretI64,
+}
+
+#[derive(Clone, Copy)]
+pub enum Numeric {
+    I64Compare(Comparison),
+    Rotate(Rotation),
+    F32Const(u32),
+    F64Const(u64),
+    Integer(Wide),
+    CompareFloat(FloatCompare),
+    Unary(FloatUnary),
+    Binary(FloatBinary),
+    Conversion(Convert),
+}
+
 #[derive(Drop)]
 pub enum Instr {
     Unreachable,
@@ -138,6 +229,7 @@ pub enum Instr {
     I64Store(u32, u32),
     MemorySize,
     MemoryGrow,
+    Number(Numeric),
     I32Const(u32),
     I64Const(u64),
     I32Eqz,
@@ -164,8 +256,6 @@ pub enum Instr {
     I32Shl,
     I32ShrU,
     I32ShrS,
-    Rotate(Rotation),
-    I64Compare(Comparison),
     I64Add,
     I64Sub,
     I64Mul,
@@ -305,6 +395,8 @@ fn valtype_byte(v: ValType) -> u8
     match v {
         ValType::I32 => 0x7f,
         ValType::I64 => 0x7e,
+        ValType::F32 => 0x7d,
+        ValType::F64 => 0x7c,
     }
 }
 
@@ -436,6 +528,129 @@ fn push_rotation(out: &mut Vec<u8>, op: Rotation)
     }
 }
 
+// Unlike integer immediates, floating constants are fixed-width words.
+// Preserve all bits, including those of a signaling NaN.
+fn push_little_endian(out: &mut Vec<u8>, count: u8, bits: u64)
+    ensures { out.new ≡ out.old ++ little_endian count bits }
+{
+    if count != 0 {
+        out.push((bits % 256) as u8);
+        push_little_endian(out, count - 1, bits / 256);
+    }
+}
+
+fn push_wide(out: &mut Vec<u8>, op: Wide)
+    ensures { out.new ≡ out.old ++ encode_numeric (specs.wide_of op) }
+{
+    match op {
+        Wide::I64Eqz => out.push(0x50),
+        Wide::I32Clz => out.push(0x67),
+        Wide::I32Ctz => out.push(0x68),
+        Wide::I64Clz => out.push(0x79),
+        Wide::I64Ctz => out.push(0x7a),
+        Wide::I64Popcnt => out.push(0x7b),
+        Wide::I64DivS => out.push(0x7f),
+        Wide::I64DivU => out.push(0x80),
+        Wide::I64RemS => out.push(0x81),
+        Wide::I64RemU => out.push(0x82),
+    }
+}
+
+fn push_float_compare(out: &mut Vec<u8>, op: FloatCompare)
+    ensures { out.new ≡ out.old ++ encode_numeric (specs.float_compare_of op) }
+{
+    match op {
+        FloatCompare::F32Eq => out.push(0x5b),
+        FloatCompare::F32Ne => out.push(0x5c),
+        FloatCompare::F32Lt => out.push(0x5d),
+        FloatCompare::F32Gt => out.push(0x5e),
+        FloatCompare::F32Le => out.push(0x5f),
+        FloatCompare::F32Ge => out.push(0x60),
+        FloatCompare::F64Eq => out.push(0x61),
+        FloatCompare::F64Ne => out.push(0x62),
+        FloatCompare::F64Lt => out.push(0x63),
+        FloatCompare::F64Gt => out.push(0x64),
+        FloatCompare::F64Le => out.push(0x65),
+        FloatCompare::F64Ge => out.push(0x66),
+    }
+}
+
+fn push_float_unary(out: &mut Vec<u8>, op: FloatUnary)
+    ensures { out.new ≡ out.old ++ encode_numeric (specs.float_unary_of op) }
+{
+    match op {
+        FloatUnary::F32Abs => out.push(0x8b),
+        FloatUnary::F32Neg => out.push(0x8c),
+        FloatUnary::F32Floor => out.push(0x8e),
+        FloatUnary::F32Sqrt => out.push(0x91),
+        FloatUnary::F64Abs => out.push(0x99),
+        FloatUnary::F64Neg => out.push(0x9a),
+        FloatUnary::F64Ceil => out.push(0x9b),
+        FloatUnary::F64Floor => out.push(0x9c),
+        FloatUnary::F64Nearest => out.push(0x9e),
+        FloatUnary::F64Sqrt => out.push(0x9f),
+    }
+}
+
+fn push_float_binary(out: &mut Vec<u8>, op: FloatBinary)
+    ensures { out.new ≡ out.old ++ encode_numeric (specs.float_binary_of op) }
+{
+    match op {
+        FloatBinary::F32Add => out.push(0x92),
+        FloatBinary::F32Sub => out.push(0x93),
+        FloatBinary::F32Mul => out.push(0x94),
+        FloatBinary::F32Div => out.push(0x95),
+        FloatBinary::F64Add => out.push(0xa0),
+        FloatBinary::F64Sub => out.push(0xa1),
+        FloatBinary::F64Mul => out.push(0xa2),
+        FloatBinary::F64Div => out.push(0xa3),
+        FloatBinary::F64Max => out.push(0xa5),
+        FloatBinary::F64Copysign => out.push(0xa6),
+    }
+}
+
+fn push_convert(out: &mut Vec<u8>, op: Convert)
+    ensures { out.new ≡ out.old ++ encode_numeric (specs.convert_of op) }
+{
+    match op {
+        Convert::I32TruncF64S => out.push(0xaa),
+        Convert::I32TruncF64U => out.push(0xab),
+        Convert::I64TruncF64S => out.push(0xb0),
+        Convert::F32ConvertI64S => out.push(0xb4),
+        Convert::F32ConvertI64U => out.push(0xb5),
+        Convert::F32DemoteF64 => out.push(0xb6),
+        Convert::F64ConvertI64S => out.push(0xb9),
+        Convert::F64ConvertI64U => out.push(0xba),
+        Convert::F64PromoteF32 => out.push(0xbb),
+        Convert::I32ReinterpretF32 => out.push(0xbc),
+        Convert::I64ReinterpretF64 => out.push(0xbd),
+        Convert::F32ReinterpretI32 => out.push(0xbe),
+        Convert::F64ReinterpretI64 => out.push(0xbf),
+    }
+}
+
+fn push_numeric(out: &mut Vec<u8>, op: Numeric)
+    ensures { out.new ≡ out.old ++ encode_instr (specs.numeric_of op) }
+{
+    match op {
+        Numeric::Rotate(op) => push_rotation(out, op),
+        Numeric::I64Compare(op) => push_i64_compare(out, op),
+        Numeric::F32Const(bits) => {
+            out.push(0x43);
+            push_little_endian(out, 4, bits as u64);
+        }
+        Numeric::F64Const(bits) => {
+            out.push(0x44);
+            push_little_endian(out, 8, bits);
+        }
+        Numeric::Integer(code) => push_wide(out, code),
+        Numeric::CompareFloat(code) => push_float_compare(out, code),
+        Numeric::Unary(code) => push_float_unary(out, code),
+        Numeric::Binary(code) => push_float_binary(out, code),
+        Numeric::Conversion(code) => push_convert(out, code),
+    }
+}
+
 pub fn push_instr(out: &mut Vec<u8>, instr: &Instr)
     ensures { out.new ≡ out.old ++ encode_instr (specs.instr_of instr.now) }
 {
@@ -526,6 +741,7 @@ pub fn push_instr(out: &mut Vec<u8>, instr: &Instr)
             out.push(0x40);
             out.push(0x00);
         }
+        Instr::Number(op) => push_numeric(out, *op),
         Instr::I32Const(n) => {
             out.push(0x41);
             push_s32(out, *n);
@@ -558,8 +774,6 @@ pub fn push_instr(out: &mut Vec<u8>, instr: &Instr)
         Instr::I32Shl => out.push(0x74),
         Instr::I32ShrS => out.push(0x75),
         Instr::I32ShrU => out.push(0x76),
-        Instr::Rotate(op) => push_rotation(out, *op),
-        Instr::I64Compare(op) => push_i64_compare(out, *op),
         Instr::I64Add => out.push(0x7c),
         Instr::I64Sub => out.push(0x7d),
         Instr::I64Mul => out.push(0x7e),
