@@ -125,6 +125,7 @@ pub enum Wide {
     I64Clz,
     I64Ctz,
     I64Popcnt,
+    I32Popcnt,
     I64DivS,
     I64DivU,
     I64RemS,
@@ -152,11 +153,15 @@ pub enum FloatUnary {
     F32Abs,
     F32Neg,
     F32Floor,
+    F32Trunc,
+    F32Nearest,
+    F32Ceil,
     F32Sqrt,
     F64Abs,
     F64Neg,
     F64Ceil,
     F64Floor,
+    F64Trunc,
     F64Nearest,
     F64Sqrt,
 }
@@ -173,6 +178,7 @@ pub enum FloatBinary {
     F64Div,
     F64Max,
     F64Copysign,
+    F32Copysign,
 }
 
 #[derive(Clone, Copy)]
@@ -180,6 +186,9 @@ pub enum Convert {
     I32TruncF64S,
     I32TruncF64U,
     I64TruncF64S,
+    I64TruncF32S,
+    I64TruncF32U,
+    I64TruncF64U,
     F32ConvertI64S,
     F32ConvertI64U,
     F32DemoteF64,
@@ -549,6 +558,7 @@ fn push_wide(out: &mut Vec<u8>, op: Wide)
         Wide::I64Clz => out.push(0x79),
         Wide::I64Ctz => out.push(0x7a),
         Wide::I64Popcnt => out.push(0x7b),
+        Wide::I32Popcnt => out.push(0x69),
         Wide::I64DivS => out.push(0x7f),
         Wide::I64DivU => out.push(0x80),
         Wide::I64RemS => out.push(0x81),
@@ -582,11 +592,15 @@ fn push_float_unary(out: &mut Vec<u8>, op: FloatUnary)
         FloatUnary::F32Abs => out.push(0x8b),
         FloatUnary::F32Neg => out.push(0x8c),
         FloatUnary::F32Floor => out.push(0x8e),
+        FloatUnary::F32Trunc => out.push(0x8f),
+        FloatUnary::F32Nearest => out.push(0x90),
+        FloatUnary::F32Ceil => out.push(0x8d),
         FloatUnary::F32Sqrt => out.push(0x91),
         FloatUnary::F64Abs => out.push(0x99),
         FloatUnary::F64Neg => out.push(0x9a),
         FloatUnary::F64Ceil => out.push(0x9b),
         FloatUnary::F64Floor => out.push(0x9c),
+        FloatUnary::F64Trunc => out.push(0x9d),
         FloatUnary::F64Nearest => out.push(0x9e),
         FloatUnary::F64Sqrt => out.push(0x9f),
     }
@@ -606,6 +620,7 @@ fn push_float_binary(out: &mut Vec<u8>, op: FloatBinary)
         FloatBinary::F64Div => out.push(0xa3),
         FloatBinary::F64Max => out.push(0xa5),
         FloatBinary::F64Copysign => out.push(0xa6),
+        FloatBinary::F32Copysign => out.push(0x98),
     }
 }
 
@@ -616,6 +631,9 @@ fn push_convert(out: &mut Vec<u8>, op: Convert)
         Convert::I32TruncF64S => out.push(0xaa),
         Convert::I32TruncF64U => out.push(0xab),
         Convert::I64TruncF64S => out.push(0xb0),
+        Convert::I64TruncF32S => out.push(0xae),
+        Convert::I64TruncF32U => out.push(0xaf),
+        Convert::I64TruncF64U => out.push(0xb1),
         Convert::F32ConvertI64S => out.push(0xb4),
         Convert::F32ConvertI64U => out.push(0xb5),
         Convert::F32DemoteF64 => out.push(0xb6),

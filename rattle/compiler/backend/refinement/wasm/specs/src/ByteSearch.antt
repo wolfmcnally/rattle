@@ -22,14 +22,17 @@ from RattleTrees.Proofs.Tree use pure-bind
 from RattleTrees.Tree use pure, ◌>>=◌
 from RattleWasmModel.Binary use Bytes
 from RattleWasmModel.Semantics use
-    W32, WFrame, WHost, WMem, WState, WStep, WVal, eval_i32_binop, mem_size, replace_frame,
-    step_extend_u, step_load8_u, step_store8, vi32, vi64, w_running, write_byte, write_bytes
+    W32, WFrame, WHost, WMem, WState, WStep, WVal, closed_host, eval_i32_binop, mem_size,
+    replace_frame, step_extend_u, step_load8_u, step_store8, vi32, vi64, w_running, write_byte,
+    write_bytes, zero_mem
 from RattleWasmModel.Syntax use
-    Instrs, WasmModule, icons, vt_i32, vt_i64, w_i32_eq, w_i32_load8_u, w_i32_mul, w_i32_or,
+    Instrs, WasmModule, icons, inil, vt_i32, vt_i64, w_i32_eq, w_i32_load8_u, w_i32_mul, w_i32_or,
     w_i32_shl, w_i32_shr_u, w_i32_store8, w_i64_extend_i32_u
+from RattleWasmRefinement.Program use wasm_program_of
 from RattleWasmRefinement.Storage use
-    Home, Layout, Payload, Related, Store, assign_local, block, bounded, byte_kind, byte_slot,
-    lanes, load, matches, placed, put, read_bytes, read_other, reg, represents, slot, word
+    Home, Layout, Payload, Related, Store, apart, assign_local, block, bounded, byte_kind,
+    byte_slot, lanes, load, matches, placed, put, read_bytes, read_other, reg, represents, slot,
+    within, word
 from native.Bits use mul-two-pow-bit_or, test_bit, test_bit-suc, test_bit-zero, zero-test_bit
 from native.Bool use eqb, leb
 from native.List use get_elem?, get_or, length, length-replicate, replicate
@@ -506,6 +509,196 @@ equality c ml a b k n xs ys left right xsrc ysrc =
         stored = (refl, (inr refl, shape.1, counted), stored);
         fits_home = vector_home i8 n bs counted bound;
       })
+
+-- The unsigned search writes signed predicates. Exercise the four MIR
+-- assignments on one frame with a different slot for every intermediate.
+abbrev array : Ty
+array = Ty.array (Ty.int u8) 16
+
+abbrev types : List Ty
+types = [ Ty.int u8, Ty.int u64, array, vector u8 16, vector u8 16, vector i8 16 ]
+
+abbrev home : ℕ → Home
+home zero = reg 1 vt_i32
+home (suc zero) = reg 2 vt_i64
+home (suc (suc i)) = slot (16 * i) 16
+
+abbrev start : Store
+start = record { locals = [ vi32 0, vi32 0, vi64 0 ]; mem = zero_mem 1 1 }
+
+placement : (i : ℕ) (t : Ty)
+    → get_elem? types i ≡ some t
+    → (placed t (home i) × within 3 64 (home i)) × matches (home i) (load 0 start (home i))
+placement zero t d = let e : t ≡ Ty.int u8 = cc only d in rw e ((inl refl, (omega, omega)), refl)
+placement (suc zero) t d = let e : t ≡ Ty.int u64 = cc only d in rw e ((tt, (omega, omega)), refl)
+placement (suc (suc zero)) t d =
+    let e : t ≡ array = cc only d in rw e (((inl refl, inl refl, refl), omega), (refl, refl))
+placement (suc (suc (suc zero))) t d =
+    let e : t ≡ vector u8 16 = cc only d in
+    rw e ((((inl refl, inl refl, refl), refl), omega), (refl, refl))
+placement (suc (suc (suc (suc zero)))) t d =
+    let e : t ≡ vector u8 16 = cc only d in
+    rw e ((((inl refl, inl refl, refl), refl), omega), (refl, refl))
+placement (suc (suc (suc (suc (suc zero))))) t d =
+    let e : t ≡ vector i8 16 = cc only d in
+    rw e ((((inr refl, inl refl, refl), refl), omega), (refl, refl))
+placement (suc (suc (suc (suc (suc (suc i)))))) _ bad = absurd (cc only bad)
+
+separate : (i j : ℕ) → i ≢ j → apart (home i) (home j)
+separate zero zero neq = absurd (neq refl)
+separate zero (suc zero) _ = omega
+separate (suc zero) zero _ = omega
+separate (suc zero) (suc zero) neq = absurd (neq refl)
+separate zero (suc (suc _)) _ = tt
+separate (suc zero) (suc (suc _)) _ = tt
+separate (suc (suc _)) zero _ = tt
+separate (suc (suc _)) (suc zero) _ = tt
+separate (suc (suc i)) (suc (suc j)) neq = omega neq
+
+abbrev layout : Layout types
+layout = record {
+  home = home;
+  count = 3;
+  size = 64;
+  count_ok = omega;
+  each = λ i t d. (placement i t d).0;
+  separate = λ i j _ _ _ _. separate i j;
+}
+
+initial : Related layout 0 (λ _. none) start
+initial = record {
+  count = refl;
+  has_base = omega;
+  base_register = refl;
+  next_frame = omega;
+  aligned = refl;
+  frame = omega;
+  pages = omega;
+  limit = omega;
+  typed = λ i t d. (placement i t d).1;
+  holds = λ _ _ bad. absurd (cc only bad);
+}
+
+abbrev ctx : Context
+ctx = record {
+  declarations = (wasm_program_of (record { max_type_depth = 2 }) []).declarations;
+  environment = [];
+}
+
+abbrev key : Value
+key = Value.int u8 (pos 0)
+
+abbrev fields : Values
+fields = to_values (replicate 16 key)
+
+abbrev zeros : Bytes
+zeros = replicate 16 0
+
+abbrev input : Value
+input = Value.aggregate (array_of (scalar (Ty.int u8)) 16) 0 fields
+
+abbrev operands : Locals
+operands = update (update (λ _. none) 0 key) 2 input
+
+abbrev source_store : Store
+source_store = put 0 (put 0 start (home 0) (word (vi32 0))) (home 2) (block zeros)
+
+ready : Related layout 0 operands source_store
+unfolding replicate
+ready =
+    let k = assign_local initial 0 (Ty.int u8) key (word (vi32 0)) refl (refl, refl) refl in
+    let (xs, small) = fill u8 (pos 0) 0 16 refl refl in
+    assign_local k 2 array input (block zeros) refl (refl, (inl refl, inl refl, refl), xs)
+      (refl, small)
+
+abbrev hits : Bytes
+hits = replicate 16 255
+
+abbrev predicates : Values
+predicates = to_values (replicate 16 (answer true))
+
+abbrev searched : Locals
+searched =
+    update
+      (update (update (update operands 3 (packed u8 16 fields)) 4 (packed u8 16 fields)) 5
+        (packed i8 16 predicates))
+      1 (Value.int u64 (pos 65535))
+
+abbrev output : Store
+output =
+    put 0
+      (put 0 (put 0 (put 0 source_store (home 3) (block zeros)) (home 4) (block zeros)) (home 5)
+        (block hits))
+      (home 1) (word (vi64 65535))
+
+search : Related layout 0 searched output
+unfolding replicate from_bytes broadcast equality compare_lanes to_mask read_input
+search =
+    let array_read = read_input ready 2 array input refl refl in
+    let convert = from_bytes ctx operands 2 u8 16 fields zeros array_read in
+    let a =
+      (commit_result ready 3 (vector u8 16) (block zeros) refl ctx (from_array (copy 2)) refl
+        convert refl).1 in
+    let key_read = read_input a 0 (Ty.int u8) key refl refl in
+    let splat = broadcast ctx _ 0 u8 16 (pos 0) 0 key_read (inl refl, inl refl, refl) in
+    let b =
+      (commit_result a 4 (vector u8 16) (block zeros) refl ctx (each_lane (Rvalue.operand (copy 0)))
+        refl splat refl).1 in
+    let x = read_input b 3 (vector u8 16) (packed u8 16 fields) refl refl in
+    let y = read_input b 4 (vector u8 16) (packed u8 16 fields) refl refl in
+    let (_, _, eq) = equality ctx _ 3 4 u8 16 fields fields zeros zeros x y in
+    let c =
+      (commit_result b 5 (vector i8 16) (block hits) refl ctx
+        (all_ones_if (binary BinaryOp.eq (Ty.int u8) (copy 3) (copy 4))) refl eq refl).1 in
+    let z = read_input c 5 (vector i8 16) (packed i8 16 predicates) refl refl in
+    let (_, _, _, bits) = to_mask ctx _ 5 16 predicates hits z in
+    (commit_result c 1 (Ty.int u64) (word (vi64 65535)) refl ctx (to_bitmask (copy 5)) refl bits
+      refl).1
+
+abbrev frame : Instrs → List WVal → WFrame
+frame code stack = record {
+  fn_idx = 0;
+  ret_arity = 0;
+  locals = output.locals;
+  stack = stack;
+  labels = [];
+  code = code;
+}
+
+abbrev state : WFrame → WState closed_host
+state f = record {
+  status = w_running;
+  frames = [ f ];
+  mem = output.mem;
+  host_state = tt;
+  trace = [];
+}
+
+-- Read the last predicate, store its sign-extended form back as a byte
+-- and extend the collected mask without carrying high bits into the result.
+lane_steps : (m : WasmModule)
+    → WStep m closed_host
+        (state (frame (icons (w_i32_load8_u 0 63) inil) [ vi32 0 ]))
+        (state (frame inil [ vi32 255 ]))
+      × WStep m closed_host
+          (state (frame (icons (w_i32_store8 0 63) inil) [ vi32 0xffffffff, vi32 0 ]))
+          (record (state (frame inil [])) { mem = write_byte output.mem 63 255 })
+      × WStep m closed_host
+          (state (frame (icons w_i64_extend_i32_u inil) [ vi32 65535 ]))
+          (state (frame inil [ vi64 65535 ]))
+unfolding replicate
+lane_steps m =
+    let f = frame (icons (w_i32_load8_u 0 63) inil) [ vi32 0 ] in
+    let g = frame (icons (w_i32_store8 0 63) inil) [ vi32 0xffffffff, vi32 0 ] in
+    let h = frame (icons w_i64_extend_i32_u inil) [ vi32 65535 ] in
+    let (b, found, step) =
+      load_lane m closed_host (state f) f [] [] inil refl refl search 5 (vector i8 16) 48 16 15 refl
+        refl omega refl refl in
+    let same : b ≡ 255 = cc only found in
+    (rw same at step,
+      (store_lane m closed_host (state g) g [] [] inil refl refl 0 63 0xffffffff [] omega omega refl
+        refl).0,
+      extend_mask m closed_host (state h) h [] [] inil 65535 omega refl refl refl refl)
 
 -- Lane zero is the least significant bit. Distinguish a true byte from
 -- the scalar 1, and a sign test from a nonzero test.

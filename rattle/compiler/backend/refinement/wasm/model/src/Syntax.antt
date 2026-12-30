@@ -50,18 +50,20 @@ pub data Numeric : Type 0 where
   n_f32_const : ℕ → Numeric
   n_f64_const : ℕ → Numeric
   n_i64_eqz n_i32_clz n_i32_ctz n_i64_clz : Numeric
-  n_i64_ctz n_i64_popcnt n_i64_div_s n_i64_div_u : Numeric
+  n_i64_ctz n_i64_popcnt n_i32_popcnt n_i64_div_s n_i64_div_u : Numeric
   n_i64_rem_s n_i64_rem_u : Numeric
   n_f32_eq n_f32_ne n_f32_lt n_f32_gt : Numeric
   n_f32_le n_f32_ge n_f64_eq n_f64_ne : Numeric
   n_f64_lt n_f64_gt n_f64_le n_f64_ge : Numeric
-  n_f32_abs n_f32_neg n_f32_floor n_f32_sqrt : Numeric
-  n_f64_abs n_f64_neg n_f64_ceil n_f64_floor : Numeric
+  n_f32_abs n_f32_neg n_f32_floor n_f32_trunc n_f32_nearest n_f32_ceil n_f32_sqrt : Numeric
+  n_f64_abs n_f64_neg n_f64_ceil n_f64_floor n_f64_trunc : Numeric
   n_f64_nearest n_f64_sqrt : Numeric
   n_f32_add n_f32_sub n_f32_mul n_f32_div : Numeric
   n_f64_add n_f64_sub n_f64_mul n_f64_div : Numeric
-  n_f64_max n_f64_copysign : Numeric
-  n_i32_trunc_f64_s n_i32_trunc_f64_u n_i64_trunc_f64_s n_f32_convert_i64_s : Numeric
+  n_f64_max n_f64_copysign n_f32_copysign : Numeric
+  n_i32_trunc_f64_s n_i32_trunc_f64_u n_i64_trunc_f64_s n_i64_trunc_f32_s n_i64_trunc_f32_u
+        n_i64_trunc_f64_u n_f32_convert_i64_s :
+      Numeric
   n_f32_convert_i64_u n_f32_demote_f64 n_f64_convert_i64_s n_f64_convert_i64_u : Numeric
   n_f64_promote_f32 n_i32_reinterpret_f32 n_i64_reinterpret_f64 n_f32_reinterpret_i32 : Numeric
   n_f64_reinterpret_i64 : Numeric

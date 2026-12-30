@@ -5,9 +5,9 @@
 
 from Prim.Native.Nat use ℕ
 from Rattle.wasm_binary.types use
-    BlockType, DataSeg, ExportDesc, ExportKind, FuncBody, FuncType, ImportDesc, ImportKind, Comparison, Instr,
-    Instrs, MemLimits, Rotation, ValType, WasmModule, Numeric,
-    Wide, FloatCompare, FloatUnary, FloatBinary, Convert
+    BlockType, Comparison, Convert, DataSeg, ExportDesc, ExportKind, FloatBinary, FloatCompare,
+    FloatUnary, FuncBody, FuncType, ImportDesc, ImportKind, Instr, Instrs, MemLimits, Numeric,
+    Rotation, ValType, WasmModule, Wide
 use RattleWasmModel.Syntax as S
 from std.List use List, [], map, ◌∷◌
 from std.Option use Option, none, some
@@ -23,16 +23,10 @@ blocktype_of BlockType.Empty = S.bt_empty
 blocktype_of (BlockType.Val v) = S.bt_val (valtype_of v)
 
 abbrev pub functype_of : FuncType → S.FuncType
-functype_of ft = record {
-  params = map valtype_of ft.params;
-  results = map valtype_of ft.results;
-}
+functype_of ft = record { params = map valtype_of ft.params; results = map valtype_of ft.results }
 
 abbrev pub memlimits_of : MemLimits → S.MemLimits
-memlimits_of lim = record {
-  min_pages = lim.min_pages;
-  max_pages = lim.max_pages;
-}
+memlimits_of lim = record { min_pages = lim.min_pages; max_pages = lim.max_pages }
 
 abbrev pub opt_memlimits_of : Option MemLimits → Option S.MemLimits
 opt_memlimits_of none = none
@@ -53,17 +47,10 @@ exportkind_of ExportKind.Func = S.exp_func
 exportkind_of ExportKind.Mem = S.exp_mem
 
 abbrev pub export_of : ExportDesc → S.ExportDesc
-export_of e = record {
-  name = e.name;
-  kind = exportkind_of e.kind;
-  idx = e.idx;
-}
+export_of e = record { name = e.name; kind = exportkind_of e.kind; idx = e.idx }
 
 abbrev pub dataseg_of : DataSeg → S.DataSeg
-dataseg_of seg = record {
-  offset = seg.offset;
-  bytes = seg.bytes;
-}
+dataseg_of seg = record { offset = seg.offset; bytes = seg.bytes }
 
 abbrev pub i64_compare_of : Comparison → S.Instr
 i64_compare_of Comparison.Eq = S.w_i64_eq
@@ -90,6 +77,7 @@ wide_of Wide.I32Ctz = S.n_i32_ctz
 wide_of Wide.I64Clz = S.n_i64_clz
 wide_of Wide.I64Ctz = S.n_i64_ctz
 wide_of Wide.I64Popcnt = S.n_i64_popcnt
+wide_of Wide.I32Popcnt = S.n_i32_popcnt
 wide_of Wide.I64DivS = S.n_i64_div_s
 wide_of Wide.I64DivU = S.n_i64_div_u
 wide_of Wide.I64RemS = S.n_i64_rem_s
@@ -113,11 +101,15 @@ abbrev pub float_unary_of : FloatUnary → S.Numeric
 float_unary_of FloatUnary.F32Abs = S.n_f32_abs
 float_unary_of FloatUnary.F32Neg = S.n_f32_neg
 float_unary_of FloatUnary.F32Floor = S.n_f32_floor
+float_unary_of FloatUnary.F32Trunc = S.n_f32_trunc
+float_unary_of FloatUnary.F32Nearest = S.n_f32_nearest
+float_unary_of FloatUnary.F32Ceil = S.n_f32_ceil
 float_unary_of FloatUnary.F32Sqrt = S.n_f32_sqrt
 float_unary_of FloatUnary.F64Abs = S.n_f64_abs
 float_unary_of FloatUnary.F64Neg = S.n_f64_neg
 float_unary_of FloatUnary.F64Ceil = S.n_f64_ceil
 float_unary_of FloatUnary.F64Floor = S.n_f64_floor
+float_unary_of FloatUnary.F64Trunc = S.n_f64_trunc
 float_unary_of FloatUnary.F64Nearest = S.n_f64_nearest
 float_unary_of FloatUnary.F64Sqrt = S.n_f64_sqrt
 
@@ -132,11 +124,15 @@ float_binary_of FloatBinary.F64Mul = S.n_f64_mul
 float_binary_of FloatBinary.F64Div = S.n_f64_div
 float_binary_of FloatBinary.F64Max = S.n_f64_max
 float_binary_of FloatBinary.F64Copysign = S.n_f64_copysign
+float_binary_of FloatBinary.F32Copysign = S.n_f32_copysign
 
 abbrev pub convert_of : Convert → S.Numeric
 convert_of Convert.I32TruncF64S = S.n_i32_trunc_f64_s
 convert_of Convert.I32TruncF64U = S.n_i32_trunc_f64_u
 convert_of Convert.I64TruncF64S = S.n_i64_trunc_f64_s
+convert_of Convert.I64TruncF32S = S.n_i64_trunc_f32_s
+convert_of Convert.I64TruncF32U = S.n_i64_trunc_f32_u
+convert_of Convert.I64TruncF64U = S.n_i64_trunc_f64_u
 convert_of Convert.F32ConvertI64S = S.n_f32_convert_i64_s
 convert_of Convert.F32ConvertI64U = S.n_f32_convert_i64_u
 convert_of Convert.F32DemoteF64 = S.n_f32_demote_f64
@@ -231,10 +227,7 @@ abbrev pub local_group_of : ℕ × ValType → ℕ × S.ValType
 local_group_of g = (g.0, valtype_of g.1)
 
 abbrev pub funcbody_of : FuncBody → S.FuncBody
-funcbody_of fb = record {
-  locals = map local_group_of fb.locals;
-  body = instrs_of fb.body;
-}
+funcbody_of fb = record { locals = map local_group_of fb.locals; body = instrs_of fb.body }
 
 abbrev pub module_of : WasmModule → S.WasmModule
 module_of m = record {

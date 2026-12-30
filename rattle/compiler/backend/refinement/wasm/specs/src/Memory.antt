@@ -5,8 +5,8 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleDenotation.Bulk use loading, storing, transfer_of
 from RattleLanguage.Bytes use
-    Bytes, Range, byte_number, end_of, from_list, from_offset, in_range, is_inside, overlap, overwrite,
-    range, read_digits, read_number, read_provenance
+    Bytes, Range, byte_number, end_of, from_list, from_offset, in_range, is_inside, overlap,
+    overwrite, range, read_digits, read_number, read_provenance
 from RattleLanguage.MemoryOp use find_static
 from RattleLanguage.Options use any, bind
 from RattleLanguage.Proofs.Bytes use overwrite_inside, overwrite_outside
@@ -20,7 +20,8 @@ from RattleMemory.Proofs.Memory use Disjoint, found_has
 from RattleMemory.Result use done, undefined
 from RattleWasmModel.Binary use Bytes as Octets
 from RattleWasmModel.Semantics use
-    W32, WMem, WVal, apply_data, init_memory, mem_size, read_le, vi32, write_byte, write_bytes, zero_mem
+    W32, WMem, WVal, apply_data, init_memory, mem_size, read_le, vi32, write_byte, write_bytes,
+    zero_mem
 from RattleWasmModel.Syntax use DataSeg, MemLimits
 from RattleWasmModel.Validate use AllDataInBounds, MAX_WASM_PAGES, PAGE_SIZE, ValidMemLimits
 from RattleWasmRefinement.Storage use read_bytes
@@ -40,8 +41,10 @@ pub record Placed (mem : Memory) (m : WMem) : Type 0 where
   pub pages : m.pages ≤ m.max_pages
   pub limit : m.max_pages ≤ MAX_WASM_PAGES
   pub separate : Disjoint mem
-  pub cell : (id : ℕ) (b : Block) (a : ℕ) → get_elem? mem id ≡ some b
-      → has_address b a ≡ true → (a < mem_size m) × Encodes (b.contents a) (m.bytes a)
+  pub cell : (id : ℕ) (b : Block) (a : ℕ)
+      → get_elem? mem id ≡ some b
+      → has_address b a ≡ true
+      → (a < mem_size m) × Encodes (b.contents a) (m.bytes a)
 
 -- A slice is identified by its original block, even when the numerical
 -- address also describes the end of an adjacent object.
@@ -61,31 +64,42 @@ access_slice {mem} {id} {a} {n} s =
     let inside : is_inside (range a n) s.owner.addresses ≡ true = grind only (s.lower, s.upper) in
     rw (s.found, s.live, inside, s.clear)
 
-pub clear_subrange : (holes : List Range) (a n b k : ℕ) → a ≤ b → b + k ≤ a + n
-    → any (overlap (range a n)) holes ≡ false → any (overlap (range b k)) holes ≡ false
+pub clear_subrange : (holes : List Range) (a n b k : ℕ)
+    → a ≤ b
+    → b + k ≤ a + n
+    → any (overlap (range a n)) holes ≡ false
+    → any (overlap (range b k)) holes ≡ false
 clear_subrange [] _ _ _ _ _ _ _ = refl
 clear_subrange (h ∷ hs) a n b k lo hi clear =
     let rest : any (overlap (range a n)) hs ≡ false = grind_qf only clear in
     grind_qf only (lo, hi, clear, clear_subrange hs a n b k lo hi rest)
 
-unfoldable pub subslice : {mem : Memory} {id a n : ℕ} (s : Slice mem id a n)
-    (off k : ℕ) → off + k ≤ n → a + off < W32 → Slice mem id (a + off) k
+unfoldable pub subslice : {mem : Memory} {id a n : ℕ} (s : Slice mem id a n) (off k : ℕ)
+    → off + k ≤ n
+    → a + off < W32
+    → Slice mem id (a + off) k
 subslice {a} {n} s off k fits small = record {
-  owner = s.owner; found = s.found; live = s.live;
-  lower = omega s.lower; upper = omega (s.upper, fits);
+  owner = s.owner;
+  found = s.found;
+  live = s.live;
+  lower = omega s.lower;
+  upper = omega (s.upper, fits);
   clear = clear_subrange s.owner.holes a n (a + off) k omega (omega fits) s.clear;
-  address = small; end = omega (s.end, fits);
+  address = small;
+  end = omega (s.end, fits);
 }
 
 outside_holes : (holes : List Range) (x : ℕ)
-    → any (overlap (range x 1)) holes ≡ false → any (λ h. in_range h x) holes ≡ false
+    → any (overlap (range x 1)) holes ≡ false
+    → any (λ h. in_range h x) holes ≡ false
 outside_holes [] _ _ = refl
 outside_holes (h ∷ hs) x clear =
     let rest : any (overlap (range x 1)) hs ≡ false = grind_qf only clear in
     grind_qf only (clear, outside_holes hs x rest)
 
-owns : {mem : Memory} {id a n : ℕ} (s : Slice mem id a n)
-    (i : ℕ) → i < n → has_address s.owner (a + i) ≡ true
+owns : {mem : Memory} {id a n : ℕ} (s : Slice mem id a n) (i : ℕ)
+    → i < n
+    → has_address s.owner (a + i) ≡ true
 owns {a} {n} s i lt =
     let clear = clear_subrange s.owner.holes a n (a + i) 1 omega (omega lt) s.clear in
     grind_qf only (s.live, s.lower, s.upper, lt, outside_holes s.owner.holes (a + i) clear)
@@ -93,7 +107,9 @@ owns {a} {n} s i lt =
 -- A nonempty reference has a real first byte. For zero-length loads
 -- the machine checks alignment alone and does not consult a block.
 pub reference : {mem : Memory} {m : WMem} {id a n : ℕ}
-    → Placed mem m → Slice mem id a n → 0 < n
+    → Placed mem m
+    → Slice mem id a n
+    → 0 < n
     → (a % W32 ≡ a) × (a + n ≤ mem_size m)
 reference {a} {n} rel s pos =
     let last = rel.cell _ _ _ s.found (owns s (n - 1) (omega pos)) in
@@ -101,11 +117,11 @@ reference {a} {n} rel s pos =
 
 pub empty_access : (mem : Memory) (p : Pointer) (align : ℕ) (bs : Bytes)
     → p.address % align ≡ 0
-    → (load_bytes mem p 0 align ≡ done (λ _. uninit)) × (store_bytes mem p 0 align bs ≡ done mem)
+    → (load_bytes mem p 0 align ≡ done λ _. uninit) × (store_bytes mem p 0 align bs ≡ done mem)
 empty_access mem p align bs aligned = rw aligned (refl, refl)
 
 abbrev pub snapshot : Block → ℕ → ℕ → Bytes
-snapshot b a n = overwrite (range 0 n) (from_offset a b.contents) (λ _. uninit)
+snapshot b a n = overwrite (range 0 n) (from_offset a b.contents) λ _. uninit
 
 abbrev pub Image : Bytes → Octets → Type 0
 Image bs ws = (i : ℕ) → i < length ws → Encodes (bs i) (get_or ws i 0)
@@ -119,19 +135,22 @@ read_at _ _ zero _ bad = absurd omega
 read_at m a (suc n) zero _ = ap m.bytes omega
 read_at m a (suc n) (suc i) lt = read_at m (a + 1) n i (omega lt) ∙ ap m.bytes omega
 
-pub read_slice : {mem : Memory} {m : WMem} {id a n : ℕ} (rel : Placed mem m)
-    (s : Slice mem id a n) (align : ℕ) → a % align ≡ 0 → 0 < n
+pub read_slice :
+    {mem : Memory} {m : WMem} {id a n : ℕ} (rel : Placed mem m) (s : Slice mem id a n) (align : ℕ)
+    → a % align ≡ 0
+    → 0 < n
     → (load_bytes mem (pointer_into id a) n align ≡ done (snapshot s.owner a n))
       × Image (snapshot s.owner a n) (read_bytes m a n)
 read_slice {m} {a} {n} rel s align aligned pos =
     let nz : eqb n 0 ≡ false = grind only pos in
-    (rw (aligned, nz, access_slice s), λ i lt.
-      let below : i < n = omega (lt, read_length m a n) in
-      let index : i ≡ 0 + i = omega in
-      let at : snapshot s.owner a n i ≡ s.owner.contents (a + i) =
-          ap (snapshot s.owner a n) index ∙
-          overwrite_inside (range 0 n) (from_offset a s.owner.contents) (λ _. uninit) i below in
-      rw (at, read_at m a n i below) (rel.cell _ _ _ s.found (owns s i below)).1)
+    (rw (aligned, nz, access_slice s),
+      λ i lt.
+        let below : i < n = omega (lt, read_length m a n) in
+        let index : i ≡ 0 + i = omega in
+        let at : snapshot s.owner a n i ≡ s.owner.contents (a + i) =
+          ap (snapshot s.owner a n) index
+          ∙ overwrite_inside (range 0 n) (from_offset a s.owner.contents) (λ _. uninit) i below in
+        rw (at, read_at m a n i below) (rel.cell _ _ _ s.found (owns s i below)).1)
 
 -- These laws also apply when an uninitialized source byte is copied.
 -- Its target number is unconstrained and write_byte reduces it modulo 256.
@@ -141,24 +160,30 @@ write_limits _ _ [] = (refl, refl)
 write_limits m a (w ∷ ws) = write_limits (write_byte m a w) (a + 1) ws
 
 pub write_outside : (m : WMem) (a : ℕ) (ws : Octets) (x : ℕ)
-    → (x < a) ⊎ (a + length ws ≤ x) → (write_bytes m a ws).bytes x ≡ m.bytes x
+    → (x < a) ⊎ (a + length ws ≤ x)
+    → (write_bytes m a ws).bytes x ≡ m.bytes x
 write_outside _ _ [] _ _ = refl
 write_outside m a (w ∷ ws) x sep =
-    let tail : (x < a + 1) ⊎ (a + 1 + length ws ≤ x) =
-          elim sep [ inl l ↦ inl (omega l) | inr r ↦ inr (omega r) ] in
+    let tail : (x < a + 1) ⊎ (a + 1 + length ws ≤ x) = elim sep [
+      | inl l ↦ inl (omega l)
+      | inr r ↦ inr (omega r)
+    ] in
     let neq : x ≢ a = elim sep [ inl l ↦ omega l | inr r ↦ omega r ] in
     write_outside (write_byte m a w) (a + 1) ws x tail ∙ (grind_qf only neq)
 
 pub write_inside : (m : WMem) (a : ℕ) (ws : Octets) (i : ℕ)
-    → i < length ws → (write_bytes m a ws).bytes (a + i) ≡ get_or ws i 0 % 256
+    → i < length ws
+    → (write_bytes m a ws).bytes (a + i) ≡ get_or ws i 0 % 256
 write_inside _ _ [] _ bad = absurd omega
 write_inside m a (w ∷ ws) zero _ =
     let head : a + 0 ≡ a = omega in
     ap (write_bytes m a (w ∷ ws)).bytes head
-      ∙ write_outside (write_byte m a w) (a + 1) ws a (inl omega) ∙ grind_qf
+    ∙ write_outside (write_byte m a w) (a + 1) ws a (inl omega)
+    ∙ grind_qf
 write_inside m a (w ∷ ws) (suc i) lt =
     let step : a + suc i ≡ a + 1 + i = omega in
-    ap (write_bytes m a (w ∷ ws)).bytes step ∙ write_inside (write_byte m a w) (a + 1) ws i (omega lt)
+    ap (write_bytes m a (w ∷ ws)).bytes step
+    ∙ write_inside (write_byte m a w) (a + 1) ws i (omega lt)
 
 reduced : (b : Byte) (w : ℕ) → Encodes b w → Encodes b (w % 256)
 reduced uninit _ _ = tt
@@ -176,18 +201,19 @@ updated_at (_ ∷ rest) (suc id) (suc j) old new found =
     grind_qf only (updated_at rest id j old new found)
 updated_at (_ ∷ _) _ _ _ _ _ = grind_qf
 
-mod _ {mem : Memory} {m : WMem} {id a n : ℕ} (rel : Placed mem m)
-    (s : Slice mem id a n) (bs : Bytes) (ws : Octets) (len : length ws ≡ n)
-    (image : Image bs ws) where
-  inside : (i : ℕ) → i < n →
-      Encodes ((changed s.owner a n bs).contents (a + i)) ((write_bytes m a ws).bytes (a + i))
+mod _ {mem : Memory} {m : WMem} {id a n : ℕ} (rel : Placed mem m) (s : Slice mem id a n)
+    (bs : Bytes) (ws : Octets) (len : length ws ≡ n) (image : Image bs ws) where
+  inside : (i : ℕ)
+      → i < n
+      → Encodes ((changed s.owner a n bs).contents (a + i)) ((write_bytes m a ws).bytes (a + i))
   inside i lt =
-      rw (overwrite_inside (range a n) bs s.owner.contents i lt, write_inside m a ws i (omega (lt, len)))
+      rw (overwrite_inside (range a n) bs s.owner.contents i lt,
+          write_inside m a ws i (omega (lt, len)))
         (reduced (bs i) (get_or ws i 0) (image i (omega (lt, len))))
 
   abbrev NewCell : Block → ℕ → Type 0
-  NewCell b x = (x < mem_size (write_bytes m a ws))
-      × Encodes (b.contents x) ((write_bytes m a ws).bytes x)
+  NewCell b x =
+      (x < mem_size (write_bytes m a ws)) × Encodes (b.contents x) ((write_bytes m a ws).bytes x)
 
   size_kept : mem_size (write_bytes m a ws) ≡ mem_size m
   size_kept = rw (write_limits m a ws).0
@@ -196,117 +222,143 @@ mod _ {mem : Memory} {m : WMem} {id a n : ℕ} (rel : Placed mem m)
   own x has =
       let old = rel.cell id s.owner x s.found has in
       let cases : (x < a) ⊎ ((a + n ≤ x) ⊎ ((a ≤ x) × (x < a + n))) = omega in
-      (omega (size_kept, old.0), elim cases [
-        inl l ↦ unchanged (inl l) (grind only l) old.1
-      | inr r ↦ elim r [
-          inl hi ↦ unchanged (inr (omega (len, hi))) (grind only hi) old.1
-        | inr mid ↦
-            let eq : a + (x - a) ≡ x = omega mid.0 in
-            subst (λ y. Encodes ((changed s.owner a n bs).contents y) ((write_bytes m a ws).bytes y))
-              eq (inside (x - a) (omega (mid.0, mid.1)))
-        ]
-      ])
+      (omega (size_kept, old.0),
+        elim cases [
+          | inl l ↦ unchanged (inl l) (grind only l) old.1
+          | inr r ↦ elim r [
+            | inl hi ↦ unchanged (inr (omega (len, hi))) (grind only hi) old.1
+            | inr mid ↦
+                let eq : a + (x - a) ≡ x = omega mid.0 in
+                subst
+                  (λ y.
+                    Encodes ((changed s.owner a n bs).contents y) ((write_bytes m a ws).bytes y))
+                  eq (inside (x - a) (omega (mid.0, mid.1)))
+          ]
+        ])
     where
-      unchanged : (x < a) ⊎ (a + length ws ≤ x) → in_range (range a n) x ≡ false
+      unchanged :
+          (x < a) ⊎ (a + length ws ≤ x)
+          → in_range (range a n) x ≡ false
           → Encodes (s.owner.contents x) (m.bytes x)
           → Encodes ((changed s.owner a n bs).contents x) ((write_bytes m a ws).bytes x)
-      unchanged sep out ok = rw (overwrite_outside (range a n) bs s.owner.contents x out,
-          write_outside m a ws x sep) ok
+      unchanged sep out ok =
+          rw (overwrite_outside (range a n) bs s.owner.contents x out, write_outside m a ws x sep)
+            ok
 
-  other : (j : ℕ) (b : Block) (x : ℕ) → j ≢ id → get_elem? mem j ≡ some b
-      → has_address b x ≡ true → NewCell b x
+  other : (j : ℕ) (b : Block) (x : ℕ)
+      → j ≢ id
+      → get_elem? mem j ≡ some b
+      → has_address b x ≡ true
+      → NewCell b x
   other j b x diff found has =
       let old = rel.cell j b x found has in
       let cases : ((x < a) ⊎ (a + length ws ≤ x)) ⊎ ((a ≤ x) × (x < a + n)) = omega len in
-      (omega (size_kept, old.0), elim cases [
-        inl sep ↦ rw (write_outside m a ws x sep) old.1
-      | inr mid ↦
-          let eq : a + (x - a) ≡ x = omega mid.0 in
-          let same : has_address s.owner x ≡ true =
+      (omega (size_kept, old.0),
+        elim cases [
+          | inl sep ↦ rw (write_outside m a ws x sep) old.1
+          | inr mid ↦
+              let eq : a + (x - a) ≡ x = omega mid.0 in
+              let same : has_address s.owner x ≡ true =
                 ap (has_address s.owner) (sym eq) ∙ owns s (x - a) (omega (mid.0, mid.1)) in
-          absurd (diff (rel.separate j id x (rw found has) (rw s.found same)))
-      ])
+              absurd (diff (rel.separate j id x (rw found has) (rw s.found same)))
+        ])
 
   abbrev after : Memory
   after = set mem id (changed s.owner a n bs)
 
-  lookup : (j : ℕ) → get_elem? after j ≡
-      cond (eqb j id) (some (changed s.owner a n bs)) (get_elem? mem j)
+  lookup : (j : ℕ)
+      → get_elem? after j ≡ cond (eqb j id) (some (changed s.owner a n bs)) (get_elem? mem j)
   lookup j = updated_at mem id j s.owner (changed s.owner a n bs) s.found
 
-  was_live : (j x : ℕ) → found_has (get_elem? after j) x ≡ true
-      → found_has (get_elem? mem j) x ≡ true
-  was_live j x has =
-      grind_qf only (has, lookup j, s.found)
+  was_live :
+      (j x : ℕ) → found_has (get_elem? after j) x ≡ true → found_has (get_elem? mem j) x ≡ true
+  was_live j x has = grind_qf only (has, lookup j, s.found)
 
-  preserved : (j : ℕ) (b : Block) (x : ℕ) → get_elem? after j ≡ some b
-      → has_address b x ≡ true → NewCell b x
+  preserved : (j : ℕ) (b : Block) (x : ℕ)
+      → get_elem? after j ≡ some b
+      → has_address b x ≡ true
+      → NewCell b x
   preserved j b x found has =
       let cases : (j ≡ id) ⊎ (j ≢ id) = omega in
       elim cases [
-        inl same ↦
-          let eq : b ≡ changed s.owner a n bs = grind_qf only (same, lookup j, found) in
-          subst (λ c. NewCell c x) (sym eq) (own x (ap (λ c. has_address c x) (sym eq) ∙ has))
-      | inr diff ↦ other j b x diff (grind_qf only (diff, lookup j, found)) has
+        | inl same ↦
+            let eq : b ≡ changed s.owner a n bs = grind_qf only (same, lookup j, found) in
+            subst (λ c. NewCell c x) (sym eq) (own x (ap (λ c. has_address c x) (sym eq) ∙ has))
+        | inr diff ↦ other j b x diff (grind_qf only (diff, lookup j, found)) has
       ]
 
-  pub write_slice : (align : ℕ) → a % align ≡ 0 → 0 < n → s.owner.writable ≡ true
+  pub write_slice : (align : ℕ)
+      → a % align ≡ 0
+      → 0 < n
+      → s.owner.writable ≡ true
       → let next = set mem id (changed s.owner a n bs) in
         (store_bytes mem (pointer_into id a) n align bs ≡ done next)
         × Placed next (write_bytes m a ws)
   write_slice align aligned pos writable =
       let nz : eqb n 0 ≡ false = grind only pos in
       let (pages, limit) = write_limits m a ws in
-      (rw (aligned, nz, access_slice s, writable), record {
-        pages = omega (pages, limit, rel.pages); limit = omega (limit, rel.limit);
-        separate = λ i j x hi hj. rel.separate i j x (was_live i x hi) (was_live j x hj);
-        cell = preserved;
-      })
+      (rw (aligned, nz, access_slice s, writable),
+        record {
+          pages = omega (pages, limit, rel.pages);
+          limit = omega (limit, rel.limit);
+          separate = λ i j x hi hj. rel.separate i j x (was_live i x hi) (was_live j x hj);
+          cell = preserved;
+        })
 
 -- Both copy operations load before they store. Only the second requires
 -- disjoint ranges. In particular the target reads the *old* memory.
-pub copy_slice : {mem : Memory} {m : WMem} {src dst a b n : ℕ}
-    (rel : Placed mem m) (from : Slice mem src a n) (to : Slice mem dst b n)
-    → 0 < n → to.owner.writable ≡ true
+pub copy_slice :
+    {mem : Memory} {m : WMem} {src dst a b n : ℕ} (rel : Placed mem m) (from : Slice mem src a n)
+    (to : Slice mem dst b n)
+    → 0 < n
+    → to.owner.writable ≡ true
     → let p = pointer_into src a in
       let q = pointer_into dst b in
       let payload = snapshot from.owner a n in
       let next = set mem dst (changed to.owner b n payload) in
       (transfer_of copy_bytes q (ptr p) n ≡ some (loading p n (storing q n)))
-        × (load_bytes mem p n 1 ≡ done payload)
-        × (store_bytes mem q n 1 payload ≡ done next)
-        × Placed next (write_bytes m b (read_bytes m a n))
+      × (load_bytes mem p n 1 ≡ done payload)
+      × (store_bytes mem q n 1 payload ≡ done next)
+      × Placed next (write_bytes m b (read_bytes m a n))
 copy_slice {m} {a} {n} rel from to pos writable =
     let (read, image) = read_slice rel from 1 omega pos in
-    let (write, kept) = write_slice rel to (snapshot from.owner a n) (read_bytes m a n)
-          (read_length m a n) image 1 omega pos writable in
+    let (write, kept) =
+      write_slice rel to (snapshot from.owner a n) (read_bytes m a n) (read_length m a n) image 1
+        omega pos writable in
     (refl, read, write, kept)
 
 pub copy_guard : (p q : Pointer) (n : ℕ)
-    → transfer_of copy_nonoverlapping q (ptr p) n ≡
-        cond (overlap (range q.address n) (range p.address n)) none
+    → transfer_of copy_nonoverlapping q (ptr p) n
+      ≡ cond
+          (overlap (range q.address n) (range p.address n))
+          none
           (transfer_of copy_bytes q (ptr p) n)
 copy_guard p q n = by_overlap (overlap (range q.address n) (range p.address n)) refl
   where
-    by_overlap : (v : Bool) → overlap (range q.address n) (range p.address n) ≡ v
-        → transfer_of copy_nonoverlapping q (ptr p) n ≡ cond v none (transfer_of copy_bytes q (ptr p) n)
+    by_overlap : (v : Bool)
+        → overlap (range q.address n) (range p.address n) ≡ v
+        → transfer_of copy_nonoverlapping q (ptr p) n
+          ≡ cond v none (transfer_of copy_bytes q (ptr p) n)
     by_overlap true e = rw e
     by_overlap false e = rw e
 
 -- The address register is the erasure of a specific source pointer.
 -- Nothing infers a block from the number alone.
 abbrev pub Ref : Memory → ℕ → ℕ → Pointer → WVal → Type 0
-Ref mem id n p w =
-    (p.provenance ≡ to_block id) × (w ≡ vi32 p.address) × Slice mem id p.address n
+Ref mem id n p w = (p.provenance ≡ to_block id) × (w ≡ vi32 p.address) × Slice mem id p.address n
 
-pub dereference : {mem : Memory} {m : WMem} {id n : ℕ} {p : Pointer} {w : WVal}
-    (rel : Placed mem m) (r : Ref mem id n p w) (align : ℕ) → p.address % align ≡ 0 → 0 < n
-    → (w ≡ vi32 p.address) × (p.address % W32 + n ≤ mem_size m)
+pub dereference :
+    {mem : Memory} {m : WMem} {id n : ℕ} {p : Pointer} {w : WVal} (rel : Placed mem m)
+    (r : Ref mem id n p w) (align : ℕ)
+    → p.address % align ≡ 0
+    → 0 < n
+    → (w ≡ vi32 p.address)
+      × (p.address % W32 + n ≤ mem_size m)
       × (load_bytes mem p n align ≡ done (snapshot r.2.owner p.address n))
       × Image (snapshot r.2.owner p.address n) (read_bytes m p.address n)
 dereference {mem} {id} {n} {p} rel (provenance, word, s) align aligned pos =
     let exact : p ≡ pointer_into id p.address =
-          ap (λ prov. record { address = p.address; provenance = prov }) provenance in
+      ap (λ prov. record { address = p.address; provenance = prov }) provenance in
     let (addr, bound) = reference rel s pos in
     let (read, image) = read_slice rel s align aligned pos in
     (word, omega (addr, bound), ap (λ q. load_bytes mem q n align) exact ∙ read, image)
@@ -314,52 +366,60 @@ dereference {mem} {id} {n} {p} rel (provenance, word, s) align aligned pos =
 -- A raw read can carry uninitialized bytes. A successful little-endian
 -- number read, on the other hand, determines the target number exactly.
 pub number_read : (m : WMem) (a n : ℕ) (bs : Bytes) (v : ℕ)
-    → Image bs (read_bytes m a n) → read_number little_endian n bs ≡ some v
+    → Image bs (read_bytes m a n)
+    → read_number little_endian n bs ≡ some v
     → read_le m a n ≡ v
 number_read _ _ zero _ _ _ got = cc only got
 number_read m a (suc n) bs v image got =
     let tail : Image (λ i. bs (suc i)) (read_bytes m (a + 1) n) =
-          λ i lt. image (suc i) (omega lt) in
-    head (λ h. number_read m (a + 1) n (λ i. bs (suc i)) h tail) (bs 0) (read_digits n (λ i. bs (suc i))) refl (image 0 omega) got
+      λ i lt. image (suc i) (omega lt) in
+    head (λ h. number_read m (a + 1) n (λ i. bs (suc i)) h tail) (bs 0)
+      (read_digits n λ i. bs (suc i)) refl (image 0 omega) got
   where
-    head : ((h : ℕ) → read_digits n (λ i. bs (suc i)) ≡ some h → read_le m (a + 1) n ≡ h)
+    head :
+        ((h : ℕ) → read_digits n (λ i. bs (suc i)) ≡ some h → read_le m (a + 1) n ≡ h)
         → (b : Byte) (high : Option ℕ) → read_digits n (λ i. bs (suc i)) ≡ high
         → Encodes b (m.bytes a)
-        → bind (byte_number b)
-            (λ low. bind high (λ h. some (low + 256 * h))) ≡ some v
+        → bind (byte_number b) (λ low. bind high λ h. some (low + 256 * h)) ≡ some v
         → read_le m a (suc n) ≡ v
     head _ uninit _ _ _ bad = absurd (cc only bad)
     head _ (byte _ _) none _ _ bad = absurd (cc only bad)
     head ih (byte low _) (some high) eq (small, same) result =
         let upper = ih high eq in
-        let total : low + 256 * high ≡ v = cc only result in
-        omega (upper, small, same, total)
+        let total : low + 256 * high ≡ v = cc only result in omega (upper, small, same, total)
 
 -- A segment may appear anywhere in the loader's sequence. Later
 -- segments must leave this object's bytes alone.
 abbrev pub Clear : Range → List DataSeg → Type 0
 Clear _ [] = Unit {0}
-Clear r (d ∷ ds) =
-    ((end_of r ≤ d.offset) ⊎ (d.offset + length d.bytes ≤ r.start)) × Clear r ds
+Clear r (d ∷ ds) = ((end_of r ≤ d.offset) ⊎ (d.offset + length d.bytes ≤ r.start)) × Clear r ds
 
 abbrev pub Supplies : Block → List DataSeg → Type 0
 Supplies _ [] = ⊥
 Supplies b (d ∷ ds) =
-    ((d.offset ≡ b.addresses.start) × (length d.bytes ≡ b.addresses.size)
-      × Image (from_offset b.addresses.start b.contents) d.bytes × Clear b.addresses ds)
+    ((d.offset ≡ b.addresses.start)
+      × (length d.bytes ≡ b.addresses.size)
+      × Image (from_offset b.addresses.start b.contents) d.bytes
+      × Clear b.addresses ds)
     ⊎ Supplies b ds
 
 untouched : (m : WMem) (r : Range) (ds : List DataSeg) (x : ℕ)
-    → Clear r ds → in_range r x ≡ true → (apply_data m ds).bytes x ≡ m.bytes x
+    → Clear r ds
+    → in_range r x ≡ true
+    → (apply_data m ds).bytes x ≡ m.bytes x
 untouched _ _ [] _ _ _ = refl
 untouched m r (d ∷ ds) x (sep, tail) inside =
-    let outside : (x < d.offset) ⊎ (d.offset + length d.bytes ≤ x) =
-          elim sep [ inl l ↦ inl (grind only (l, inside)) | inr h ↦ inr (grind only (h, inside)) ] in
+    let outside : (x < d.offset) ⊎ (d.offset + length d.bytes ≤ x) = elim sep [
+      | inl l ↦ inl (grind only (l, inside))
+      | inr h ↦ inr (grind only (h, inside))
+    ] in
     untouched (write_bytes m d.offset d.bytes) r ds x tail inside
-      ∙ write_outside m d.offset d.bytes x outside
+    ∙ write_outside m d.offset d.bytes x outside
 
 installed : (lim : MemLimits) (m : WMem) (b : Block) (ds : List DataSeg) (x : ℕ)
-    → AllDataInBounds (some lim) ds → Supplies b ds → has_address b x ≡ true
+    → AllDataInBounds (some lim) ds
+    → Supplies b ds
+    → has_address b x ≡ true
     → (x < lim.min_pages * PAGE_SIZE) × Encodes (b.contents x) ((apply_data m ds).bytes x)
 installed _ _ _ [] _ _ bad _ = absurd bad
 installed lim m b (d ∷ ds) x (_, rest) (inr later) has =
@@ -372,18 +432,20 @@ installed lim m b (d ∷ ds) x (bound, _) (inl (start, size, image, clear)) has 
     let source : b.addresses.start + i ≡ x = omega (pos, start) in
     let target = write_bytes m d.offset d.bytes in
     let eq : (apply_data target ds).bytes x ≡ get_or d.bytes i 0 % 256 =
-          untouched target b.addresses ds x clear inside
-          ∙ ap target.bytes (sym pos) ∙ write_inside m d.offset d.bytes i lt in
-    (omega (bound, lt, pos), rw eq (reduced (b.contents x) (get_or d.bytes i 0)
-        (subst (λ y. Encodes (b.contents y) (get_or d.bytes i 0)) source (image i lt))))
+      untouched target b.addresses ds x clear inside
+      ∙ ap target.bytes (sym pos)
+      ∙ write_inside m d.offset d.bytes i lt in
+    (omega (bound, lt, pos),
+      rw eq (
+        reduced (b.contents x) (get_or d.bytes i 0)
+          (subst (λ y. Encodes (b.contents y) (get_or d.bytes i 0)) source (image i lt))))
 
 data_limits : (m : WMem) (ds : List DataSeg)
     → ((apply_data m ds).pages ≡ m.pages) × ((apply_data m ds).max_pages ≡ m.max_pages)
 data_limits _ [] = (refl, refl)
 data_limits m (d ∷ ds) =
     let (p, q) = write_limits m d.offset d.bytes in
-    let (u, v) = data_limits (write_bytes m d.offset d.bytes) ds in
-    (u ∙ p, v ∙ q)
+    let (u, v) = data_limits (write_bytes m d.offset d.bytes) ds in (u ∙ p, v ∙ q)
 
 abbrev max_pages_of : Option ℕ → ℕ
 max_pages_of mx = elim mx [ none ↦ MAX_WASM_PAGES | some n ↦ n ]
@@ -395,8 +457,11 @@ legal _ none (bound, _) = (bound, omega)
 legal _ (some _) (_, ok) = ok
 
 pub initialize : (mem : Memory) (lim : MemLimits) (ds : List DataSeg)
-    → ValidMemLimits (some lim) → AllDataInBounds (some lim) ds → Disjoint mem
-    → ((i : ℕ) (b : Block) → get_elem? mem i ≡ some b
+    → ValidMemLimits (some lim)
+    → AllDataInBounds (some lim) ds
+    → Disjoint mem
+    → ((i : ℕ) (b : Block)
+        → get_elem? mem i ≡ some b
         → (sid : ℕ) × (b.kind ≡ static sid) × Supplies b ds)
     → Placed mem (init_memory (some lim) ds)
 initialize mem lim ds valid bounded separate supplied =
@@ -404,7 +469,9 @@ initialize mem lim ds valid bounded separate supplied =
     let (p, q) = data_limits initial ds in
     let (lo, hi) = legal lim.min_pages lim.max_pages valid in
     record {
-      pages = omega (p, q, lo); limit = omega (q, hi); separate = separate;
+      pages = omega (p, q, lo);
+      limit = omega (q, hi);
+      separate = separate;
       cell = λ i b x found has.
           let (bound, ok) = installed lim initial b ds x bounded (supplied i b found).2 has in
           (omega (p, bound), ok);
@@ -417,7 +484,7 @@ contents = from_list [ byte 10 no_provenance, byte 20 no_provenance, byte 30 no_
     byte 40 no_provenance, byte 50 no_provenance ]
 
 abbrev object : Block
-object = new_block (static 42) (range 64 5) (λ x. contents (x - 64))
+object = new_block (static 42) (range 64 5) λ x. contents (x - 64)
 
 abbrev limits : MemLimits
 limits = record { min_pages = 1; max_pages = some 1 }
@@ -426,7 +493,7 @@ abbrev segments : List DataSeg
 segments = [
   record { offset = 63; bytes = [ 165 ] },
   record { offset = 64; bytes = [ 10, 20, 30, 40, 50 ] },
-  record { offset = 69; bytes = [ 90 ] }
+  record { offset = 69; bytes = [ 90 ] },
 ]
 
 abbrev loaded : WMem
@@ -440,11 +507,12 @@ payload (suc (suc (suc zero))) _ = (omega, refl)
 payload (suc (suc (suc (suc zero)))) _ = (omega, refl)
 payload (suc (suc (suc (suc (suc i))))) bad = absurd omega
 
-single : (i x : ℕ) → found_has (get_elem? [ object ] i) x ≡ true → i ≡ 0
-single zero _ _ = refl
-single (suc i) _ bad = absurd (cc only bad)
+single : (b : Block) (i x : ℕ) → found_has (get_elem? [ b ] i) x ≡ true → i ≡ 0
+single _ zero _ _ = refl
+single _ (suc i) _ bad = absurd (cc only bad)
 
-supplied : (i : ℕ) (b : Block) → get_elem? [ object ] i ≡ some b
+supplied : (i : ℕ) (b : Block)
+    → get_elem? [ object ] i ≡ some b
     → (sid : ℕ) × (b.kind ≡ static sid) × Supplies b segments
 supplied zero b found =
     let same : b ≡ object = cc only found in
@@ -452,8 +520,9 @@ supplied zero b found =
 supplied (suc _) _ bad = absurd (cc only bad)
 
 initial : Placed [ object ] loaded
-initial = initialize [ object ] limits segments (omega, (omega, omega))
-    (omega, (omega, (omega, tt))) (λ i j x hi hj. single i x hi ∙ sym (single j x hj)) supplied
+initial =
+    initialize [ object ] limits segments (omega, (omega, omega)) (omega, (omega, (omega, tt)))
+      (λ i j x hi hj. single object i x hi ∙ sym (single object j x hj)) supplied
 
 located : (target : Target)
     → perform_memory target (find_static 42) tt [ object ] ≡ done (pointer_into 0 64, [ object ])
@@ -461,8 +530,14 @@ located _ = refl
 
 whole : Slice [ object ] 0 64 5
 whole = record {
-  owner = object; found = refl; live = refl; lower = omega; upper = omega;
-  clear = refl; address = omega; end = omega;
+  owner = object;
+  found = refl;
+  live = refl;
+  lower = omega;
+  upper = omega;
+  clear = refl;
+  address = omega;
+  end = omega;
 }
 
 abbrev original : Slice [ object ] 0 64 4
@@ -471,15 +546,15 @@ original = subslice whole 0 4 omega omega
 abbrev shifted : Slice [ object ] 0 65 4
 shifted = subslice whole 1 4 omega omega
 
-last_byte : (load_bytes [ object ] (pointer_into 0 68) 1 1 ≡ done (snapshot object 68 1))
+last_byte :
+    (load_bytes [ object ] (pointer_into 0 68) 1 1 ≡ done (snapshot object 68 1))
     × Image (snapshot object 68 1) (read_bytes loaded 68 1)
     × (read_bytes loaded 68 1 ≡ [ 50 ])
 unfolding whole subslice
 last_byte =
     let s = subslice shifted 3 1 omega omega in
     let r : Ref [ object ] 0 1 (pointer_into 0 68) (vi32 68) = (refl, refl, s) in
-    let (_, _, read, image) = dereference initial r 1 refl omega in
-    (read, image, refl)
+    let (_, _, read, image) = dereference initial r 1 refl omega in (read, image, refl)
 
 abbrev copied : WMem
 copied = write_bytes loaded 65 (read_bytes loaded 64 4)
@@ -487,7 +562,8 @@ copied = write_bytes loaded 65 (read_bytes loaded 64 4)
 abbrev copied_block : Block
 copied_block = changed object 65 4 (snapshot object 64 4)
 
-overlapping : Placed [ copied_block ] copied
+overlapping :
+    Placed [ copied_block ] copied
     × (read_bytes copied 63 7 ≡ [ 165, 10, 10, 20, 30, 40, 90 ])
     × (copied_block.contents 68 ≡ byte 40 no_provenance)
 unfolding whole subslice
@@ -496,11 +572,12 @@ overlapping = ((copy_slice initial original shifted omega refl).3, refl, refl)
 forbidden : transfer_of copy_nonoverlapping (pointer_into 0 65) (ptr (pointer_into 0 64)) 4 ≡ none
 forbidden = copy_guard (pointer_into 0 64) (pointer_into 0 65) 4
 
-wrong_offset : read_bytes (write_bytes loaded 66 (read_bytes loaded 64 4)) 63 7
-    ≡ [ 165, 10, 10, 20, 30, 40, 90 ] → ⊥
+wrong_offset :
+    read_bytes (write_bytes loaded 66 (read_bytes loaded 64 4)) 63 7
+      ≡ [ 165, 10, 10, 20, 30, 40, 90 ]
+    → ⊥
 wrong_offset bad =
-    let clash : ◌≡◌ {A = ℕ} 40 90 = ap (λ xs. get_or xs 6 0) bad in
-    absurd (omega clash)
+    let clash : ◌≡◌ {A = ℕ} 40 90 = ap (λ xs. get_or xs 6 0) bad in absurd (omega clash)
 
 -- These failures are invisible to a linear-memory bounds check.
 bad_access :
@@ -508,11 +585,12 @@ bad_access :
     × (access [ object ] (pointer_into 0 69) 1 ≡ undefined)
     × (access [ record object { live = false } ] (pointer_into 0 64) 1 ≡ undefined)
     × (access [ record object { holes = [ range 66 1 ] } ] (pointer_into 0 65) 3 ≡ undefined)
-    × (store_bytes [ record object { writable = false } ] (pointer_into 0 64) 1 1 contents ≡ undefined)
+    × (store_bytes [ record object { writable = false } ] (pointer_into 0 64) 1 1 contents
+        ≡ undefined)
 bad_access = (refl, refl, refl, refl, refl)
 
 empty_boundary :
-    (load_bytes [] (pointer_into 0 64) 0 4 ≡ done (λ _. uninit))
+    (load_bytes [] (pointer_into 0 64) 0 4 ≡ done λ _. uninit)
     × (load_bytes [ object ] (pointer_into 0 65) 0 4 ≡ undefined)
     × (store_bytes [ object ] (pointer_into 0 65) 0 4 contents ≡ undefined)
 empty_boundary = ((empty_access [] (pointer_into 0 64) 4 contents refl).0, refl, refl)
@@ -520,9 +598,41 @@ empty_boundary = ((empty_access [] (pointer_into 0 64) 4 contents refl).0, refl,
 -- Loading a stored pointer recovers its provenance from the source
 -- bytes. A partially initialized copy cannot supply an integer.
 abbrev tagged : Block
-tagged = record object { contents = λ x.
-    from_list [ byte 64 (to_block 0), byte 0 (to_block 0), byte 0 (to_block 0),
-                byte 0 (to_block 0), uninit ] (x - 64) }
+tagged = record object {
+  contents = λ x.
+      from_list [ byte 64 (to_block 0), byte 0 (to_block 0), byte 0 (to_block 0),
+          byte 0 (to_block 0), uninit ]
+        (x - 64);
+}
+
+-- A concrete target byte does not initialize the corresponding source byte.
+abbrev tagged_data : List DataSeg
+tagged_data = [ record { offset = 64; bytes = [ 64, 0, 0, 0, 77 ] } ]
+
+tagged_image : Image (from_offset 64 tagged.contents) [ 64, 0, 0, 0, 77 ]
+tagged_image zero _ = (omega, refl)
+tagged_image (suc zero) _ = (omega, refl)
+tagged_image (suc (suc zero)) _ = (omega, refl)
+tagged_image (suc (suc (suc zero))) _ = (omega, refl)
+tagged_image (suc (suc (suc (suc zero)))) _ = tt
+tagged_image (suc (suc (suc (suc (suc i))))) bad = absurd omega
+
+tagged_supply : (i : ℕ) (b : Block)
+    → get_elem? [ tagged ] i ≡ some b
+    → (sid : ℕ) × (b.kind ≡ static sid) × Supplies b tagged_data
+tagged_supply zero b found =
+    let same : b ≡ tagged = cc only found in rw same (42, refl, inl (refl, refl, tagged_image, tt))
+tagged_supply (suc _) _ bad = absurd (cc only bad)
+
+partial_number :
+    let m = init_memory (some limits) tagged_data in
+    Placed [ tagged ] m
+    × (m.bytes 68 ≡ 77)
+    × (read_number little_endian 4 (snapshot tagged 65 4) ≡ none)
+partial_number =
+    (initialize [ tagged ] limits tagged_data (omega, (omega, omega)) (omega, tt)
+        (λ i j x hi hj. single tagged i x hi ∙ sym (single tagged j x hj)) tagged_supply,
+      refl, refl)
 
 copy_tags :
     let moved = changed tagged 65 4 (snapshot tagged 64 4) in
@@ -539,5 +649,6 @@ bad_reference (bad, _, _) = cc only bad
 bad_end : Slice [ object ] 0 66 4 → ⊥
 bad_end s =
     let eq : s.owner ≡ object = cc only s.found in
-    let bound : 66 + 4 ≤ end_of object.addresses = subst (λ b. 66 + 4 ≤ end_of b.addresses) eq s.upper in
+    let bound : 66 + 4 ≤ end_of object.addresses =
+      subst (λ b. 66 + 4 ≤ end_of b.addresses) eq s.upper in
     absurd (omega bound)

@@ -4,7 +4,8 @@
 -- reinterpretation and sign operations need never decode a NaN.
 from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌
 from RattleIeee.Arithmetic use
-    add, div, mul, mul_add, sqrt, sub, ties_even, to_whole, toward_negative, toward_positive
+    add, div, mul, mul_add, sqrt, sub, ties_even, to_whole, toward_negative, toward_positive,
+    toward_zero
 from RattleIeee.Bits use nan_bits, of_bits, to_bits, top
 from RattleIeee.Compare use eq, le, lt, ne
 from RattleIeee.Convert use of_int, rounded
@@ -40,9 +41,9 @@ noncanonical f x = nan_bits f x && not (eqb (x % top f) (to_bits f canonical_nan
 
 abbrev pub allowed_nan : Format → Bool → ℕ → Bool
 allowed_nan f any_quiet x =
-    ltb x (2 * top f) && cond any_quiet
-      (leb (to_bits f canonical_nan) (x % top f))
-      (eqb (x % top f) (to_bits f canonical_nan))
+    ltb x (2 * top f)
+    && cond any_quiet (leb (to_bits f canonical_nan) (x % top f))
+        (eqb (x % top f) (to_bits f canonical_nan))
 
 abbrev pub produces : Outcome → List WVal → Type 0
 produces ill_typed _ = ⊥
@@ -71,8 +72,7 @@ truncate width signed word (fin neg m e) rest =
     let n = m * up e / down e in
     let half = 2 ^ (width - 1) in
     let limit = cond neg (cond signed half 0) (cond signed half (2 ^ width) - 1) in
-    cond (leb n limit)
-      (pushed (word (cond neg ((2 ^ width - n) % 2 ^ width) n)) rest) trap
+    cond (leb n limit) (pushed (word (cond neg ((2 ^ width - n) % 2 ^ width) n)) rest) trap
 
 abbrev pub max64 : Float → Float → Float
 max64 x y =
@@ -96,26 +96,26 @@ compare_float f op a b = pushed (vi32 (cond (op (of_bits f a) (of_bits f b)) 1 0
 abbrev pub eval_numeric : S.Numeric → List WVal → Outcome
 eval_numeric (S.n_f32_const x) rest = pushed (vf32 (x % 2 ^ 32)) rest
 eval_numeric (S.n_f64_const x) rest = pushed (vf64 (x % 2 ^ 64)) rest
-
 eval_numeric S.n_i64_eqz (vi64 a ∷ rest) = pushed (vi32 (cond (eqb (a % 2 ^ 64) 0) 1 0)) rest
 eval_numeric S.n_i32_clz (vi32 a ∷ rest) = pushed (vi32 (32 - size (a % 2 ^ 32))) rest
 eval_numeric S.n_i32_ctz (vi32 a ∷ rest) = pushed (vi32 (count_trailing_zeros 32 a)) rest
 eval_numeric S.n_i64_clz (vi64 a ∷ rest) = pushed (vi64 (64 - size (a % 2 ^ 64))) rest
 eval_numeric S.n_i64_ctz (vi64 a ∷ rest) = pushed (vi64 (count_trailing_zeros 64 a)) rest
 eval_numeric S.n_i64_popcnt (vi64 a ∷ rest) = pushed (vi64 (ones_count 64 a)) rest
+eval_numeric S.n_i32_popcnt (vi32 a ∷ rest) = pushed (vi32 (ones_count 32 a)) rest
 eval_numeric S.n_i64_div_s (vi64 b ∷ vi64 a ∷ rest) =
-    let x = a % 2 ^ 64 in let y = b % 2 ^ 64 in
-    cond (eqb y 0 || (eqb x (2 ^ 63) && eqb y (2 ^ 64 - 1))) trap (pushed (vi64 (modulo (signed64 x /ℤ signed64 y) (2 ^ 64))) rest)
+    let x = a % 2 ^ 64 in
+    let y = b % 2 ^ 64 in
+    cond (eqb y 0 || (eqb x (2 ^ 63) && eqb y (2 ^ 64 - 1))) trap
+      (pushed (vi64 (modulo (signed64 x /ℤ signed64 y) (2 ^ 64))) rest)
 eval_numeric S.n_i64_div_u (vi64 b ∷ vi64 a ∷ rest) =
-    let x = a % 2 ^ 64 in let y = b % 2 ^ 64 in
-    cond (eqb y 0) trap (pushed (vi64 (x / y)) rest)
+    let x = a % 2 ^ 64 in let y = b % 2 ^ 64 in cond (eqb y 0) trap (pushed (vi64 (x / y)) rest)
 eval_numeric S.n_i64_rem_s (vi64 b ∷ vi64 a ∷ rest) =
-    let x = a % 2 ^ 64 in let y = b % 2 ^ 64 in
+    let x = a % 2 ^ 64 in
+    let y = b % 2 ^ 64 in
     cond (eqb y 0) trap (pushed (vi64 (modulo (signed64 x %ℤ signed64 y) (2 ^ 64))) rest)
 eval_numeric S.n_i64_rem_u (vi64 b ∷ vi64 a ∷ rest) =
-    let x = a % 2 ^ 64 in let y = b % 2 ^ 64 in
-    cond (eqb y 0) trap (pushed (vi64 (x % y)) rest)
-
+    let x = a % 2 ^ 64 in let y = b % 2 ^ 64 in cond (eqb y 0) trap (pushed (vi64 (x % y)) rest)
 eval_numeric S.n_f32_eq (vf32 b ∷ vf32 a ∷ rest) =
     compare_float binary32 eq (a % 2 ^ 32) (b % 2 ^ 32) rest
 eval_numeric S.n_f32_ne (vf32 b ∷ vf32 a ∷ rest) =
@@ -140,22 +140,30 @@ eval_numeric S.n_f64_le (vf64 b ∷ vf64 a ∷ rest) =
     compare_float binary64 le (a % 2 ^ 64) (b % 2 ^ 64) rest
 eval_numeric S.n_f64_ge (vf64 b ∷ vf64 a ∷ rest) =
     compare_float binary64 le (b % 2 ^ 64) (a % 2 ^ 64) rest
-
 eval_numeric S.n_f32_abs (vf32 a ∷ rest) = pushed (vf32 (a % 2 ^ 31)) rest
 eval_numeric S.n_f32_neg (vf32 a ∷ rest) = pushed (vf32 (bit_xor (a % 2 ^ 32) (2 ^ 31))) rest
 eval_numeric S.n_f32_floor (vf32 a ∷ rest) =
     unary binary32 binary32 (to_whole toward_negative binary32) (a % 2 ^ 32) rest
-eval_numeric S.n_f32_sqrt (vf32 a ∷ rest) = unary binary32 binary32 (sqrt binary32) (a % 2 ^ 32) rest
+eval_numeric S.n_f32_trunc (vf32 a ∷ rest) =
+    unary binary32 binary32 (to_whole toward_zero binary32) (a % 2 ^ 32) rest
+eval_numeric S.n_f32_nearest (vf32 a ∷ rest) =
+    unary binary32 binary32 (to_whole ties_even binary32) (a % 2 ^ 32) rest
+eval_numeric S.n_f32_ceil (vf32 a ∷ rest) =
+    unary binary32 binary32 (to_whole toward_positive binary32) (a % 2 ^ 32) rest
+eval_numeric S.n_f32_sqrt (vf32 a ∷ rest) =
+    unary binary32 binary32 (sqrt binary32) (a % 2 ^ 32) rest
 eval_numeric S.n_f64_abs (vf64 a ∷ rest) = pushed (vf64 (a % 2 ^ 63)) rest
 eval_numeric S.n_f64_neg (vf64 a ∷ rest) = pushed (vf64 (bit_xor (a % 2 ^ 64) (2 ^ 63))) rest
 eval_numeric S.n_f64_ceil (vf64 a ∷ rest) =
     unary binary64 binary64 (to_whole toward_positive binary64) (a % 2 ^ 64) rest
 eval_numeric S.n_f64_floor (vf64 a ∷ rest) =
     unary binary64 binary64 (to_whole toward_negative binary64) (a % 2 ^ 64) rest
+eval_numeric S.n_f64_trunc (vf64 a ∷ rest) =
+    unary binary64 binary64 (to_whole toward_zero binary64) (a % 2 ^ 64) rest
 eval_numeric S.n_f64_nearest (vf64 a ∷ rest) =
     unary binary64 binary64 (to_whole ties_even binary64) (a % 2 ^ 64) rest
-eval_numeric S.n_f64_sqrt (vf64 a ∷ rest) = unary binary64 binary64 (sqrt binary64) (a % 2 ^ 64) rest
-
+eval_numeric S.n_f64_sqrt (vf64 a ∷ rest) =
+    unary binary64 binary64 (sqrt binary64) (a % 2 ^ 64) rest
 eval_numeric S.n_f32_add (vf32 b ∷ vf32 a ∷ rest) =
     binary binary32 (add binary32) (a % 2 ^ 32) (b % 2 ^ 32) rest
 eval_numeric S.n_f32_sub (vf32 b ∷ vf32 a ∷ rest) =
@@ -176,13 +184,20 @@ eval_numeric S.n_f64_max (vf64 b ∷ vf64 a ∷ rest) =
     binary binary64 max64 (a % 2 ^ 64) (b % 2 ^ 64) rest
 eval_numeric S.n_f64_copysign (vf64 b ∷ vf64 a ∷ rest) =
     pushed (vf64 (a % 2 ^ 63 + (b / 2 ^ 63 % 2) * 2 ^ 63)) rest
-
+eval_numeric S.n_f32_copysign (vf32 b ∷ vf32 a ∷ rest) =
+    pushed (vf32 (a % 2 ^ 31 + (b / 2 ^ 31 % 2) * 2 ^ 31)) rest
 eval_numeric S.n_i32_trunc_f64_s (vf64 a ∷ rest) =
     truncate 32 true vi32 (of_bits binary64 (a % 2 ^ 64)) rest
 eval_numeric S.n_i32_trunc_f64_u (vf64 a ∷ rest) =
     truncate 32 false vi32 (of_bits binary64 (a % 2 ^ 64)) rest
 eval_numeric S.n_i64_trunc_f64_s (vf64 a ∷ rest) =
     truncate 64 true vi64 (of_bits binary64 (a % 2 ^ 64)) rest
+eval_numeric S.n_i64_trunc_f32_s (vf32 a ∷ rest) =
+    truncate 64 true vi64 (of_bits binary32 (a % 2 ^ 32)) rest
+eval_numeric S.n_i64_trunc_f32_u (vf32 a ∷ rest) =
+    truncate 64 false vi64 (of_bits binary32 (a % 2 ^ 32)) rest
+eval_numeric S.n_i64_trunc_f64_u (vf64 a ∷ rest) =
+    truncate 64 false vi64 (of_bits binary64 (a % 2 ^ 64)) rest
 eval_numeric S.n_f32_convert_i64_s (vi64 a ∷ rest) =
     pushed (vf32 (to_bits binary32 (of_int binary32 (signed64 (a % 2 ^ 64))))) rest
 eval_numeric S.n_f32_convert_i64_u (vi64 a ∷ rest) =
@@ -215,23 +230,29 @@ abbrev pub fused_bits : Format → ℕ → ℕ → ℕ → ℕ
 fused_bits f a b c = to_bits f (mul_add f (of_bits f a) (of_bits f b) (of_bits f c))
 
 abbrev pub FusedCall : Format → S.FuncType → List WVal → List WVal → Type 0
-FusedCall f ty (vi64 a ∷ vi64 b ∷ vi64 c ∷ vi32 flag ∷ []) results =
-    (ty ≡ fused_type) × (flag ≡ fused_flag f)
-      × (a < 2 * top f) × (b < 2 * top f) × (c < 2 * top f)
-      × (results ≡ [ vi64 (fused_bits f a b c) ])
+FusedCall f ty [ vi64 a, vi64 b, vi64 c, vi32 flag ] results =
+    (ty ≡ fused_type)
+    × (flag ≡ fused_flag f)
+    × (a < 2 * top f)
+    × (b < 2 * top f)
+    × (c < 2 * top f)
+    × (results ≡ [ vi64 (fused_bits f a b c) ])
 FusedCall _ _ _ _ = ⊥
 
 -- (1 + 2^-23) * (1 - 2^-23) - 1. Rounding the product first loses -2^-46.
 pub cancellation :
-    FusedCall binary32 fused_type [ vi64 0x3f800001, vi64 0x3f7ffffe, vi64 0xbf800000, vi32 1 ]
+    FusedCall binary32 fused_type
+      [ vi64 0x3f800001, vi64 0x3f7ffffe, vi64 0xbf800000, vi32 1 ]
       [ vi64 0xa8800000 ]
 cancellation = (refl, refl, omega, omega, omega, refl)
 
 -- Adding 1.5 * 2^14 rounds to 512ths. Both directions of a half tie
 -- matter because the low bits select a table entry.
-pub half_steps : (rest : List WVal) →
-    (eval_numeric S.n_f32_add (vf32 0x3a800000 ∷ vf32 0x46c00000 ∷ rest) ≡ pushed (vf32 0x46c00000) rest)
-    × (eval_numeric S.n_f32_add (vf32 0x3b400000 ∷ vf32 0x46c00000 ∷ rest) ≡ pushed (vf32 0x46c00002) rest)
+pub half_steps : (rest : List WVal)
+    → (eval_numeric S.n_f32_add (vf32 0x3a800000 ∷ vf32 0x46c00000 ∷ rest)
+        ≡ pushed (vf32 0x46c00000) rest)
+      × (eval_numeric S.n_f32_add (vf32 0x3b400000 ∷ vf32 0x46c00000 ∷ rest)
+          ≡ pushed (vf32 0x46c00002) rest)
 half_steps _ = (refl, refl)
 
 pub underflow :
@@ -242,7 +263,8 @@ underflow = (refl, refl, refl)
 
 pub signed_zero :
     (eval_numeric S.n_f64_max [ vf64 0x8000000000000000, vf64 0 ] ≡ pushed (vf64 0) [])
-    × (eval_numeric S.n_f64_nearest [ vf64 0xbfe0000000000000 ] ≡ pushed (vf64 0x8000000000000000) [])
+    × (eval_numeric S.n_f64_nearest [ vf64 0xbfe0000000000000 ]
+        ≡ pushed (vf64 0x8000000000000000) [])
 signed_zero = (refl, refl)
 
 pub nan_choices :

@@ -58,7 +58,8 @@ pub record Preserves (base size : ℕ) (before after : WMem) : Type 0 where
 
 -- A write outside the saved frame discharges the memory obligation at return.
 pub preserves_write : (m : WMem) (base size a : ℕ) (ws : List ℕ)
-    → m.pages ≤ m.max_pages → (base + size ≤ a) ⊎ (a + length ws ≤ base)
+    → m.pages ≤ m.max_pages
+    → (base + size ≤ a) ⊎ (a + length ws ≤ base)
     → Preserves base size m (write_bytes m a ws)
 preserves_write m base size a ws bound sep =
     let (pages, maximum) = write_limits m a ws in
@@ -66,8 +67,9 @@ preserves_write m base size a ws bound sep =
       grows = omega pages;
       maximum = maximum;
       legal = omega (bound, pages, maximum);
-      same = λ i lo hi. write_outside m a ws i
-        (elim sep [ inl right ↦ inl (omega (right, hi)) | inr left ↦ inr (omega (left, lo)) ]);
+      same = λ i lo hi.
+          write_outside m a ws i
+            (elim sep [ inl right ↦ inl (omega (right, hi)) | inr left ↦ inr (omega (left, lo)) ]);
     }
 
 mod _ {base size : ℕ} {before after : WMem} (safe : Preserves base size before after) where
@@ -316,7 +318,6 @@ mod _ {limits : CompilationConfig} {crates : List CrateCode} {m : WasmModule} {s
   pub compose : {ts : List Ty} {l : Layout ts} {at : ℕ} {ml : Locals}
       → is_asleep world 0 ≡ false
       → Related l at ml (store saved st.mem)
-      → at + l.size ≤ base
       → (run : BodyRun) → Preserves at l.size st.mem run.finish.mem
       → Steps
           (wasm_program_of limits crates)
@@ -327,7 +328,7 @@ mod _ {limits : CompilationConfig} {crates : List CrateCode} {m : WasmModule} {s
             (resume run.finish saved rest run.result)
         × represents link.result run.value (word run.result)
         × Related l at ml (store saved run.finish.mem)
-  compose awake initial _ run safe =
+  compose awake initial run safe =
       let start =
         subst
           (λ tree.
@@ -709,7 +710,7 @@ two_crates =
       same = λ _ _ _. refl;
     } in
     let (mir, wasm, rep, kept) =
-      compose linked initial saved [] 32 next world refl client_ready omega run safe in
+      compose linked initial saved [] 32 next world refl client_ready run safe in
     let path : Steps program (running [ at_node (root caller_body) [] ] world)
         (running [ at_node (ret result) [] ] world) =
       let done = ap root client_returns ∙ root-node (ret result) in
@@ -718,6 +719,11 @@ two_crates =
       receive {m = example} run.finish saved [] 0 1 byte result (vi32 42)
         (icons (w_local_get 1) (icons w_return inil)) refl refl kept refl refl rep in
     (refl, refl, path, refl, refl, join prefix wasm, receive_step, after)
+
+callee_write :
+    Preserves 0 32 initial.mem (write_bytes initial.mem 32 [ 42 ])
+    × ((write_bytes initial.mem 32 [ 42 ]).bytes 32 ≡ 42)
+callee_write = (preserves_write initial.mem 0 32 32 [ 42 ] omega (inl omega), refl)
 
 changed_byte : Preserves 0 32 initial.mem (write_byte initial.mem 31 1) → ⊥
 changed_byte bad = cc only (bad.same 31 omega omega)
