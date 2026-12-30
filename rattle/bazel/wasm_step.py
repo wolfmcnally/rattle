@@ -116,6 +116,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--inputs-file", type=Path)
     parser.add_argument("--step", required=True)
     parser.add_argument("--stage", action="append", default=[])
+    parser.add_argument("--overlay", action="append", default=[])
     parser.add_argument("--collect", action="append", default=[])
     if "--" not in argv:
         parser.error("expected `--` before compiler arguments")
@@ -129,6 +130,12 @@ def main(argv: list[str]) -> int:
     compiler = args.compiler.resolve(strict=True)
     validator = args.validator.resolve(strict=True) if args.validator else None
     stages = [parse_mapping(spec) for spec in args.stage]
+    overlays: list[tuple[Path, Path]] = []
+    for spec in args.overlay:
+        src, sep, dest = spec.partition("=")
+        if not sep or not src or not dest or dest.startswith("/") or ".." in Path(dest).parts:
+            raise ValueError(f"invalid overlay: {spec!r}")
+        overlays.append((Path(src), Path(dest)))
     collects = [parse_mapping(spec) for spec in args.collect]
     compiler_args, dir_map, hashes_orig = rewrite_logic_args(compiler_args)
     dir_prefixes = sorted(dir_map.items(), key=lambda item: len(item[0]), reverse=True)
@@ -155,6 +162,14 @@ def main(argv: list[str]) -> int:
                             dest_rel = canon_prefix + rel[len(orig_prefix) :]
                             break
                 copy_file(execroot / rel, in_dir / dest_rel)
+
+        for src, dest in overlays:
+            if src == dest:
+                continue
+            target = in_dir / dest
+            if target.exists():
+                raise ValueError(f"duplicate overlay destination {dest}")
+            copy_file(execroot / src, target)
 
         for name, src in stages:
             dest = out_dir / name

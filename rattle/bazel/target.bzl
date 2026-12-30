@@ -34,7 +34,7 @@ def is_wasm(ctx):
 def is_wasi(ctx):
     return target_name(ctx) == "wasm32-wasi"
 
-def run_wasm_step(ctx, step, compiler_args, stage_inputs, collect_outputs, extra_inputs = [], transitive_inputs = [], progress_message = None):
+def run_wasm_step(ctx, step, compiler_args, stage_inputs, collect_outputs, extra_inputs = [], transitive_inputs = [], overlays = {}, progress_message = None):
     """Runs one isolated wasm32/wasm32-wasi compiler action via wasm_step.py."""
     wrapper = ctx.actions.args()
     wrapper.add("--compiler", ctx.executable._rattle)
@@ -48,10 +48,12 @@ def run_wasm_step(ctx, step, compiler_args, stage_inputs, collect_outputs, extra
 
     for name in sorted(stage_inputs.keys()):
         wrapper.add("--stage", "%s=%s" % (name, stage_inputs[name].path))
+    for dest in sorted(overlays.keys()):
+        wrapper.add("--overlay", "%s=%s" % (overlays[dest].path, dest))
     for name in sorted(collect_outputs.keys()):
         wrapper.add("--collect", "%s=%s" % (name, collect_outputs[name].path))
 
-    all_inputs = depset(stage_inputs.values() + list(extra_inputs), transitive = transitive_inputs)
+    all_inputs = depset(stage_inputs.values() + overlays.values() + list(extra_inputs), transitive = transitive_inputs)
     inputs_list = ctx.actions.args()
     inputs_list.add_all(all_inputs, expand_directories = True)
     inputs_list.use_param_file("--inputs-file=%s", use_always = True)

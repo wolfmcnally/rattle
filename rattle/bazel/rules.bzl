@@ -375,8 +375,8 @@ def _build_whole(ctx, crate):
 def _binary_impl(ctx):
     if is_wasm(ctx):
         return _wasm_binary_impl(ctx)
-    if ctx.attr.wasm_exports or ctx.attr.scoped_join:
-        fail("`wasm_exports` and `scoped_join` require --//bazel:target=wasm32")
+    if ctx.attr.wasm_exports or ctx.attr.scoped_join or ctx.attr.wasm_modules:
+        fail("`wasm_exports`, `scoped_join`, and `wasm_modules` require --//bazel:target=wasm32")
     if foreign_info(ctx).shims:
         fail("a crate below this program calls foreign code, so the program needs `cc_deps = []`")
 
@@ -487,10 +487,12 @@ _RUNTIME_CONFIG = {
 }
 
 _WASM_BINARY_ATTRIBUTES = {
+    "crate_name": attr.string(doc = "On wasm32, logical crate name override (defaults to the target name)."),
     "scoped_join": attr.bool(doc = "On wasm32, emit a scoped-join module for the threaded host."),
     "separate_contracts": attr.bool(doc = "On wasm32, check a binary's contracts as a separate step before its theorem."),
     "verdict_type_depth": attr.int(doc = "On wasm32, --max-type-depth for the verdict step.", default = 128),
     "wasm_exports": attr.string_list(doc = "On wasm32, export flags passed to verdict before --inspect interface."),
+    "wasm_modules": attr.label_list(doc = "On wasm32, shared module filegroups (src/, specs/, proofs/) staged beside src/main.rt.", allow_files = True),
 }
 
 _library = rule(implementation = _library_impl, attrs = _ATTRIBUTES)
@@ -656,6 +658,88 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
         _conditional_binary(name = name, axioms = axioms, crate = crate, fallback = fallback, image = image, profile = profile, **(common | level | config | proving))
     else:
         _hosted_binary(name = name, crate = crate, image = image, **(common | level | config))
+
+def rattle_wasm_binary(name, crate_name = None, export = "", modules = [], library = False, **kwargs):
+    """Check a closed freestanding wasm32 program or named-export library via canonical rattle_binary."""
+    if library and not export:
+        fail("rattle_wasm_binary with library = True requires non-empty export")
+    wasm_exports = []
+    if export:
+        wasm_exports = ["--library-exports" if library else "--export", export]
+    rattle_binary(
+        name = name,
+        crate_name = crate_name or name,
+        wasm_exports = wasm_exports,
+        wasm_modules = modules,
+        **kwargs
+    )
+
+def rattle_wasm_esm(name, src, out = "bindings.js"):
+    """Bind an import-free Wasm module into a synchronous ESM loader with staging helpers."""
+    native.genrule(
+        name = name,
+        srcs = [src],
+        outs = [out],
+        cmd = """set -euo pipefail
+        (
+            printf 'const bytes = Uint8Array.from(atob("'
+            base64 < "$<" | tr -d '\\r\\n'
+            printf '"), c => c.charCodeAt(0));\\nconst wasm = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;\\nexport default wasm;\\n'
+            printf '%s\\n' 'export function resultError(error, code, details, frames) {
+  const rattle = { code, message: error.message, details };
+  if (frames?.length) rattle.frames = Object.freeze(frames.slice(0, 16));
+  Object.defineProperty(error, "rattle", { value: Object.freeze(rattle) });
+  return error;
+}
+const MAX_SLICE_LEN = 0x7fffffff;
+const MAX_STAGING_BYTES = 0xffff0000;
+function stageBytes(name, input, total) {
+  if (!(input instanceof Uint8Array)) throw new TypeError("input must be a Uint8Array");
+  const put = Object.hasOwn(wasm, name + ".put") && wasm[name + ".put"];
+  const reserve = Object.hasOwn(wasm, name + ".reserve") && wasm[name + ".reserve"];
+  if (typeof put !== "function" || typeof reserve !== "function") {
+    throw new Error("Unknown byte input export " + name);
+  }
+  const inLen = input.length;
+  if (inLen > MAX_SLICE_LEN) {
+    throw new RangeError("Input length " + inLen + " exceeds wasm32 slice limit for " + name);
+  }
+  if (!Number.isInteger(total) || total < inLen || total > MAX_STAGING_BYTES) {
+    throw new RangeError("Staging size " + total + " exceeds wasm32 staging limit for " + name);
+  }
+  if (total > 0) {
+    const cap = reserve(total);
+    if (cap === -1 || (cap >>> 0) < total) {
+      throw new RangeError("Failed to reserve " + total + " staging bytes for " + name);
+    }
+  }
+  for (let i = 0; i < inLen; ++i) put(i, input[i]);
+}
+export function putBytes(name, input) {
+  stageBytes(name, input, input instanceof Uint8Array ? input.length : 0);
+}
+export function callBytes(name, input, outCap) {
+  const fn = Object.hasOwn(wasm, name) && wasm[name];
+  const at = Object.hasOwn(wasm, name + ".at") && wasm[name + ".at"];
+  if (typeof fn !== "function" || fn.length !== 4 || typeof at !== "function") {
+    throw new Error("Unknown byte export " + name);
+  }
+  if (!(input instanceof Uint8Array)) throw new TypeError("input must be a Uint8Array");
+  if (typeof outCap !== "number" || !Number.isInteger(outCap) || outCap < 0 || outCap > MAX_SLICE_LEN) {
+    throw new RangeError("outCap must be an integer in 0.." + MAX_SLICE_LEN + " for " + name);
+  }
+  const inLen = input.length;
+  stageBytes(name, input, inLen + outCap);
+  const written = fn(0, inLen, inLen, outCap) >>> 0;
+  if (written > outCap) {
+    throw new Error("Malformed reply from " + name + ": length " + written + " exceeds capacity " + outCap);
+  }
+  const out = new Uint8Array(written);
+  for (let i = 0; i < written; ++i) out[i] = at(inLen + i);
+  return out;
+}'
+        ) > "$@" """,
+    )
 
 def rattle_exports(name, crate, tags = [], **kwargs):
     """A C library with the functions that `crate` and the crates below it export.
