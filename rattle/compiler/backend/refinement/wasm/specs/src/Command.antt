@@ -2,14 +2,17 @@
 
 -- A command enters through a defined void _start, never the closed i32 main.
 -- The command metadata binds both the immutable page floor and function names.
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌%◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use Ordering, suc, zero, ℕ, ◌+◌, ◌%◌, ◌<◌, ◌≤◌
+from Prim.Native.String use compare
 from RattleBehavior.Behavior use AllowsBy, ExplainsBy, HangingCalls, IsSafe, Ledger, Snapshot, Source, StartsIn, Shows, exited, has_returned
 from RattleBehavior.Budget use mapped_bytes, unmappings
-from RattleDenotation.Platform use Event, Exchange, SystemRequest, replied, requested
+from RattleDenotation.Platform use SystemCall, Event, Exchange, SystemRequest, replied, requested
 from RattleIntegers.Integer use pos
 from RattleMachine.Machine use halted, returned
 from RattleLanguage.Value use Value, fits, to_bits
-from RattleLanguage.Syntax use i32, u8
+from RattleLanguage.Syntax use Ty, default_repr, i32, u8, u32, u64
+from RattleLanguage.Types use instance_of, no_args
+from RattleWasmRefinement.Platform use silent_report
 use RattleMachine.Fairness as Mir
 use RattleWasmRefinement.Hosted as Hosted
 from RattleWasmRefinement.Hosted use Account, Binding, Inputs, Sites, charge, hosted_program_of, hosted_wasm32
@@ -21,7 +24,7 @@ from RattleWasmModel.Semantics use
     w_exited, w_overflowed, w_running
 from RattleWasmModel.Syntax use
     ExportDesc, FuncBody, FuncType, ImportDesc, Instrs, MemLimits, WasmModule, exp_func,
-    exp_mem, icons, imp_func, inil, vt_i32, w_call, w_i32_const, w_local_get, w_memory_grow, w_return, w_unreachable
+    exp_mem, icons, imp_func, inil, vt_i32, vt_i64, w_call, w_i32_const, w_local_get, w_memory_grow, w_nop, w_return, w_unreachable
 from RattleWasmModel.Validate use ValidModule, name_main
 from RattleWasmRefinement.Executable use wasm_ledger, wasm_status
 from native.List use get_elem?, length, take
@@ -583,7 +586,7 @@ one_charge = (refl,
     ((refl, (0, _, refl, refl, omega), refl), (_, refl, refl)),
     ((_, refl, (refl, refl), refl, refl, tt, (_, refl),
       (1, 1, [], refl, (omega, omega, omega, λ bad. absurd (omega bad), λ i h b. absurd (omega (h, b))),
-       omega, refl, inr (refl, refl))), (_, refl, refl)))
+       omega, omega, refl, inr (refl, refl))), (_, refl, refl)))
 
 no_unpaid_growth : checked_step (λ _ _. Hosted.outside) 1 initial_account (growing room) grown → ⊥
 no_unpaid_growth bad = cc only bad.0.1
@@ -665,3 +668,149 @@ diagnostic = record {
 extra_write : (trace : List Event) → Shows (halted (returned (Value.int u8 (pos 0))) [])
     (exited 0) trace → trace ≡ [ requested 0 diagnostic.request, replied 0 diagnostic ] → ⊥
 extra_write _ has_returned bad = cc only bad
+
+-- A one-page charge cannot justify skipping pages before a grow, even
+-- on the failure branch where no physical memory was added.
+oversized : (t : WState example_host) →
+    let m = zero_mem 1 65535 in
+    checked_step (sites Hosted.mapping) 1 (pending Hosted.mapping m)
+      (point m (icons w_memory_grow inil) [ vi32 65534 ]) t → ⊥
+oversized _ ((q, same, _, _, _, _, _, (_, delta, _, stack, _, _, bound, _, _)), _) =
+    let match_q = some-injective _ _ same in
+    let d : delta ≡ 65534 = cc only stack in
+    let too_big : 65534 ≤ 1 = rw (← match_q, d) at bound in omega too_big
+
+reserved_bitmap : Hosted.available larger 0 0 1 → ⊥
+reserved_bitmap available = omega available.0
+
+-- Check the import ABI separately from the host's service implementation.
+abbrev allocate : Binding
+allocate = record {
+  name = "fd_allocate"; slot = 0; params = [ Ty.int u32, Ty.int u64, Ty.int u64 ];
+  result = Hosted.unsigned;
+}
+
+abbrev stop : Binding
+stop = record {
+  name = "proc_exit"; slot = 1; params = [ Ty.int u32 ];
+  result = Hosted.stops (instance_of 9 no_args);
+}
+
+abbrev bindings : Inputs
+bindings = record {
+  limits = record { max_type_depth = 2 };
+  units = [ record {
+    types = [ (9, record {
+      generics = record { parameter_count = 0; terms = [] }; variants = [];
+      repr = default_repr; hides_niche = false;
+    }) ];
+    functions = []; impls = []; statics = []; thread_locals = [];
+  } ];
+  services = λ name. some (record silent_report {
+    exits = elim (compare "proc_exit" name) [ Ordering.eq ↦ true | _ ↦ false ];
+  });
+  bindings = [ (7, allocate), (8, stop) ];
+}
+
+abbrev imports : List Service
+imports = [
+  record { namespace = wasi; field = utf8 "fd_allocate";
+    sig = record { params = [ vt_i32, vt_i64, vt_i64 ]; results = [ vt_i32 ] } },
+  record { namespace = wasi; field = exit_name; sig = exit_sig }
+]
+
+declarations : Hosted.Resolved bindings
+declarations = record { distinct = distinct; declared = declared }
+  where
+    distinct : (a b id : ℕ) (x y : Binding)
+        → get_elem? bindings.bindings a ≡ some (id, x)
+        → get_elem? bindings.bindings b ≡ some (id, y) → a ≡ b
+    distinct zero zero _ _ _ _ _ = refl
+    distinct (suc zero) (suc zero) _ _ _ _ _ = refl
+    distinct zero (suc zero) _ _ _ x y = cc only (x, y)
+    distinct (suc zero) zero _ _ _ x y = cc only (x, y)
+    distinct (suc (suc _)) _ _ _ _ x _ = absurd (cc only x)
+    distinct _ (suc (suc _)) _ _ _ _ y = absurd (cc only y)
+
+    params : (k : ℕ) (t : Ty) → get_elem? allocate.params k ≡ some t → Hosted.parameter t ≡ true
+    params zero t eq = rw (← some-injective (Ty.int u32) t eq)
+    params (suc zero) t eq = rw (← some-injective (Ty.int u64) t eq)
+    params (suc (suc zero)) t eq = rw (← some-injective (Ty.int u64) t eq)
+    params (suc (suc (suc _))) _ eq = absurd (cc only eq)
+
+    status : (k : ℕ) (t : Ty) → get_elem? stop.params k ≡ some t → Hosted.parameter t ≡ true
+    status zero t eq = rw (← some-injective (Ty.int u32) t eq)
+    status (suc _) _ eq = absurd (cc only eq)
+
+    declared : (n id : ℕ) (b : Binding) → get_elem? bindings.bindings n ≡ some (id, b)
+        → ((hosted_program_of bindings).functions id ≡ none)
+          × ((k : ℕ) (t : Ty) → get_elem? b.params k ≡ some t → Hosted.parameter t ≡ true)
+          × Hosted.valid_result (hosted_program_of bindings).declarations b.result
+          × ((row : SystemCall) × (bindings.services b.name ≡ some row) × (row.exits ≡ Hosted.exits b.result))
+    declared zero _ b e =
+        let same : b ≡ allocate = cc only e in rw same (refl, params, tt, (_, refl, refl))
+    declared (suc zero) _ b e =
+        let same : b ≡ stop = cc only e in rw same (refl, status, refl, (_, refl, refl))
+    declared (suc (suc _)) _ _ e = absurd (cc only e)
+
+linked_imports : Imports bindings imports 1
+linked_imports = record { resolves = declarations; typed = typed; bound = bound }
+  where
+    typed : (n id : ℕ) (b : Binding) → get_elem? bindings.bindings n ≡ some (id, b)
+        → (get_elem? imports b.slot ≡ some (imports_as b))
+          × (Hosted.exits b.result ≡ true → b.slot ≡ 1)
+          × (b.slot ≡ 1 → Hosted.exits b.result ≡ true)
+    typed zero _ b e = let same : b ≡ allocate = cc only e in
+        rw same (refl, λ bad. absurd (cc only bad), λ bad. absurd (omega bad))
+    typed (suc zero) _ b e = let same : b ≡ stop = cc only e in
+        rw same (refl, λ _. refl, λ _. refl)
+    typed (suc (suc _)) _ _ e = absurd (cc only e)
+
+    bound : (slot : ℕ) (service : Service) → get_elem? imports slot ≡ some service
+        → (n id : ℕ) × (b : Binding) × (get_elem? bindings.bindings n ≡ some (id, b)) × (b.slot ≡ slot)
+    bound zero _ _ = (0, 7, allocate, refl, refl)
+    bound (suc zero) _ _ = (1, 8, stop, refl, refl)
+    bound (suc (suc _)) _ e = absurd (cc only e)
+
+wrong_exit_slot : Imports bindings imports 0 → ⊥
+wrong_exit_slot p = omega ((p.typed 1 8 stop refl).1 refl)
+
+narrow_offset : Imports bindings [
+    record { namespace = wasi; field = utf8 "fd_allocate";
+      sig = record { params = [ vt_i32, vt_i32, vt_i64 ]; results = [ vt_i32 ] } },
+    imports_as stop ] 1 → ⊥
+narrow_offset p = cc only (p.typed 0 7 allocate refl).0
+
+-- A successful move frees the old page exactly once, just like a release.
+abbrev original : WMem
+original = write_byte (zero_mem 3 3) 1 1
+
+abbrev cleared : WMem
+cleared = write_byte original 1 0
+
+abbrev moved : WMem
+moved = write_byte cleared 2 1
+
+abbrev released_once : Hosted.Operation → WFrame → WMem → ℕ → Type 0
+released_once kind fr m n =
+    let a = pending kind original in
+    Hosted.valid 1 a Hosted.complete fr 0 m m n
+    × ((Hosted.advance_account a Hosted.complete fr 0 m n).ledger.asked unmappings ≡ 1)
+
+release_ok : released_once (Hosted.releasing 2 0) (entry_frame [] (icons w_nop inil)) cleared 0
+release_ok = ((_, refl, (refl, refl), refl, (inil, refl), (refl, refl,
+    (1, 1, refl, refl, omega, omega, omega,
+    (omega, λ i bound. let same : i ≡ 0 = omega bound in rw same),
+    (omega, λ i bound. let same : i ≡ 0 = omega bound in rw same)))), refl)
+
+move_ok : released_once remapping
+    (record (entry_frame [] (icons (w_local_get 3) inil)) {
+      locals = [ vi32 1, vi32 0, vi32 65536, vi32 131072 ];
+    }) moved 131072
+move_ok = ((_, refl, (refl, refl), refl, (3, inil, refl, refl, omega), (refl,
+    (1, 1, refl, refl, omega, omega, omega,
+      (omega, λ i bound. let same : i ≡ 0 = omega bound in rw same),
+      (omega, λ i bound. let same : i ≡ 0 = omega bound in rw same)),
+    refl, (omega, omega, omega, λ e. absurd (omega e),
+      λ i bound _. let same : i ≡ 0 = omega bound in rw same),
+    (omega, λ i bound. let same : i ≡ 0 = omega bound in rw same))), refl)

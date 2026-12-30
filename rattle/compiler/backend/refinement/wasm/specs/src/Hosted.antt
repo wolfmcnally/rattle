@@ -22,7 +22,7 @@ from RattleLanguage.MemoryOp use map_pages
 from RattleLanguage.Options use bind
 from RattleLanguage.Syntax use
     Body, Function, Intrinsic, Statement, Ty, addr, arm, assign, constant, copy, function, i32, i64,
-    i8, intrinsic, local_types, otherwise, return, skip, switch, u32, u64, u8, ◌⨾◌
+    i8, i16, u16, intrinsic, local_types, otherwise, return, skip, switch, u32, u64, u8, ◌⨾◌
 from RattleLanguage.Target use Target
 from RattleLanguage.Types use Concrete, Declarations, same_type, scalar, variants_of
 from RattleLanguage.Value use Pointer, Value, byte, no_provenance, to_bits
@@ -106,9 +106,11 @@ negative_reply : resume unsigned (negsuc 0) ≡ pure (Value.int u32 (pos 4294967
 negative_reply = refl
 
 -- Resolve only the integer and address ABI used by the service boundary.
-abbrev parameter : Ty → Bool
+abbrev pub parameter : Ty → Bool
 parameter (Ty.int u8) = true
 parameter (Ty.int i8) = true
+parameter (Ty.int u16) = true
+parameter (Ty.int i16) = true
 parameter (Ty.int u32) = true
 parameter (Ty.int i32) = true
 parameter (Ty.int u64) = true
@@ -159,7 +161,7 @@ hosted_program_of i = record (linked i) {
   foreign = λ id. dispatch (linked i).declarations (with_id i.bindings id);
 }
 
-abbrev valid_result : Declarations → Reply → Type 0
+abbrev pub valid_result : Declarations → Reply → Type 0
 valid_result d (stops ty) = variants_of d ty ≡ some []
 valid_result _ _ = Unit
 
@@ -278,7 +280,7 @@ advance_account a outside _ _ _ _ = a
 -- An uncommitted tail is available, irrespective of its unobserved bytes.
 abbrev pub available : WMem → ℕ → ℕ → ℕ → Type 0
 available m floor first count =
-    (floor ≤ first)
+    (max 1 floor ≤ first)
     × (first + count ≤ m.max_pages)
     × (first + count ≤ 65535)
     × (count ≡ 32 → first % 32 ≡ 0)
@@ -294,7 +296,7 @@ old_range q floor p k after flag =
     × (get_elem? q.owner.locals k ≡ some (vi32 size))
     × (0 < size)
     × (size < W32)
-    × (floor ≤ first)
+    × (max 1 floor ≤ first)
     × marked q.before first (page_count size) 1
     × marked after first (page_count size) flag
 
@@ -354,6 +356,7 @@ valid floor a growth fr depth m after n =
     × ((first delta : ℕ) × (stk : List WVal) × (fr.stack ≡ vi32 delta ∷ stk)
         × available q.before floor first (page_count q.size)
         × (0 < delta % W32)
+        × (delta % W32 ≤ page_count q.size)
         × (first + page_count q.size ≡ m.pages + delta % W32)
         × (((n ≡ W32 - 1) × (after.pages ≡ m.pages))
             ⊎ ((n ≡ m.pages) × (after.pages ≡ first + page_count q.size))))
@@ -724,3 +727,19 @@ wrong_name :
     dispatch context.declarations (with_id example.bindings 8) args (scalar (Ty.int u32))
     ≡ node fault
 wrong_name = refl
+
+no_null : Borrow (mapped 0).memory (pointer_into 0 0) (vi32 0) 1 1 false → ⊥
+no_null b = omega b.nonnull
+
+misaligned : Borrow (mapped 65537).memory (pointer_into 0 65537) (vi32 65537) 1 4 false → ⊥
+misaligned b = omega b.aligned
+
+readonly : Borrow [ record (new_block pages (range 65536 1) (λ _. byte 0 no_provenance)) {
+        writable = false;
+      } ] (pointer_into 0 65536) (vi32 65536) 1 1 true → ⊥
+readonly b =
+    let id : b.block ≡ 0 = cc only b.live.0 in
+    let found = rw id at b.live.2.found in cc only (found, b.permitted refl)
+
+inhabited_exit : valid_result context.declarations (stops (scalar (Ty.int i32))) → ⊥
+inhabited_exit e = none-ne-some _ e
