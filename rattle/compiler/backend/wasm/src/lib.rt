@@ -406,19 +406,17 @@ pub fn emit(entry: ItemId, units: &[Unit], config: CompilationConfig, target: Ta
     };
     // Named calls and staged slice libraries construct large aggregates before boxing them;
     // pure scalar libraries keep the single 64 KiB page frame layout.
-    let large_stack = named
-        || (!shared
-            && library
-            && slices.is_some()
-            && exports.iter().any(|id| {
-                panics_only_if { ⊥ } {
-                    definitions.get(id).is_some_and(|def| {
-                        panics_only_if { ⊥ } {
-                            def.item().get().parameters.next() != Some(bytes::DOUBLE)
-                        }
-                    })
+    let mut large_stack = named;
+    if !large_stack && !shared && library && slices.is_some() {
+        for id in &exports {
+            if let Some(def) = definitions.get(id) {
+                if def.item().get().parameters.next() != Some(bytes::DOUBLE) {
+                    large_stack = true;
+                    break;
                 }
-            }));
+            }
+        }
+    }
     let start = match target {
         Target::Hosted | Target::Wasi => 32 << 20,
         // Keep large checked stacks below statics, descriptors and staging.
