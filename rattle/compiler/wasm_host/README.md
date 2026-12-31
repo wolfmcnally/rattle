@@ -4,9 +4,13 @@ This directory contains the target-specific hosted compiler modules and staging 
 
 ## Contents
 
-- `manifest.json` — declarative list of the 60 canonical crate roots in `rattle/`, native-only `.rt` files omitted from the single-threaded Wasm host, and hosted overlay `.rt` files under this directory.
-- `stage.py` — standalone staging script that assembles all 62 crates (including `logic_hashes` and the non-self-referential `compiler_source/lib.rt` source-identity stamp plus `rattle/proofs.list` and `rattle/specs.list` from `rattle/library/core/`).
+- `manifest.json` — declarative list of the 59 canonical crate roots in `rattle/`, native-only `.rt` files omitted from the single-threaded Wasm host, and hosted overlay `.rt` files under this directory.
+- `stage.py` — standalone staging script that assembles all 61 crates (including `logic_hashes` and the non-self-referential `compiler_source/lib.rt` source-identity stamp plus `rattle/proofs.list` and `rattle/specs.list` from `rattle/library/core/`).
 - Plain `.rt` hosted modules (`antt/`, `cli/`, `codegen/`, `core/num/bits.rt`, `driver/`, `files/`, `interpreter/`, `known_logic/`, `layout/`, `logic_hashes/`, `pool/`, `rattle/`, `runtime/`).
+
+## Contract Boundary With Native `cli/rattle`
+
+Canonical `rattle/compiler/cli/rattle/src/wasm*.rt` carries `#[never_panics]` annotations checked by native `proofs.rt` and imports `wasm_layout`. The hosted `rattle/wasm*.rt` overlays in this directory extend emission for browser, WASI, and scoped targets using hosted `layout` without weakening native `#[never_panics]` contracts. Both paths remain temporarily separated until the unified Wasm backend (`compiler/backend/wasm/`) replaces them.
 
 ## Standalone Build
 

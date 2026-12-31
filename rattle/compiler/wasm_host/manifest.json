@@ -213,7 +213,6 @@
     "typeck": "rattle/compiler/typeck/src",
     "types": "rattle/compiler/types/src",
     "validation": "rattle/compiler/proving/validation/src",
-    "walk": "rattle/compiler/base/walk/src",
-    "wasm_layout": "rattle/compiler/backend/abi/wasm_layout/src"
+    "walk": "rattle/compiler/base/walk/src"
   }
 }
