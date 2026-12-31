@@ -495,6 +495,8 @@ def wasm_prove_crate(ctx, direct_crates, transitive_interfaces, library_crates, 
     """Proves a crate for wasm32 using hosted wasm32_logic, returning ProofInfo."""
     for dep in ctx.attr.deps:
         if ProofInfo not in dep:
+            if is_program and not ctx.attr.proved:
+                fail("wasm32 binary %s depends on unproved %s; use --//bazel:target=wasm32-wasi for unverified WASI commands" % (ctx.label, dep.label))
             fail("a proved crate can't depend on %s, which isn't proved" % dep.label)
         if ctx.attr.sliced and not dep[ProofInfo].is_sliced:
             fail("a sliced crate can't depend on %s, which isn't sliced" % dep.label)

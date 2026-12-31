@@ -95,8 +95,41 @@ where
         limits: verdict.limits(),
         stack_size,
     };
-    let built = worded_wasm(arguments, wasm_build::build(program))?;
-    Ok(built.bytes)
+    worded_wasm(arguments, wasm_build::build_checked(program))
+}
+
+/// Unified scalar build attempt for explicitly unverified (`--unproved`) freestanding browser
+/// builds. Uses the exact same `wasm_build::build_checked` lowering and encoding path as verified
+/// builds, returning `Ok(None)` only for unsupported-subset errors while propagating lowering
+/// limits and encoding errors.
+#[never_panics]
+pub fn try_build_proved(
+    arguments: &Arguments<'_>,
+    verdict: &WasmVerdict,
+    stack_size: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    let program = wasm_build::Program {
+        crates: verdict.crates(),
+        main: verdict.main(),
+        limits: verdict.limits(),
+        stack_size,
+    };
+    match wasm_build::build_checked(program) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(
+            LowerError::MissingMain
+            | LowerError::UnsupportedStatic
+            | LowerError::UnsupportedGenerics
+            | LowerError::UnsupportedSignature
+            | LowerError::UnsupportedLocalType
+            | LowerError::UnsupportedCall
+            | LowerError::UnsupportedBody,
+        ) => Ok(None),
+        Err(error) => match worded_wasm::<Vec<u8>>(arguments, Err(error)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(message) => Err(message),
+        },
+    }
 }
 
 #[never_panics]

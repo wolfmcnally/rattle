@@ -30,7 +30,7 @@ The crate's name is defined in its Bazel file, and its root is `src/main.rt` or 
 Building a crate also verifies it, including its [`#[test]` functions](../tests/runner/README.md), and the build fails unless every proof checks, apart from any modules that its Bazel file lists as unproved. A passing build prints nothing about its proofs except for any axioms, and `o3 = True` in a binary's rule gives you an optimized executable. A build verifies the whole crate again after each edit, so we have a few ways to iterate faster.
 
 - **Incremental checking**: `bazel run //PACKAGE:NAME.dev` only rechecks what changed, and adding `-- --only PREFIX` narrows it to specific functions. You still need a normal build to verify the whole program.
-- **Skipping proofs**: `proved = False` in a rule skips its proofs and its dependencies' proofs, and a verified crate can't depend on it. `rattle build --unproved` also skips proofs, works without Bazel, and supports `--incremental` and `--watch`. Rattle makes no guarantees for these builds, even for safe code.
+- **Skipping proofs**: `proved = False` in a rule skips its proofs and its dependencies' proofs on native `x86_64-linux` (and for `wasm32` libraries / `--config=wasm32-wasi` commands), and a verified crate can't depend on it. On freestanding `--config=wasm32`, a `rattle_binary` with `proved = False` still checks MIR proofs against proved dependencies while opting into unverified Wasm emission (`--unproved`) and skipping `.dev` target generation. `rattle build --unproved` also skips proofs, works without Bazel, and supports `--incremental` and `--watch`. Rattle makes no guarantees for unverified builds, even for safe code.
 
 ## Starting without proofs
 

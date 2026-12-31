@@ -511,7 +511,18 @@ fn finish_wasm32_verdict(
     if matches!(&target, wasm_backend::Target::SharedSlices { .. }) {
         disk::note("the checked claim is for main only. Shared calls and lane ownership are unverified")?;
     }
-    let bytes = wasm_backend::emit(verdict.main(), verdict.crates(), verdict.limits(), target)?;
+    let bytes = if target == wasm_backend::Target::Browser {
+        match crate::proved::wasm::try_build_proved(
+            arguments,
+            verdict,
+            crate::proved::wasm::WASM_STACK_BYTES,
+        )? {
+            Some(bytes) => bytes,
+            None => wasm_backend::emit(verdict.main(), verdict.crates(), verdict.limits(), target)?,
+        }
+    } else {
+        wasm_backend::emit(verdict.main(), verdict.crates(), verdict.limits(), target)?
+    };
     if threaded {
         disk::note("the checked claim covers the sequential MIR only. Scoped threads, translation and output bytes are unverified")?;
     } else {

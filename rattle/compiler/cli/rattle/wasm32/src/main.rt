@@ -269,15 +269,15 @@ fn print_usage() -> Result<(), String> {
          STEP: interface, codegen-interface, contracts, theorem, verdict\n\
          Proof steps need --logic-hashes FILE and repeated --logic NAME=FOLDER.\n\
          Use fresh out/*.contracts, out/*.theorem and out/client.wasm slots.\n\
-         verdict --scoped-join --emit-wasm uses the Mac host. Threaded execution is unverified.\n\
-         For exports append to verdict --emit-wasm after the theorem paths:\n\
+         verdict --scoped-join ... --emit-wasm --unproved ... uses the Mac host. Threaded execution is unverified.\n\
+         For exports pass --unproved before the theorem paths, then append after the theorem paths:\n\
            (--export NAME | --library-exports NAME,...) --inspect interface OPTIONS src/main.rt\n\
          Shared slices instead: --shared-slices NAME --inspect interface OPTIONS src/main.rt\n\
          Private calls instead: --named-calls NAMES --inspect interface OPTIONS src/main.rt\n\
          Both sections need --target wasm32 matching type depth and matching crate and library names.\n\
          Inspect with --output out/export.rti and the proved direct --interface and --codegen-interface pairs.\n\
-         Other modes with packaged inputs: library-contracts, library-theorem, prove-client, link, project, src/main.rt, --self.\n\
-         Verified verdict --emit-wasm proves WasmIsBuiltFrom on closed freestanding main() -> u8; pass --unproved for unverified emission.\n",
+         Other modes with packaged inputs: library-contracts, library-theorem, prove-client, link [--unproved], project out/client.wasm [--unproved], src/main.rt out/client.wasm [--unproved], --self.\n\
+         Verified verdict --emit-wasm proves WasmIsBuiltFrom on closed freestanding main() -> u8; pass --unproved before --output (and before export/--inspect flags) for unverified emission.\n",
     )
 }
 
