@@ -131,8 +131,7 @@ impl u8 {
 }
 
 impl u16 {
-    #[cold]
-    #[inline(never)]
+    #[inline]
     const fn scatter(self) -> [u8; 2]
         ensures { result ≡ specs.bits.little_endian 2 self }
     {
@@ -141,8 +140,7 @@ impl u16 {
 }
 
 impl u32 {
-    #[cold]
-    #[inline(never)]
+    #[inline]
     const fn scatter(self) -> [u8; 4]
         ensures { result ≡ specs.bits.little_endian 4 self }
     {
@@ -156,8 +154,7 @@ impl u32 {
 }
 
 impl u64 {
-    #[cold]
-    #[inline(never)]
+    #[inline]
     const fn scatter(self) -> [u8; 8]
         ensures { result ≡ specs.bits.little_endian 8 self }
     {

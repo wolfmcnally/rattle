@@ -154,6 +154,12 @@ impl Evaluator<'_> {
                     }));
                 }
                 Rvalue::Intrinsic(mir::Intrinsic::Repeat(_) | mir::Intrinsic::Select(_), _) => {}
+                // The byte-order probe reads two bytes as a little-endian u16.
+                // Keep the normal operand, size and initialization checks below.
+                Rvalue::Intrinsic(mir::Intrinsic::Transmute(from, Ty::Int(IntTy::U16)), _) => {
+                    let bytes = View::Array(Concrete::scalar(Ty::Int(IntTy::U8)), 2);
+                    require(self.types.view(context.concrete(from)?) == bytes, Fault::UnsupportedWasm32Intrinsic)?;
+                }
                 Rvalue::VariantAt(_) | Rvalue::SizeFrom(_) | Rvalue::AlignFrom(_) | Rvalue::IsSame(..)
                 | Rvalue::FunctionPointer(_) | Rvalue::CFunctionPointer(_)
                 | Rvalue::TablePointer(_) | Rvalue::ThreadLocalPointer(_)

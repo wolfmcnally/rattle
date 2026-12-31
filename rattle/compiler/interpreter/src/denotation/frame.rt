@@ -102,18 +102,19 @@ fn physical_arguments(call: &FunctionRef<'_>, terms: &Option<Environment>) -> Ve
 }
 
 /// Instantiate physical wasm32 handles only when every argument belongs to `physical`.
+/// Takes `physical_args` by value so `Frame::enter` introduces no extra slice dereference.
 fn instantiate_physical(
     physical: &mut Option<layout::Types<'_>>,
     generics: &Generics<'_>,
-    physical_args: &[Concrete],
+    physical_args: Vec<Concrete>,
 ) -> Result<Option<Environment>, Outcome> {
     let Some(types) = physical else {
         return Ok(None);
     };
-    if physical_args.len() != generics.parameter_count as usize || !types.owns_all(physical_args) {
+    if physical_args.len() != generics.parameter_count as usize || !types.owns_all(&physical_args) {
         return Ok(None);
     }
-    Ok(Some(or_abort(types.instantiate(generics, physical_args))?))
+    Ok(Some(or_abort(types.instantiate(generics, &physical_args))?))
 }
 
 /// Resolve a wasm32 `size_of` or `align_of` on a term before word erasure.
@@ -277,7 +278,7 @@ impl<'a> Frame<'a> {
             body,
         } = function;
 
-        let physical_terms = instantiate_physical(&mut evaluator.physical, &generics, &physical_args)?;
+        let physical_terms = instantiate_physical(&mut evaluator.physical, &generics, physical_args)?;
         let environment = evaluator.instantiate(&generics, &generic_args)?;
 
         // An ill-typed call faults, even if one of the locals has no layout.

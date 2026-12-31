@@ -11,3 +11,6 @@ impl-KnownLogic-contents_of = record { loop-line = λ now. Unit }
 
 abbrev pub check_all_listed : goal.check_all_listed-given {0}
 check_all_listed = record { loop-pending = λ now. Unit; loop-entry = λ now. Unit }
+
+abbrev pub fs-read_dir : goal.fs-read_dir-given {0}
+fs-read_dir = record { loop-entry = λ now. Unit }

@@ -170,7 +170,8 @@ fn check_all_listed(folder: &str, files: &[&str]) -> Result<(), Error> {
     while let Some(within) = pending.pop() {
         let inside = format!("{folder}/{within}");
         let entries = fs::read_dir(&inside)?;
-        for name in entries {
+        for entry in entries {
+            let name = entry;
             let (path, whole) = (format!("{within}{name}"), format!("{inside}{name}"));
             if fs::is_dir(&whole)? {
                 pending.push(format!("{path}/"));
