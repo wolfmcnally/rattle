@@ -703,7 +703,12 @@ fn push_opener(items: &Items, item: &Item, next: &mut Vec<ItemId>) {
 fn part_with_footprint(definitions: &Definitions, item: &Item) -> Option<Item> {
     let items = definitions.items();
     let mut part = public_part(items, item)?;
-    if let Some(it) = field_order::footprint(items, item, definitions.claims_to_be_library()) {
+    if let Some(it) = field_order::footprint_for(
+        items,
+        item,
+        definitions.claims_to_be_library(),
+        definitions.is_wasm32(),
+    ) {
         part.set_footprint(it);
     }
     Some(part)

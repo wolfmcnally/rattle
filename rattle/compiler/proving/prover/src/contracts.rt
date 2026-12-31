@@ -740,7 +740,10 @@ fn header_declarations(
     }
 
     let (_, declarations) = lowered.into_parts();
-    let (mut named, mut simple_types) = (Vec::new(), SimpleTypes::new());
+    let (mut named, mut simple_types) = (
+        Vec::new(),
+        SimpleTypes::for_target(headers.definitions.is_wasm32()),
+    );
     for (id, declaration) in declarations {
         let sorted = in_field_order(items, id, declaration, &mut simple_types);
         named.push(Named::new(id, name_of(items, id), sorted));

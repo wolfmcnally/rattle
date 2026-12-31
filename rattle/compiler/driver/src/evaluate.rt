@@ -64,7 +64,7 @@ impl Loaded {
         Loaded {
             outputs: HashMap::new(),
             program: PartialProgram::new(scope.computing.limits),
-            simple_types: SimpleTypes::new(),
+            simple_types: SimpleTypes::for_target(scope.definitions.is_wasm32()),
             allowance: None,
             with_chosen_nans: HashSet::new(),
         }

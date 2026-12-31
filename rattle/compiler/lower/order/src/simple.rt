@@ -22,6 +22,7 @@ use types::{
 pub struct SimpleTypes {
     declared: ItemMap,
     seen: HashSet<ItemId>,
+    is_wasm32: bool,
 }
 
 /// A declaration that lacks only its orders.
@@ -43,9 +44,14 @@ struct LaidOut {
 
 impl SimpleTypes {
     pub fn new() -> Self {
+        Self::for_target(false)
+    }
+
+    pub fn for_target(is_wasm32: bool) -> Self {
         SimpleTypes {
             declared: ItemMap::new(CompilationConfig::default()),
             seen: HashSet::new(),
+            is_wasm32,
         }
     }
 
@@ -250,12 +256,17 @@ impl SimpleTypes {
     }
 
     fn lay_out(&self, terms: &TermBuf, ty: mir::Ty) -> Option<LaidOut> {
-        let mut types = Types::new(&self.declared);
-        let concrete = types
-            .instantiate(&closed(terms), &[])
-            .ok()?
-            .resolve(ty)
-            .ok()?;
+        let mut types = if self.is_wasm32 {
+            Types::new_wasm32(&self.declared)
+        } else {
+            Types::new(&self.declared)
+        };
+        let environment = types.instantiate(&closed(terms), &[]).ok()?;
+        let concrete = if self.is_wasm32 {
+            environment.resolve_wasm32(ty).ok()?
+        } else {
+            environment.resolve(ty).ok()?
+        };
         if !types.owns(concrete) {
             return None;
         }

@@ -192,7 +192,7 @@ pub struct Gathering {
 pub type Output = Box<Gathering>;
 
 impl Gathering {
-    pub fn new(item_count: usize, records_reads: bool) -> Output {
+    pub fn new(item_count: usize, records_reads: bool, is_wasm32: bool) -> Output {
         Box::new(Gathering {
             lowered: Lowered::new(),
             failures: Vec::new(),
@@ -201,7 +201,7 @@ impl Gathering {
             } else {
                 None
             },
-            simple_types: SimpleTypes::new(),
+            simple_types: SimpleTypes::for_target(is_wasm32),
             reals: None,
             valued: None,
             ended: Ended::new(item_count),

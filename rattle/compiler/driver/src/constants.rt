@@ -667,7 +667,10 @@ impl<'a> Round<'a> {
         let loaded = &mut Loaded::new(scope);
         for id in &scope.computing.non_constants {
             if let Some(site) = scope.computing.sites.get(id) {
-                let (scratch, empty) = (&mut self.scratch, Gathering::new(1, false));
+                let (scratch, empty) = (
+                    &mut self.scratch,
+                    Gathering::new(1, false, scope.definitions.is_wasm32()),
+                );
                 let out = passes::lower_item(scope, scratch, tested, loaded, &site.member, empty);
                 for failure in out.failures.iter().filter(|it| !it.needs_real_type()) {
                     self.add_errors(site.module, site.start(), failure);

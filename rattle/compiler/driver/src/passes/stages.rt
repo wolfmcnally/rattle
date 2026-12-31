@@ -113,6 +113,7 @@ impl Typed {
 #[derive(Drop)]
 struct Group {
     records_reads: bool,
+    is_wasm32: bool,
     /// One for each batch that has ended.
     ended: Vec<Arc<checked::Checked>>,
     /// For the first that hasn't.
@@ -136,6 +137,7 @@ pub fn lower_batches(
 {
     let mut group = Group {
         records_reads,
+        is_wasm32: scope.definitions.is_wasm32(),
         ended: Vec::with_capacity(batches.len()),
         loaded: Loaded::new(scope),
     };
@@ -179,7 +181,11 @@ pub fn lower_batches(
 impl Group {
     fn next_output(&self, batches: &[Arc<Batch>]) -> Output {
         let next = batches.get(self.ended.len());
-        Gathering::new(next.map_or(0, |it| it.members.len()), self.records_reads)
+        Gathering::new(
+            next.map_or(0, |it| it.members.len()),
+            self.records_reads,
+            self.is_wasm32,
+        )
     }
 
     /// Each item comes with its batch's position.

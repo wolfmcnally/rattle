@@ -101,12 +101,22 @@ pub fn choose(items: &Items, item: &Item, held: &mut SimpleTypes) -> Option<Orde
 
 /// What other crates are told of a simple type that has private fields, if its layout is a promise.
 pub fn footprint(items: &Items, item: &Item, is_library: bool) -> Option<Footprint> {
+    footprint_for(items, item, is_library, false)
+}
+
+/// Target-parameterized version of [`footprint`].
+pub fn footprint_for(
+    items: &Items,
+    item: &Item,
+    is_library: bool,
+    is_wasm32: bool,
+) -> Option<Footprint> {
     let definition = simple::plain_definition(item)?;
     if simple::shows_all(definition) || !bears_on_footprints(item, is_library) {
         return None;
     }
 
-    let mut held = SimpleTypes::new();
+    let mut held = SimpleTypes::for_target(is_wasm32);
     held.add_held(items, item, is_library);
     held.add(item, definition)?;
     held.footprint_of(item.id())

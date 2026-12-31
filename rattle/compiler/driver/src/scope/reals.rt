@@ -243,7 +243,7 @@ pub fn reveal_for_constants(scope: &mut Scope) -> Vec<ItemId> {
 
     // An earlier round may have left one.
     scope.revealed = None;
-    let mut out = Gathering::new(0, true);
+    let mut out = Gathering::new(0, true, scope.definitions.is_wasm32());
     out.reals = Some(Vec::new());
     out = find_each(scope, &functions, out);
     let reals = out.reals.take().unwrap_or(Vec::new());
@@ -379,7 +379,11 @@ fn find_all(context: &Passes, batches: &[Arc<Batch>], pool: &Pool) -> Vec<Found>
 
 fn find(context: &Passes, spare: &SpareTested<'_>, batch: &Arc<Batch>, may_keep: bool) -> Found {
     let (scope, mut scratch, mut tested) = (&context.scope, context.scratches.take(), spare.take());
-    let mut out = Gathering::new(0, matches!(context.mode, Mode::Incremental));
+    let mut out = Gathering::new(
+        0,
+        matches!(context.mode, Mode::Incremental),
+        scope.definitions.is_wasm32(),
+    );
     out.reals = Some(Vec::new());
 
     let (loaded, mut kept) = (&mut Loaded::new(scope), Vec::new());

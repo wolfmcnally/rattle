@@ -496,7 +496,7 @@ impl<'a> Demands<'a, '_, '_> {
     }
 
     fn start_number(&mut self, file: Arc<ParsedFile>, number: Number) -> Step<'a> {
-        let mut out = Gathering::new(0, true);
+        let mut out = Gathering::new(0, true, self.scope.definitions.is_wasm32());
         out.reads = Some(vec![number.id]);
         self.check_number(file, number, out, Arguments::new())
     }
@@ -567,7 +567,7 @@ impl<'a> Demands<'a, '_, '_> {
             Span::new(0, 0),
             elaborated,
             false,
-            Gathering::new(0, false),
+            Gathering::new(0, false, self.scope.definitions.is_wasm32()),
         )
     }
 
@@ -622,7 +622,10 @@ impl<'a> Demands<'a, '_, '_> {
 
         let frame = Frame::LoadedItem(Box::new(lowering), site.member.id);
         Step::Call(
-            Task::Item(site.member.clone(), Gathering::new(1, true)),
+            Task::Item(
+                site.member.clone(),
+                Gathering::new(1, true, self.scope.definitions.is_wasm32()),
+            ),
             frame,
         )
     }
