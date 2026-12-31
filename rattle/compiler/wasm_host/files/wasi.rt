@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Access compiler files through the single-threaded host's Preview 1 preopens.
+//! The host supplies "." and/or single-component mount names, starting at fd 3.
+
+use std::io::{self, ErrorKind};
+
+unsafe extern "C" {
+    fn fd_prestat_get(fd: u32, info: *mut u32) -> u32;
+    fn fd_prestat_dir_name(fd: u32, name: *mut u8, size: u32) -> u32;
+    fn path_open(dir: u32, lookup: u32, name: *const u8, len: u32, flags: u32,
+                 rights: u64, inherit: u64, modes: u32, fd: *mut u32) -> u32;
+    fn path_filestat_get(dir: u32, lookup: u32, name: *const u8, len: u32, stat: *mut u64) -> u32;
+    fn fd_read(fd: u32, buffers: *const u32, count: u32, size: *mut u32) -> u32;
+    fn fd_readdir(fd: u32, buffer: *mut u8, size: u32, cookie: u64, used: *mut u32) -> u32;
+    fn fd_write(fd: u32, buffers: *const u32, count: u32, size: *mut u32) -> u32;
+    fn fd_seek(fd: u32, offset: i64, whence: u32, position: *mut u64) -> u32;
+    fn fd_close(fd: u32) -> u32;
+}
+
+fn result(code: u32) -> io::Result<()> {
+    let kind = match code {
+        0 => return Ok(()),
+        // As in Disk, a directory in place of a file or the reverse counts as missing.
+        31 | 44 | 54 => ErrorKind::NotFound,
+        2 | 76 => ErrorKind::PermissionDenied,
+        20 => ErrorKind::AlreadyExists,
+        _ => ErrorKind::Other,
+    };
+    Err(kind.into())
+}
+
+#[partial]
+#[unconfined]
+fn relative(path: &str) -> io::Result<(u32, &str)> {
+    if path.as_bytes().contains(&0) || path.split('/').any(|part| part.is_empty() || part == ".." || part == ".") {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mount = path.split_once('/');
+    let mut root = None;
+    let mut dir = 3u32;
+    loop {
+        // Preview 1 writes the directory tag at 0 and the name length at 4.
+        let mut info = [0u32; 2];
+        let code = unsafe { fd_prestat_get(dir, info.as_mut_ptr()) };
+        if code == 8 {
+            return root.map(|fd| (fd, path)).ok_or_else(|| ErrorKind::PermissionDenied.into());
+        }
+        result(code)?;
+        if info[0] & 255 != 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let mut name = Vec::new();
+        name.try_reserve_exact(info[1] as usize).map_err(|_| ErrorKind::OutOfMemory)?;
+        name.resize(info[1] as usize, 0u8);
+        // The writable slice is exactly the reported length.
+        result(unsafe { fd_prestat_dir_name(dir, name.as_mut_slice().as_mut_ptr(), info[1]) })?;
+        if name.as_slice() == b"." {
+            root = Some(dir);
+        } else if let Some((prefix, rest)) = mount {
+            if name.as_slice() == prefix.as_bytes() {
+                return Ok((dir, rest));
+            }
+        }
+        dir = dir.checked_add(1).ok_or(ErrorKind::InvalidData)?;
+    }
+}
+
+/// File type in Preview 1. Only NOENT means the path is absent.
+#[partial]
+#[unconfined]
+fn file_type(path: &str) -> io::Result<Option<u8>> {
+    let (dir, name) = relative(path)?;
+    // filestat is 64 bytes with the filetype tag at offset 16. Do not follow symlinks.
+    let mut stat = [0u64; 8];
+    let code = unsafe {
+        path_filestat_get(dir, 0, name.as_bytes().as_ptr(), name.len() as u32, stat.as_mut_ptr())
+    };
+    if code == 44 {
+        return Ok(None);
+    }
+    result(code)?;
+    match stat[2] as u8 {
+        kind @ (3 | 4) => Ok(Some(kind)),
+        _ => Err(ErrorKind::InvalidData.into()),
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn exists(path: &str) -> io::Result<bool> {
+    Ok(file_type(path)?.is_some())
+}
+
+#[partial]
+#[unconfined]
+pub fn is_file(path: &str) -> io::Result<bool> {
+    Ok(file_type(path)? == Some(4))
+}
+
+/// Reject vanished entries and links instead of silently omitting them from the logic check.
+#[partial]
+#[unconfined]
+pub fn is_dir(path: &str) -> io::Result<bool> {
+    Ok(file_type(path)?.ok_or(ErrorKind::NotFound)? == 3)
+}
+
+pub struct File(u32);
+
+impl Drop for File {
+    #[unconfined]
+    fn drop(&mut self) {
+        // Error paths still release their own descriptor.
+        unsafe { fd_close(self.0); }
+    }
+}
+
+impl File {
+    #[partial]
+    #[unconfined]
+    fn open(path: &str, flags: u32, rights: u64) -> io::Result<Self> {
+        let (dir, name) = relative(path)?;
+        if flags & 1 != 0 && (!path.starts_with("out/") || name == path) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let mut fd = 0u32;
+        // Borrow the path for this call only. Request no inheritable rights.
+        let code = unsafe {
+            path_open(dir, 0, name.as_bytes().as_ptr(), name.len() as u32, flags, rights, 0, 0, &raw mut fd)
+        };
+        result(code)?;
+        Ok(File(fd))
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn open_proof(path: &str) -> io::Result<Self> {
+        Self::open(path, 0, 2 | 4) // FD_READ | FD_SEEK
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn create_new(path: &str) -> io::Result<Self> {
+        Self::open(path, 1 | 4, 64) // CREAT | EXCL, FD_WRITE
+    }
+
+    #[unconfined]
+    pub fn close(self) -> io::Result<()> {
+        let fd = self.0;
+        std::mem::forget(self);
+        result(unsafe { fd_close(fd) })
+    }
+
+    #[unconfined]
+    pub fn end(&mut self) -> io::Result<u64> {
+        let mut position = 0u64;
+        result(unsafe { fd_seek(self.0, 0, 2, &raw mut position) })?;
+        Ok(position)
+    }
+
+    #[unconfined]
+    pub fn seek(&mut self, at: u64) -> io::Result<()> {
+        let offset = i64::try_from(at).map_err(|_| ErrorKind::InvalidData)?;
+        let mut position = 0u64;
+        result(unsafe { fd_seek(self.0, offset, 0, &raw mut position) })?;
+        if position != at {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    #[partial]
+    #[unconfined]
+    fn read_some(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // One wasm32 iovec. The buffer is live and disjoint from count and iovec.
+        let iov = [buffer.as_mut_ptr().addr() as u32, buffer.len() as u32];
+        let mut count = 0u32;
+        loop {
+            let code = unsafe { fd_read(self.0, iov.as_ptr(), 1, &raw mut count) };
+            if code != 27 {
+                result(code)?;
+                return Ok(count as usize);
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn read_exact(&mut self, mut bytes: &mut [u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let n = self.read_some(bytes)?;
+            if n == 0 {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            bytes = bytes.get_mut(n..).ok_or(ErrorKind::InvalidData)?;
+        }
+        Ok(())
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        Self::send(self.0, bytes)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn send(fd: u32, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let iov = [bytes.as_ptr().addr() as u32, bytes.len() as u32];
+            let mut count = 0u32;
+            // The host borrows the iovec and its immutable bytes until it returns.
+            let code = unsafe { fd_write(fd, iov.as_ptr(), 1, &raw mut count) };
+            if code == 27 {
+                continue;
+            }
+            result(code)?;
+            if count == 0 {
+                return Err(ErrorKind::WriteZero.into());
+            }
+            bytes = bytes.get(count as usize..).ok_or(ErrorKind::InvalidData)?;
+        }
+        Ok(())
+    }
+}
+
+/// Borrow the host's diagnostic stream without taking ownership of it.
+#[partial]
+#[unconfined]
+pub fn stderr(text: &str) -> io::Result<()> {
+    File::send(2, text.as_bytes())
+}
+
+/// Borrow the host's output stream without taking ownership of it.
+#[partial]
+#[unconfined]
+pub fn stdout(text: &str) -> io::Result<()> {
+    File::send(1, text.as_bytes())
+}
+
+#[partial]
+#[unconfined]
+pub fn read(path: &str) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path, 0, 2)?;
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        let count = file.read_some(&mut buffer)?;
+        if count == 0 {
+            file.close()?;
+            return Ok(bytes);
+        }
+        let chunk = buffer.get(..count).ok_or(ErrorKind::InvalidData)?;
+        bytes.try_reserve(chunk.len()).map_err(|_| ErrorKind::OutOfMemory)?;
+        bytes.extend_from_slice(chunk);
+    }
+}
+
+/// The proof library walk needs every entry, including files absent from its manifest.
+#[partial]
+#[unconfined]
+pub fn read_dir(path: &str) -> io::Result<Vec<String>> {
+    let dir = File::open(path, 2, 1 << 14)?; // DIRECTORY, FD_READDIR
+    let mut names = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let mut cookie = 0u64;
+    loop {
+        let mut used = 0u32;
+        // Preview 1 borrows this entire buffer and the separate count slot.
+        let code = unsafe {
+            fd_readdir(dir.0, buffer.as_mut_ptr(), buffer.len() as u32, cookie, &raw mut used)
+        };
+        if code == 27 {
+            continue;
+        }
+        result(code)?;
+        if used == 0 {
+            break;
+        }
+        let mut rest = buffer.get(..used as usize).ok_or(ErrorKind::InvalidData)?;
+        let before = cookie;
+        // A 24-byte dirent followed by a byte string. Retry a truncated final
+        // entry from the last complete cookie. Never skip an oversized name.
+        while let Some(header) = rest.get(..24) {
+            let next = u64::from_le_bytes(header[..8].try_into().map_err(|_| ErrorKind::InvalidData)?);
+            let len = u32::from_le_bytes(header[16..20].try_into().map_err(|_| ErrorKind::InvalidData)?);
+            let data = &rest[24..];
+            let Some(bytes) = data.get(..len as usize) else { break; };
+            if cookie == next || bytes.is_empty() || bytes.contains(&0) || bytes.contains(&b'/') {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            cookie = next;
+            let name = std::str::from_utf8(bytes).map_err(|_| ErrorKind::InvalidData)?;
+            if name != "." && name != ".." {
+                names.push(String::from(name));
+            }
+            rest = &data[bytes.len()..];
+        }
+        if cookie == before || (!rest.is_empty() && used as usize != buffer.len()) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+    }
+    dir.close()?;
+    Ok(names)
+}

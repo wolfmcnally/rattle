@@ -1,0 +1,755 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Check a client, its optional libraries (including upstream standard libraries)
+//! and the closed wasm32 program.
+#![targets("wasm32")]
+#![total(derives)]
+
+mod argv;
+mod wasm;
+mod support;
+mod inputs;
+mod build;
+mod ids;
+mod proofs;
+mod sources;
+use cli::arguments::{Arguments, Step};
+
+fn main() -> u8 {
+    if failed() {
+        argv::failure();
+    }
+    0
+}
+
+/// Keep the owned error, its rendering and its destruction on the same side of the call.
+fn failed() -> bool {
+    if let Err(error) = run() {
+        let _ = cli::disk::diagnostic(&format!("Error: {error:?}\n"));
+        true
+    } else {
+        false
+    }
+}
+
+fn make_command(
+    common: &[String],
+    library_crates: &str,
+    step: &str,
+    name: &str,
+    items: &[&str],
+) -> Vec<String> {
+    let mut a = vec![
+        step.to_string(),
+        String::from("--crate-name"),
+        name.to_string(),
+        String::from("--library-crates"),
+        String::from(library_crates),
+    ];
+    a.extend_from_slice(common);
+    a.extend(items.iter().map(|x| x.to_string()));
+    a
+}
+
+fn parse_export<'a>(flag: &str, names: &'a str) -> Result<(&'a str, bool), String> {
+    match flag {
+        "--export" => Ok((names, false)),
+        "--library-exports" => Ok((names, true)),
+        _ => Err("expected --export or --library-exports".into()),
+    }
+}
+
+fn parse_library_name(word: &str) -> Result<&str, String> {
+    let name = cli::arguments::parse_name(word)?;
+    if matches!(name, "core" | "sample") {
+        return Err("reserved library name".into());
+    }
+    Ok(name)
+}
+
+/// Only genuine upstream standard-library crates may carry `--library-crates`
+/// privileges (intrinsics, lang items, and non-passed-on transitive contracts).
+fn parse_std_lib_name(word: &str) -> Result<&str, String> {
+    let name = parse_library_name(word)?;
+    if !matches!(name, "global" | "alloc" | "arena" | "os" | "access" | "heap" | "std") {
+        return Err(format!("crate `{name}` is not an allowed standard library crate"));
+    }
+    Ok(name)
+}
+
+fn push_unique<'a>(list: &mut Vec<&'a str>, name: &'a str, label: &str) -> Result<(), String> {
+    if list.iter().any(|existing| *existing == name) {
+        return Err(format!("duplicate {label} `{name}`"));
+    }
+    list.push(name);
+    Ok(())
+}
+
+fn format_library_crates(std_libs: &[&str]) -> String {
+    let mut out = String::from("core");
+    for name in std_libs {
+        out.push(',');
+        out.push_str(name);
+    }
+    out
+}
+
+fn append_direct_dep_args(cmd: &mut Vec<String>, deps: &[&str], with_contracts: bool) {
+    for dep in deps {
+        cmd.push(String::from("--interface"));
+        cmd.push(format!("out/deps/{dep}.rti"));
+        cmd.push(String::from("--codegen-interface"));
+        cmd.push(format!("out/deps/{dep}.rtc"));
+        if with_contracts {
+            cmd.push(String::from("--contracts"));
+            cmd.push(format!("out/deps/{dep}.contracts"));
+        }
+    }
+}
+
+fn append_extra_contracts(cmd: &mut Vec<String>, deps: &[&str], extra: &[&str]) -> Result<(), String> {
+    for name in extra {
+        if deps.iter().any(|d| *d == *name) {
+            return Err(format!("extra contracts crate `{name}` is already a direct dependency"));
+        }
+        cmd.push(String::from("--contracts"));
+        cmd.push(format!("out/deps/{name}.contracts"));
+    }
+    Ok(())
+}
+
+fn read_antt_list(path: &str, allowed_prefix: &str, allow_empty: bool) -> Result<Vec<String>, String> {
+    if !path.starts_with("out/") || path.contains("..") {
+        return Err(format!("error: list path `{path}` must stay under `out/`"));
+    }
+    let text = String::from_utf8(cli::disk::read(path)?)
+        .map_err(|_| format!("error: {path} is not UTF-8"))?;
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((_, file_path)) = line.split_once('=') else {
+            return Err(format!("error: expected NAME=PATH in {path}"));
+        };
+        if !file_path.starts_with(allowed_prefix) || file_path.contains("..") {
+            return Err(format!("error: antt path `{file_path}` escapes `{allowed_prefix}`"));
+        }
+        out.push(String::from(line));
+    }
+    if out.is_empty() && !allow_empty {
+        return Err(format!("error: empty antt list {path}"));
+    }
+    Ok(out)
+}
+
+#[derive(Drop)]
+struct ParsedFlags<'a> {
+    deps: Vec<&'a str>,
+    std_libs: Vec<&'a str>,
+    extra_contracts: Vec<&'a str>,
+    theorems: Vec<&'a str>,
+    unproved: Vec<&'a str>,
+    sliced: bool,
+    max_type_depth: Option<&'a str>,
+    antt_list: Option<&'a str>,
+    spec_list: Option<&'a str>,
+    export: Option<(&'a str, bool)>,
+    private_u32_swap: bool,
+}
+
+/// Parse graph, upstream-library, and export flags for each subcommand.
+fn parse_flags<'a>(
+    words: &'a [String],
+    allow_export: bool,
+    allow_theorems: bool,
+    allow_extra_contracts: bool,
+    allow_sliced_unproved: bool,
+    allow_lists: bool,
+) -> Result<ParsedFlags<'a>, String> {
+    let mut parsed = ParsedFlags {
+        deps: Vec::new(),
+        std_libs: Vec::new(),
+        extra_contracts: Vec::new(),
+        theorems: Vec::new(),
+        unproved: Vec::new(),
+        sliced: false,
+        max_type_depth: None,
+        antt_list: None,
+        spec_list: None,
+        export: None,
+        private_u32_swap: false,
+    };
+    let mut i = 0usize;
+    while i < words.len() {
+        let flag = words[i].as_str();
+        if flag == "--sliced" && allow_sliced_unproved {
+            if parsed.sliced {
+                return Err("duplicate `--sliced`".into());
+            }
+            parsed.sliced = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--private-u32-swap" && allow_export {
+            if parsed.private_u32_swap {
+                return Err("duplicate `--private-u32-swap`".into());
+            }
+            parsed.private_u32_swap = true;
+            i += 1;
+            continue;
+        }
+        let Some(value) = words.get(i + 1) else {
+            return Err(format!("missing argument after `{flag}`"));
+        };
+        match flag {
+            "--dep" => push_unique(&mut parsed.deps, parse_library_name(value)?, "dependency")?,
+            "--std-lib-crate" => {
+                push_unique(&mut parsed.std_libs, parse_std_lib_name(value)?, "std-lib-crate")?;
+            }
+            "--extra-contracts" if allow_extra_contracts => {
+                push_unique(
+                    &mut parsed.extra_contracts,
+                    parse_std_lib_name(value)?,
+                    "extra-contracts",
+                )?;
+            }
+            "--theorem" if allow_theorems => {
+                push_unique(&mut parsed.theorems, parse_library_name(value)?, "theorem")?;
+            }
+            "--unproved-module" if allow_sliced_unproved => {
+                push_unique(&mut parsed.unproved, value.as_str(), "unproved-module")?;
+            }
+            "--max-type-depth" => {
+                if parsed.max_type_depth.is_some() {
+                    return Err("duplicate `--max-type-depth`".into());
+                }
+                parsed.max_type_depth = Some(value.as_str());
+            }
+            "--antt-list" if allow_lists => {
+                if parsed.antt_list.is_some() {
+                    return Err("duplicate `--antt-list`".into());
+                }
+                parsed.antt_list = Some(value.as_str());
+            }
+            "--spec-list" if allow_lists => {
+                if parsed.spec_list.is_some() {
+                    return Err("duplicate `--spec-list`".into());
+                }
+                parsed.spec_list = Some(value.as_str());
+            }
+            "--export" | "--library-exports" if allow_export => {
+                if parsed.export.is_some() {
+                    return Err("duplicate export option".into());
+                }
+                parsed.export = Some(parse_export(flag, value)?);
+            }
+            _ => return Err(format!("unexpected option `{flag}`")),
+        }
+        i += 2;
+    }
+    Ok(parsed)
+}
+
+/// A later word may be an option's value.
+fn asks_for_help(words: &[String]) -> bool {
+    words.iter().take(2).any(|word| word.as_str() == "--help")
+}
+
+fn print_usage() -> Result<(), String> {
+    cli::disk::stdout(
+        "Hosted Rattle (wasm32, one thread)\n\
+         rattle STEP --target wasm32 --crate-name NAME --output FILE [OPTIONS] INPUT...\n\
+         build-wasi interface OPTIONS SOURCE  (unverified, writes out/NAME.rti, .rtc and .rtu)\n\
+         link-wasi MAIN_CRATE UNIT.rtu ...  (unverified, writes out/client.wasm)\n\
+         STEP: interface, codegen-interface, contracts, theorem, verdict\n\
+         Proof steps need --logic-hashes FILE and repeated --logic NAME=FOLDER.\n\
+         Use fresh out/*.contracts, out/*.theorem and out/client.wasm slots.\n\
+         For staged slices only, --library-exports accepts --private-u32-swap before --inspect.\n\
+         verdict --scoped-join --emit-wasm uses the Mac host. Threaded execution is unverified.\n\
+         For exports append to verdict --emit-wasm after the theorem paths:\n\
+           (--export NAME | --library-exports NAME,...) --inspect interface OPTIONS src/main.rt\n\
+         Shared slices instead: --shared-slices NAME --inspect interface OPTIONS src/main.rt\n\
+         Private calls instead: --named-calls NAMES --private-u32-swap --inspect interface OPTIONS src/main.rt\n\
+         Both sections need --target wasm32 matching type depth and matching crate and library names.\n\
+         Inspect with --output out/export.rti and the proved direct --interface and --codegen-interface pairs.\n\
+         Other modes with packaged inputs: library-contracts, library-theorem, prove-client, link, project, src/main.rt, --self.\n\
+         The verdict checks closed MIR. Wasm translation and bytes are unverified.\n",
+    )
+}
+
+// Arguments::parse accepts options shared across native steps, including last-value
+// overrides. Limit the two sections before any proof, cache or source access.
+fn export_section(words: &[String], inspect: bool) -> Result<Arguments<'_>, String> {
+    let mut seen = Vec::new();
+    let mut args = words.iter().skip(1);
+    while let Some(word) = args.next() {
+        let flag = word.as_str();
+        if flag.is_empty() || flag.starts_with("@") {
+            return Err("expected explicit input paths".into());
+        }
+        if !flag.starts_with("-") {
+            if inspect && args.next().is_some() {
+                return Err("the inspection source must come last".into());
+            }
+            continue;
+        }
+        match flag {
+            "--target" | "--threads" | "--crate-name" | "--library-crates"
+            | "--output" | "--max-type-depth" => push_unique(&mut seen, flag, "option")?,
+            "--emit-wasm" if !inspect => {
+                push_unique(&mut seen, flag, "option")?;
+                continue;
+            }
+            "--logic-hashes" | "--checked-logic" if !inspect => push_unique(&mut seen, flag, "option")?,
+            "--logic" if !inspect => {}
+            "--interface" | "--codegen-interface" if inspect => {}
+            _ => return Err(format!("unsupported export option `{flag}`")),
+        }
+        let Some(value) = args.next() else {
+            return Err(format!("missing value for `{flag}`"));
+        };
+        if value.is_empty() || value.starts_with("-") || value.starts_with("@") {
+            return Err(format!("invalid value for `{flag}`"));
+        }
+    }
+    let parsed = Arguments::parse(words)?;
+    if !parsed.is_wasm32 || !matches!(parsed.threads, None | Some(1)) {
+        return Err("exports require wasm32 and one thread".into());
+    }
+    Ok(parsed)
+}
+
+fn run_export(args: &[String], split: usize) -> Result<(), String> {
+    let (flag, names, rest, private_u32_swap) = match &args[split..] {
+        [flag, names, swap, rest @ ..] if (flag == "--named-calls" || flag == "--library-exports")
+            && swap == "--private-u32-swap" =>
+            (flag, names, rest, true),
+        [flag, names, rest @ ..] => (flag, names, rest, false),
+        _ => return Err("expected export flag and names".into()),
+    };
+    let named = private_u32_swap && flag == "--named-calls";
+    let [marker, step, ..] = rest else { return Err("expected --inspect interface".into()); };
+    let shared = flag == "--shared-slices";
+    if shared && (names.is_empty() || names.contains(',')) {
+        return Err("expected one shared slice export".into());
+    }
+    let export = if named || shared { (names.as_str(), true) } else { parse_export(flag, names)? };
+    if marker != "--inspect" || step != "interface" || (!export.1 && names.contains(",")) {
+        return Err("expected --export NAME or --library-exports NAMES followed by --inspect interface".into());
+    }
+    let mut exports = Vec::new();
+    for name in names.split(',') {
+        push_unique(&mut exports, cli::arguments::parse_name(name)?, "export")?;
+    }
+    let verdict = export_section(&args[..split], false)?;
+    let inspect = export_section(&rest[1..], true)?;
+    if !verdict.writes_wasm || verdict.inputs.first().copied() != Some("out/core.theorem")
+        || verdict.inputs.last().copied() != Some("out/client.theorem")
+        || verdict.inputs.iter().any(|path| !path.ends_with(".theorem"))
+    {
+        return Err("expected --emit-wasm and theorems from out/core.theorem through out/client.theorem".into());
+    }
+    let [source] = inspect.inputs.as_slice() else {
+        return Err("expected one inspection source".into());
+    };
+    if (*source != "src/main.rt" && !source.ends_with("/src/main.rt"))
+        || inspect.output != "out/export.rti"
+        || inspect.interfaces.is_empty() || inspect.interfaces.len() != inspect.codegen_interfaces.len()
+        || inspect.library_crates.as_slice() != verdict.library_crates.as_slice()
+        || inspect.crate_name != verdict.crate_name
+    {
+        return Err("expected matching client, direct interface pairs, --output out/export.rti and final src/main.rt".into());
+    }
+    let mut libraries = Vec::new();
+    for &name in &verdict.library_crates {
+        if name != "core" {
+            parse_std_lib_name(name)?;
+        }
+        if name == verdict.crate_name {
+            return Err("cannot grant library privileges to the client".into());
+        }
+        push_unique(&mut libraries, name, "library crate")?;
+    }
+    check_host_proof_slots(&verdict)?;
+    let pool = pool::Pool::single();
+    proofs::verdict_linked(&verdict, &inspect, Some(export), private_u32_swap, named, shared, &pool)
+}
+
+fn check_host_proof_slots(arguments: &Arguments<'_>) -> Result<(), String> {
+    let output = arguments.output;
+    if !output.starts_with("out/") || output.contains("..") {
+        return Err(String::from("error: hosted proof output must stay under `out/`"));
+    }
+    if cli::disk::exists(output).map_err(|e| e.to_string())? {
+        return Err(String::from("need fresh output under out/"));
+    }
+    match arguments.step {
+        Step::Contracts if output == "out/core.contracts" || output.ends_with(".contracts") => {
+            if arguments.contracts.iter().any(|p| *p != "out/core.contracts")
+                && cli::disk::exists("out/core.theorem").map_err(|e| e.to_string())?
+            {
+                return Err(String::from("error: packed dependency contracts require absent `out/core.theorem`"));
+            }
+            Ok(())
+        }
+        Step::Theorem if output == "out/core.theorem" || output == "out/client.theorem" || output.ends_with(".theorem") => {
+            if arguments.contracts.iter().any(|p| *p != "out/core.contracts") {
+                if output == "out/core.theorem" {
+                    return Err(String::from("error: `--output out/core.theorem` collides with packed dependency contracts slot"));
+                }
+                if cli::disk::exists("out/core.theorem").map_err(|e| e.to_string())? {
+                    return Err(String::from("error: packed dependency contracts require absent `out/core.theorem`"));
+                }
+            }
+            Ok(())
+        }
+        Step::Verdict if output == "out/client.wasm" => {
+            if arguments.inputs.iter().any(|p| !matches!(*p, "out/core.theorem" | "out/client.theorem"))
+                && cli::disk::exists("out/core.contracts").map_err(|e| e.to_string())?
+            {
+                return Err(String::from("error: packed dependency theorems require absent `out/core.contracts`"));
+            }
+            Ok(())
+        }
+        _ => Err(format!("error: `{output}` is not an allowed hosted proof output slot")),
+    }
+}
+
+fn run_native_step(args: &[String]) -> Result<(), String> {
+    // The host ABI is opt-in. No ordinary verdict can acquire shared memory.
+    let scoped = matches!(args, [step, flag, ..] if step == "verdict" && flag == "--scoped-join");
+    let mut selected = Vec::new();
+    let raw = if scoped {
+        selected.push(String::from("verdict"));
+        selected.extend_from_slice(&args[2..]);
+        selected.as_slice()
+    } else {
+        args
+    };
+    let arguments = Arguments::parse(raw)?;
+    if !arguments.is_wasm32 {
+        return Err(String::from("error: hosted compiler requires --target wasm32"));
+    }
+    if !matches!(arguments.threads, None | Some(1)) {
+        return Err(String::from("error: hosted compiler requires one thread"));
+    }
+    let pool = pool::Pool::single();
+    match arguments.step {
+        Step::Interface => cli::steps::interface(&arguments, &pool),
+        Step::CodegenInterface => cli::steps::codegen_interface(&arguments, &pool),
+        Step::Contracts => {
+            check_host_proof_slots(&arguments)?;
+            proofs::contracts(&arguments, &pool)
+        }
+        Step::Theorem => {
+            check_host_proof_slots(&arguments)?;
+            let _ = proofs::theorem(&arguments, &pool, None, false)?;
+            Ok(())
+        }
+        Step::Verdict => {
+            check_host_proof_slots(&arguments)?;
+            let target = if scoped { wasm::Target::ScopedJoin } else { wasm::Target::Browser };
+            proofs::verdict(&arguments, &pool, target)
+        }
+        _ => Err(String::from("error: unsupported step")),
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args = argv::arguments()?;
+    if matches!(args.as_slice(), [mode] if mode == "--self") {
+        return build::compiler();
+    }
+    if matches!(args.first(), Some(word) if word == "build-wasi") {
+        return build::wasi_unit(&args[1..]);
+    }
+    if matches!(args.first(), Some(word) if word == "link-wasi") {
+        return build::wasi_link(&args[1..]);
+    }
+    if matches!(args.first(), Some(word) if word == "verdict") {
+        if let Some(split) = args.iter().position(|word| {
+            matches!(word.as_str(), "--export" | "--library-exports" | "--shared-slices" | "--named-calls" | "--private-u32-swap" | "--inspect")
+        }) {
+            return run_export(&args, split);
+        }
+    }
+    if asks_for_help(&args) {
+        return print_usage();
+    }
+    if matches!(
+        args.first().map(|s| s.as_str()),
+        Some("interface" | "codegen-interface" | "contracts" | "theorem" | "verdict")
+    ) {
+        return run_native_step(&args);
+    }
+    let mut common: Vec<String> = [
+        "--target", "wasm32", "--threads", "1", "--logic-hashes", "inputs/logic.hashes",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let logic = String::from_utf8(cli::disk::read("inputs/logic.args")?)
+        .map_err(|_| String::from("error: inputs/logic.args is not UTF-8"))?;
+    if logic.lines().next() != Some("--logic-hashes") {
+        return Err("bad logic args".into());
+    }
+    common.extend(logic.lines().skip(2).map(String::from));
+    let core = [
+        "--interface", "out/core.rti",
+        "--codegen-interface", "out/core.rtc",
+        "--contracts", "out/core.contracts",
+    ];
+    let pool = pool::Pool::single();
+
+    let Some(first) = args.first().map(|s| s.as_str()) else {
+        return Err("expected a command".into());
+    };
+
+    if first == "link" {
+        let flags = parse_flags(&args[1..], true, true, false, false, false)?;
+        if flags.theorems.is_empty() {
+            return Err("link requires at least one --theorem crate in postorder".into());
+        }
+        for dep in &flags.deps {
+            if !flags.theorems.iter().any(|t| t == dep) {
+                return Err(format!("direct dependency `{dep}` missing from --theorem graph"));
+            }
+        }
+        if cli::disk::exists("out/client.wasm").map_err(|e| e.to_string())? {
+            return Err("need fresh output under out/".into());
+        }
+        let lib_crates = format_library_crates(&flags.std_libs);
+        let mut verdict = make_command(
+            &common,
+            &lib_crates,
+            "verdict",
+            "sample",
+            &["--emit-wasm", "--output", "out/client.wasm", "out/core.theorem"],
+        );
+        if let Some(depth) = flags.max_type_depth {
+            verdict.push(String::from("--max-type-depth"));
+            verdict.push(String::from(depth));
+        }
+        for krate in &flags.theorems {
+            verdict.push(format!("out/deps/{krate}.theorem"));
+        }
+        verdict.push(String::from("out/client.theorem"));
+
+        // Export inspection sees only core plus the consumer's direct dependencies.
+        let mut inspect: Vec<String> = [
+            "interface", "--target", "wasm32", "--threads", "1",
+            "--library-crates", &lib_crates,
+            "--crate-name", "sample", "--output", "out/export.rti",
+            "--interface", "out/core.rti", "--codegen-interface", "out/core.rtc",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        append_direct_dep_args(&mut inspect, &flags.deps, false);
+        if let Some(depth) = flags.max_type_depth {
+            inspect.push(String::from("--max-type-depth"));
+            inspect.push(String::from(depth));
+        }
+        inspect.push(String::from("project/src/main.rt"));
+
+        if flags.private_u32_swap && !matches!(flags.export, Some((_, true))) {
+            return Err("--private-u32-swap requires --library-exports".into());
+        }
+        return proofs::verdict_linked(
+            &Arguments::parse(&verdict)?,
+            &Arguments::parse(&inspect)?,
+            flags.export,
+            flags.private_u32_swap,
+            false,
+            false,
+            &pool,
+        );
+    }
+
+    if first == "library-contracts" {
+        let Some(raw_name) = args.get(1) else {
+            return Err("expected library-contracts NAME [--dep DEP]...".into());
+        };
+        let name = parse_library_name(raw_name)?;
+        let flags = parse_flags(&args[2..], false, false, true, false, true)?;
+        if flags.deps.iter().any(|d| *d == name) {
+            return Err(format!("library `{name}` cannot depend on itself"));
+        }
+        let out_path = format!("out/deps/{name}.contracts");
+        if cli::disk::exists(&out_path).map_err(|e| e.to_string())? {
+            return Err("need fresh output under out/".into());
+        }
+        let lib_crates = format_library_crates(&flags.std_libs);
+        let mut cmd = make_command(&common, &lib_crates, "contracts", name, &core);
+        append_direct_dep_args(&mut cmd, &flags.deps, true);
+        append_extra_contracts(&mut cmd, &flags.deps, &flags.extra_contracts)?;
+        if let Some(depth) = flags.max_type_depth {
+            cmd.push(String::from("--max-type-depth"));
+            cmd.push(String::from(depth));
+        }
+        cmd.push(String::from("--output"));
+        cmd.push(out_path);
+        if let Some(list_path) = flags.antt_list {
+            let prefix = format!("deps/{name}/");
+            for entry in read_antt_list(list_path, &prefix, false)? {
+                cmd.push(String::from("--antt"));
+                cmd.push(entry);
+            }
+        } else {
+            cmd.push(String::from("--antt"));
+            cmd.push(format!("Lib.antt=deps/{name}/specs/Lib.antt"));
+        }
+        cmd.push(format!("deps/{name}/src/lib.rt"));
+        proofs::contracts(&Arguments::parse(&cmd)?, &pool)?;
+        cli::disk::diagnostic("library contracts accepted\n")?;
+        return Ok(());
+    }
+
+    if first == "library-theorem" {
+        let Some(raw_name) = args.get(1) else {
+            return Err("expected library-theorem NAME [--dep DEP]...".into());
+        };
+        let name = parse_library_name(raw_name)?;
+        let flags = parse_flags(&args[2..], false, false, true, true, true)?;
+        if flags.deps.iter().any(|d| *d == name) {
+            return Err(format!("library `{name}` cannot depend on itself"));
+        }
+        let out_path = format!("out/deps/{name}.theorem");
+        if cli::disk::exists(&out_path).map_err(|e| e.to_string())? {
+            return Err("need fresh output under out/".into());
+        }
+        let lib_crates = format_library_crates(&flags.std_libs);
+        let mut cmd = make_command(&common, &lib_crates, "theorem", name, &core);
+        append_direct_dep_args(&mut cmd, &flags.deps, true);
+        append_extra_contracts(&mut cmd, &flags.deps, &flags.extra_contracts)?;
+        cmd.push(String::from("--contracts"));
+        cmd.push(format!("out/deps/{name}.contracts"));
+        if flags.sliced {
+            cmd.push(String::from("--sliced"));
+        }
+        if let Some(depth) = flags.max_type_depth {
+            cmd.push(String::from("--max-type-depth"));
+            cmd.push(String::from(depth));
+        }
+        for module in &flags.unproved {
+            cmd.push(String::from("--unproved-module"));
+            cmd.push(String::from(*module));
+        }
+        cmd.push(String::from("--output"));
+        cmd.push(out_path);
+        if let Some(list_path) = flags.antt_list {
+            let prefix = format!("deps/{name}/");
+            for entry in read_antt_list(list_path, &prefix, true)? {
+                cmd.push(String::from("--antt"));
+                cmd.push(entry);
+            }
+        } else {
+            cmd.push(String::from("--antt"));
+            cmd.push(format!("Lib.antt=deps/{name}/proofs/Lib.antt"));
+            let inv = format!("deps/{name}/proofs/Invariants.antt");
+            if cli::disk::exists(&inv).map_err(|e| e.to_string())? {
+                cmd.push(String::from("--antt"));
+                cmd.push(format!("Invariants.antt={inv}"));
+            }
+        }
+        cmd.push(format!("deps/{name}/src/lib.rt"));
+        proofs::theorem(&Arguments::parse(&cmd)?, &pool, None, false)?;
+        cli::disk::diagnostic("library theorem accepted\n")?;
+        return Ok(());
+    }
+
+    if first == "prove-client" {
+        let flags = parse_flags(&args[1..], true, false, true, false, true)?;
+        if flags.deps.is_empty() {
+            return Err("prove-client requires at least one --dep crate".into());
+        }
+        if cli::disk::exists("out/client.wasm").map_err(|e| e.to_string())?
+            || cli::disk::exists("out/client.theorem").map_err(|e| e.to_string())?
+        {
+            return Err("need fresh output under out/".into());
+        }
+        let lib_crates = format_library_crates(&flags.std_libs);
+        let mut client = make_command(&common, &lib_crates, "theorem", "sample", &core);
+        append_direct_dep_args(&mut client, &flags.deps, true);
+        append_extra_contracts(&mut client, &flags.deps, &flags.extra_contracts)?;
+        if let Some(depth) = flags.max_type_depth {
+            client.push(String::from("--max-type-depth"));
+            client.push(String::from(depth));
+        }
+        client.extend(["--output", "out/client.theorem"].map(String::from));
+        if let Some(spec_path) = flags.spec_list {
+            for entry in read_antt_list(spec_path, "project/", false)? {
+                client.push(String::from("--spec"));
+                client.push(entry);
+            }
+        } else {
+            client.extend(["--spec", "Lib.antt=project/specs/Lib.antt"].map(String::from));
+        }
+        if let Some(antt_path) = flags.antt_list {
+            for entry in read_antt_list(antt_path, "project/", false)? {
+                client.push(String::from("--antt"));
+                client.push(entry);
+            }
+        } else {
+            client.extend(["--antt", "Lib.antt=project/proofs/Lib.antt"].map(String::from));
+            if cli::disk::exists("project/proofs/Invariants.antt").map_err(|e| e.to_string())? {
+                client.extend(["--antt", "Invariants.antt=project/proofs/Invariants.antt"].map(String::from));
+            }
+        }
+        client.push(String::from("project/src/main.rt"));
+        if flags.private_u32_swap && !matches!(flags.export, Some((_, true))) {
+            return Err("--private-u32-swap requires --library-exports".into());
+        }
+        let _ = proofs::theorem(&Arguments::parse(&client)?, &pool, flags.export, flags.private_u32_swap)?;
+        cli::disk::diagnostic("fresh client theorem accepted, checking closed program\n")?;
+        return Ok(());
+    }
+
+    // Preserved single-crate route (no library dependencies).
+    let (entry, export, private_u32_swap) = match args.as_slice() {
+        [src, out] if out == "out/client.wasm" => (src.as_str(), None, false),
+        [src, out, flag, names] if out == "out/client.wasm" => {
+            (src.as_str(), Some(parse_export(flag, names)?), false)
+        }
+        [src, out, flag, names, cap] if out == "out/client.wasm" && cap == "--private-u32-swap" => {
+            let exp = parse_export(flag, names)?;
+            if !exp.1 { return Err("--private-u32-swap requires --library-exports".into()); }
+            (src.as_str(), Some(exp), true)
+        }
+        _ => return Err("expected a client, library-contracts, library-theorem, prove-client or link".into()),
+    };
+    if cli::disk::exists("out/client.wasm").map_err(|e| e.to_string())?
+        || cli::disk::exists("out/client.theorem").map_err(|e| e.to_string())?
+    {
+        return Err("need fresh output under out/".into());
+    }
+    let mut client = make_command(&common, "core", "theorem", "sample", &core);
+    client.extend(["--output", "out/client.theorem"].map(String::from));
+    match entry {
+        "project" => {
+            client.extend([
+                "--spec", "Lib.antt=project/specs/Lib.antt",
+                "--antt", "Lib.antt=project/proofs/Lib.antt",
+            ].map(String::from));
+            if cli::disk::exists("project/proofs/Invariants.antt").map_err(|e| e.to_string())? {
+                client.extend(["--antt", "Invariants.antt=project/proofs/Invariants.antt"].map(String::from));
+            }
+            client.push(String::from("project/src/main.rt"));
+        }
+        "src/main.rt" => client.extend([
+            "--antt", "Lib.antt=tests/target-width/proofs/Lib.antt", "src/main.rt",
+        ].map(String::from)),
+        _ => return Err("expected src/main.rt or project".into()),
+    }
+    let target = proofs::theorem(&Arguments::parse(&client)?, &pool, export, private_u32_swap)?;
+    cli::disk::diagnostic("fresh client theorem accepted, checking closed program\n")?;
+    let link = make_command(
+        &common,
+        "core",
+        "verdict",
+        "sample",
+        &["--emit-wasm", "--output", "out/client.wasm", "out/core.theorem", "out/client.theorem"],
+    );
+    proofs::verdict(&Arguments::parse(&link)?, &pool, target)
+}

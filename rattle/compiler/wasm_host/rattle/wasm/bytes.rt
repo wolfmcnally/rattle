@@ -1,0 +1,712 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Checked browser exports pass f64 bits in registers. Only the slice wrapper
+//! exposes the page. Scalar callers keep their linear frames private.
+
+use super::{Code, Image, ResultOf, Target, I32, need};
+use base::ItemId;
+use layout::{Concrete, Environment, View};
+use mir::{Format, IntTy, Ty};
+
+pub(super) const PAGE: u32 = 65536;
+const MAX_STAGING_BYTES: u32 = 0xffff_0000; // 65,535 pages; avoids 65536<<16 wrap in u32
+const MAX_SLICE_LEN: u32 = 0x7fff_ffff;     // Rattle core AreParts/IsSize: 2 * n < 2^32
+const BYTE: Ty = Ty::Int(IntTy::U8);
+pub(super) const DOUBLE: Ty = Ty::Float(Format::Binary64);
+const F64: u8 = 0x7c;
+
+/// Inspect the resolved public item and its parsed contract before the theorem
+/// consumes the session. Library roots must also occur in the checked MIR.
+pub fn browser(
+    session: &driver::Session,
+    krate: &str,
+    export: Option<(&str, bool)>,
+    private_u32_swap: bool,
+) -> ResultOf<Target> {
+    let Some((names, library)) = export else {
+        if private_u32_swap { return Err("private u32 swap requires --library-exports".into()); }
+        return Ok(Target::Browser);
+    };
+    if private_u32_swap && !library {
+        return Err("private u32 swap requires --library-exports".into());
+    }
+    let slice = session.items().lang(types::LangItem::RefSlice).ok_or("missing core shared slice")?;
+    let mutable = session.items().lang(types::LangItem::MutSlice).ok_or("missing core mutable slice")?;
+    let mut functions = Vec::new();
+    for name in names.split(',') {
+        let id = checked_function(session, krate, name)?;
+        if functions.contains(&id) { return Err("duplicate export".into()); }
+        functions.push(id);
+    }
+    Ok(Target::Exports { functions, slice, mutable, library, private_u32_swap })
+}
+
+pub fn shared_slices(session: &driver::Session, krate: &str, name: &str) -> ResultOf<Target> {
+    let function = checked_function(session, krate, name)?;
+    let slice = session.items().lang(types::LangItem::RefSlice).ok_or("missing core shared slice")?;
+    let mutable = session.items().lang(types::LangItem::MutSlice).ok_or("missing core mutable slice")?;
+    Ok(Target::SharedSlices { function, slice, mutable })
+}
+
+fn checked_function(session: &driver::Session, krate: &str, name: &str) -> ResultOf<ItemId> {
+    if matches!(name, "" | "memory" | "main") { return Err("reserved export name".into()); }
+    let root = ItemId::root(krate);
+    let function = root.child(name);
+    let (module, item) = session.written(function).ok_or("missing export in root module")?;
+    let syntax::ItemKind::Function(f) = item.kind() else { return Err("expected a function".into()); };
+    let header = session.items().find(function).ok_or("missing export header")?;
+    if module != root || !header.is_public() || header.name() != name || item.is_unsafe()
+        || f.abi().is_some() || f.body().is_none() || item.is_async() || !f.generics().is_empty()
+    {
+        return Err("expected a safe public root function".into());
+    }
+    let mut total = false;
+    let items = session.modules().first().ok_or("missing root")?.file().file().items();
+    for i in 0..items.len() {
+        if let syntax::ItemKind::InnerAttribute(a) = items.element(i).kind() {
+            match a.name().as_str() {
+                "total" => total = a.arguments().is_empty(),
+                "unconfined" | "dialect" => return Err("expected confined Rattle code".into()),
+                _ => {}
+            }
+        }
+    }
+    let attributes = item.attributes();
+    for i in 0..attributes.len() {
+        match attributes.element(i).name().as_str() {
+            "total" => total = true,
+            "partial" | "unconfined" => return Err("expected a total confined export".into()),
+            _ => {}
+        }
+    }
+    let clauses = f.clauses();
+    if !total || clauses.is_empty() { return Err("expected a total export with a postcondition".into()); }
+    for i in 0..clauses.len() {
+        let clause = clauses.element(i);
+        if clause.keyword().as_str() != "ensures" || clause.has_star()
+            || clause.name().is_some_and(|n| n.as_str() == "io")
+        {
+            return Err("export accepts only plain ensures clauses".into());
+        }
+    }
+    Ok(function)
+}
+
+// Private projection only. Unlike the total export ABI, these calls may trap.
+// Keep the exact interface here, including signedness, before erasing to Wasm.
+const SINGLE: Ty = Ty::Float(Format::Binary32);
+const SIGNED: Ty = Ty::Int(IntTy::I32);
+const WORD: Ty = Ty::Int(IntTy::U32);
+const F32: u8 = 0x7d;
+
+pub fn named_calls(session: &driver::Session, krate: &str, names: &str) -> ResultOf<Target> {
+    let items = session.modules().first().ok_or("missing root")?.file().file().items();
+    let mut rust = false;
+    for i in 0..items.len() {
+        if let syntax::ItemKind::InnerAttribute(a) = items.element(i).kind() {
+            if a.name().as_str() == "targets" { continue; }
+            if a.name().as_str() != "dialect" || rust || a.arguments().len() != 1
+                || !matches!(a.arguments().element(0).kind(), syntax::ExprKind::Path(p)
+                    if p.as_ident().is_some_and(|n| n.as_str() == "Rust"))
+            {
+                return Err("unexpected private root attribute".into());
+            }
+            rust = true;
+        }
+    }
+    if !rust { return Err("private calls require explicit Rust dialect".into()); }
+    let root = ItemId::root(krate);
+    let mut functions = Vec::new();
+    for name in names.split(',') {
+        if matches!(name, "" | "memory" | "main") { return Err("reserved private call".into()); }
+        let id = root.child(name);
+        let (module, item) = session.written(id).ok_or("missing private root")?;
+        let syntax::ItemKind::Function(f) = item.kind() else { return Err("expected a function".into()); };
+        let header = session.items().find(id).ok_or("missing private header")?;
+        if module != root || !header.is_public() || header.name() != name || f.name().as_str() != name
+            || item.is_unsafe() || item.is_async() || item.is_const() || item.is_asm()
+            || !item.attributes().is_empty() || f.abi().is_some() || f.body().is_none()
+            || !f.generics().is_empty() || !f.predicates().is_empty() || !f.clauses().is_empty()
+            || functions.contains(&id)
+        {
+            return Err(format!("expected unique safe unconditional public root {name}"));
+        }
+        functions.push(id);
+    }
+    if functions.is_empty() { return Err("expected a private call".into()); }
+    Ok(Target::NamedCalls { functions })
+}
+
+fn lane(ty: Ty) -> ResultOf<u8> {
+    if ty == SINGLE { return Ok(F32); }
+    if ty == WORD || ty == SIGNED { return Ok(I32); }
+    Err("unsupported private call type".into())
+}
+
+impl<'a> Image<'a> {
+    pub(super) fn export_calls(&mut self, entry: ItemId, functions: Vec<ItemId>) -> ResultOf<()> {
+        if !self.private_u32_swap || self.target != Target::Browser || functions.is_empty() {
+            return Err("expected private browser calls".into());
+        }
+        // After all reached statics, outside the frame. A trap leaves the whole
+        // instance retired, even if it occurred after the owner released its slot.
+        let busy = self.reserve_zero(4, 4)?;
+        for id in functions {
+            let index = *self.indices.get(&(id, Vec::new())).ok_or("missing private call index")?;
+            let def = *self.definitions.get(&id).ok_or("missing private call in checked MIR")?;
+            let (krate, name) = def.name().as_str().split_once("::").ok_or("invalid private call name")?;
+            let root = ItemId::root(krate);
+            if root.child("main") != entry || root.child(name) != id {
+                return Err("private call name disagrees with checked identity".into());
+            }
+            let f = def.item().get();
+            if f.generics.parameter_count != 0 {
+                return Err(format!("wrong checked signature for {name}"));
+            }
+            // Infer each ABI from the checked body. No application symbol or
+            // layout enters the compiler. The caller separately checks its
+            // expected module interface before handing any inputs to a root.
+            let output = f.result;
+            let mut c = Code::new();
+            c.op(0);
+            c.word(busy); c.mem(0x28, 0); c.trap_if();
+            c.word(busy); c.word(1); c.mem(0x36, 0);
+            c.word(self.target.base());
+            let mut params = Vec::new();
+            for input in f.parameters {
+                let local = params.len() as u32;
+                params.push(lane(input)?);
+                if input == SINGLE {
+                    // Only finite inputs cross into Rattle. Preserve signed zero.
+                    c.get(local); c.op(0xbc); // i32.reinterpret_f32
+                    c.word(0x7fff_ffff); c.op(0x71);
+                    c.word(0x7f80_0000); c.op(0x4f); c.trap_if();
+                }
+                c.get(local);
+                if input == SINGLE { c.op(0xbc); }
+            }
+            c.index(0x10, index);
+            if output == SINGLE { c.op(0xbe); } // f32.reinterpret_i32
+            c.word(busy); c.word(0); c.mem(0x36, 0);
+            c.end();
+            let result = if output == Ty::Unit { super::VOID } else { lane(output)? };
+            let sig = self.module.signature(&params, result);
+            let wrapper = self.module.next_function();
+            self.module.define(wrapper, sig, name, &c);
+            self.module.export(name, 0, wrapper);
+        }
+        Ok(())
+    }
+}
+
+impl Code {
+    // Check the offset first so PAGE - offset cannot wrap.
+    fn check_bounds(&mut self, offset: u32) {
+        self.get(offset);
+        self.word(PAGE);
+        self.op(0x4b);
+        self.trap_if();
+        self.get(offset + 1);
+        self.word(PAGE);
+        self.get(offset);
+        self.op(0x6b);
+        self.op(0x4b);
+        self.trap_if();
+    }
+
+    // Check the offset first so cap - offset cannot wrap. Enforce Rattle's
+    // per-slice IsSize (2 * len < 2^32) bound alongside dynamic slot capacity.
+    fn check_dynamic_bounds(&mut self, offset: u32, cap_local: u32) {
+        self.get(offset);
+        self.get(cap_local);
+        self.op(0x4b); // i32.gt_u
+        self.trap_if();
+        self.get(offset + 1);
+        self.get(cap_local);
+        self.get(offset);
+        self.op(0x6b); // cap - offset
+        self.op(0x4b); // i32.gt_u
+        self.trap_if();
+        self.get(offset + 1);
+        self.word(MAX_SLICE_LEN);
+        self.op(0x4b); // i32.gt_u
+        self.trap_if();
+    }
+
+    pub(super) fn lane_base(&mut self) {
+        self.index(0x23, 0); // global.get lane
+        self.word(16);
+        self.op(0x74);
+    }
+
+    // Both transform wrappers keep payload capacity in local 5.
+    fn check_pair(&mut self) {
+        for p in [0, 2] {
+            self.check_dynamic_bounds(p, 5);
+        }
+        // Once the spans fit, neither end can wrap. An empty slice aliases no bytes.
+        self.get(1);
+        self.op(0x04); self.op(super::VOID);
+        self.get(3);
+        self.op(0x04); self.op(super::VOID);
+        for (p, other) in [(0, 2), (2, 0)] {
+            self.get(p);
+            self.get(other);
+            self.get(other + 1);
+            self.op(0x6a);
+            self.op(0x49); // i32.lt_u
+        }
+        self.op(0x71);
+        self.trap_if();
+        self.end();
+        self.end();
+    }
+
+    /// The low word is a one-based pointer. The high word is the byte count.
+    pub(super) fn pack_length(&mut self) {
+        self.op(0xad);
+        self.long(32);
+        self.op(0x86);
+        self.op(0x84);
+    }
+}
+
+impl<'a> Image<'a> {
+    pub(super) fn byte_slice(&self, ty: Concrete) -> bool {
+        let Target::Bytes { slice, .. } = self.target else { return false; };
+        self.types.view(ty) == View::Instance(slice)
+            && self.types.arguments_of(ty).into_iter().eq([Concrete::scalar(BYTE)])
+    }
+
+    pub(super) fn init_staging(&mut self, count: u32) -> ResultOf<(u32, u32)> {
+        let bytes = count.checked_mul(8).ok_or("staging table size")?;
+        let table = self.reserve_zero(bytes, 4)?;
+        self.module.growable = true;
+
+        // Shared variable-capacity slot allocator: (slot: i32, need: i32) -> i32.
+        // Returns new byte capacity (multiple of 65536) or -1 on overflow/OOM.
+        // Failure-atomic: memory.grow runs before any copy, fill, or table write.
+        let mut c = Code::new();
+        c.raw(&[1, 11, I32]); // locals 2..=12
+        // entry = table + (slot << 3); base = entry.base; cap = entry.cap
+        c.get(0); c.word(3); c.op(0x74);
+        c.word(table); c.op(0x6a);
+        c.tee(2);
+        c.mem(0x28, 0); c.set(3);
+        c.get(2); c.mem(0x28, 4); c.set(4);
+        // Fast path: need <=_u cap -> return cap (need=0 queries current cap).
+        c.get(1); c.get(4); c.op(0x4d);
+        c.raw(&[0x04, super::VOID]);
+        c.get(4); c.op(0x0f);
+        c.end();
+        // Upper bound: need >_u 0xffff_0000 -> return -1 (prevents +65535 / <<16 wrap).
+        c.get(1); c.word(MAX_STAGING_BYTES); c.op(0x4b);
+        c.raw(&[0x04, super::VOID]);
+        c.word(u32::MAX); c.op(0x0f);
+        c.end();
+        // need_pages = (need + 65535) >>> 16 (1..=65535).
+        c.get(1); c.word(65535); c.op(0x6a);
+        c.word(16); c.op(0x76);
+        c.set(5);
+        // delta_pages = need_pages - (cap >>> 16) (>= 1); prev = memory.grow(delta_pages).
+        c.get(5);
+        c.get(4); c.word(16); c.op(0x76);
+        c.op(0x6b);
+        c.tee(6);
+        c.raw(&[0x40, 0]);
+        c.tee(7);
+        c.word(u32::MAX); c.op(0x46);
+        c.raw(&[0x04, super::VOID]);
+        c.word(u32::MAX); c.op(0x0f);
+        c.end();
+        // First allocation (cap == 0) appends at tail; growth slides live tail up
+        // by delta_bytes via browser_memory copy (fn 0) and zeroes the gap via fill (fn 1).
+        c.get(4); c.op(0x45);
+        c.raw(&[0x04, super::VOID]);
+        c.get(2);
+        c.get(7); c.word(16); c.op(0x74);
+        c.mem(0x36, 0);
+        c.op(0x05);
+        c.get(3); c.get(4); c.op(0x6a); c.set(8); // old_end = base + cap
+        c.get(7); c.word(16); c.op(0x74);
+        c.get(8); c.op(0x6b);
+        c.tee(10); // tail_bytes = (prev << 16) - old_end
+        c.raw(&[0x04, super::VOID]);
+        c.get(6); c.word(16); c.op(0x74); c.set(9); // delta_bytes = delta_pages << 16
+        c.get(8); c.get(9); c.op(0x6a);
+        c.get(8);
+        c.get(10);
+        c.index(0x10, 0); // copy(old_end + delta_bytes, old_end, tail_bytes)
+        c.get(8);
+        c.word(0);
+        c.get(9);
+        c.index(0x10, 1); // fill(old_end, 0, delta_bytes)
+        c.word(0); c.set(11); // j = 0
+        c.raw(&[0x03, super::VOID]);
+        c.get(11); c.word(3); c.op(0x74);
+        c.word(table); c.op(0x6a);
+        c.tee(12);
+        c.mem(0x28, 4);
+        c.raw(&[0x04, super::VOID]);
+        c.get(12); c.mem(0x28, 0);
+        c.get(8); c.op(0x4f); // i32.ge_u
+        c.raw(&[0x04, super::VOID]);
+        c.get(12);
+        c.get(12); c.mem(0x28, 0);
+        c.get(9); c.op(0x6a);
+        c.mem(0x36, 0);
+        c.end();
+        c.end();
+        c.get(11); c.word(1); c.op(0x6a); c.tee(11);
+        c.word(count); c.op(0x49); // i32.lt_u
+        c.raw(&[0x0d, 0]);
+        c.end();
+        c.end();
+        c.end();
+        // Store and return new cap = need_pages << 16.
+        c.get(2);
+        c.get(5); c.word(16); c.op(0x74);
+        c.tee(4);
+        c.mem(0x36, 4);
+        c.get(4);
+        c.end();
+        let helper = self.module.next_function();
+        let sig = self.module.signature(&[I32, I32], I32);
+        self.module.define(helper, sig, "reserve_slot", &c);
+        Ok((table, helper))
+    }
+
+    pub(super) fn export_function(
+        &mut self,
+        id: ItemId,
+        slices: Option<(ItemId, ItemId)>,
+        staging: Option<(u32, u32, u32)>,
+    ) -> ResultOf<()> {
+        let index = *self.indices.get(&(id, Vec::new())).ok_or("export must be called from main")?;
+        let def = *self.definitions.get(&id).ok_or("missing export in checked MIR")?;
+        let (_, name) = def.name().as_str().split_once("::").ok_or("invalid export name")?;
+        let mut f = def.item().get();
+        let input = f.parameters.next().ok_or("expected at least one export argument")?;
+        let env = need(self.types.instantiate(&f.generics, &[]))?;
+        let ty = need(env.resolve(input))?;
+        let scalar = ty == Concrete::scalar(DOUBLE);
+        if self.private_u32_swap && (scalar || staging.is_none()) {
+            return Err("private library exports require staged byte slices".into());
+        }
+        if !scalar {
+            if let Some((shared, mutable)) = slices {
+                let (table, slot, reserve_fn) = staging.ok_or("missing staging slot")?;
+                self.check_span(ty, shared)?;
+                if let Some(second) = f.parameters.next() {
+                    let output = need(env.resolve(second))?;
+                    if f.parameters.len() != 0 || f.result != Ty::Int(IntTy::U32) {
+                        return Err("expected (&[u8], &mut [u8]) -> u32".into());
+                    }
+                    self.check_span(output, mutable)?;
+                    return self.transform(index, name, table + slot * 8, slot, reserve_fn);
+                }
+                return self.slice_reader(index, name, &env, f.result, table + slot * 8, slot, reserve_fn);
+            }
+        }
+        if scalar == self.target.borrowed() { return Err("inconsistent export memory".into()); }
+        let (result, output) = if scalar {
+            self.export_return(&env, f.result, name, false)?
+        } else if f.result == BYTE && f.parameters.len() == 0 {
+            (I32, None)
+        } else {
+            return Err("expected &[u8] returning u8".into());
+        };
+        let mut code = Code::new();
+        code.op(0);
+        if !scalar {
+            if !self.byte_slice(ty) || self.kind(ty)?.size != 8 || self.shape(ty)?.field_count(0) != Some(2)
+                || self.field(ty, 0, 0)?.1.ty != Concrete::scalar(Ty::NonNull)
+                || self.field(ty, 0, 1)?.1.ty != Concrete::scalar(Ty::Int(IntTy::U32))
+            {
+                return Err("expected f64 or &[u8]".into());
+            }
+            code.check_bounds(0);
+        }
+        code.word(self.target.base());
+        if let Some(address) = output { code.word(address); }
+        let sig = if scalar {
+            let mut params = vec![F64];
+            for parameter in f.parameters {
+                if need(env.resolve(parameter))? != ty { return Err("expected only f64 arguments".into()); }
+                params.push(F64);
+            }
+            // The internal ABI carries each f64 in an i64 register, in declaration order.
+            for i in 0..params.len() {
+                code.get(i as u32);
+                code.op(0xbd); // i64.reinterpret_f64
+            }
+            self.module.signature(&params, result)
+        } else {
+            code.addr(0, 1);
+            code.op(0xad);
+            code.get(1);
+            code.pack_length();
+            self.module.signature(&[I32, I32], I32)
+        };
+        code.index(0x10, index);
+        if result == F64 { code.op(0xbf); } // f64.reinterpret_i64
+        code.end();
+        let wrapper = self.module.next_function();
+        self.module.define(wrapper, sig, name, &code);
+        self.module.export(name, 0, wrapper);
+        if !scalar { self.module.export("memory", 2, 0); }
+        Ok(())
+    }
+
+    fn check_span(&mut self, ty: Concrete, expected: ItemId) -> ResultOf<()> {
+        if self.types.view(ty) != View::Instance(expected)
+            || !self.types.arguments_of(ty).into_iter().eq([Concrete::scalar(BYTE)])
+            || self.kind(ty)?.size != 8 || self.shape(ty)?.field_count(0) != Some(2)
+        {
+            return Err("expected a slice of bytes".into());
+        }
+        let (ptr, p) = self.field(ty, 0, 0)?;
+        let (len, n) = self.field(ty, 0, 1)?;
+        if ptr != 0 || len != 4 || p.ty != Concrete::scalar(Ty::NonNull)
+            || n.ty != Concrete::scalar(Ty::Int(IntTy::U32))
+        {
+            return Err("unexpected slice layout".into());
+        }
+        Ok(())
+    }
+
+    fn export_return(&mut self, env: &Environment, ret: Ty, name: &str, zero: bool) -> ResultOf<(u8, Option<u32>)> {
+        if ret == DOUBLE { return Ok((F64, None)); }
+        if ret == BYTE { return Ok((I32, None)); }
+        let ty = need(env.resolve(ret))?;
+        let View::Array(element, n) = self.types.view(ty) else {
+            return Err("expected f64, u8 or a fixed array of either".into());
+        };
+        let lane = if element == Concrete::scalar(DOUBLE) { F64 }
+            else if element == Concrete::scalar(BYTE) { I32 }
+            else { return Err("expected f64 or u8 array elements".into()); };
+        let kind = self.kind(ty)?;
+        let stride = if lane == F64 { 8 } else { 1 };
+        if !kind.memory() || kind.size > PAGE || n.checked_mul(stride) != Some(kind.size as u64) {
+            return Err("expected a nonempty array of at most one page".into());
+        }
+        let at = if zero { self.reserve_zero(kind.size, kind.align)? } else { self.reserve(kind.size, kind.align)? };
+        self.array_reader(name, at, n as u32, lane);
+        Ok((super::VOID, Some(at)))
+    }
+
+    fn reserve_wrapper(&mut self, name: &str, slot: u32, reserve_fn: u32) {
+        let mut c = Code::new();
+        c.op(0);
+        c.word(slot);
+        c.get(0);
+        c.index(0x10, reserve_fn);
+        c.end();
+        let index = self.module.next_function();
+        let sig = self.module.signature(&[I32], I32);
+        let export_name = format!("{name}.reserve");
+        self.module.define(index, sig, &export_name, &c);
+        self.module.export(&export_name, 0, index);
+    }
+
+    fn byte_writer(&mut self, name: &str, entry: u32) {
+        let mut put = Code::new();
+        put.op(0);
+        put.get(0);
+        put.word(entry);
+        put.mem(0x28, 4); // cap
+        put.op(0x4f);     // i32.ge_u
+        put.trap_if();
+        put.get(1);
+        put.word(256);
+        put.op(0x4f);     // i32.ge_u
+        put.trap_if();
+        put.word(entry);
+        put.mem(0x28, 0); // base
+        put.get(0);
+        put.op(0x6a);     // base + i
+        put.get(1);
+        put.mem(0x3a, 0); // i32.store8
+        put.end();
+        let setter = self.module.next_function();
+        let sig = self.module.signature(&[I32, I32], super::VOID);
+        let writer = format!("{name}.put");
+        self.module.define(setter, sig, &writer, &put);
+        self.module.export(&writer, 0, setter);
+    }
+
+    fn dynamic_byte_reader(&mut self, name: &str, entry: u32) {
+        let mut code = Code::new();
+        code.op(0);
+        code.get(0);
+        code.word(entry);
+        code.mem(0x28, 4); // cap
+        code.op(0x4f);     // i32.ge_u
+        code.trap_if();
+        code.word(entry);
+        code.mem(0x28, 0); // base
+        code.get(0);
+        code.op(0x6a);     // base + i
+        code.mem(0x2d, 0); // i32.load8_u
+        code.end();
+        let index = self.module.next_function();
+        let sig = self.module.signature(&[I32], I32);
+        let reader = format!("{name}.at");
+        self.module.define(index, sig, &reader, &code);
+        self.module.export(&reader, 0, index);
+    }
+
+    // Stage a single read-only byte slice in a lazy growable private slot.
+    // Fixed-array returns keep their own immovable disjoint read-only result slot.
+    fn slice_reader(
+        &mut self,
+        index: u32,
+        name: &str,
+        env: &Environment,
+        ret: Ty,
+        entry: u32,
+        slot: u32,
+        reserve_fn: u32,
+    ) -> ResultOf<()> {
+        let (result, output) = self.export_return(env, ret, name, true)?;
+        let descriptor = self.reserve_zero(8, 4)?;
+        self.reserve_wrapper(name, slot, reserve_fn);
+        self.byte_writer(name, entry);
+
+        let mut c = Code::new();
+        c.raw(&[1, 2, I32]); // local 2 = base, local 3 = cap
+        c.word(entry); c.mem(0x28, 0); c.set(2);
+        c.word(entry); c.mem(0x28, 4); c.set(3);
+        c.check_dynamic_bounds(0, 3);
+        c.word(self.target.base());
+        if let Some(address) = output { c.word(address); }
+        c.word(descriptor);
+        c.get(2); c.get(0); c.op(0x6a);
+        c.word(1);
+        c.get(1);
+        c.op(0x1b); // len != 0 ? base + off : NonNull::dangling(1)
+        c.mem(0x36, 0);
+        c.word(descriptor);
+        c.get(1);
+        c.mem(0x36, 4);
+        c.word(descriptor);
+        c.index(0x10, index);
+        if result == F64 { c.op(0xbf); } // f64.reinterpret_i64
+        c.end();
+        let wrapper = self.module.next_function();
+        let sig = self.module.signature(&[I32, I32], result);
+        self.module.define(wrapper, sig, name, &c);
+        self.module.export(name, 0, wrapper);
+        Ok(())
+    }
+
+    // The host leases a distinct lane per active call and keeps each output
+    // exclusive across calls. Only the two spans of this call are checked here.
+    pub(super) fn shared_transform(
+        &mut self, entry: ItemId, id: ItemId, slices: (ItemId, ItemId),
+    ) -> ResultOf<()> {
+        let index = *self.indices.get(&(id, Vec::new())).ok_or("missing shared root")?;
+        let def = *self.definitions.get(&id).ok_or("missing shared MIR")?;
+        let (krate, name) = def.name().as_str().split_once("::").ok_or("invalid shared root")?;
+        let root = ItemId::root(krate);
+        let mut f = def.item().get();
+        if root.child(name) != id || root.child("main") != entry
+            || f.generics.parameter_count != 0 || f.parameters.len() != 2 || f.result != Ty::Int(IntTy::U32)
+        {
+            return Err("expected shared function (&[u8], &mut [u8]) -> u32".into());
+        }
+        let env = need(self.types.instantiate(&f.generics, &[]))?;
+        for expected in [slices.0, slices.1] {
+            let ty = need(env.resolve(f.parameters.next().ok_or("missing shared parameter")?))?;
+            self.check_span(ty, expected)?;
+        }
+
+        let mut c = Code::new();
+        c.raw(&[1, 2, I32]); // local 4 = lane base, local 5 = payload capacity
+        c.index(0x23, 0); c.word(8); c.op(0x4f); c.trap_if(); // lane >=_u 8
+        c.lane_base(); c.set(4);
+        c.word(3 * PAGE); c.set(5);
+        c.check_pair();
+        c.addr(4, 32);
+        for p in [0, 2] {
+            let descriptor = 16 + 4 * p;
+            c.get(4); c.addr(p, 8 * PAGE); c.mem(0x36, descriptor);
+            c.get(4); c.get(p + 1); c.mem(0x36, descriptor + 4);
+            c.addr(4, descriptor);
+        }
+        c.index(0x10, index);
+        c.end();
+        let wrapper = self.module.next_function();
+        let sig = self.module.signature(&[I32, I32, I32, I32], I32);
+        self.module.define(wrapper, sig, name, &c);
+        self.module.export(name, 0, wrapper);
+        Ok(())
+    }
+
+    // Stage the two slices outside live statics, descriptors and frames.
+    // Callers address only this export's dynamically reserved slot.
+    fn transform(
+        &mut self,
+        index: u32,
+        name: &str,
+        entry: u32,
+        slot: u32,
+        reserve_fn: u32,
+    ) -> ResultOf<()> {
+        let descriptors = self.reserve_zero(16, 4)?;
+        self.reserve_wrapper(name, slot, reserve_fn);
+        self.dynamic_byte_reader(name, entry);
+        self.byte_writer(name, entry);
+
+        let mut c = Code::new();
+        c.raw(&[1, 2, I32]); // local 4 = base, local 5 = cap
+        c.word(entry); c.mem(0x28, 0); c.set(4);
+        c.word(entry); c.mem(0x28, 4); c.set(5);
+        c.check_pair();
+        c.word(self.target.base());
+        for p in [0, 2] {
+            let addr = descriptors + 4 * p;
+            c.word(addr);
+            c.get(4); c.get(p); c.op(0x6a);
+            c.word(1);
+            c.get(p + 1);
+            c.op(0x1b); // len != 0 ? base + off : NonNull::dangling(1)
+            c.mem(0x36, 0);
+            c.word(addr);
+            c.get(p + 1);
+            c.mem(0x36, 4);
+            c.word(addr);
+        }
+        c.index(0x10, index);
+        c.end();
+        let wrapper = self.module.next_function();
+        let sig = self.module.signature(&[I32, I32, I32, I32], I32);
+        self.module.define(wrapper, sig, name, &c);
+        self.module.export(name, 0, wrapper);
+        Ok(())
+    }
+
+    // Wasm 1 has no multiple returns. Give each array result its own typed,
+    // read-only accessor. Its storage cannot alias another result or a frame.
+    fn array_reader(&mut self, name: &str, address: u32, length: u32, lane: u8) {
+        let mut code = Code::new();
+        code.op(0);
+        code.get(0);
+        code.word(length);
+        code.op(0x4f); // i32.ge_u
+        code.trap_if();
+        code.get(0);
+        if lane == F64 {
+            code.word(3);
+            code.op(0x74);
+            code.mem(0x2b, address); // f64.load
+        } else {
+            code.mem(0x2d, address); // i32.load8_u
+        }
+        code.end();
+        let index = self.module.next_function();
+        let sig = self.module.signature(&[I32], lane);
+        let reader = format!("{name}.at");
+        self.module.define(index, sig, &reader, &code);
+        self.module.export(&reader, 0, index);
+    }
+}

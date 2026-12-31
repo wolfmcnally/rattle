@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One value per instruction. Aggregates are built in their frame slots.
+
+use super::{Image, Kind, ResultOf, I32, I64, generic, need};
+use super::frame::{Frame, Slot};
+use layout::View;
+use mir::{List, Operand, Rvalue, Ty};
+
+impl Frame {
+    pub(super) fn const_word(&self, image: &Image<'_>, i: u32) -> ResultOf<u32> {
+        let View::Const(n) = image.types.view(need(self.env.lookup(i))?) else {
+            return Err("unknown const".into());
+        };
+        Ok(u32::try_from(n).map_err(|_| "wide const")?)
+    }
+
+    pub(super) fn assign(&mut self, image: &mut Image<'_>, dst: Slot, value: Rvalue<'_>) -> ResultOf<()> {
+        use Rvalue as R;
+        match value {
+            R::Operand(op) | R::ChooseBits(_, op) => self.value(image, op)?,
+            R::SizeOf(ty) => self.code.word(self.kind(image, ty)?.size),
+            R::AlignOf(ty) => self.code.word(self.kind(image, ty)?.align),
+            R::SizeFrom(arg) => self.code.word(image.kind(generic(&self.env, arg)?)?.size),
+            R::AlignFrom(arg) => self.code.word(image.kind(generic(&self.env, arg)?)?.align),
+            R::ConstValue(i) => {
+                let word = self.const_word(image, i)?;
+                self.code.word(word);
+            }
+            R::IsSame(a, b) => self.code.word((generic(&self.env, a)? == generic(&self.env, b)?) as u32),
+            R::StaticPointer(id) | R::ThreadLocalPointer(id) => {
+                let address = image.address(id, 0)?;
+                self.code.word(address + image.target.borrowed() as u32);
+            }
+            R::FunctionPointer(f) => {
+                let (index, imported) = image.function(&self.env, f)?;
+                if imported { return Err("foreign pointer".into()); }
+                self.code.word(image.module.pointer(index));
+            }
+            R::Load(place) => {
+                let kind = self.place(image, place)?;
+                if image.target.borrowed() {
+                    if image.types.view(kind.ty) != View::Scalar(Ty::Int(mir::IntTy::U8)) {
+                        return Err("byte export can only read bytes".into());
+                    }
+                    self.code.word(1);
+                    self.code.op(0x6b); // one-based pointer to zero-based byte offset
+                }
+                kind.load(&mut self.code, 0);
+            }
+            R::AddressOf(place) => { self.place(image, place)?; }
+            R::Construct(t, v, fields) => return self.construct(image, dst, t, v, fields),
+            R::Extract(op, v, i) => {
+                let source = self.of(image, op)?;
+                let (off, kind) = image.field(source.ty, v, i as u64)?;
+                if kind.size == 0 { return Ok(()); }
+                self.value(image, op)?;
+                if image.byte_slice(source.ty) {
+                    if i == 1 { self.code.long(32); self.code.op(0x88); }
+                    self.code.op(0xa7);
+                } else {
+                    kind.load(&mut self.code, off);
+                }
+            }
+            R::VariantOf(op) => {
+                let source = self.of(image, op)?;
+                self.value(image, op)?;
+                self.variant(image, source, source.size != 0)?;
+            }
+            R::VariantAt(place) => {
+                let source = self.place(image, place)?;
+                self.variant(image, source, true)?;
+            }
+            R::Unary(op, t, a) => return self.unary(image, dst, op, t, a),
+            R::Binary(op, t, a, b) => return self.binary(image, dst, op, t, a, b),
+            R::Cast(a, b, op) => return self.cast(image, dst, a, b, op, 0),
+            R::TruncatingCast(a, b, op) => return self.cast(image, dst, a, b, op, 1),
+            R::BitCast(a, b, op) => return self.cast(image, dst, a, b, op, 2),
+            R::RoundingCast(_, a, b, op) => return self.cast(image, dst, a, b, op, 3),
+            R::SaturatingCast(a, b, op) => return self.cast(image, dst, a, b, op, 4),
+            R::MulAdd(mode, ty, a, b, c) => return self.mul_add(image, dst, mode, ty, a, b, c),
+            R::Intrinsic(..) if image.target.borrowed() => return Err("intrinsic in byte export".into()),
+            R::Intrinsic(name, args) => return self.intrinsic(image, dst, name, args),
+            R::CFunctionPointer(_) | R::TablePointer(_) => return Err("foreign or witness pointer".into()),
+        }
+        self.save(dst);
+        Ok(())
+    }
+
+    fn construct(&mut self, image: &mut Image<'_>, dst: Slot, ty: Ty, variant: u32, fields: List<'_, Operand>) -> ResultOf<()> {
+        let t = need(self.env.resolve(ty))?;
+        let shape = image.shape(t)?;
+        if t != dst.kind.ty || shape.field_count(variant) != Some(fields.len() as u64) {
+            return Err("invalid constructor".into());
+        }
+        if image.byte_slice(t) {
+            let mut args = fields;
+            self.value(image, args.next().ok_or("missing slice pointer")?)?;
+            self.code.op(0xad);
+            self.value(image, args.next().ok_or("missing slice length")?)?;
+            self.code.pack_length();
+            self.save(dst);
+            return Ok(());
+        }
+        if let Some(bits) = shape.tag_of_variant(variant) {
+            let tag = shape.tag();
+            self.code.get(0);
+            if tag.size() == 8 { self.code.long(bits); } else { self.code.word(bits as u32); }
+            let op = match tag.size() {
+                1 => 0x3a, 2 => 0x3b, 4 => 0x36, 8 => 0x37,
+                _ => return Err("invalid tag extent".into()),
+            };
+            self.code.mem(op, dst.pos + tag.offset() as u32);
+        }
+        for (i, field) in fields.enumerate() {
+            let (offset, kind) = image.field(t, variant, i as u64)?;
+            if kind.size == 0 { continue; }
+            let pos = dst.pos + offset;
+            self.code.addr(0, if kind.memory() { pos } else { 0 });
+            self.value(image, field)?;
+            kind.store(&mut self.code, if kind.memory() { 0 } else { pos });
+        }
+        Ok(())
+    }
+
+    fn variant(&mut self, image: &Image<'_>, source: Kind, address: bool) -> ResultOf<()> {
+        let shape = image.shape(source.ty)?;
+        let tag = shape.tag();
+        let count = shape.variant_count();
+        if tag.size() == 0 {
+            if address { self.code.op(0x1a); }
+            if let Some(v) = shape.untagged() { self.code.word(v); }
+            else if count == 1 { self.code.word(0); }
+            else { self.code.op(0); }
+            return Ok(());
+        }
+        let op = match tag.size() {
+            1 => 0x2d, 2 => 0x2f, 4 => 0x28, 8 => 0x29,
+            _ => return Err("bad tag extent".into()),
+        };
+        self.code.mem(op, tag.offset() as u32);
+        let long = tag.size() == 8;
+        let temp = self.temp(if long {I64} else {I32}, 0);
+        self.code.set(temp);
+        if !long && shape.untagged().is_none() && (0..count).all(|i| shape.tag_of_variant(i) == Some(i as u64)) {
+            self.code.get(temp);
+            self.code.word(count);
+            self.code.op(0x4f);
+            self.code.trap_if();
+            self.code.get(temp);
+            return Ok(());
+        }
+        self.code.raw(&[0x02, I32]);
+        for v in 0..count {
+            if let Some(bits) = shape.tag_of_variant(v) {
+                self.code.word(v);
+                self.code.get(temp);
+                if long { self.code.long(bits); self.code.op(0x51); }
+                else { self.code.word(bits as u32); self.code.op(0x46); }
+                self.code.raw(&[0x0d, 0, 0x1a]);
+            }
+        }
+        if let Some(v) = shape.untagged() { self.code.word(v); }
+        else { self.code.op(0); }
+        self.code.end();
+        Ok(())
+    }
+}

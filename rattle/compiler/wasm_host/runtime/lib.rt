@@ -1,0 +1,6 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+#![targets("wasm32")]
+pub const MAX_STACK_BYTES: u64 = ((1 << 47) - 4096) / 6
+    - ((1 << 20) + 0x3f_ffff * 4096 + 8192 + (1 << 30));

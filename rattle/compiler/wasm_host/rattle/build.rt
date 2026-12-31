@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Unverified construction. Compiler bootstrapping and separate user units
+//! have distinct entry points and neither produces or consumes a verdict.
+
+use crate::wasm::{self, Target};
+use base::ItemId;
+use cli::arguments::{Arguments, Step, parse_name};
+use cli::header::{self, Kind};
+use cli::{disk, render, steps};
+use codegen::Unit;
+use limits::CompilationConfig;
+use pool::Pool;
+
+/// Interfaces carry signatures and layouts. The linker also needs the bodies.
+/// Use the native version sets so a body-only edit can leave callers untouched.
+#[unconfined]
+pub fn wasi_unit(words: &[String]) -> Result<(), String> {
+    let args = Arguments::parse(words)?;
+    let name = args.crate_name;
+    let rti = format!("out/{name}.rti");
+    let rtc = format!("out/{name}.rtc");
+    let unit = format!("out/{name}.rtu");
+    if !matches!(args.step, Step::Interface) || !args.is_wasm32 || args.threads != Some(1)
+        || !CompilationConfig::default().is_same(args.limits)
+        || args.output != rti.as_str() || args.codegen_output != Some(rtc.as_str())
+    {
+        return Err("expected a single-threaded wasm32 interface command with default limits and paired outputs".into());
+    }
+    let pool = Pool::single();
+    let (mut session, mut versions) = steps::open_for_linking(&args, &pool)?;
+    let checked = session.prepare_code(&pool);
+    steps::check_layouts(&args, &session)?;
+    let batches = checked.map_err(|errors| render::errors(&session, &errors))?;
+    disk::note("unverified WASI build. No proof or verdict")?;
+    steps::write_wasi_interfaces(&args, &mut session, &mut versions, &pool)?;
+    drop(session);
+    let bytes = encoding::to_bytes(&steps::whole_crate(&batches));
+    disk::write_chunks(&unit, &[header::new(Kind::WasiUnit, versions), bytes])
+}
+
+#[unconfined]
+pub fn wasi_link(words: &[String]) -> Result<(), String> {
+    let Some((main, paths)) = words.split_first() else {
+        return Err("expected link-wasi MAIN_CRATE UNIT.rtu ...".into());
+    };
+    let entry = ItemId::root(parse_name(main)?).child("main");
+    let mut units = Vec::new();
+    let mut versions = Vec::new();
+    for path in paths {
+        let file = disk::read(path)?;
+        let (version, body) = header::check(path, &file, Kind::WasiUnit)?;
+        units.push(encoding::from_bytes::<Unit>(body).map_err(|_| disk::damaged(path))?);
+        versions.push(version);
+    }
+    link_versions::check(&versions).map_err(|error| cli::messages::version_error(&error))?;
+    let image = wasm::emit(entry, &units, CompilationConfig::default(), Target::Wasi)?;
+    disk::note("unverified WASI link. No proof or verdict")?;
+    disk::write("out/client.wasm", &image)
+}
+
+#[unconfined]
+pub fn compiler() -> Result<(), String> {
+    let dest = "out/rattle.wasm";
+    if disk::exists(dest).map_err(|e| e.to_string())? {
+        return Err("need fresh compiler output".into());
+    }
+    let pool = Pool::single();
+    let mut units = Vec::new();
+    let config = CompilationConfig::default();
+    // Use the graph of the compiler being built, even when the seed predates a dependency.
+    let graph = String::from_utf8(disk::read("tree/rattle/build.list")?)
+        .map_err(|_| String::from("expected UTF-8 in the compiler build list"))?;
+    let mut built: Vec<(String, String)> = Vec::new();
+    for line in graph.lines() {
+        let words: Vec<_> = line.split_ascii_whitespace().map(String::from).collect();
+        let args = Arguments::parse(&words)?;
+        if !args.is_wasm32 || args.threads != Some(1) || !config.is_same(args.limits) {
+            return Err("inconsistent command target".into());
+        }
+        let name = args.crate_name;
+        let root = if name == "rattle" { "main" } else { "lib" };
+        let source = format!("tree/{name}/{root}.rt");
+        let rti = format!("out/{name}.rti");
+        let rtc = format!("out/{name}.rtc");
+        if !matches!(args.step, Step::Interface)
+            || !matches!(args.inputs.as_slice(), [file] if *file == source.as_str())
+            || args.output != rti.as_str() || args.codegen_output != Some(rtc.as_str())
+        {
+            return Err(format!("expected compiler interface command for {name}"));
+        }
+        // Each dependency must be a pair produced earlier in this invocation.
+        for (i, c) in args.interfaces.iter().zip(&args.codegen_interfaces) {
+            if !built.iter().any(|(a, b)| a.as_str() == *i && b.as_str() == *c) {
+                return Err(format!("unbuilt compiler dependency for {name}: {i} and {c}"));
+            }
+        }
+        disk::diagnostic(&format!("preparing {name}\n"))?;
+        steps::interface_self_build(&args, &pool)?;
+        let mut session = steps::open_for_codegen_self_build(&args, &pool)?;
+        let checked = session.prepare_code(&pool);
+        steps::check_layouts(&args, &session)?;
+        let batches = checked.map_err(|errors| render::errors(&session, &errors))?;
+        let mut functions = Vec::new();
+        let mut declarations = Vec::new();
+        for batch in &batches {
+            functions.extend_from_slice(batch.functions());
+            declarations.extend_from_slice(batch.declarations());
+        }
+        units.push(Unit::new(functions, declarations));
+        built.push((rti, rtc));
+    }
+    if !matches!(built.last(), Some((file, _)) if file.as_str() == "out/rattle.rti") {
+        return Err("expected rattle last in compiler build list".into());
+    }
+    let entry = ItemId::root("rattle").child("main");
+    disk::diagnostic("emitting hosted compiler from prepared MIR\n")?;
+    let image = wasm::emit(entry, &units, config, Target::Hosted)?;
+    disk::note("hosted compiler construction only. No theorem for the compiler or its translation")?;
+    disk::write(dest, &image)
+}

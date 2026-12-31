@@ -618,8 +618,10 @@ impl Subjects {
 fn key_name(source: &Reader<'_>, place: Place, key: u64) -> String
     requires { HasPlace (body_in source.now) place }
 {
-    if let Some(variant) = source.variant_of(place, key as usize) {
-        return joined("in", variant.name());
+    if let Ok(index) = usize::try_from(key) {
+        if let Some(variant) = source.variant_of(place, index) {
+            return joined("in", variant.name());
+        }
     }
     let mut name = String::from("in_");
     push_number(&mut name, key);

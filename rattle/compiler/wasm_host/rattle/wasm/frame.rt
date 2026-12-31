@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Internal ABI. Parameter 0 is the base of the frame. A non-scalar result
+//! has a caller-owned destination in parameter 1. Other non-scalars are
+//! pointers to values copied on entry. Zero-size values have no operand.
+
+use super::{Code, Image, Kind, ResultOf, Target, I32, I64, VOID, align, need};
+use layout::{Environment, View};
+use mir::{Body, Entry, Function, Operand, Place, Projection, Statement, Ty};
+
+#[derive(Clone, Copy)]
+pub(super) struct Slot {
+    pub kind: Kind,
+    pub pos: u32,
+}
+
+#[derive(Drop)]
+pub(super) struct Frame {
+    pub env: Environment,
+    pub code: Code,
+    pub next: u32,
+    result: Kind,
+    slots: Vec<Slot>,
+    locals: Vec<u8>,
+    params: u32,
+    cursor: u32,
+    extent: u32,
+    labels: Vec<u32>,
+    temps: Vec<(u8, u32)>,
+}
+
+impl Kind {
+    pub(super) fn low_bits(self, bits: u128) -> u32 {
+        let word = (bits & 0xffffffff) as u32;
+        if self.signed && self.size == 1 && word & 128 != 0 { word | 0xffffff00 }
+        else if self.signed && self.size == 2 && word & 32768 != 0 { word | 0xffff0000 }
+        else { word }
+    }
+
+    pub(super) fn load(self, code: &mut Code, offset: u32) {
+        match self.size {
+            0 => code.op(0x1a),
+            1 if !self.memory() => code.mem(if self.signed { 0x2c } else { 0x2d }, offset),
+            2 if !self.memory() => code.mem(if self.signed { 0x2e } else { 0x2f }, offset),
+            4 if !self.memory() => code.mem(0x28, offset),
+            8 if !self.memory() => code.mem(0x29, offset),
+            _ => code.plus(offset),
+        }
+    }
+    pub(super) fn store(self, code: &mut Code, offset: u32) {
+        if self.memory() {
+            assert_eq!(offset, 0);
+            code.copy(self.size);
+        } else {
+            match self.size {
+                0 => code.op(0x1a),
+                1 => code.mem(0x3a, offset),
+                2 => code.mem(0x3b, offset),
+                4 => code.mem(0x36, offset),
+                8 => code.mem(0x37, offset),
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+impl<'a> Image<'a> {
+    pub(super) fn compile(&mut self, env: Environment, f: Function<'_>) -> ResultOf<(u32, Code)> {
+        if !matches!(f.entry, Entry::Start) { return Err("resumable function".into()); }
+        let result = self.kind(need(env.resolve(f.result))?)?;
+        let mut params = vec![I32];
+        if result.memory() { params.push(I32); }
+        let mut frame = Frame {
+            env, code: Code::new(), next: 0, result, slots: Vec::new(), locals: Vec::new(),
+            params: 0, cursor: 0, extent: 0, labels: Vec::new(), temps: Vec::new(),
+        };
+        frame.code.1 = self.target == Target::Browser;
+        for t in f.parameters {
+            let kind = frame.kind(self, t)?;
+            let pos = if kind.memory() {
+                let offset = frame.alloc(kind)?;
+                frame.code.addr(0, offset);
+                frame.code.get(params.len() as u32);
+                if self.target == Target::Browser && kind.size == 8 {
+                    // Wasm 1 has no memory.copy. Read the whole argument before writing,
+                    // even for overlapping or unaligned addresses.
+                    frame.code.mem(0x29, 0); // i64.load
+                    frame.code.mem(0x37, 0); // i64.store
+                } else {
+                    frame.code.copy(kind.size);
+                }
+                offset
+            } else { params.len() as u32 };
+            frame.slots.push(Slot {kind, pos});
+            if kind.size != 0 { params.push(kind.argument()); }
+        }
+        frame.params = params.len() as u32;
+        frame.next = frame.local(I32);
+        for t in f.variables {
+            let kind = frame.kind(self, t)?;
+            let pos = if kind.memory() { frame.alloc(kind)? }
+                else if kind.reg != VOID { frame.local(kind.reg) } else { 0 };
+            frame.slots.push(Slot {kind, pos});
+        }
+        frame.body(self, f.body, 0)?;
+        // Falling off a MIR body is not a return.
+        frame.code.raw(&[0x00, 0x0b]);
+        let mut code = Code::new();
+        let mut groups: Vec<(u32, u8)> = Vec::new();
+        for &t in &frame.locals {
+            if let Some(last) = groups.last_mut() && last.1 == t { last.0 += 1; }
+            else { groups.push((1, t)); }
+        }
+        code.count(groups.len());
+        for (n, t) in groups { code.u(n); code.op(t); }
+        let size = align(frame.extent, 32)?;
+        if self.target.borrowed() && size != 0 { return Err("byte export requires a private frame".into()); }
+        let ceiling = if self.module.scoped { super::bytes::PAGE } else { self.module.start };
+        let limit = ceiling.checked_sub(size).ok_or("large frame")?;
+        if size != 0 {
+            if self.module.scoped {
+                // Descend from the supplied top. The unsigned lane check below
+                // rejects underflow before the first argument copy.
+                code.get(0); code.word(size); code.op(0x6b); code.set(0);
+            }
+            code.get(0);
+            if self.module.shared || self.module.scoped {
+                // Compare the frame base relative to this lane. Subtracting the
+                // first usable address also rejects underflow by unsigned comparison.
+                code.lane_base();
+                code.plus(32);
+                code.op(0x6b);
+                code.word(limit.checked_sub(32).ok_or("large shared frame")?);
+            } else {
+                code.word(limit);
+            }
+            code.op(0x4b);
+            code.trap_if();
+        }
+        code.addr(0, if self.module.scoped { 0 } else { size });
+        code.set(frame.next);
+        code.raw(&frame.code.0);
+        Ok((self.module.signature(&params, result.reg), code))
+    }
+}
+
+impl Frame {
+    fn local(&mut self, t: u8) -> u32 {
+        let pos = self.params + self.locals.len() as u32;
+        self.locals.push(t);
+        pos
+    }
+
+    pub fn temp(&mut self, t: u8, n: usize) -> u32 {
+        let mut i = 0;
+        for &(ty, pos) in &self.temps {
+            if ty == t {
+                if i == n { return pos; }
+                i += 1;
+            }
+        }
+        while i < n {
+            let local = self.local(t);
+            self.temps.push((t, local));
+            i += 1;
+        }
+        let pos = self.local(t);
+        self.temps.push((t, pos));
+        pos
+    }
+
+    fn alloc(&mut self, kind: Kind) -> ResultOf<u32> {
+        if kind.align > 32 { return Err("frame alignment greater than 32".into()); }
+        let offset = align(self.cursor, kind.align)?;
+        self.cursor = offset.checked_add(kind.size).ok_or("large frame")?;
+        self.extent = self.extent.max(self.cursor);
+        Ok(offset)
+    }
+
+    pub fn slot(&self, id: u32) -> Slot { self.slots[id as usize] }
+    pub fn kind(&self, image: &mut Image<'_>, ty: Ty) -> ResultOf<Kind> {
+        image.kind(need(self.env.resolve(ty))?)
+    }
+    pub fn of(&self, image: &mut Image<'_>, value: Operand) -> ResultOf<Kind> {
+        match value {
+            Operand::Copy(local) => Ok(self.slot(local).kind),
+            Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => self.kind(image, ty),
+        }
+    }
+    pub fn value(&mut self, image: &mut Image<'_>, op: Operand) -> ResultOf<()> {
+        let (ty, bits) = match op {
+            Operand::Copy(local) => {
+                let slot = self.slot(local);
+                if slot.kind.memory() { self.code.addr(0, slot.pos); }
+                else if slot.kind.size > 0 { self.code.get(slot.pos); }
+                return Ok(());
+            }
+            Operand::Constant(ty, bits) => (ty, bits as u128),
+            Operand::WideConstant(ty, bits) => (ty, bits),
+        };
+        if layout::Concrete::wide_word(ty, bits) { return Err("wide machine word".into()); }
+        let k = self.kind(image, ty)?;
+        match image.types.view(k.ty) {
+            View::MaybeUninit(_) if bits == 0 => {
+                // MIR AnyBytes. Materialize zeros only as a source for a by-value copy.
+                if k.size > 0 { self.code.word(image.uninitialized(k)?); }
+                return Ok(());
+            }
+            View::Scalar(_) => {}
+            _ => return Err("non-scalar literal".into()),
+        }
+        match k.size {
+            0 => {}
+            1 | 2 | 4 => self.code.word(k.low_bits(bits)),
+            8 => self.code.long((bits & u64::MAX as u128) as u64),
+            16 => self.code.word(image.wide(bits)?),
+            _ => return Err("invalid scalar constant".into()),
+        }
+        Ok(())
+    }
+
+    pub fn save(&mut self, dst: Slot) {
+        if dst.kind.memory() {
+            let tmp = self.temp(I32, 0);
+            self.code.set(tmp);
+            self.code.addr(0, dst.pos);
+            self.code.get(tmp);
+            self.code.copy(dst.kind.size);
+        } else if dst.kind.reg != VOID { self.code.set(dst.pos); }
+    }
+
+    pub fn place(&mut self, image: &mut Image<'_>, place: Place<'_>) -> ResultOf<Kind> {
+        self.value(image, place.pointer)?;
+        let mut kind = self.kind(image, place.ty)?;
+        for part in place.projections {
+            match part {
+                Projection::Field(v, i) => {
+                    let (off, field) = image.field(kind.ty, v, i as u64)?;
+                    self.code.plus(off);
+                    kind = field;
+                }
+                Projection::Element(i) | Projection::Further(i) => {
+                    if matches!(part, Projection::Element(_)) {
+                        let View::Array(element, _) = image.types.view(kind.ty) else { return Err("index of non-array".into()); };
+                        kind = image.kind(element)?;
+                    }
+                    self.value(image, i)?;
+                    if kind.size != 1 {
+                        self.code.word(kind.size);
+                        self.code.op(0x6c);
+                    }
+                    self.code.op(0x6a);
+                }
+                Projection::Unaligned => {}
+            }
+        }
+        Ok(kind)
+    }
+
+    fn body(&mut self, image: &mut Image<'_>, body: Body<'_>, depth: u32) -> ResultOf<()> {
+        use Statement as S;
+        // A match on a const generic can dispatch to functions that only
+        // type-check for the selected value, e.g. SIMD lane counts. Remember
+        // one materialized word across adjacent copies in this body only.
+        let mut known: Option<(u32, u32)> = None;
+        for statement in body {
+            let previous = known;
+            known = None;
+            if image.target.borrowed() && matches!(&statement, S::Store(..) | S::Bulk(..) | S::Vector(..)) {
+                return Err("byte exports require read-only memory".into());
+            }
+            match statement {
+                S::Assign(id, value) => {
+                    let dst = self.slot(id);
+                    if matches!(&image.target, Target::Browser | Target::ScopedJoin)
+                        && dst.kind.reg == I32 && dst.kind.size == 4 && !dst.kind.memory() {
+                        match &value {
+                            mir::Rvalue::ConstValue(i) => {
+                                known = Some((id, self.const_word(image, *i)?));
+                            }
+                            mir::Rvalue::Operand(Operand::Copy(local)) => {
+                                if let Some((at, word)) = previous && at == *local {
+                                    known = Some((id, word));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.assign(image, dst, value)?;
+                }
+                S::Store(place, value) => {
+                    let target = self.place(image, place)?;
+                    self.value(image, value)?;
+                    target.store(&mut self.code, 0);
+                }
+                S::Vector(id, op) => self.vector(image, self.slot(id), op)?,
+                S::Bulk(id, op, args) => self.bulk(image, self.slot(id), op, args)?,
+                S::Call(id, target, args) => {
+                    let (index, imported) = image.function(&self.env, target)?;
+                    let ret = self.slot(id);
+                    if !imported {
+                        self.code.get(self.next);
+                        if ret.kind.memory() { self.code.addr(0, ret.pos); }
+                    }
+                    for arg in args { self.value(image, arg)?; }
+                    self.code.index(0x10, index);
+                    if ret.kind.reg != VOID { self.code.set(ret.pos); }
+                }
+                S::WithStorage(id, ty, inner) => {
+                    let saved = self.cursor;
+                    let offset = self.alloc(self.kind(image, ty)?)?;
+                    self.code.addr(0, offset);
+                    self.code.set(self.slot(id).pos);
+                    self.body(image, inner, depth)?;
+                    self.cursor = saved;
+                }
+                S::Cond(test, yes, no) => {
+                    self.value(image, test)?;
+                    self.code.raw(&[0x04, VOID]);
+                    self.body(image, yes, depth + 1)?;
+                    if !no.is_empty() {
+                        self.code.op(0x05);
+                        self.body(image, no, depth + 1)?;
+                    }
+                    self.code.end();
+                }
+                S::Switch(source, arms, otherwise) => {
+                    let kind = self.of(image, source)?;
+                    if let (Some((at, word)), Operand::Copy(local)) = (previous, source)
+                        && at == local {
+                        let mut selected = otherwise;
+                        for arm in arms {
+                            let mut hit = false;
+                            for key in arm.keys {
+                                if kind.low_bits(key) == word { hit = true; break; }
+                            }
+                            if hit { selected = arm.body; break; }
+                        }
+                        self.body(image, selected, depth)?;
+                        continue;
+                    }
+                    self.code.raw(&[0x02, VOID]);
+                    for arm in arms {
+                        for (i, key) in arm.keys.enumerate() {
+                            self.value(image, source)?;
+                            if kind.reg == I32 {
+                                self.code.word(kind.low_bits(key));
+                                self.code.op(0x46);
+                            } else if kind.reg == I64 {
+                                self.code.long((key & u64::MAX as u128) as u64);
+                                self.code.op(0x51);
+                            } else { return Err("wide switch".into()); }
+                            if i != 0 { self.code.op(0x72); }
+                        }
+                        self.code.raw(&[0x04, VOID]);
+                        self.body(image, arm.body, depth + 2)?;
+                        self.code.raw(&[0x0c, 1, 0x0b]);
+                    }
+                    self.body(image, otherwise, depth + 1)?;
+                    self.code.end();
+                }
+                S::Block(inner) => self.scope(image, 0x02, inner, depth)?,
+                S::Loop(inner) => self.scope(image, 0x03, inner, depth)?,
+                S::Exit(distance) => {
+                    let i = self.labels.len().checked_sub(1 + distance as usize).ok_or("exit beyond root")?;
+                    self.code.index(0x0c, depth - self.labels[i]);
+                }
+                S::Return(source) => {
+                    if self.result.memory() { self.code.get(1); }
+                    self.value(image, source)?;
+                    if self.result.memory() { self.code.copy(self.result.size); }
+                    self.code.op(0x0f);
+                }
+                S::Unreachable | S::Abort(_) => self.code.op(0),
+                S::WithWitness(..) | S::ReadConstant(..) | S::Label(_) => return Err("dynamic dispatch or resume".into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn scope(&mut self, image: &mut Image<'_>, op: u8, body: Body<'_>, depth: u32) -> ResultOf<()> {
+        self.code.raw(&[op, VOID]);
+        self.labels.push(depth + 1);
+        self.body(image, body, depth + 1)?;
+        self.labels.pop();
+        // End of a MIR loop starts another iteration. In Wasm that edge is explicit.
+        if op == 0x03 { self.code.index(0x0c, 0); }
+        self.code.end();
+        Ok(())
+    }
+}

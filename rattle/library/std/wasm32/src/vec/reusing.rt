@@ -1,0 +1,52 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use super::{Literal, Vec, Zeroable};
+use crate::alloc::out_of_memory;
+use crate::ffi::RefCStr;
+
+/// The Wasm allocator has no native heap reuse hints. Let the elected
+/// allocator provide the repeated literal, including zero initialization.
+#[inline]
+pub fn from_zero<T: Literal>(value: T, len: usize) -> Vec<T>
+    ensures elements { result ≡ specs.vec.replicate len value }
+    ensures len { length result ≡ len }
+{
+    value.repeated(len)
+}
+
+impl Literal for RefCStr<'_> {}
+
+/// It is in the prelude, since `alloc` doesn't know the heap.
+pub trait ExtendZeroed {
+    ghost extended: { Self → ℕ → Self };
+
+    /// Adds `additional` zeros. A vector that has to double moves to a freed block, or else to a block of zeros.
+    fn extend_zeroed(&mut self, additional: usize)
+        ensures { self.new ≡ extended self.old additional };
+}
+
+impl<T: Zeroable + Copy> ExtendZeroed for Vec<T> {
+    ghost extended = { λ old count. old ++ specs.vec.replicate count T-Zeroable.zero };
+
+    fn extend_zeroed(&mut self, additional: usize) {
+        let len = self.len();
+        if additional > !len {
+            out_of_memory();
+        }
+        let total = len + additional;
+        if total <= self.capacity() || additional < len {
+            Vec::extend_with_copies(self, T::zeroed(), additional);
+            return;
+        }
+        // Any crate may implement `Zeroable`, and an impl that isn't proved may give too few.
+        let mut longer = Vec::zeroed(total);
+        let count = len.min(longer.len());
+        longer
+            .as_mut_slice()
+            .split_at_mut(count)
+            .0
+            .copy_from_slice(self.as_slice().split_at(count).0);
+        *self = longer;
+    }
+}

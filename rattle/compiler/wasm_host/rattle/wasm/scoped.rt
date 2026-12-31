@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Unverified scoped execution. The trusted host must preserve both argument
+//! pairs, run the second on this instance, and drain both before returning.
+
+use super::{Code, Image, ResultOf, I32, VOID, need};
+use base::ItemId;
+use layout::{Concrete, Environment, View};
+use mir::Ty;
+
+pub(super) const LANES: u32 = 32;
+pub(super) const PAGES: u32 = 512;
+
+impl<'a> Image<'a> {
+    fn callback(&mut self, receiver: Concrete, witness: Concrete) -> ResultOf<u32> {
+        let once = ItemId::root("core").child("ops").child("FnOnce");
+        let (id, args) = need(self.types.method(witness, once, 0))?;
+        let def = *self.definitions.get(&id).ok_or("missing call_once")?;
+        let mut f = def.item().get();
+        let env = need(self.types.instantiate(&f.generics, &args))?;
+        let unit = Concrete::scalar(Ty::Unit);
+        if !self.kind(receiver)?.memory() || f.parameters.len() != 2
+            || need(env.resolve(f.parameters.next().ok_or("missing receiver")?))? != receiver
+            || need(env.resolve(f.parameters.next().ok_or("missing arguments")?))? != unit
+            || need(env.resolve(f.result))? != unit
+        {
+            return Err("expected captured FnOnce() -> ()".into());
+        }
+        let index = self.index(id, args)?;
+        if !self.callbacks.contains(&index) { self.callbacks.push(index); }
+        Ok(index)
+    }
+
+    // Keep the ordinary internal ABI. The caller has already reserved its
+    // entire frame including both by-value captures. This shim needs no frame.
+    pub(super) fn scoped_join(&mut self, env: Environment, f: mir::Function<'_>, args: &[Concrete]) -> ResultOf<(u32, Code)> {
+        let [a, b, first, second, left, right] = args else { return Err("join generics".into()); };
+        let unit = Concrete::scalar(Ty::Unit);
+        let pair = need(env.resolve(f.result))?;
+        if *a != unit || *b != unit || !f.parameters.eq([Ty::Term(2), Ty::Term(3)])
+            || self.types.view(pair) != View::Instance(ItemId::root("{tuple}").child("_").child("_"))
+            || !self.types.arguments_of(pair).into_iter().eq([unit, unit])
+            || self.kind(pair)?.size != 0
+        {
+            return Err("expected std::thread::join<(), (), First, Second>".into());
+        }
+        let child = self.callback(*first, *left)?;
+        let current = self.callback(*second, *right)?;
+        let mut c = Code::new();
+        c.op(0);
+        c.word(child); c.get(1);
+        c.word(current); c.get(2);
+        c.get(0); // caller cursor, passed back unchanged on reentry
+        c.index(0x10, 0); c.trap_if();
+        c.end();
+        Ok((self.module.signature(&[I32, I32, I32], VOID), c))
+    }
+
+    pub(super) fn scoped_exports(&mut self, start: u32) -> ResultOf<()> {
+        if self.callbacks.is_empty() { return Err("no reachable scoped join".into()); }
+        let mut main = Code::new();
+        main.op(0);
+        main.index(0x23, 0); main.trap_if();
+        // Fresh zeroed memory per run. Reserve word zero for one-shot startup.
+        main.word(0); main.word(0); main.word(1);
+        main.raw(&[0xfe, 0x48, 2, 0]); main.trap_if(); // i32.atomic.rmw.cmpxchg
+        if !self.module.data.is_empty() {
+            main.word(self.module.start); main.word(0); main.word(self.module.data_len());
+            main.raw(&[0xfc, 8, 0, 0]); // memory.init 0 0
+        }
+        main.word(super::bytes::PAGE); main.index(0x10, start); main.end();
+        let sig = self.module.signature(&[], I32);
+        let wrapper = self.module.next_function();
+        self.module.define(wrapper, sig, "main", &main);
+        self.module.export("main", 0, wrapper);
+
+        let mut c = Code::new();
+        c.op(0);
+        c.index(0x23, 0); c.word(LANES); c.op(0x4f); c.trap_if();
+        c.get(2); c.word(31); c.op(0x71); c.trap_if();
+        c.get(2); c.lane_base(); c.plus(32); c.op(0x6b);
+        c.word(super::bytes::PAGE - 32); c.op(0x4b); c.trap_if();
+        for &index in &self.callbacks {
+            c.get(0); c.word(index); c.raw(&[0x46, 4, VOID]);
+            c.get(2); c.get(1); c.index(0x10, index);
+            c.word(0); c.op(0x0f); c.end();
+        }
+        c.op(0); c.end();
+        let sig = self.module.signature(&[I32, I32, I32], I32);
+        let entry = self.module.next_function();
+        self.module.define(entry, sig, "rattle_entry", &c);
+        self.module.export("rattle_entry", 0, entry);
+        Ok(())
+    }
+}

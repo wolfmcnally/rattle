@@ -1,0 +1,12 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- wasm32 uses `#[repr(C)]` declaration order for `Local` and `Lent` layouts.
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌
+
+abbrev pub local_order : List (List ℕ)
+local_order = []
+
+abbrev pub lent_order : List (List ℕ)
+lent_order = []

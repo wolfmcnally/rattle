@@ -43,10 +43,8 @@ impl Drop for Ending {
 
 const TRIES: u32 = 1024;
 
-static LATE: Mutex<Late> = Mutex::new(Late {
-    joiners: Vec::new(),
-    kept: 0,
-});
+// Delay the vector's layout-dependent dangling address until the first caller.
+static LATE: Mutex<Option<Late>> = Mutex::new(None);
 
 /// Threads that were dropping their thread locals when they lost their handles. By then it was too late for
 /// them to free what the two share.
@@ -59,7 +57,7 @@ struct Late {
 }
 
 /// This gives up, so that a handle's drop is total and a thread local may hold one.
-fn lock_soon() -> Option<MutexGuard<'static, Late>> {
+fn lock_soon() -> Option<MutexGuard<'static, Option<Late>>> {
     for _ in 0..TRIES {
         if let Ok(late) = LATE.try_lock() {
             return Some(late);
@@ -72,9 +70,10 @@ fn lock_soon() -> Option<MutexGuard<'static, Late>> {
 /// It also joins the earlier ones that have ended, each time that the list has doubled. If the list stays
 /// busy, what the two share is leaked.
 fn join_later(joiner: Joiner<()>) {
-    let Some(mut late) = lock_soon() else {
+    let Some(mut guard) = lock_soon() else {
         return mem::forget(joiner)
     };
+    let late = guard.get_or_insert_with(|| Late { joiners: Vec::new(), kept: 0 });
     if late.joiners.len() / 2 >= late.kept {
         for earlier in mem::take(&mut late.joiners) {
             if let Err(earlier) = earlier.try_join() {

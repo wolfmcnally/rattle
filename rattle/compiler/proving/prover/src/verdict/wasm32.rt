@@ -21,6 +21,7 @@ use goals::Library;
 use layout::Layout;
 use limits::CompilationConfig;
 use mir::{AllStatements, Constant, Declaration, Format, FunctionRef, IntTy, Intrinsic, Rvalue, Statement, Ty};
+use mir::{BinaryOp as B, Mask, Mode, VectorOp as V};
 use quote::{cite, quote_id};
 
 impl Prover {
@@ -31,6 +32,8 @@ impl Prover {
         proved: &[StoredInterface],
         main_crate: &str,
         limits: CompilationConfig,
+        private_u32_swap: bool,
+        threaded: bool,
     ) -> Result<(ItemId, Vec<Unit>), Vec<Error>>
         panics_only_if { AnttMayPanic }
     {
@@ -49,7 +52,7 @@ impl Prover {
                     return Err(vec![Error::Wasm32(assembly.name().clone(), "assembly code")]);
                 }
             }
-            closed(it).map_err(|error| vec![error])?;
+            closed(it, private_u32_swap, threaded).map_err(|error| vec![error])?;
         }
         let mut missing = find_missing(&theorems, main_crate);
         missing.append(&mut find_too_deep(&theorems, limits));
@@ -100,7 +103,7 @@ impl Prover {
         if !axioms.is_empty() {
             return Err(vec![Error::Wasm32(Name::new(main_crate), "the program requires axioms")]);
         }
-        // Both quoting::code and mir_of traverse the same layers last first.
+        // Hand on exactly the layers used by quoting::code, in the same order.
         Ok((main_of(main_crate), super::mir_of(layers)))
     }
 }
@@ -144,7 +147,7 @@ fn layouts() -> Term {
 
 /// The semantics permits atomics even on a target without threads. A closed verdict also
 /// excludes indirect calls, so no table or foreign function can supply a service at runtime.
-fn closed(theorem: &Theorem) -> Result<(), Error> {
+fn closed(theorem: &Theorem, private_u32_swap: bool, threaded: bool) -> Result<(), Error> {
     for it in theorem.mir.declarations() {
         match it.item().get() {
             Declaration::ThreadLocal(_) => return Err(Error::Wasm32(it.name().clone(), "thread local")),
@@ -168,7 +171,19 @@ fn closed(theorem: &Theorem) -> Result<(), Error> {
         }
         for step in AllStatements::new(it.item().get().body) {
             match step {
-                Statement::Vector(..) => return Err(reject("vector operation")),
+                Statement::Vector(_, operation) => match operation {
+                    V::Shuffle(_, _, ref indices) if matches!(indices.len(), 16 | 32) => {}
+                    V::FromArray(_) | V::ToArray(_) | V::ToBitmask(_)
+                    | V::EachLane(Rvalue::Operand(_)) | V::Select(Mask::TopBits(_) | Mask::SetBits(_), _, _)
+                    | V::EachLane(Rvalue::Unary(mir::UnaryOp::Not, Ty::Int(IntTy::I8), _))
+                    | V::EachLane(Rvalue::Binary(B::BitAnd | B::BitOr | B::BitXor, Ty::Int(IntTy::I8), _, _))
+                    | V::EachLane(Rvalue::Binary(
+                        B::Add(Mode::Wrapping) | B::Sub(Mode::Wrapping | Mode::Saturating)
+                        | B::BitAnd | B::BitOr | B::BitXor, Ty::Int(IntTy::U8), _, _))
+                    | V::AllOnesIf(Rvalue::Binary(
+                        B::Ge | B::Eq | B::Ne | B::Lt, Ty::Int(IntTy::U8), _, _)) => {}
+                    _ => return Err(reject("unsupported vector operation")),
+                },
                 Statement::WithWitness(..)
                 | Statement::Call(_, FunctionRef::Indirect(_) | FunctionRef::IndirectC(_), _)
                 | Statement::Assign(_, Rvalue::FunctionPointer(_) | Rvalue::TablePointer(_)
@@ -177,8 +192,22 @@ fn closed(theorem: &Theorem) -> Result<(), Error> {
                 Statement::Assign(_, Rvalue::Intrinsic(intrinsic, _)) => match intrinsic {
                     Intrinsic::Wide(..) | Intrinsic::FunnelShl | Intrinsic::FunnelShr
                     | Intrinsic::Select(_) | Intrinsic::Repeat(_) | Intrinsic::BlackBox(_)
+                    // Slice indexing reads and adjusts an address within the
+                    // same allocation. Neither operation exposes provenance.
+                    | Intrinsic::Addr | Intrinsic::WithAddr
                     | Intrinsic::Transmute(..) | Intrinsic::SpinLoop => {}
                     Intrinsic::SystemCall(call) if call.name() == b"report" => {}
+                    // The allocator uses an AcquireRelease swap. Scoped joins lower it to
+                    // an actual atomic instruction. Private calls have exclusive memory.
+                    // Both orderings survive the library match. The shared profile
+                    // uses atomic exchange. Only a private instance can lower swap
+                    // to a load and store in program order without re-entry.
+                    Intrinsic::Swap(mir::Ordering::AcquireRelease | mir::Ordering::SeqCst,
+                        Ty::Int(IntTy::U32)) if private_u32_swap || threaded => {}
+                    Intrinsic::AtomicLoad(mir::Ordering::AcquireRelease | mir::Ordering::SeqCst, Ty::Usize)
+                    | Intrinsic::Fetch(B::Add(mir::Mode::Wrapping),
+                        mir::Ordering::AcquireRelease | mir::Ordering::SeqCst, Ty::Usize)
+                        if threaded && !private_u32_swap => {}
                     Intrinsic::AtomicLoad(..) | Intrinsic::AtomicStore(..) | Intrinsic::Swap(..)
                     | Intrinsic::CompareExchange(..) | Intrinsic::Fetch(..) | Intrinsic::Fence =>
                         return Err(reject("atomic operations are unsupported")),

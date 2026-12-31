@@ -47,6 +47,18 @@ target(
     visibility = ["//visibility:public"],
 )
 
+config_setting(
+    name = "target_wasm32",
+    flag_values = {":target": "wasm32"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "target_wasm32_wasi",
+    flag_values = {":target": "wasm32-wasi"},
+    visibility = ["//visibility:public"],
+)
+
 filegroup(
     name = "no_wasm_tools",
     srcs = [],

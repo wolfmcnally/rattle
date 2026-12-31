@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Compiler runtime operations without corresponding scalar Wasm instructions.
+//! These bodies go through the same front end, layout, ABI and emitter.
+
+/// The carry and the summand together still fit the 128-bit result.
+pub fn widening(a: u64, b: u64, carry: u64, term: u64) -> u128 {
+    let mask = 0xffffffff;
+    let (al, ah) = (a & mask, a >> 32);
+    let (bl, bh) = (b & mask, b >> 32);
+    let p = al.wrapping_mul(bl);
+    let mid = ah.wrapping_mul(bl) + (p >> 32);
+    let mid2 = al.wrapping_mul(bh) + (mid & mask);
+    let high = ah.wrapping_mul(bh) + (mid >> 32) + (mid2 >> 32);
+    let low = (mid2 << 32) | (p & mask);
+    ((high as u128) << 64) + low as u128 + carry as u128 + term as u128
+}
+
+pub fn product(a: u128, b: u128, exact: bool) -> u128 {
+    let (bits, overflow) = a.overflowing_mul(b);
+    assert!(!exact || !overflow);
+    bits
+}
+
+fn magnitude(x: u128, negative: bool) -> u128 {
+    if negative { 0u128.wrapping_sub(x) } else { x }
+}
+
+pub fn divide(a: u128, b: u128, signed: bool, remainder: bool) -> u128 {
+    let top = 1u128 << 127;
+    assert!(b != 0 && !(signed && a == top && b == u128::MAX));
+    let negative = signed && a >= top;
+    let other = signed && b >= top;
+    let mut left = magnitude(a, negative);
+    let right = magnitude(b, other);
+    let mut result = 0u128;
+    if left >= right {
+        let mut bit = right.leading_zeros() - left.leading_zeros();
+        loop {
+            let multiple = right << bit;
+            if left >= multiple {
+                left -= multiple;
+                result |= 1u128 << bit;
+            }
+            if bit == 0 { break; }
+            bit -= 1;
+        }
+    }
+    if remainder { magnitude(left, negative) } else { magnitude(result, negative != other) }
+}
+
+// A magnitude at scale s represents magnitude * 2^(s-4096). The bias covers
+// even the exact product of two minimum subnormals without signed offsets.
+fn highest(mag: u128, scale: u32) -> u32 {
+    if mag == 0 { 0 } else { scale + 127 - mag.leading_zeros() }
+}
+
+fn rescale(mag: u128, scale: u32, unit: u32) -> u128 {
+    if mag == 0 { return 0; }
+    if scale >= unit { return mag << (scale - unit); }
+    let distance = unit - scale;
+    if distance >= 128 { return 1; }
+    // Sticky low bit for a distant addend. Close terms fit exactly.
+    (mag >> distance) | ((mag << (128 - distance) != 0) as u128)
+}
+
+fn pack(mag: u128, scale: u32, single: bool) -> u64 {
+    if mag == 0 { return 0; }
+    let (bias, frac) = if single { (127u32, 23u32) } else { (1023u32, 52u32) };
+    let top = highest(mag, scale).max(4097 - bias);
+    let exp = top + bias - 4096;
+    let inf = ((bias * 2 + 1) as u64) << frac;
+    if exp > bias * 2 { return inf; }
+    let unit = top - frac;
+    let rounded = if unit <= scale {
+        mag << (scale - unit)
+    } else {
+        let n = unit - scale;
+        if n > 128 { return 0; }
+        let half = 1u128 << (n - 1);
+        if n == 128 { return (mag > half) as u64; }
+        let truncated = mag >> n;
+        let rest = mag & ((1u128 << n) - 1);
+        truncated + ((rest > half || (rest == half && truncated & 1 != 0)) as u128)
+    };
+    // The leading bit supplies the low exponent bit and carries into the next
+    // binade on rounding. Subnormals use the same expression with exp == 1.
+    (((exp - 1) as u64) << frac) + rounded as u64
+}
+
+pub fn nearest(value: u128, single: bool) -> u64 {
+    pack(value, 4096, single)
+}
+
+fn parts(bits: u64, frac: u32) -> (u128, u32) {
+    let exp = (bits >> frac) as u32;
+    let one = 1u64 << frac;
+    let leading = if exp == 0 { 0 } else { one };
+    (((bits & (one - 1)) | leading) as u128, exp.max(1))
+}
+
+/// Strict fused multiply-add. A 106-bit exact product, a 53-bit addend
+/// and one carry fit when normalized at bit 126. Only the final sum rounds.
+pub fn fused(x: u64, y: u64, z: u64, single: bool) -> u64 {
+    let (bias, frac) = if single { (127u32, 23u32) } else { (1023u32, 52u32) };
+    let sign = if single { 1u64 << 31 } else { 1u64 << 63 };
+    let inf = ((bias * 2 + 1) as u64) << frac;
+    let nan = inf | (1u64 << (frac - 1));
+    let product_sign = (x ^ y) & sign;
+    let add_sign = z & sign;
+    let (a, b, c) = (x & (sign - 1), y & (sign - 1), z & (sign - 1));
+    if a > inf || b > inf || c > inf { return nan; }
+    if a == inf || b == inf {
+        if a == 0 || b == 0 || (c == inf && add_sign != product_sign) { return nan; }
+        return product_sign | inf;
+    }
+    if c == inf { return z; }
+    if a == 0 || b == 0 { return if c == 0 { product_sign & add_sign } else { z }; }
+    let (am, ae) = parts(a, frac);
+    let (bm, be) = parts(b, frac);
+    let (cm, ce) = parts(c, frac);
+    let product = am * bm;
+    let ps = ae + be + 4096 - 2 * (bias + frac);
+    let cs = ce + 4096 - (bias + frac);
+    let unit = highest(product, ps).max(highest(cm, cs)) - 126;
+    let p = rescale(product, ps, unit);
+    let q = rescale(cm, cs, unit);
+    if product_sign == add_sign { product_sign | pack(p + q, unit, single) }
+    else if p > q { product_sign | pack(p - q, unit, single) }
+    else if q > p { add_sign | pack(q - p, unit, single) }
+    else { 0 }
+}

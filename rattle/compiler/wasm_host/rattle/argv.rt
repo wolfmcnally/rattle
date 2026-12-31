@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+//! WASI arguments and termination for the hosted command.
+
+unsafe extern "C" {
+    fn args_sizes_get(count: *mut u32, size: *mut u32) -> u32;
+    fn args_get(starts: *mut u32, text: *mut u8) -> u32;
+    fn proc_exit(code: u32) -> !;
+}
+
+#[unconfined]
+pub fn failure() -> ! {
+    // The host propagates this exit code to the calling process.
+    unsafe { proc_exit(1) }
+}
+
+/// WASI Preview 1 supplies addresses into one guest-owned buffer, in argument order.
+#[unconfined]
+pub fn arguments() -> Result<Vec<String>, String> {
+    let (mut count, mut size) = (0u32, 0u32);
+    // Both output slots are disjoint and live until the return.
+    if unsafe { args_sizes_get(&raw mut count, &raw mut size) } != 0 || count == 0 || size < count {
+        return Err(String::from("error: can't size the WASI arguments"));
+    }
+    let count = count as usize;
+    let size = size as usize;
+    let mut starts = Vec::new();
+    let mut text = Vec::new();
+    if starts.try_reserve_exact(count).is_err() || text.try_reserve_exact(size).is_err() {
+        return Err(String::from("error: WASI arguments too large"));
+    }
+    starts.resize(count, 0u32);
+    text.resize(size, 255u8);
+    // WASI writes exactly count wasm32 pointers and size bytes, including NULs.
+    let table = starts.as_mut_slice().as_mut_ptr();
+    let bytes = text.as_mut_slice().as_mut_ptr();
+    if unsafe { args_get(table, bytes) } != 0 {
+        return Err(String::from("error: can't read the WASI arguments"));
+    }
+    decode(&starts, &text).ok_or_else(|| String::from("error: invalid WASI argument list or UTF-8"))
+}
+
+/// Verify the addresses without dereferencing any pointer returned by the host.
+fn decode(starts: &[u32], text: &[u8]) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut parts = text.split_inclusive(|b| *b == 0);
+    for (index, &start) in starts.iter().enumerate() {
+        let bytes = parts.next()?;
+        if bytes.as_ptr().addr() != start as usize {
+            return None;
+        }
+        let word = std::str::from_utf8(bytes.strip_suffix(&[0])?).ok()?;
+        if index != 0 {
+            words.push(String::from(word));
+        }
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(words)
+}

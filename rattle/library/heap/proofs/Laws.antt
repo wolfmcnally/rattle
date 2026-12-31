@@ -10,6 +10,7 @@ pub mod Counter
 pub mod Division
 pub mod Spans
 pub mod Modes
+pub mod Order
 pub mod Shapes
 pub mod Fields
 pub mod Link

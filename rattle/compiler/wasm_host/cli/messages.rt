@@ -1,0 +1,97 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The wording of errors.
+
+mod compile;
+
+use base::Name;
+use codegen::Refusal;
+pub use compile::{compile_error, error_about};
+use driver::LoadError;
+use limits::CompilationConfig;
+
+pub fn limits(limits: CompilationConfig) -> String {
+    format!("`--max-type-depth {}`", limits.max_type_depth())
+}
+
+pub fn load_error(path: &str, error: &LoadError) -> String {
+    match error {
+        LoadError::Io(error) => format!("can't read {path}: {error}"),
+        LoadError::NotUtf8 => format!("{path} isn't UTF-8"),
+        LoadError::RepeatedId => format!(
+            "the module in {path} is declared twice, or its path has the same hash as another's"
+        ),
+        LoadError::TwoFiles =>
+            format!("the module in {path} has a second file, which ends in `.rs`; remove one"),
+        LoadError::PathOutside => format!(
+            "a `#[path]` in {path} isn't a plain string, or leaves the folder of the crate's root"
+        ),
+        LoadError::PathToContracts =>
+            format!("a `#[path]` can't lead to a `.rt` file, such as {path}"),
+        LoadError::CyclicPath => format!("a `#[path]` leads to {path} from inside it"),
+        LoadError::TooManyFiles => format!(
+            "the crate has more than {} modules with files, at {path}",
+            limits::MAX_MODULE_FILES
+        ),
+        LoadError::TooLarge => format!("{path} has more than {} bytes", limits::MAX_FILE_BYTES),
+    }
+}
+
+pub fn version_error(error: &link_versions::Error) -> String {
+    use link_versions::Error;
+
+    match error {
+        Error::Stale(krate, dependency) => format!(
+            "`{}` was compiled against another version of `{}`",
+            krate.as_str(),
+            dependency.as_str()
+        ),
+        Error::Missing(krate, dependency) => format!(
+            "`{}` depends on `{}`, whose object is missing",
+            krate.as_str(),
+            dependency.as_str()
+        ),
+        Error::SameName(krate) =>
+            format!("two crates are named `{}`, so rename one", krate.as_str()),
+    }
+}
+
+pub fn collision(first: &Name, second: &Name) -> String {
+    format!(
+        "`{}` and `{}` have the same hash, so rename one",
+        first.as_str(),
+        second.as_str()
+    )
+}
+
+/// The end of a message about a missing definition, which names the item or its caller.
+pub fn allocator_advice(name: &str) -> &'static str {
+    if name.starts_with("global::extern-") || name.starts_with("alloc::alloc::") {
+        "; the program has no allocator, which it gets by depending on `std` directly or from `#[global_allocator]`"
+    } else {
+        ""
+    }
+}
+
+pub fn undefined(name: &str) -> String {
+    format!("no object defines `{name}`{}", allocator_advice(name))
+}
+
+fn refused(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::IllTyped => "its MIR is ill typed",
+        Refusal::MissingSignature => "the signature of a generic function that it calls is missing",
+        Refusal::Unproved => "the backend's proof doesn't cover it yet",
+        Refusal::Unsupported => "the backend has no code for a part of it yet",
+        Refusal::LargeFrame => "its stack frame is too large",
+        Refusal::LargeType => "it uses a type that is too large, or nests too deeply",
+        Refusal::LargeCode => "its code is too large",
+        Refusal::LargeStatic => "it is too large for a static",
+        Refusal::LargeTable => "it has too many generic arguments, types or methods",
+        Refusal::BadRepr => "its tag, alignment, range, order or discriminants aren't valid",
+        Refusal::LargeRecipe | Refusal::TooManyMembers =>
+            "it has too many generic parameters, calls, types, fields or variants: an item has room for a few thousand",
+    }
+}
+

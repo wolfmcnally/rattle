@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The only native AnTT imports of the hosted command.
+unsafe extern "C" {
+    pub fn has_hash(data: *const u8, size: usize, hex: *const u8, len: usize) -> i32;
+    pub fn parsed(text: *const u8, size: usize) -> i32;
+    pub fn outline(kind: i32, ptr: *const u8, len: usize) -> i32;
+    pub fn product(ptr:*const u8,len:usize)->i32;
+    pub fn arguments(ptr:*const u8,len:usize,head:*const u8,head_len:usize,index:usize)->i32;
+    pub fn binds_elsewhere(ptr:*const u8,len:usize,name:*const u8,name_len:usize,pos:usize)->i32;
+    pub fn whole_paths(ptr:*const u8,len:usize,path:*const u8,path_len:usize)->i32;
+    pub fn antt_read(dst: *mut u8, capacity: usize) -> i32;
+    pub fn project(ptr:*const u8,len:usize) -> i32;
+    pub fn records_length(ptr:*const u8,len:usize) -> i32;
+}

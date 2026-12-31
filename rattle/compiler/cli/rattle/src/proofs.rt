@@ -525,7 +525,7 @@ pub fn verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
 
     if arguments.is_wasm32 {
         let (main, crates) = prover
-            .check_wasm32(theorems, &proved, arguments.crate_name, arguments.limits)
+            .check_wasm32(theorems, &proved, arguments.crate_name, arguments.limits, false, false)
             .map_err(without_sources)?;
         if arguments.writes_wasm {
             ids.with_own()?;

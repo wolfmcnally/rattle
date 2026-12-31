@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Keep integer locals sign- or zero-extended. Only wrapping arithmetic may
+//! discard high bits. Lossless casts and strict arithmetic trap on overflow.
+
+use super::{Code, Image, Kind, ResultOf, Target, I32, I64};
+use super::frame::{Frame, Slot};
+use mir::{BinaryOp as B, Mode, Operand, Ty, UnaryOp as U};
+
+impl Code {
+    pub(super) fn extend(&mut self, k: Kind) {
+        if k.reg == I32 { self.op(if k.signed { 0xac } else { 0xad }); }
+    }
+    pub(super) fn narrow(&mut self, k: Kind) {
+        if k.size == 1 || k.size == 2 {
+            if k.signed {
+                let shift = 32 - 8 * k.size;
+                self.word(shift);
+                self.op(0x74);
+                self.word(shift);
+                self.op(0x75);
+            }
+            else { self.word(if k.size == 1 { 255 } else { 65535 }); self.op(0x71); }
+        }
+    }
+    pub(super) fn number(&mut self, k: Kind, x: u32) {
+        if k.reg == I32 { self.word(x); } else { self.long(x as u64); }
+    }
+}
+
+impl Frame {
+    pub(super) fn cast(&mut self, im: &mut Image<'_>, dst: Slot, from: Ty, to: Ty, op: Operand, mode: u8) -> ResultOf<()> {
+        let a = self.kind(im, from)?;
+        let b = dst.kind;
+        if mode == 2 {
+            if a.size != b.size { return Err("bit cast width".into()); }
+            self.value(im, op)?;
+            self.save(dst);
+            return Ok(());
+        }
+        if matches!(from, Ty::Float(_) | Ty::MaybeNan(_)) || matches!(to, Ty::Float(_) | Ty::MaybeNan(_)) {
+            return self.float_cast(im, dst, a, op, mode);
+        }
+        if mode > 1 { return Err("unsupported integer cast".into()); }
+        if a.size == 16 || b.size == 16 { return self.cast_wide(im, dst, a, op, mode == 0); }
+        self.value(im, op)?;
+        if mode == 0 && (a.size > b.size || (a.signed && !b.signed) || (b.signed && !a.signed && a.size == b.size)) {
+            self.code.extend(a);
+            self.range(a.signed, b);
+            if b.reg == I32 { self.code.op(0xa7); }
+        } else {
+            if a.reg == I64 && b.reg == I32 { self.code.op(0xa7); }
+            if a.reg == I32 && b.reg == I64 { self.code.extend(a); }
+            self.code.narrow(b);
+        }
+        self.save(dst);
+        Ok(())
+    }
+
+    // The incoming value is i64. Check it against the destination's mathematical interval.
+    pub(super) fn range(&mut self, signed: bool, dst: Kind) {
+        let temp = self.temp(I64, 0);
+        let bits = dst.size * 8;
+        if signed {
+            self.code.tee(temp);
+            self.code.long(if dst.signed { u64::MAX << (bits - 1) } else { 0 });
+            self.code.op(0x53);
+            self.code.trap_if();
+            self.code.get(temp);
+        }
+        let high = if dst.signed { u64::MAX >> (65 - bits) } else { u64::MAX >> (64 - bits) };
+        if !signed || high < i64::MAX as u64 {
+            self.code.tee(temp);
+            self.code.long(high);
+            self.code.op(if signed { 0x55 } else { 0x56 });
+            self.code.trap_if();
+            self.code.get(temp);
+        }
+    }
+
+    pub(super) fn unary(&mut self, im: &mut Image<'_>, dst: Slot, op: U, t: Ty, a: Operand) -> ResultOf<()> {
+        let k = self.kind(im, t)?;
+        if k.size == 16 { return self.wide_unary(im, dst, op, a); }
+        if matches!(t, Ty::Float(_) | Ty::MaybeNan(_)) { return self.float_unary(im, dst, op, a); }
+        let long = k.reg == I64;
+        match op {
+            U::Not => {
+                self.value(im, a)?;
+                if t == Ty::Bool { self.code.op(0x45); }
+                else if long { self.code.long(u64::MAX); self.code.op(0x85); }
+                else { self.code.word(u32::MAX); self.code.op(0x73); self.code.narrow(k); }
+            }
+            U::LeadingZeros | U::TrailingZeros | U::CountOnes => {
+                self.value(im, a)?;
+                if k.size < 4 {
+                    let bits = k.size * 8;
+                    self.code.word((1u32 << bits) - 1);
+                    self.code.op(0x71);
+                    if op == U::TrailingZeros { self.code.word(1u32 << bits); self.code.op(0x72); }
+                }
+                let n = if op == U::LeadingZeros { 0 } else if op == U::TrailingZeros { 1 } else { 2 };
+                self.code.op(if long {0x79 + n} else {0x67 + n});
+                if long && dst.kind.reg == I32 { self.code.op(0xa7); }
+                if k.size < 4 && op == U::LeadingZeros { self.code.word(32 - k.size * 8); self.code.op(0x6b); }
+            }
+            U::Neg if k.signed && matches!(&im.target, Target::Browser | Target::ScopedJoin) => {
+                // Negating MIN overflows at the source width. Narrow operands
+                // arrive sign extended, including when the result is unused.
+                self.value(im, a)?;
+                if long { self.code.long(1u64 << 63); }
+                else { self.code.word(u32::MAX << (8 * k.size - 1)); }
+                self.code.op(if long { 0x51 } else { 0x46 });
+                self.code.trap_if();
+                self.code.number(k, 0);
+                self.value(im, a)?;
+                self.code.op(if long { 0x7d } else { 0x6b });
+            }
+            U::Abs(Mode::Wrapping) if k.signed => {
+                // Wrap MIN back to MIN at the source width before selecting.
+                self.code.number(k, 0);
+                self.value(im, a)?;
+                self.code.op(if long { 0x7d } else { 0x6b });
+                self.code.narrow(k);
+                self.value(im, a)?;
+                self.value(im, a)?;
+                self.code.number(k, 0);
+                self.code.op(if long { 0x53 } else { 0x48 });
+                self.code.op(0x1b);
+            }
+            U::SwapBytes => {
+                self.value(im, a)?;
+                if k.size > 1 {
+                    let v = self.temp(I64, 0);
+                    if !long {
+                        if k.size == 2 {
+                            self.code.word(0xffff);
+                            self.code.op(0x71);
+                        }
+                        self.code.op(0xad);
+                    }
+                    self.code.set(v);
+                    for step in [8u32, 16, 32] {
+                        if step > k.size * 4 { break; }
+                        let mask = u64::MAX / ((1u64 << step) + 1);
+                        self.code.get(v); self.code.long(mask); self.code.op(0x83);
+                        self.code.long(step as u64); self.code.op(0x86);
+                        self.code.get(v); self.code.long(step as u64); self.code.op(0x88);
+                        self.code.long(mask); self.code.raw(&[0x83, 0x84]); self.code.set(v);
+                    }
+                    self.code.get(v);
+                    if !long { self.code.op(0xa7); self.code.narrow(k); }
+                }
+            }
+            _ => return Err(format!("unary {op:?} {t:?}")),
+        }
+        self.save(dst);
+        Ok(())
+    }
+
+    pub(super) fn shift(&mut self, im: &mut Image<'_>, b: Operand, bits: u32, strict: bool) -> ResultOf<()> {
+        let amount = self.of(im, b)?;
+        if amount.size == 16 {
+            if strict {
+                self.value(im, b)?;
+                self.code.mem(0x29, 8);
+                self.code.long(0);
+                self.code.op(0x52);
+                self.code.trap_if();
+                self.value(im, b)?;
+                self.code.mem(0x29, 0);
+                self.code.long(bits as u64);
+                self.code.op(0x5a);
+                self.code.trap_if();
+            }
+        } else if strict {
+            self.value(im, b)?;
+            self.code.number(amount, bits);
+            self.code.op(if amount.reg == I64 { 0x5a } else { 0x4f });
+            self.code.trap_if();
+        }
+        self.value(im, b)?;
+        if amount.size == 16 { self.code.mem(0x28, 0); }
+        else if amount.reg == I64 { self.code.op(0xa7); }
+        if !strict && bits != 32 && bits != 64 {
+            self.code.word(bits - 1);
+            self.code.op(0x71);
+        }
+        Ok(())
+    }
+
+    pub(super) fn binary(&mut self, im: &mut Image<'_>, dst: Slot, op: B, t: Ty, a: Operand, b: Operand) -> ResultOf<()> {
+        let k = self.kind(im, t)?;
+        if k.size == 16 { return self.wide_binary(im, dst, op, k, a, b); }
+        if matches!(t, Ty::Float(_) | Ty::MaybeNan(_)) { return self.float_binary(im, dst, op, a, b); }
+        let long = k.reg == I64;
+        let cmp = if long { 11 } else { 0 };
+        let math = if long { 18 } else { 0 };
+        let sign = if k.signed { 0 } else { 1 };
+        match op {
+            B::Add(mode) | B::Sub(mode) | B::Mul(mode) if mode != Mode::Wrapping => {
+                self.arithmetic(im, op, k, a, b, mode)?;
+            }
+            B::Div(Mode::Strict) | B::Rem(Mode::Strict) if k.signed => {
+                // Rattle checks the quotient even for remainder. Wasm rem_s
+                // instead gives zero for MIN % -1. Also check narrow widths
+                // before doing the operation in a full i32 register.
+                self.value(im, a)?;
+                self.code.extend(k);
+                self.code.long(u64::MAX << (8 * k.size - 1));
+                self.code.op(0x51);
+                self.value(im, b)?;
+                self.code.extend(k);
+                self.code.long(u64::MAX);
+                self.code.op(0x51);
+                self.code.op(0x71);
+                self.code.trap_if();
+                self.value(im, a)?;
+                self.value(im, b)?;
+                let opcode = if matches!(op, B::Div(_)) { 0x6d } else { 0x6f };
+                self.code.op(opcode + math);
+            }
+            B::Min(Mode::Strict) | B::Max(Mode::Strict) => {
+                self.value(im, a)?;
+                self.value(im, b)?;
+                self.value(im, a)?;
+                self.value(im, b)?;
+                self.code.op((if matches!(op, B::Min(_)) {0x48} else {0x4a}) + cmp + sign);
+                self.code.op(0x1b);
+            }
+            B::Shr(_) | B::Shl(_) | B::RotateLeft | B::RotateRight => {
+                self.value(im, a)?;
+                self.shift(im, b, k.size * 8, matches!(op, B::Shr(Mode::Strict) | B::Shl(Mode::Strict)))?;
+                if long { self.code.op(0xad); }
+                let opcode = match op {
+                    B::Shl(_) => 0x74,
+                    B::Shr(_) => 0x75 + sign,
+                    B::RotateLeft if k.size >= 4 => 0x77,
+                    B::RotateRight if k.size >= 4 => 0x78,
+                    _ => return Err("narrow rotation".into()),
+                };
+                self.code.op(opcode + math);
+                self.code.narrow(k);
+            }
+            _ => {
+                self.value(im, a)?;
+                self.value(im, b)?;
+                let opcode = match op {
+                    B::Add(Mode::Wrapping) => 0x6a + math,
+                    B::Sub(Mode::Wrapping) => 0x6b + math,
+                    B::Mul(Mode::Wrapping) => 0x6c + math,
+                    B::Div(Mode::Strict) if !k.signed => 0x6e + math,
+                    B::Rem(Mode::Strict) if !k.signed => 0x70 + math,
+                    B::BitAnd => 0x71 + math,
+                    B::BitOr => 0x72 + math,
+                    B::BitXor => 0x73 + math,
+                    B::Eq => 0x46 + cmp,
+                    B::Ne => 0x47 + cmp,
+                    B::Lt => 0x48 + cmp + sign,
+                    B::Gt => 0x4a + cmp + sign,
+                    B::Le => 0x4c + cmp + sign,
+                    B::Ge => 0x4e + cmp + sign,
+                    _ => return Err(format!("binary {op:?} {t:?}")),
+                };
+                self.code.op(opcode);
+                if matches!(op, B::Add(_) | B::Sub(_) | B::Mul(_)) { self.code.narrow(k); }
+            }
+        }
+        self.save(dst);
+        Ok(())
+    }
+
+    fn arithmetic(&mut self, im: &mut Image<'_>, op: B, k: Kind, a: Operand, b: Operand, mode: Mode) -> ResultOf<()> {
+        let sub = matches!(op, B::Sub(_));
+        let mul = matches!(op, B::Mul(_));
+        let sat = mode == Mode::Saturating;
+        let instr = if sub {0x7d} else if mul {0x7e} else {0x7c};
+        if mode != Mode::Strict && !sat { return Err("integer arithmetic mode".into()); }
+        if k.size <= 4 && !sat {
+            self.value(im, a)?;
+            self.code.extend(k);
+            self.value(im, b)?;
+            self.code.extend(k);
+            self.code.op(instr);
+            self.range(k.signed || sub, k);
+            self.code.op(0xa7);
+            return Ok(());
+        }
+        let temp = self.temp(I64, 0);
+        let left = self.temp(I64, 1);
+        let right = self.temp(I64, 2);
+        self.value(im, a)?;
+        self.code.extend(k);
+        self.code.tee(left);
+        self.value(im, b)?;
+        self.code.extend(k);
+        self.code.tee(right);
+        self.code.op(instr);
+        self.code.set(temp);
+        // Unsigned upper bound for `k.size` bytes (matching `range()`): 255 / 65535 / u32::MAX / u64::MAX.
+        // Widened `u8`/`u16`/`u32` sums and products fit `u64`, while subtraction underflow wraps above `max`.
+        let max = u64::MAX >> (64 - k.size * 8);
+        if k.size <= 4 && k.signed {
+            // Every signed product, sum and difference fits the widened i64.
+            self.code.get(temp);
+            self.code.long(!(max >> 1));
+            self.code.op(0x53);
+            self.code.get(temp);
+            self.code.long(max >> 1);
+            self.code.raw(&[0x55, 0x72]);
+        } else if k.size <= 4 {
+            self.code.get(temp);
+            self.code.long(max);
+            self.code.op(0x56);
+        } else if mul {
+            // A nonzero divisor must recover the original multiplicand.
+            // Detect MIN * -1 before division so saturation can still return.
+            self.code.get(right);
+            self.code.op(0x50);
+            self.code.raw(&[4, I32]);
+            self.code.word(0);
+            self.code.op(5);
+            if k.signed {
+                self.code.get(left);
+                self.code.long(1u64 << 63);
+                self.code.op(0x51);
+                self.code.get(right);
+                self.code.long(u64::MAX);
+                self.code.raw(&[0x51, 0x71, 4, I32]);
+                self.code.word(1);
+                self.code.op(5);
+            }
+            self.code.get(temp);
+            self.code.get(right);
+            self.code.op(if k.signed { 0x7f } else { 0x80 });
+            self.code.get(left);
+            self.code.op(0x52);
+            if k.signed { self.code.end(); }
+            self.code.end();
+        } else if k.signed {
+            // (a xor result) & (b xor result) is negative on addition overflow.
+            self.code.get(left);
+            self.code.get(temp);
+            self.code.op(0x85);
+            self.code.get(right);
+            self.code.get(if sub {left} else {temp});
+            self.code.raw(&[0x85, 0x83]);
+            self.code.long(0);
+            self.code.op(0x53);
+        } else {
+            self.code.get(temp);
+            self.code.get(left);
+            self.code.op(if sub {0x56} else {0x54});
+        }
+        if sat {
+            self.code.raw(&[0x04, I64]);
+            if k.signed {
+                // Addition and subtraction overflow in the direction of the
+                // left operand. A product takes the XOR of both signs.
+                self.code.long(!(max >> 1));
+                self.code.long(max >> 1);
+                self.code.get(left);
+                if mul {
+                    self.code.get(right);
+                    self.code.op(0x85);
+                }
+                self.code.long(0);
+                self.code.raw(&[0x53, 0x1b]);
+            } else {
+                self.code.long(if sub {0} else {max});
+            }
+            self.code.op(5);
+            self.code.get(temp);
+            self.code.end();
+        } else {
+            self.code.trap_if();
+            self.code.get(temp);
+        }
+        if k.reg == I32 { self.code.op(0xa7); }
+        Ok(())
+    }
+}

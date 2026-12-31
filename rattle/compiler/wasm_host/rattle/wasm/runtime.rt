@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Bulk memory, intrinsics and the single-threaded hosted runtime.
+
+use super::{Image, ResultOf, Target, I32, I64, VOID};
+use super::frame::{Frame, Slot};
+use layout::View;
+use mir::{BinaryOp, BulkOp, Operand, Intrinsic, List, Mode};
+
+impl Frame {
+    pub(super) fn bulk(&mut self, im: &mut Image<'_>, dst: Slot, op: BulkOp, mut args: List<'_, Operand>) -> ResultOf<()> {
+        let a = args.next().ok_or("bulk target")?;
+        let b = args.next().ok_or("bulk source")?;
+        let n = args.next().ok_or("bulk length")?;
+        if args.next().is_some() { return Err("bulk argument count".into()); }
+        if op == BulkOp::CompareBytes {
+            let i = self.temp(I32, 0);
+            let x = self.temp(I32, 1);
+            let y = self.temp(I32, 2);
+            self.code.word(0); self.code.set(i);
+            self.code.raw(&[2, I32, 3, VOID]);
+            self.code.word(0); self.code.get(i); self.value(im, n)?;
+            self.code.raw(&[0x46, 0x0d, 1, 0x1a]);
+            for (base, local) in [(a,x),(b,y)] {
+                self.value(im, base)?; self.code.get(i); self.code.op(0x6a);
+                self.code.mem(0x2d, 0); self.code.set(local);
+            }
+            self.code.get(x); self.code.get(y); self.code.raw(&[0x47, 4, VOID]);
+            self.code.word(u32::MAX); self.code.word(1);
+            self.code.get(x); self.code.get(y);
+            self.code.raw(&[0x49, 0x1b, 0x0c, 2, 0x0b]);
+            self.code.addr(i, 1); self.code.set(i);
+            self.code.raw(&[0x0c, 0, 0x0b, 0, 0x0b]);
+            self.save(dst);
+        } else {
+            if op == BulkOp::CopyNonoverlapping {
+                // Overlap if the unsigned distance between the pointers is less than n.
+                self.value(im, a)?; self.value(im, b)?; self.code.op(0x4b);
+                self.code.raw(&[4, I32]);
+                self.value(im, a)?; self.value(im, b)?; self.code.raw(&[0x6b, 5]);
+                self.value(im, b)?; self.value(im, a)?; self.code.raw(&[0x6b, 0x0b]);
+                self.value(im, n)?; self.code.op(0x49); self.code.trap_if();
+            }
+            self.value(im, a)?; self.value(im, b)?; self.value(im, n)?;
+            self.code.bulk(op == BulkOp::FillBytes);
+        }
+        Ok(())
+    }
+
+    fn repeat(&mut self, im: &mut Image<'_>, dst: Slot, op: Operand) -> ResultOf<()> {
+        let View::Array(element, _) = im.types.view(dst.kind.ty) else { return Err("repeat target".into()); };
+        let first = im.kind(element)?;
+        if dst.kind.size == 0 { return Ok(()); }
+        if first.size == 0 { return Err("zero element with storage".into()); }
+        self.code.addr(0, dst.pos);
+        self.value(im, op)?;
+        if first.size == 1 && first.reg == I32 {
+            self.code.word(dst.kind.size); self.code.bulk(true);
+        } else {
+            first.store(&mut self.code, 0);
+            let mut n = first.size;
+            while n < dst.kind.size {
+                let len = n.min(dst.kind.size - n);
+                self.code.addr(0, dst.pos + n); self.code.addr(0, dst.pos); self.code.copy(len);
+                n += len;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_report(&mut self, im: &mut Image<'_>, ptr: Operand, size: Operand) -> ResultOf<()> {
+        let write = im.stderr.ok_or("diagnostic requires WASI")?;
+        // These three words are in the reserved part of the page map.
+        self.code.word(16); self.value(im, ptr)?; self.code.mem(0x36, 0);
+        self.code.word(20); self.value(im, size)?; self.code.mem(0x36, 0);
+        self.code.word(2); self.code.word(16); self.code.word(1); self.code.word(24);
+        self.code.index(0x10, write);
+        self.code.raw(&[4, I32]); self.code.word(u32::MAX); self.code.op(5);
+        self.code.word(24); self.code.mem(0x28, 0); self.code.end();
+        Ok(())
+    }
+
+    pub(super) fn intrinsic(&mut self, im: &mut Image<'_>, dst: Slot, op: Intrinsic<'_>, args: List<'_, Operand>) -> ResultOf<()> {
+        use Intrinsic as I;
+        let operands: Vec<_> = args.collect();
+        let list = operands.as_slice();
+        match (&op, list) {
+            (I::Wide(operation,_), _) => return self.pair_op(im, dst, *operation, list),
+            (I::Addr | I::ExposeProvenance | I::WithExposedProvenance | I::BlackBox(_), [a])
+                | (I::WithAddr, [_,a]) => self.value(im, *a)?,
+            (I::Offset, [a,b]) | (I::Distance, [a,b]) => {
+                self.value(im, *a)?; self.value(im, *b)?;
+                self.code.op(if matches!(op, I::Offset) {0x6a} else {0x6b});
+            }
+            (I::Select(_), [test,a,b]) => {
+                if dst.kind.size == 0 { return Ok(()); }
+                self.value(im, *a)?; self.value(im, *b)?; self.value(im, *test)?;
+                self.code.op(0x1b);
+            }
+            (I::Repeat(_), [a]) => return self.repeat(im, dst, *a),
+            (I::Transmute(_, _), [a]) => {
+                let source = self.of(im, *a)?;
+                if source.size != dst.kind.size { return Err("transmute size".into()); }
+                if source.size == 0 { return Ok(()); }
+                if !source.memory() && dst.kind.memory() {
+                    self.code.addr(0, dst.pos);
+                    self.value(im, *a)?;
+                    source.store(&mut self.code, 0);
+                    return Ok(());
+                }
+                self.value(im, *a)?;
+                if !dst.kind.memory() {
+                    if source.memory() { dst.kind.load(&mut self.code, 0); }
+                    else { self.code.narrow(dst.kind); }
+                }
+            }
+            (I::SystemCall(call), [p,n]) if call.name() == b"report" => {
+                if im.target == Target::Hosted {
+                    self.write_report(im, *p, *n)?;
+                } else {
+                    // Checked MIR requires every report call to be immediately
+                    // followed by abort (RattleTypeCheck.Reports.reports_ok).
+                    self.code.op(0x00);
+                    return Ok(());
+                }
+            }
+            (I::Swap(mir::Ordering::AcquireRelease | mir::Ordering::SeqCst,
+                mir::Ty::Int(mir::IntTy::U32)), [p, value])
+                if im.private_u32_swap && !im.module.scoped =>
+            {
+                // Private-instance freestanding synchronous Wasm1 swap: one bounded unshared
+                // linear memory, function-only exports, no imports/tables/callbacks/re-entry.
+                let k = self.kind(im, mir::Ty::Int(mir::IntTy::U32))?;
+                if k.size != 4 || k.reg != I32 {
+                    return Err("private u32 swap requires 4-byte i32 word".into());
+                }
+                let old = self.temp(I32, 0);
+                self.value(im, *p)?;
+                k.load(&mut self.code, 0);
+                self.code.set(old);
+                self.value(im, *p)?;
+                self.value(im, *value)?;
+                k.store(&mut self.code, 0);
+                self.code.get(old);
+            }
+            _ if im.module.scoped => {
+                // Only naturally aligned 32-bit atomics. Never use the hosted
+                // non-atomic emulation for shared memory.
+                let (ty, opcode) = match (&op, list) {
+                    (I::AtomicLoad(_, t), [_]) => (*t, 0x10),
+                    (I::Fetch(BinaryOp::Add(Mode::Wrapping), _, t), [_, _]) => (*t, 0x1e),
+                    (I::Swap(_, t), [_, _]) => (*t, 0x41),
+                    (I::SpinLoop, []) => return Ok(()),
+                    _ => return Err(format!("unsupported scoped intrinsic {op:?}")),
+                };
+                if !matches!(ty, mir::Ty::Usize | mir::Ty::Int(mir::IntTy::U32)) {
+                    return Err("expected scoped u32 or usize atomic".into());
+                }
+                for &arg in list { self.value(im, arg)?; }
+                self.code.raw(&[0xfe, opcode, 2, 0]);
+            }
+            _ if !im.target.command() => return Err(format!("hosted intrinsic {op:?}")),
+            (I::MapPages, [n]) => self.map(im, *n)?,
+            (I::UnmapPages, [p,n]) => return self.release(im, *p, *n),
+            (I::RemapPages, [p,n,m]) => self.remap(im, *p, *n, *m)?,
+            // No shared memory, threads, callbacks or public re-entry in a command instance.
+            (I::AtomicLoad(_, ty), [p]) => {
+                let k = self.kind(im, *ty)?;
+                self.value(im, *p)?;
+                k.load(&mut self.code, 0);
+            }
+            (I::AtomicStore(_, ty), [p, value]) => {
+                let k = self.kind(im, *ty)?;
+                self.value(im, *p)?; self.value(im, *value)?;
+                k.store(&mut self.code, 0);
+                return Ok(());
+            }
+            (I::Swap(_,ty) | I::Fetch(BinaryOp::Add(Mode::Wrapping), _,ty), [p, value])
+                | (I::CompareExchange(_,ty), [p, _, value]) => {
+                let k = self.kind(im, *ty)?;
+                if k.reg == VOID { return Err("wide atomic".into()); }
+                let old = self.temp(k.reg, 0);
+                self.value(im, *p)?; k.load(&mut self.code, 0); self.code.set(old);
+                let conditional = matches!(op, I::CompareExchange(..));
+                if conditional {
+                    self.code.get(old); self.value(im, list[1])?;
+                    self.code.op(if k.reg == I64 {0x51} else {0x46});
+                    self.code.raw(&[4, VOID]);
+                }
+                self.value(im, *p)?;
+                self.value(im, *value)?;
+                if matches!(op, I::Fetch(..)) {
+                    self.code.get(old);
+                    self.code.op(if k.reg == I64 {0x7c} else {0x6a});
+                }
+                k.store(&mut self.code, 0);
+                if conditional { self.code.end(); }
+                self.code.get(old);
+            }
+            (I::Wait, [p, expected] | [p, expected, _]) => {
+                // A real blocking wait would have no thread to wake it.
+                self.value(im, *p)?; self.code.mem(0x28, 0);
+                self.value(im, *expected)?; self.code.op(0x46); self.code.trap_if();
+                return Ok(());
+            }
+            (I::Wake, [_] | [_,_]) | (I::SpinLoop | I::Fence, []) => return Ok(()),
+            _ => return Err(format!("intrinsic {op:?}")),
+        }
+        self.save(dst);
+        Ok(())
+    }
+}

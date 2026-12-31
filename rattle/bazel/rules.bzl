@@ -23,12 +23,13 @@ load(":dev.bzl", "dev_script")
 load(":foreign.bzl", "FOREIGN_ATTRIBUTES", "ForeignInfo", "compile_shims", "foreign_info", "image_library", "link_image")
 load(":limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
 load(":malloc.bzl", "MALLOC_TUNING")
-load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate", "wasm_crate_flags", "wasm_direct_interfaces", "wasm_prove_and_compile", "wasm_prove_crate")
+load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate", "wasm_crate_flags", "wasm_direct_interfaces", "wasm_prove_and_compile", "wasm_prove_crate", "wasm_src_overlays")
 load(":target.bzl", "TARGET_ATTRIBUTES", "is_wasi", "is_wasm", "run_wasm_step")
 
 CrateInfo = provider(
     doc = "A compiled crate.",
     fields = {
+        "name": "The crate's logical name.",
         "interface": "The File of its signatures and types, which its dependents are checked against.",
         "codegen_interface": "The File of its layouts and inline functions, for its dependents' code.",
         "mir": "A depset of the File of its MIR and those of all the crates below it, for the interpreter.",
@@ -139,6 +140,7 @@ def _compile(ctx):
     library_crates = depset([crate_name(ctx)] if is_library(ctx) else [], transitive = [dep.library_crates for dep in deps], order = "postorder")
 
     return CrateInfo(
+        name = crate_name(ctx),
         interface = interface,
         codegen_interface = layouts,
         mir = depset([_run_source_step(ctx, "mir", "rtm", _for_constants(ctx))], transitive = [dep.mir for dep in deps]),
@@ -225,7 +227,7 @@ def _publish(ctx, linked):
     return executable
 
 def _wasm_direct_crates(ctx):
-    return [(dep.label.name.partition(".")[0], dep[CrateInfo].interface, dep[CrateInfo].codegen_interface) for dep in ctx.attr.deps]
+    return [(dep[CrateInfo].name, dep[CrateInfo].interface, dep[CrateInfo].codegen_interface) for dep in ctx.attr.deps]
 
 def _wasm_library_crates(ctx):
     deps = [dep[CrateInfo] for dep in ctx.attr.deps]
@@ -259,6 +261,7 @@ def _wasm_compile_interface(ctx, step, direct_crates, library_crates_list):
         stage_inputs = stage,
         collect_outputs = collect,
         extra_inputs = ctx.files.srcs,
+        overlays = wasm_src_overlays(ctx),
         progress_message = "Compiling %s of %%{label}" % step,
     )
     return interface, layouts, wasi_unit
@@ -272,6 +275,7 @@ def _wasm_crate_info(ctx, interface, layouts, wasi_unit, library_crates):
     wasi_units = depset([(name, wasi_unit)] if wasi_unit else [], transitive = [dep.wasi_units for dep in deps], order = "postorder")
     wasm_interfaces = depset([(name, interface, layouts)] if interface and layouts else [], transitive = [dep.wasm_interfaces for dep in deps], order = "postorder")
     return CrateInfo(
+        name = name,
         interface = interface,
         codegen_interface = layouts,
         mir = depset(),
@@ -468,6 +472,7 @@ _ATTRIBUTES = _STEP_ATTRIBUTES | _FUEL | FOREIGN_ATTRIBUTES | PROOF_ATTRIBUTES |
     "crate_edition": attr.string(doc = "The edition that its `.rs` files were written for. Before 2024, some temporaries end later.", values = ["", "2015", "2018", "2021", "2024"]),
     "crate_env": attr.string_dict(doc = "What `env!` and `option_env!` find."),
     "crate_features": attr.string_list(doc = "The features for `cfg` in its `.rs` files."),
+    "crate_name": attr.string(doc = "Logical crate name override (defaults to the target name)."),
     "debug_assertions": attr.bool(doc = "Whether its `.rs` files have them.", default = True),
     "deps": attr.label_list(doc = "The crates that it names.", providers = [CrateInfo]),
     "infer_library_crates": attr.bool(doc = "On wasm32, omit --library-crates on interface and theorem steps."),
@@ -476,6 +481,7 @@ _ATTRIBUTES = _STEP_ATTRIBUTES | _FUEL | FOREIGN_ATTRIBUTES | PROOF_ATTRIBUTES |
     "proves_on_build": attr.bool(doc = "If False, only a theorem_test or a verdict checks its proofs.", default = True),
     "root": attr.label(doc = "The file of its root module.", allow_single_file = [".rs", ".rt"], mandatory = True),
     "srcs": attr.label_list(doc = "All its source files, and those that they include.", allow_files = True),
+    "wasm_overlays": attr.label_list(doc = "On wasm32, target-specific src/, specs/, or proofs/ files overlaid into the crate.", allow_files = True),
     "with_tests": attr.label(doc = "Its NAME.tests, which is proved with it."),
 }
 
@@ -487,7 +493,6 @@ _RUNTIME_CONFIG = {
 }
 
 _WASM_BINARY_ATTRIBUTES = {
-    "crate_name": attr.string(doc = "On wasm32, logical crate name override (defaults to the target name)."),
     "scoped_join": attr.bool(doc = "On wasm32, emit a scoped-join module for the threaded host."),
     "separate_contracts": attr.bool(doc = "On wasm32, check a binary's contracts as a separate step before its theorem."),
     "verdict_type_depth": attr.int(doc = "On wasm32, --max-type-depth for the verdict step.", default = 128),
@@ -602,7 +607,14 @@ def _sizes(stack_size, table_space, foreign_stack):
         "table_space": str(table_space) if table_space else None,
     }
 
-def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core = True, test_deps = [], unproved_tests = [], **kwargs):
+def _wasm_select(wasm_value, default_value):
+    return select({
+        Label("//bazel:target_wasm32"): wasm_value,
+        Label("//bazel:target_wasm32_wasi"): wasm_value,
+        "//conditions:default": default_value,
+    })
+
+def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core = True, test_deps = [], unproved_tests = [], wasm32_overlays = [], wasm32_exclude = [], **kwargs):
     """A crate that others can depend on, made of its package's src/, specs/, lemmas/ and proofs/.
 
     A crate with `extern` blocks gives the libraries that define their items, in `cc_deps` or `rust_deps`.
@@ -612,6 +624,27 @@ def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core 
     """
     _export_files(name)
     attributes = _defaults(_root("src/lib", kwargs), deps, uses_core) | kwargs
+    if wasm32_overlays or wasm32_exclude:
+        excluded_srcs = [p for p in wasm32_exclude if p.startswith("src/")]
+        excluded_proofs = [p for p in wasm32_exclude if p.startswith("proofs/")]
+        excluded_specs = [p for p in wasm32_exclude if p.startswith("specs/") or p.startswith("lemmas/")]
+        if excluded_srcs and "srcs" not in kwargs:
+            attributes["srcs"] = _wasm_select(
+                native.glob(["src/**"], exclude = excluded_srcs, allow_empty = True),
+                attributes["srcs"],
+            )
+        if excluded_proofs and "proofs" not in kwargs:
+            attributes["proofs"] = _wasm_select(
+                native.glob(["proofs/**/*.antt"], exclude = excluded_proofs, allow_empty = True),
+                attributes["proofs"],
+            )
+        if excluded_specs and "specs" not in kwargs:
+            attributes["specs"] = _wasm_select(
+                native.glob(["specs/**/*.antt", "lemmas/**/*.antt"], exclude = excluded_specs, allow_empty = True),
+                attributes["specs"],
+            )
+        if wasm32_overlays:
+            attributes["wasm_overlays"] = _wasm_select(wasm32_overlays, [])
     _add_dev(name, attributes)
     _library(name = name, **_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes)))
 

@@ -1,0 +1,21 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::Files;
+use std::io;
+
+/// The operating system's files. A proof knows nothing about what they hold.
+#[derive(Clone, Copy)]
+pub struct Disk;
+
+impl Files for Disk {
+    ghost files = { λ _ _. None };
+
+    ghost is_complete = { λ _. ⊥ };
+
+    #[partial]
+    #[unconfined]
+    fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        crate::wasi::read(path)
+    }
+}

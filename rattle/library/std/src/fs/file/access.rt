@@ -61,11 +61,11 @@ impl File {
         panics_only_if { ⊥ }
     {
         let (offset, origin) = for_linux(position);
-        if offset > usize::MAX as u64 {
+        let Ok(offset) = usize::try_from(offset) else {
             let message = message!(InvalidInput, "the offset doesn't fit in a word");
             return Err(Error::with_message(message));
-        }
-        match to_position(self.call_seek(offset as usize, origin)) {
+        };
+        match to_position(self.call_seek(offset, origin)) {
             Ok(position) => return Ok(position as u64),
             Err(error) => return Err(error),
         }

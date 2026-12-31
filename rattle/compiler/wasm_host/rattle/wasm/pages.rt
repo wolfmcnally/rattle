@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The existing heap requests mappings. In a single-threaded instance the
+//! first 64 KiB holds a byte per page, 0 for free, 1 for in use. Global 0
+//! keeps the immutable first heap page above the stack and static data.
+
+use super::frame::Frame;
+use super::{Image, ResultOf, I32, VOID};
+use mir::Operand;
+
+impl Frame {
+    fn pages(&mut self, im: &mut Image<'_>, size: Operand) -> ResultOf<()> {
+        self.value(im, size)?;
+        self.code.word(1); self.code.op(0x6b);
+        self.code.word(16); self.code.op(0x76);
+        self.code.plus(1);
+        Ok(())
+    }
+
+    pub(super) fn map(&mut self, im: &mut Image<'_>, size: Operand) -> ResultOf<()> {
+        let start = self.temp(I32, 0);
+        let cursor = self.temp(I32, 1);
+        let pages = self.temp(I32, 2);
+        let end = self.temp(I32, 3);
+        self.pages(im, size)?;
+        self.code.set(pages);
+        self.code.raw(&[0x23, 0]);
+        self.code.tee(start); self.code.set(cursor);
+        self.code.raw(&[2, I32, 3, VOID]);
+        self.code.get(start); self.code.get(pages); self.code.op(0x6a);
+        self.code.tee(end);
+        self.code.word(65535); self.code.op(0x4b);
+        self.code.raw(&[4, VOID, 0x41, 0, 0x0c, 2, 0x0b]);
+        // An aligned candidate can start beyond the committed tail.
+        self.code.get(cursor); self.code.raw(&[0x3f, 0, 0x4f, 4, VOID]);
+        self.code.get(end); self.code.raw(&[0x3f, 0, 0x6b, 0x40, 0]);
+        self.code.word(u32::MAX); self.code.op(0x46);
+        self.code.raw(&[4, VOID, 0x41, 0, 0x0c, 3, 0x0b]);
+        self.code.get(end); self.code.set(cursor);
+        self.code.op(5);
+        self.code.get(cursor); self.code.mem(0x2d, 0);
+        self.code.raw(&[4, VOID]);
+        // Heap segments occupy 32 pages and are found by masking the block
+        // address. Without this alignment the heap can need a second segment
+        // just to reach the next boundary within the mapping.
+        self.code.get(pages); self.code.word(32); self.code.raw(&[0x46, 4, I32]);
+        self.code.addr(cursor, 32); self.code.word(!31); self.code.op(0x71);
+        self.code.op(5); self.code.addr(cursor, 1); self.code.end();
+        self.code.tee(cursor); self.code.set(start);
+        self.code.raw(&[0x0c, 2, 0x0b]);
+        self.code.addr(cursor, 1); self.code.set(cursor);
+        self.code.end();
+        self.code.get(cursor); self.code.get(end); self.code.raw(&[0x49, 0x0d, 0]);
+        self.code.get(start); self.code.word(1); self.code.get(pages);
+        self.code.raw(&[0xfc, 11, 0]);
+        self.code.get(start); self.code.word(16); self.code.op(0x74); self.code.tee(start);
+        self.code.word(0); self.value(im, size)?;
+        self.code.raw(&[0xfc, 11, 0]);
+        self.code.get(start);
+        self.code.raw(&[0x0c, 1, 0x0b, 0, 0x0b]);
+        self.code.tee(start);
+        self.code.raw(&[0x45, 4, VOID]);
+        self.map_refused(im, pages)?;
+        self.code.end();
+        self.code.get(start);
+        Ok(())
+    }
+
+    // A failing map cannot allocate to format an error. Count all free pages,
+    // including the uncommitted tail, using only locals and scratch space in
+    // the part of the page map below the first possible heap page.
+    fn map_refused(&mut self, im: &Image<'_>, pages: u32) -> ResultOf<()> {
+        let write = im.stderr.ok_or("mapping diagnostic requires WASI")?;
+        let cursor = self.temp(I32, 1);
+        let gap = self.temp(I32, 3);
+        let free = self.temp(I32, 5);
+        let largest = self.temp(I32, 6);
+        self.code.raw(&[0x23, 0]); self.code.set(cursor);
+        for local in [gap, free, largest] { self.code.word(0); self.code.set(local); }
+        self.code.raw(&[3, VOID]);
+        self.code.get(cursor); self.code.mem(0x2d, 0); self.code.raw(&[4, VOID]);
+        self.code.word(0); self.code.set(gap);
+        self.code.op(5);
+        self.code.addr(free, 1); self.code.set(free);
+        self.code.addr(gap, 1); self.code.tee(gap);
+        self.code.get(largest); self.code.raw(&[0x4b, 4, VOID]);
+        self.code.get(gap); self.code.set(largest);
+        self.code.end(); self.code.end();
+        self.code.addr(cursor, 1); self.code.tee(cursor);
+        self.code.word(65535); self.code.raw(&[0x49, 0x0d, 0, 0x0b]);
+        let mut at = 32;
+        for (label, local) in [("map refused: pages=", pages), (" free=", free), (" largest=", largest)] {
+            for &b in label.as_bytes() {
+                self.code.word(at); self.code.word(b as u32); self.code.mem(0x3a, 0);
+                at += 1;
+            }
+            for place in [10000, 1000, 100, 10, 1] {
+                self.code.word(at); self.code.get(local); self.code.word(place); self.code.op(0x6e);
+                self.code.word(10); self.code.op(0x70); self.code.plus(48); self.code.mem(0x3a, 0);
+                at += 1;
+            }
+        }
+        self.code.word(at); self.code.word(10); self.code.mem(0x3a, 0);
+        self.code.word(16); self.code.word(32); self.code.mem(0x36, 0);
+        self.code.word(20); self.code.word(at - 31); self.code.mem(0x36, 0);
+        self.code.word(2); self.code.word(16); self.code.word(1); self.code.word(24);
+        self.code.index(0x10, write); self.code.op(0x1a);
+        Ok(())
+    }
+
+    pub(super) fn release(&mut self, im: &mut Image<'_>, ptr: Operand, size: Operand) -> ResultOf<()> {
+        let first = self.temp(I32, 0);
+        let count = self.temp(I32, 1);
+        self.value(im, ptr)?;
+        self.code.word(65535); self.code.op(0x71); self.code.trap_if();
+        self.value(im, ptr)?;
+        self.code.word(16); self.code.op(0x76); self.code.tee(first);
+        self.code.raw(&[0x23, 0, 0x49]); self.code.trap_if();
+        self.pages(im, size)?; self.code.tee(count);
+        self.code.get(first); self.code.raw(&[0x6a, 0x3f, 0, 0x4b]); self.code.trap_if();
+        self.code.get(first); self.code.word(0); self.code.get(count);
+        self.code.raw(&[0xfc, 11, 0]);
+        Ok(())
+    }
+
+    pub(super) fn remap(&mut self, im: &mut Image<'_>, old: Operand, length: Operand, size: Operand) -> ResultOf<()> {
+        let new = self.temp(I32, 4);
+        self.map(im, size)?;
+        self.code.tee(new);
+        self.code.raw(&[4, VOID]);
+        self.code.get(new);
+        self.value(im, old)?;
+        self.value(im, length)?; self.value(im, size)?;
+        self.value(im, length)?; self.value(im, size)?; self.code.raw(&[0x49, 0x1b, 0xfc, 10, 0, 0]);
+        self.release(im, old, length)?;
+        self.code.end();
+        self.code.get(new);
+        Ok(())
+    }
+}

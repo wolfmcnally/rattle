@@ -1,0 +1,179 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::header::{self, Kind, Producer};
+use base::Name;
+use files::{Disk, Files};
+use link_versions::Versions;
+use mir_library::{Layouts, StoredUnit};
+use resolve::Interface;
+use files::wasi::File;
+pub use files::wasi::{exists, is_file};
+use std::io;
+use std::sync::Arc;
+
+const BUFFER_BYTES: usize = 64 << 10;
+const TAIL_LENGTH_BYTES: usize = 8;
+
+pub(crate) fn layouts_in(
+    path: &str,
+    file: Vec<u8>,
+    is_wasm32: bool,
+    expected: Producer,
+) -> Result<(Versions, Layouts), String> {
+    let (versions, rest) = header::check_with(path, &file, Kind::CodegenInterface(is_wasm32), expected)?;
+    let start = file.len().saturating_sub(rest.len());
+    match StoredUnit::from_vec(file, start, &versions.checksums()) {
+        Some(unit) => Ok((versions, Layouts::Stored(Arc::new(unit)))),
+        None => Err(damaged(path)),
+    }
+}
+
+pub(crate) fn interface_in(
+    path: &str,
+    file: Vec<u8>,
+    is_wasm32: bool,
+    expected: Producer,
+) -> Result<(Versions, Interface), String> {
+    let (versions, rest) = header::check_with(path, &file, Kind::Interface(is_wasm32), expected)?;
+    let start = file.len().saturating_sub(rest.len());
+    match Interface::from_bytes_at(file, start) {
+        Ok(interface) => Ok((versions, interface)),
+        Err(_) => Err(damaged(path)),
+    }
+}
+
+#[derive(Drop)]
+pub struct Summed {
+    pub path: String,
+    pub krate: Name,
+    pub of_file: u64,
+    /// The one that the file ends with.
+    pub of_contents: u64,
+}
+
+impl Summed {
+    pub(crate) fn new(path: &str, file: &[u8], kind: Kind, expected: Producer) -> Result<Self, String> {
+        let (versions, contents) = header::check_with(path, file, kind, expected)?;
+        Ok(Summed {
+            path: String::from(path),
+            krate: versions.krate(),
+            of_file: u64::from_le_bytes(encoding::checksum_of(file)),
+            of_contents: encoding::stored_checksum(contents),
+        })
+    }
+}
+
+#[unconfined]
+pub fn read(path: &str) -> Result<Vec<u8>, String> {
+    Disk.read(path)
+        .map_err(|error| cannot("read", path, &error))
+}
+
+pub fn cannot(verb: &str, path: &str, error: &io::Error) -> String {
+    format!("error: can't {verb} {path}: {error}")
+}
+
+pub fn damaged(path: &str) -> String {
+    format!("error: {path} is damaged, or is the wrong kind of file")
+}
+
+#[unconfined]
+pub fn read_before_tail(path: &str) -> Result<(Vec<u8>, u64), String> {
+    read_head(path).map_err(|error| cannot("read", path, &error))
+}
+
+#[unconfined]
+fn read_head(path: &str) -> io::Result<(Vec<u8>, u64)> {
+    let (mut file, mut footer) = (File::open_proof(path)?, [0; TAIL_LENGTH_BYTES]);
+    let Some(footer_at) = file.end()?.checked_sub(TAIL_LENGTH_BYTES as u64) else {
+        file.close()?;
+        return Ok((Vec::new(), 0));
+    };
+    file.seek(footer_at)?;
+    file.read_exact(&mut footer)?;
+
+    let tail = u64::from_le_bytes(footer);
+    let length = footer_at.checked_sub(tail).unwrap_or(footer_at);
+    let size = usize::try_from(length).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+    let mut head = Vec::new();
+    head.try_reserve_exact(size).map_err(|_| io::ErrorKind::OutOfMemory)?;
+    head.resize(size, 0u8);
+    file.seek(0)?;
+    file.read_exact(&mut head)?;
+    file.close()?;
+    Ok((head, tail))
+}
+
+#[unconfined]
+pub fn write_with_tail(path: &str, head: &[Vec<u8>], tail: &[u8]) -> Result<(), String> {
+    write_each_and_tail(path, head, tail).map_err(|error| cannot("write", path, &error))
+}
+
+#[unconfined]
+fn write_each_and_tail(path: &str, head: &[Vec<u8>], tail: &[u8]) -> io::Result<()> {
+    let mut file = File::create_new(path)?;
+    for chunk in head {
+        file.write_all(chunk)?;
+    }
+    file.write_all(tail)?;
+    file.write_all(&(tail.len() as u64).to_le_bytes())?;
+    file.close()
+}
+
+#[unconfined]
+pub fn write_chunks(path: &str, chunks: &[Vec<u8>]) -> Result<(), String> {
+    write_each(path, chunks).map_err(|error| cannot("write", path, &error))
+}
+
+#[unconfined]
+fn write_each(path: &str, chunks: &[Vec<u8>]) -> io::Result<()> {
+    let (mut file, mut short) = (File::create_new(path)?, Vec::new());
+    for chunk in chunks {
+        if short.len().saturating_add(chunk.len()) > BUFFER_BYTES {
+            file.write_all(&short)?;
+            short.clear();
+        }
+        if chunk.len() < BUFFER_BYTES {
+            short.extend_from_slice(chunk);
+        } else {
+            file.write_all(chunk)?;
+        }
+    }
+    file.write_all(&short)?;
+    file.close()
+}
+
+#[unconfined]
+pub fn write_interface(is_wasm32: bool, path: &str, interface: &Interface, file: Vec<u8>) -> Result<(), String> {
+    let mut versions = Versions::none();
+    versions.add_interface(interface);
+    write_chunks(path, &[header::new(Kind::Interface(is_wasm32), versions), file])
+}
+
+#[unconfined]
+pub fn write_layouts(is_wasm32: bool, path: &str, versions: Versions, file: Vec<u8>) -> Result<(), String> {
+    write_chunks(path, &[header::new(Kind::CodegenInterface(is_wasm32), versions), file])
+}
+
+#[unconfined]
+pub fn note(text: &str) -> Result<(), String> {
+    diagnostic(&format!("note: {text}\n"))
+}
+
+#[unconfined]
+pub fn diagnostic(text: &str) -> Result<(), String> {
+    files::wasi::stderr(text).map_err(|error| format!("error: can't write to stderr: {error}"))
+}
+
+pub fn stdout(text: &str) -> Result<(), String> {
+    files::wasi::stdout(text).map_err(|error| format!("error: can't write to stdout: {error}"))
+}
+
+#[unconfined]
+pub fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
+    File::create_new(path).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.close()
+    }).map_err(|error| cannot("write", path, &error))
+}

@@ -75,8 +75,10 @@ impl<'a> Builder<'a> {
                 return true;
             }
             for key in keys {
-                if let Some(it) = are_left.get_mut(*key as usize) {
-                    *it = false;
+                if let Ok(index) = usize::try_from(*key) {
+                    if let Some(it) = are_left.get_mut(index) {
+                        *it = false;
+                    }
                 }
             }
         }

@@ -29,6 +29,7 @@ ProofInfo = provider(
         "records": "The File beside its contracts, of what its own theorem reads.",
         "theorem": "The File of its theorem, or for a sliced crate one that says that its types check.",
         "theorems": "A depset of what a verdict reads of it and of all the crates below it, in link order.",
+        "wasm_overlays": "A depset of (dest_path, File) transitive wasm32 overlay pairs for proof freshness checks.",
         "wasm_sources": "A depset of transitive source, spec and proof Files for wasm32 proof freshness checks.",
         "wasm_theorems": "A depset of (crate_name, theorem File) pairs in link order for wasm32 verdicts.",
     },
@@ -291,6 +292,7 @@ def prove_crate(ctx, interfaces, codegen_interfaces, is_shared):
         library = library,
         theorem = theorem,
         theorems = depset([linked], transitive = [dep.theorems for dep in deps], order = "postorder"),
+        wasm_overlays = depset(),
         wasm_sources = depset(),
         wasm_theorems = depset(),
     )
@@ -431,18 +433,28 @@ def wasm_direct_interfaces(direct_crates):
         words += ["--interface", "out/%s.rti" % dep_name, "--codegen-interface", "out/%s.rtc" % dep_name]
     return stage, words
 
+def _wasm_overlay_rel(rel):
+    for prefix in ("wasm32/scoped/", "wasm32/"):
+        if rel.startswith(prefix):
+            return rel.removeprefix(prefix)
+    return rel
+
 def _wasm_module_inputs(ctx):
-    """Collects shared module src/, specs/, and proofs/ files staged beside the client root."""
-    files = getattr(ctx.files, "wasm_modules", [])
+    """Collects shared module and target-specific wasm32 src/, specs/, and proofs/ overlays."""
+    files = list(getattr(ctx.files, "wasm_modules", [])) + list(getattr(ctx.files, "wasm_overlays", []))
     if not files:
-        return struct(all_overlays = {}, extra_specs = [], extra_proofs = [])
+        return struct(all_overlays = {}, src_overlays = {}, extra_specs = [], extra_proofs = [])
     root_path = ctx.file.root.path
-    if root_path.endswith("/src/main.rt"):
-        pkg_dir = root_path.removesuffix("/src/main.rt")
-    elif root_path == "src/main.rt":
-        pkg_dir = ""
-    else:
-        fail("wasm_modules requires root ending in src/main.rt (got %s)" % root_path)
+    pkg_dir = None
+    for suffix in ("/src/main.rt", "/src/lib.rt"):
+        if root_path.endswith(suffix):
+            pkg_dir = root_path.removesuffix(suffix)
+            break
+    if pkg_dir == None:
+        if root_path in ("src/main.rt", "src/lib.rt"):
+            pkg_dir = ""
+        else:
+            fail("wasm overlays require root ending in src/main.rt or src/lib.rt (got %s)" % root_path)
 
     src_overlays = {}
     spec_overlays = {}
@@ -450,29 +462,34 @@ def _wasm_module_inputs(ctx):
     extra_specs = []
     extra_proofs = []
     for file in files:
-        rel = _in_package(file)
+        rel = _wasm_overlay_rel(_in_package(file))
         dest = (pkg_dir + "/" + rel) if pkg_dir else rel
         if rel.startswith("src/"):
             if dest in src_overlays:
-                fail("duplicate wasm_modules source %s" % rel)
+                fail("duplicate wasm overlay source %s" % rel)
             src_overlays[dest] = file
         elif rel.startswith("specs/"):
             if dest in spec_overlays:
-                fail("duplicate wasm_modules spec %s" % rel)
+                fail("duplicate wasm overlay spec %s" % rel)
             spec_overlays[dest] = file
             extra_specs.append((rel.removeprefix("specs/"), dest))
         elif rel.startswith("proofs/"):
             if dest in proof_overlays:
-                fail("duplicate wasm_modules proof %s" % rel)
+                fail("duplicate wasm overlay proof %s" % rel)
             proof_overlays[dest] = file
             extra_proofs.append((rel.removeprefix("proofs/"), dest))
         else:
-            fail("wasm_modules file must be under src/, specs/, or proofs/: %s" % file.path)
+            fail("wasm overlay file must be under src/, specs/, or proofs/: %s" % file.path)
     return struct(
         all_overlays = src_overlays | spec_overlays | proof_overlays,
+        src_overlays = src_overlays,
         extra_specs = extra_specs,
         extra_proofs = extra_proofs,
     )
+
+def wasm_src_overlays(ctx):
+    """Returns source-only overlays for wasm32/wasm32-wasi interface compilation."""
+    return _wasm_module_inputs(ctx).src_overlays
 
 def wasm_prove_crate(ctx, direct_crates, transitive_interfaces, library_crates, is_program):
     """Proves a crate for wasm32 using hosted wasm32_logic, returning ProofInfo."""
@@ -498,6 +515,13 @@ def wasm_prove_crate(ctx, direct_crates, transitive_interfaces, library_crates, 
 
     deps = [dep[ProofInfo] for dep in ctx.attr.deps]
     dep_sources = [dep.wasm_sources for dep in deps]
+    dep_overlays = {}
+    for dep in deps:
+        for dest, file in dep.wasm_overlays.to_list():
+            if dest in dep_overlays and dep_overlays[dest] != file:
+                fail("conflicting transitive wasm overlay %s" % dest)
+            dep_overlays[dest] = file
+    combined_overlays = dep_overlays | modules.all_overlays
     library = _library_below(ctx)
     if name in library:
         fail("a crate below this one is also named `%s`" % name)
@@ -514,8 +538,7 @@ def wasm_prove_crate(ctx, direct_crates, transitive_interfaces, library_crates, 
             dep_contract_stage[lib_name + ".contracts.below"] = info.passed_on
             dep_contract_stage[lib_name + ".contracts.records"] = info.records
     if not is_library(ctx):
-        for dep in ctx.attr.deps:
-            dep_name = dep.label.name.partition(".")[0]
+        for (dep_name, _, _), dep in zip(direct_crates, ctx.attr.deps):
             if dep_name not in seen:
                 seen[dep_name] = True
                 info = dep[ProofInfo]
@@ -558,7 +581,7 @@ def wasm_prove_crate(ctx, direct_crates, transitive_interfaces, library_crates, 
             },
             extra_inputs = ctx.files.srcs + specs + [logic.hashes],
             transitive_inputs = [logic.sources] + logic_extra_deps + dep_sources,
-            overlays = modules.all_overlays,
+            overlays = combined_overlays,
             progress_message = "Checking wasm32 contracts of %{label}",
         )
 
@@ -597,7 +620,7 @@ def wasm_prove_crate(ctx, direct_crates, transitive_interfaces, library_crates, 
         collect_outputs = {out_stem + ".theorem": theorem},
         extra_inputs = t_extra,
         transitive_inputs = [logic.sources] + logic_extra_deps + dep_sources,
-        overlays = modules.all_overlays,
+        overlays = combined_overlays,
         progress_message = "Checking wasm32 theorem of %{label}",
     )
 
@@ -615,6 +638,7 @@ def wasm_prove_crate(ctx, direct_crates, transitive_interfaces, library_crates, 
         library = library,
         theorem = theorem,
         theorems = depset([theorem], transitive = [dep.theorems for dep in deps], order = "postorder"),
+        wasm_overlays = depset(modules.all_overlays.items(), transitive = [dep.wasm_overlays for dep in deps]),
         wasm_sources = depset(ctx.files.srcs + ctx.files.specs + ctx.files.proofs + modules.all_overlays.values(), transitive = dep_sources),
         wasm_theorems = depset([(out_stem, theorem)], transitive = [dep.wasm_theorems for dep in deps], order = "postorder"),
     )
@@ -661,6 +685,11 @@ def wasm_prove_and_compile(ctx, proof, direct_crates, transitive_interfaces, lib
         v_args.add(ctx.file.root.path)
         extra_inputs += list(ctx.files.srcs)
 
+    verdict_overlays = {}
+    for dest, file in proof.wasm_overlays.to_list():
+        verdict_overlays[dest] = file
+    verdict_overlays = verdict_overlays | mod.all_overlays
+
     wasm = ctx.actions.declare_file(ctx.label.name + ".wasm")
     run_wasm_step(
         ctx,
@@ -670,7 +699,7 @@ def wasm_prove_and_compile(ctx, proof, direct_crates, transitive_interfaces, lib
         collect_outputs = {"client.wasm": wasm},
         extra_inputs = extra_inputs,
         transitive_inputs = [logic.sources, proof.wasm_sources] + logic_extra_deps,
-        overlays = mod.all_overlays,
+        overlays = verdict_overlays,
         progress_message = "Linking wasm32 verdict of %{label}",
     )
     return wasm

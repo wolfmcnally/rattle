@@ -3,24 +3,58 @@
 
 load("//bazel:rules.bzl", "rattle_library")
 
+_DEPS = [
+    "//library/access",
+    "//library/alloc",
+    "//library/global",
+    "//library/heap",
+    "//library/os",
+]
+
+_UNPROVED = [
+    "error-unproved",
+    "object-unproved",
+    "rc-object-counts-unproved",
+    "string-unproved",
+    "sync-arc-object-counts-unproved",
+]
+
+_WASM32_EXCLUDE = [
+    "src/rt.rt",
+    "src/rt/expect.rt",
+    "src/vec/reusing.rt",
+]
+
+_WASM32_OVERLAYS = [
+    "wasm32/src/rt.rt",
+    "wasm32/src/rt/expect.rt",
+    "wasm32/src/vec/reusing.rt",
+]
+
 rattle_library(
     name = "std",
     const_eval = True,
     large = True,
     needs_type_depth = 9,
     sliced = True,
-    unproved = [
-        "error-unproved",
-        "object-unproved",
-        "rc-object-counts-unproved",
-        "string-unproved",
-        "sync-arc-object-counts-unproved",
-    ],
-    deps = [
-        "//library/access",
-        "//library/alloc",
-        "//library/global",
-        "//library/heap",
-        "//library/os",
-    ],
+    unproved = _UNPROVED,
+    wasm32_exclude = _WASM32_EXCLUDE,
+    wasm32_overlays = _WASM32_OVERLAYS,
+    deps = _DEPS,
+)
+
+# Sequential wasm32 thread::join variant for scoped-join builds.
+rattle_library(
+    name = "scoped",
+    crate_name = "std",
+    const_eval = True,
+    large = True,
+    library_crate = True,
+    needs_type_depth = 9,
+    sliced = True,
+    tags = ["manual"],
+    unproved = _UNPROVED,
+    wasm32_exclude = _WASM32_EXCLUDE + ["src/thread.rt"],
+    wasm32_overlays = _WASM32_OVERLAYS + ["wasm32/scoped/src/thread.rt"],
+    deps = _DEPS,
 )

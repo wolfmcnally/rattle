@@ -6,7 +6,7 @@
 //! It is the line `rattle COMPILER KIND`. Keep that form, so that any two compilers recognize each
 //! other's files. After it come the versions that `link_versions` compares, with their length first.
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "wasm32")]
 #![total]
 
 #[derive(Clone, Copy)]
@@ -45,7 +45,8 @@ pub fn split_versions(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let &[a, b, c, d, e, f, g, h] = first else {
         return None;
     };
-    rest.split_at_checked(u64::from_le_bytes([a, b, c, d, e, f, g, h]) as usize)
+    let length = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+    rest.split_at_checked(usize::try_from(length).ok()?)
 }
 
 fn split_at_byte(bytes: &[u8], separator: u8) -> Option<(&[u8], &[u8])> {

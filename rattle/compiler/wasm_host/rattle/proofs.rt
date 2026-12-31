@@ -1,0 +1,864 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What each proving step reads and writes.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+mod beside;
+use crate::wasm;
+
+use crate::ids::{Ids, StoredIds};
+use crate::inputs::{Inputs, StoredInputs};
+use crate::sources::Sources;
+use antt::{Interface, StoredInterface};
+use base::{IdVec, Name};
+use cli::arguments::{Arguments, name_and_path};
+use cli::disk::Summed;
+use cli::header::{self, Kind};
+use cli::steps::{open_summed, whole_crate};
+use cli::{disk, messages, render};
+use driver::{Session, Tests};
+use elaborate::Elaborated;
+use encoding::{Encode, SharedBytes};
+use known_logic::{Files, KnownLogic, Lacks};
+use limits::{CompilationConfig, DEFAULT_STACK_BYTES, DEFAULT_TABLE_SPACE_BYTES};
+use link_versions::Versions;
+use pool::Pool;
+use prover::{
+    Computed, Contracts, Interfaces, Layers, Layouts, Logic, Prover, Selection, Theorem, all_layers,
+};
+use resolve::Expansion;
+use types::Items;
+
+/// An interface with no records begins with its checksum, which ties it to the rest of its file.
+const CHECKSUM_BYTES: usize = 16;
+
+/// The file that says which libraries a checked logic has.
+#[never_panics]
+fn list_in(checked: &str) -> String {
+    format!("{checked}/libraries")
+}
+
+#[unconfined]
+pub fn contracts(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
+    panics_only_if { AnttMayPanic }
+{
+    if !arguments.spec_files.is_empty() {
+        return Err(String::from("error: this step takes its specs by `--antt`"));
+    }
+
+    let (prover, known) = start(arguments)?;
+    let (mut session, summed) = open_for_proofs(arguments, pool)?;
+    let declaring = session.check_declarations(pool).map_err(
+        |errors|
+            panics_only_if { ⊥ }
+        { render::errors(&session, &errors) },
+    )?;
+
+    let computed = Computed::new(&whole_crate(&declaring), session.built_constants());
+    let batches = if has_types_from_bodies(session.items(), arguments.crate_name) {
+        declaring
+    } else {
+        Vec::new()
+    };
+    let from_bodies = whole_crate(&batches);
+    let ids = ids_of(&from_bodies);
+    let (bodies, expansions) = bodies_of(&session, &ids, pool)?;
+
+    let mut sources = Sources::new(arguments.crate_name, &session, computed, expansions);
+    let specs = sources.read_library(&arguments.antt_files, arguments.tests)?;
+    let mut inputs = Inputs::new(arguments, &session, &summed, &sources)?;
+    let (below, interfaces) = read_contracts(arguments, &known, &mut inputs, pool)?;
+
+    let mut all = Vec::new();
+    if prover::reads_bodies(session.items(), arguments.crate_name, &below) {
+        all = session.check(pool).map_err(
+            |errors|
+                panics_only_if { ⊥ }
+            { render::errors(&session, &errors) },
+        )?;
+    }
+
+    let (contracts, interface, passed, layouts) = prover
+        .check_contracts(
+            sources.krate(),
+            session.take_definitions(),
+            &from_bodies,
+            &bodies,
+            &closure_types(&bodies),
+            &whole_crate(&all),
+            &below,
+            &interfaces,
+            specs,
+            pool,
+        )
+        .map_err(
+            |errors|
+                panics_only_if { ⊥ }
+            { sources.render(&errors) },
+        )?;
+    Ids::new().with_own()?;
+    let passed = IdVec::<(), Contracts>::from_vec(passed);
+    beside::write(arguments, &known, beside::PASSED, &passed, &mut inputs)?;
+    beside::write(arguments, &known, beside::LAYOUTS, &layouts, &mut inputs)?;
+
+    // antt's records of what the step read change with its dependencies' contracts, so they would carry
+    // such a change to every crate above.
+    let (records, rest) = Interface::split_records(interface.as_bytes());
+    let records = SharedBytes::from_vec(records.to_vec());
+    beside::write(arguments, &known, beside::RECORDS, &records, &mut inputs)?;
+    write_before(&known, arguments.output, inputs, contracts, rest)
+}
+
+#[never_panics]
+#[unconfined]
+fn open_for_proofs(
+    arguments: &Arguments<'_>,
+    pool: &Pool,
+) -> Result<(Session, Vec<Summed>), String> {
+    let (mut session, summed) = open_summed(arguments, pool)?;
+    session
+        .resolve_for_proofs(pool)
+        .map_err(|errors| render::errors(&session, &errors))?;
+    Ok((session, summed))
+}
+
+#[never_panics]
+fn bodies_of(
+    session: &driver::Session,
+    ids: &[base::ItemId],
+    pool: &Pool,
+) -> Result<(Vec<Elaborated>, Vec<Expansion>), String> {
+    let typed = pool.map(ids, |id| {
+        if session.items().find(*id).is_some() {
+            session.try_typed_bodies(*id)
+        } else {
+            Ok(None)
+        }
+    });
+
+    let (mut found, mut expansions) = (Vec::new(), Vec::new());
+    for it in typed {
+        if let Some((mut bodies, expansion)) = it.map_err(|errors| render::errors(
+            session, &errors,
+        ))? {
+            bodies.list_exported();
+            found.push(bodies);
+            expansions.extend(expansion);
+        }
+    }
+    Ok((found, expansions))
+}
+
+/// A returned one is among the crate's items already.
+#[never_panics]
+fn closure_types(functions: &[Elaborated]) -> Vec<types::Item> {
+    let mut found = Vec::new();
+    for bodies in functions {
+        for item in bodies.items() {
+            let is_future = statements::block_of(item.path()).is_some()
+                && matches!(item.kind(), types::ItemKind::Type(_));
+            if (is_future || bodies.closures().iter().any(|it| it.0 == item.id()))
+                && !bodies.exported().iter().any(|it| it.id() == item.id())
+            {
+                found.push(item.clone());
+            }
+        }
+    }
+    found
+}
+
+#[never_panics]
+fn ids_of(unit: &codegen::Unit) -> Vec<base::ItemId> {
+    unit.functions().iter().map(|it| it.id()).collect()
+}
+
+#[never_panics]
+fn without_sources(errors: Vec<prover::Error>) -> String {
+    Sources::none().render(&errors)
+}
+
+#[never_panics]
+fn has_types_from_bodies(items: &Items, crate_name: &str) -> bool {
+    for item in items.all() {
+        if item.krate() == crate_name
+            && (item.is_hidden() || statements::is_opaque(items, item.id()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Each crate's contracts, after the parts of those below it that it passes on. `inputs` gains
+/// their specs.
+#[never_panics]
+#[unconfined]
+fn read_contracts(
+    arguments: &Arguments<'_>,
+    known: &KnownLogic,
+    inputs: &mut Inputs,
+    pool: &Pool,
+) -> Result<(Vec<Contracts>, Interfaces), String> {
+    let own = arguments.crate_name;
+    let files = pool.map(&arguments.contracts, |path| {
+        let is_last = arguments.contracts.last() == Some(path);
+        let records = if is_last {
+            arguments.records.as_slice()
+        } else {
+            &[]
+        };
+        read_with_passed(arguments, known, path, records)
+    });
+
+    let (mut all, mut interfaces, mut pack) = (Vec::new(), Interfaces::new(), Vec::new());
+    for file in files {
+        let (passed, (made_from, whole, mut interface)) = file?;
+        for part in passed.as_slice() {
+            if part.krate() == own {
+                return Err(format!(
+                    "error: a crate below this one is also named `{}`",
+                    part.krate()
+                ));
+            }
+            part.add_part_to(&mut all);
+        }
+
+        inputs.add_antt_files(&made_from);
+        pack_interface(&mut interface, "out/core.theorem", &["out/core.contracts"], &mut pack)?;
+        if interfaces
+            .insert(Name::new(whole.krate()), interface)
+            .is_some()
+        {
+            return Err(given_twice(whole.krate()));
+        }
+        whole.add_to(&mut all);
+    }
+    if !pack.is_empty() {
+        disk::write("out/core.theorem", &pack)?;
+    }
+    Ok((all, interfaces))
+}
+
+type Whole = (Inputs, Contracts, StoredInterface);
+
+#[never_panics]
+#[unconfined]
+fn read_with_passed(
+    arguments: &Arguments<'_>,
+    known: &KnownLogic,
+    path: &str,
+    records: &[&str],
+) -> Result<(IdVec<(), Contracts>, Whole), String> {
+    let whole = read_whole(arguments, known, path, Some(arguments.crate_name), records)?;
+    Ok((beside::read(known, path, beside::PASSED, &whole.0)?, whole))
+}
+
+/// The crate `own` gets its records back, since its theorem takes them to the verdict.
+#[never_panics]
+#[unconfined]
+fn read_whole(
+    arguments: &Arguments<'_>,
+    known: &KnownLogic,
+    path: &str,
+    own: Option<&str>,
+    other_records: &[&str],
+) -> Result<Whole, String> {
+    let (inputs, contracts, mut interface) = read_before::<Contracts>(arguments, known, path)?;
+    if own == Some(contracts.krate()) {
+        let records: SharedBytes = beside::read(known, path, beside::RECORDS, &inputs)?;
+        interface.records = records.as_slice().to_vec();
+    }
+    for other in other_records {
+        let records: SharedBytes = read(known, other)?;
+        interface.records.extend_from_slice(records.as_slice());
+    }
+    Ok((inputs, contracts, interface))
+}
+
+#[never_panics]
+fn given_twice(krate: &str) -> String {
+    format!("error: there are two contracts files for `{krate}`")
+}
+
+#[unconfined]
+pub fn theorem(
+    arguments: &Arguments<'_>,
+    pool: &Pool,
+    export: Option<(&str, bool)>,
+    private_u32_swap: bool,
+) -> Result<wasm::Target, String>
+    panics_only_if { AnttMayPanic }
+{
+    if arguments.tests == Tests::Kept { return Err("tests not supported".into()); }
+    let (prover, known) = start(arguments)?;
+    let (mut session, summed) = open_for_proofs(arguments, pool)?;
+    let batches = session.check(pool).map_err(
+        |errors|
+            panics_only_if { ⊥ }
+        { render::errors(&session, &errors) },
+    )?;
+
+    let target = wasm::browser(&session, arguments.crate_name, export, private_u32_swap)?;
+    let mir = whole_crate(&batches);
+    let mut written = with_bodies(&mir, session.items());
+    for item in session.items().added() {
+        if item.defines().is_some() {
+            written.push(item.id());
+        }
+    }
+    let (bodies, expansions) = bodies_of(&session, &written, pool)?;
+
+    let mut computed = Computed::new(&mir, session.built_constants());
+    computed.interfaces = session.codegen_interfaces().to_vec();
+    let mut sources = Sources::new(arguments.crate_name, &session, computed, expansions);
+    let specs = sources.read_library(&arguments.spec_files, arguments.tests)?;
+    let proofs = sources.read_library(&arguments.antt_files, arguments.tests)?;
+    let mut inputs = Inputs::new(arguments, &session, &summed, &sources)?;
+    let (contracts, interfaces) = read_contracts(arguments, &known, &mut inputs, pool)?;
+    if !specs.is_empty()
+        && contracts.iter().any(
+            |it|
+                panics_only_if { ⊥ }
+            { it.krate() == arguments.crate_name },
+        )
+    {
+        return Err(String::from(
+            "error: give the crate's own contracts or its specs, and not both",
+        ));
+    }
+    inputs.add_own_interfaces(arguments, pool)?;
+
+    let proved = prover
+        .check_theorem(
+            sources.krate(),
+            session.take_definitions(),
+            &mir,
+            &bodies,
+            contracts,
+            &interfaces,
+            specs,
+            proofs,
+            Selection {
+                only: &arguments.only,
+                unproved: &arguments.unproved_modules,
+                is_sliced: arguments.is_sliced,
+                uses_avx512: arguments.uses_avx512,
+                is_trial: arguments.is_trial,
+                skips_callees: arguments.skips_callees,
+                has_records: !arguments.records.is_empty(),
+            },
+            arguments.limits.max_type_depth(),
+            pool,
+        )
+        .map_err(
+            |errors|
+                panics_only_if { ⊥ }
+            { sources.render(&errors) },
+        );
+
+    // The process is about to exit, so freeing these would only waste time.
+    std::mem::forget(sources);
+    std::mem::forget((bodies, mir, batches, session));
+    match proved? {
+        Some((theorem, interface)) => write_theorem(
+            &known,
+            arguments.output,
+            inputs,
+            Ids::new(),
+            theorem,
+            &interface,
+        ),
+        None => Err("no checked theorem".into()),
+    }?;
+    Ok(target)
+}
+
+#[unconfined]
+fn write_theorem(
+    known: &KnownLogic,
+    path: &str,
+    inputs: Inputs,
+    ids: Ids,
+    theorem: Layers,
+    interface: &Interface,
+) -> Result<(), String>
+    panics_only_if { AnttMayPanic }
+{
+    let (records, rest) = Interface::split_records(interface.as_bytes());
+    let ids = ids.with_own()?.into_stored();
+    let head = ((ids, theorem), SharedBytes::from_vec(records.to_vec()));
+    write_before(known, path, inputs, head, rest)
+}
+
+#[never_panics]
+#[unconfined]
+fn read_theorem(
+    arguments: &Arguments<'_>,
+    known: &KnownLogic,
+    path: &str,
+) -> Result<(Inputs, StoredIds, Layers, StoredInterface), String> {
+    let (inputs, head, mut interface) = read_before(arguments, known, path)?;
+    let ((ids, theorem), records): ((StoredIds, Layers), SharedBytes) = head;
+    interface.records = records.as_slice().to_vec();
+    Ok((inputs, ids, theorem, interface))
+}
+
+/// A static's body may declare a closure's type, and an inherited method's says how it would call the default.
+#[never_panics]
+fn with_bodies(unit: &codegen::Unit, items: &types::Items) -> Vec<base::ItemId> {
+    let mut ids = Vec::new();
+    for function in unit.functions() {
+        ids.push(function.id());
+    }
+    for declaration in unit.declarations() {
+        if matches!(declaration.item().get(), mir::Declaration::Static(_)) {
+            ids.push(declaration.id());
+        }
+        ids.append(&mut items.inherited_methods(declaration.id()));
+    }
+    add_computed_scalars(&mut ids, items);
+    ids
+}
+
+/// An impl's scalar constant has neither a function nor a static, but its body may declare a closure's type too.
+#[never_panics]
+fn add_computed_scalars(ids: &mut Vec<base::ItemId>, items: &types::Items) {
+    let mut known = ids.clone();
+    known.sort_unstable();
+    for item in items.added() {
+        if matches!(item.constant(), Some((_, types::Initializer::Computed(_))))
+            && known.binary_search(&item.id()).is_err()
+        {
+            ids.push(item.id());
+        }
+    }
+}
+
+#[unconfined]
+pub fn verdict(arguments: &Arguments<'_>, pool: &Pool, target: wasm::Target) -> Result<(), String>
+    panics_only_if { AnttMayPanic }
+{
+    let (prover, known) = start(arguments)?;
+    let (theorems, proved, ids) = read_theorems(arguments, &known, pool)?;
+    emit_verdict(&prover, arguments, theorems, &proved, ids, target)
+}
+
+/// Whole-graph linked verdict with optional named exports. Verifies every theorem's
+/// recorded source/interface inputs and cross-crate interface bindings before
+/// inspecting the client root for export eligibility.
+#[unconfined]
+pub fn verdict_linked(
+    arguments: &Arguments<'_>,
+    inspect: &Arguments<'_>,
+    export: Option<(&str, bool)>,
+    private_u32_swap: bool,
+    named: bool,
+    shared: bool,
+    pool: &Pool,
+) -> Result<(), String>
+    panics_only_if { AnttMayPanic }
+{
+    let (prover, known) = start(arguments)?;
+    let (theorems, proved, ids, made_from) = read_theorems_with_inputs(arguments, &known, pool)?;
+    let target = match export {
+        Some(_) => {
+            if inspect.crate_name != arguments.crate_name
+                || inspect.is_wasm32 != arguments.is_wasm32
+                || !inspect.limits.is_same(arguments.limits)
+            {
+                return Err(String::from("error: inspected client identity disagrees with linked verdict"));
+            }
+            let (Some(client_path), Some(client_inputs)) = (arguments.inputs.last(), made_from.last()) else {
+                return Err(String::from("error: linked verdict requires a proved client theorem"));
+            };
+            let (session, summed) = open_for_proofs(inspect, pool)?;
+            client_inputs.check_inspected_client(client_path, arguments.crate_name, &session, &summed)?;
+            if shared {
+                let Some((name, true)) = export else { return Err("expected one shared slice export".into()); };
+                if named || private_u32_swap || !arguments.writes_wasm || !arguments.is_wasm32
+                {
+                    return Err("expected --shared-slices NAME with wasm32 emission".into());
+                }
+                wasm::shared_slices(&session, inspect.crate_name, name)?
+            } else if named {
+                let Some((names, true)) = export else { return Err("expected named library".into()); };
+                if !private_u32_swap || !arguments.writes_wasm || !arguments.is_wasm32 {
+                    return Err("named calls require private wasm32 emission".into());
+                }
+                wasm::named_calls(&session, inspect.crate_name, names)?
+            } else {
+                wasm::browser(&session, inspect.crate_name, export, private_u32_swap)?
+            }
+        }
+        None => {
+            if shared || named || private_u32_swap {
+                return Err("private u32 swap requires --library-exports".into());
+            }
+            wasm::Target::Browser
+        }
+    };
+    emit_verdict(&prover, arguments, theorems, &proved, ids, target)
+}
+
+#[unconfined]
+fn emit_verdict(
+    prover: &Prover,
+    arguments: &Arguments<'_>,
+    theorems: Vec<Theorem>,
+    proved: &[StoredInterface],
+    ids: Ids,
+    target: wasm::Target,
+) -> Result<(), String>
+    panics_only_if { AnttMayPanic }
+{
+    if arguments.is_wasm32 {
+        let allow_private_u32_swap = matches!(
+            &target,
+            wasm::Target::Exports { library: true, private_u32_swap: true, .. }
+                | wasm::Target::NamedCalls { .. }
+        );
+        let threaded = matches!(&target, wasm::Target::ScopedJoin);
+        if threaded && !arguments.writes_wasm {
+            return Err("threaded profile requires wasm output".into());
+        }
+        let (main, crates) = prover
+            .check_wasm32(
+                theorems,
+                proved,
+                arguments.crate_name,
+                arguments.limits,
+                allow_private_u32_swap,
+                threaded,
+            )
+            .map_err(without_sources)?;
+        note_limits(arguments.limits)?;
+        if arguments.writes_wasm_input {
+            return Err("this command emits a complete module".into());
+        }
+        if arguments.writes_wasm {
+            ids.with_own()?;
+            if target == wasm::Target::Hosted { return Err("expected a browser target".into()); }
+            if matches!(&target, wasm::Target::NamedCalls { .. }) {
+                disk::note("the checked claim is for main only. Private call sequences are unverified")?;
+            }
+            if matches!(&target, wasm::Target::SharedSlices { .. }) {
+                disk::note("the checked claim is for main only. Shared calls and lane ownership are unverified")?;
+            }
+            let bytes = wasm::emit(main, &crates, arguments.limits, target)?;
+            if threaded {
+                disk::note("the checked claim covers the sequential MIR only. Scoped threads, translation and output bytes are unverified")?;
+            } else {
+                disk::note("checked closed wasm32 MIR. Layout, translation, external calls and output bytes are unverified")?;
+            }
+            return disk::write(arguments.output, &bytes);
+        }
+        let report = format!(
+            "checked MIR: {}::main on wasm32\nstatement: RattleGuarantees.Verified.IsVerified\nclaim: claim_of main-claim on the empty model\nloader: no_loader, calls: bare_calls\npointer and word: 4 bytes, alignment 4, little endian\npage: 65536 bytes\naxioms: none\n",
+            arguments.crate_name
+        );
+        return disk::write(arguments.output, report.as_bytes());
+    }
+
+    Err("wasm32 only".into())
+}
+
+#[never_panics]
+#[unconfined]
+fn read_theorems(
+    arguments: &Arguments<'_>,
+    known: &KnownLogic,
+    pool: &Pool,
+) -> Result<(Vec<Theorem>, Vec<StoredInterface>, Ids), String> {
+    let (theorems, proved, ids, _) = read_theorems_with_inputs(arguments, known, pool)?;
+    Ok((theorems, proved, ids))
+}
+
+#[never_panics]
+#[unconfined]
+fn read_theorems_with_inputs(
+    arguments: &Arguments<'_>,
+    known: &KnownLogic,
+    pool: &Pool,
+) -> Result<(Vec<Theorem>, Vec<StoredInterface>, Ids, Vec<Inputs>), String> {
+    let (mut made_from, mut crates, mut proved) = (Vec::new(), Vec::new(), Vec::new());
+    let mut ids = Ids::new();
+    for file in pool.map(
+        &arguments.inputs,
+        |path| read_theorem(arguments, known, path),
+    ) {
+        let (inputs, made, layers, interface) = file?;
+        ids.add_all(made.into_vec())?;
+        made_from.push(inputs);
+        crates.push(layers);
+        proved.push(interface);
+    }
+
+    for (path, inputs) in arguments.inputs.iter().zip(&made_from) {
+        inputs.check_interfaces(path, &made_from)?;
+    }
+    let mut pack = Vec::new();
+    for it in &mut proved {
+        pack_interface(
+            it,
+            "out/core.contracts",
+            &["out/core.theorem", "out/client.theorem"],
+            &mut pack,
+        )?;
+    }
+    if !pack.is_empty() {
+        disk::write("out/core.contracts", &pack)?;
+    }
+    Ok((all_layers(crates), proved, ids, made_from))
+}
+
+#[never_panics]
+#[unconfined]
+fn note_limits(limits: CompilationConfig) -> Result<(), String> {
+    if limits.is_same(CompilationConfig::default()) {
+        return Ok(());
+    }
+    disk::note(&format!(
+        "this verdict is for {}, and the program may abort where it exceeds that",
+        messages::limits(limits)
+    ))
+}
+
+#[unconfined]
+fn known_logic_of(arguments: &Arguments<'_>) -> Result<(KnownLogic, Vec<Files>), String>
+    panics_only_if { AnttMayPanic }
+{
+    let Some(path) = arguments.logic_hashes else {
+        return Err(String::from("error: this step needs `--logic-hashes`"));
+    };
+    let Ok(declared) = String::from_utf8(disk::read(path)?) else {
+        return Err(disk::damaged(path));
+    };
+
+    let mut libraries = Vec::new();
+    for word in &arguments.logic {
+        libraries.push(name_and_path(word)?);
+    }
+
+    match KnownLogic::new(arguments.is_wasm32, &declared, &libraries) {
+        Ok(known) => Ok(known),
+        Err(known_logic::Error::TooFewLibraries) => Err(String::from(
+            "error: this step needs more of the logic's libraries",
+        )),
+        Err(known_logic::Error::NotAsDeclared(library)) => Err(format!(
+            "error: {path} declares another logic; `{library}` differs"
+        )),
+        Err(known_logic::Error::LeftOut(file)) => Err(format!(
+            "error: {path} doesn't cover {file}; a library's line has to list each `.antt` file, and antt's other files can't be there"
+        )),
+        Err(known_logic::Error::GivenTwice(library)) => Err(
+            format!("error: the library `{library}` is given twice"),
+        ),
+        Err(known_logic::Error::NotAsBuilt(library)) => Err(format!(
+            "error: this compiler was built with another logic; `{library}` differs"
+        )),
+    }
+}
+
+/// Map library step outputs onto the pinned host facade's fixed cache slots.
+///
+/// The host accepts four cache keys (`core.contracts`, `core.theorem`,
+/// `client.theorem`, `client.wasm`). Library `contracts` checks reuse `core.cache`
+/// and library `theorem` checks reuse `contracts.cache`, each in a fresh directory.
+#[never_panics]
+fn cache_slot(path: &str) -> &str {
+    if matches!(
+        path,
+        "out/core.contracts" | "out/core.theorem" | "out/client.theorem" | "out/client.wasm"
+    ) {
+        path
+    } else if path.ends_with(".contracts") {
+        "out/core.theorem"
+    } else if path.ends_with(".theorem") {
+        "out/core.contracts"
+    } else {
+        path
+    }
+}
+
+/// Append one non-core stored interface tail into a contiguous transport buffer
+/// backed by the single unused host slot file.
+///
+/// Each crate keeps its logical file under `out/deps/<crate>.{contracts,theorem}`
+/// for header, logic-stamp, `Inputs::check`, `beside::read` and `check_interfaces`
+/// validation. `antt-facade::Stored::open(path, start, length)` independently reads
+/// each disjoint `[start .. start + length)` slice and verifies its checksum.
+#[never_panics]
+#[unconfined]
+fn pack_interface(
+    it: &mut StoredInterface,
+    slot_path: &str,
+    keep_direct: &[&str],
+    pack: &mut Vec<u8>,
+) -> Result<(), String> {
+    if keep_direct.iter().any(|p| *p == it.path.as_str()) {
+        return Ok(());
+    }
+    let file = disk::read(&it.path)?;
+    let end = it.start.checked_add(it.length)
+        .ok_or_else(|| String::from("error: stored interface range overflow"))?;
+    let expected_len = end.checked_add(8)
+        .ok_or_else(|| String::from("error: stored interface footer overflow"))?;
+    if expected_len != file.len() as u64 {
+        return Err(disk::damaged(&it.path));
+    }
+    let start_idx = usize::try_from(it.start)
+        .map_err(|_| String::from("error: stored interface offset exceeds address space"))?;
+    let end_idx = usize::try_from(end)
+        .map_err(|_| String::from("error: stored interface end exceeds address space"))?;
+    let Some(tail) = file.get(start_idx..end_idx) else {
+        return Err(disk::damaged(&it.path));
+    };
+    let tail_sum = tail.get(..CHECKSUM_BYTES).unwrap_or(tail);
+    if tail_sum != it.checksum.as_slice() {
+        return Err(disk::damaged(&it.path));
+    }
+    let offset = u64::try_from(pack.len())
+        .map_err(|_| String::from("error: interface transport offset overflow"))?;
+    let next_end = offset.checked_add(it.length)
+        .ok_or_else(|| String::from("error: interface transport length overflow"))?;
+    if usize::try_from(next_end).is_err() {
+        return Err(String::from("error: interface transport exceeds address space"));
+    }
+    pack.extend_from_slice(tail);
+    if pack.len() as u64 != next_end {
+        return Err(String::from("error: interface transport length mismatch"));
+    }
+    it.path = String::from(slot_path);
+    it.start = offset;
+    Ok(())
+}
+
+/// A step calls this before it makes any id that it goes on to use.
+#[unconfined]
+fn start(arguments: &Arguments<'_>) -> Result<(Prover, KnownLogic), String>
+    panics_only_if { AnttMayPanic }
+{
+    base::start_claims();
+    if arguments.contracts.len() < arguments.interfaces.len() {
+        return Err(String::from("error: this step needs `--contracts` for each `--interface`"));
+    }
+
+    let (mut known, files) = known_logic_of(arguments)?;
+    if let Some(checked) = arguments.checked_logic {
+        match disk::read(&list_in(checked)) {
+            Ok(list) if known.is_within(&list) => {}
+            Ok(list) if known.other_target(&list) => {
+                return Err(header::wrong_target(checked, known.is_wasm32));
+            }
+            _ => return Err(format!("error: {checked} is out of date; run the logic step again")),
+        }
+    }
+    for accepted in &arguments.logic_axioms {
+        known.accept_axiom(accepted);
+    }
+
+    let cache = if arguments.is_wasm32 {
+        format!("{}.wasm32.cache", cache_slot(arguments.output))
+    } else {
+        format!("{}.cache", arguments.output)
+    };
+    let mut prover = Prover::new(
+        logic_of(arguments, files)?,
+        &cache,
+        arguments.threads.unwrap_or(1),
+    );
+    for name in &arguments.library_crates {
+        prover.add_library_crate(name);
+    }
+    Ok((prover, known))
+}
+
+fn logic_of(arguments: &Arguments<'_>, files: Vec<Files>) -> Result<Logic, String>
+    panics_only_if { AnttMayPanic }
+{
+    let mut logic = Logic::new(arguments.checked_logic);
+    for (word, Files { paths, bytes }) in arguments.logic.iter().zip(files) {
+        let (library, folder) = name_and_path(word)?;
+        logic.add(library, folder, paths, bytes);
+    }
+    for name in &arguments.logic_axioms {
+        logic.accept_axiom(name);
+    }
+    Ok(logic)
+}
+
+/// An interface is most of its file. It follows what is encoded, so that antt can read it from there.
+#[never_panics]
+#[unconfined]
+fn write_before<T: Encode + Drop>(
+    known: &KnownLogic,
+    path: &str,
+    inputs: Inputs,
+    value: T,
+    interface: &[u8],
+) -> Result<(), String> {
+    let checksum = interface
+        .get(..CHECKSUM_BYTES)
+        .unwrap_or(interface)
+        .to_vec();
+    let head = (
+        (inputs.into_stored(), value),
+        IdVec::<(), u8>::from_vec(checksum),
+    );
+    disk::write_with_tail(path, &stamped(known, &head), interface)
+}
+
+#[never_panics]
+#[unconfined]
+fn read_before<T: Encode + Drop>(
+    arguments: &Arguments<'_>,
+    known: &KnownLogic,
+    path: &str,
+) -> Result<(Inputs, T, StoredInterface), String> {
+    let (head, length) = disk::read_before_tail(path)?;
+    let ((stored, value), checksum): ((StoredInputs, T), IdVec<(), u8>) = decode(
+        known, path, &head,
+    )?;
+    let inputs = Inputs::from_stored(stored);
+    inputs.check(path, arguments)?;
+
+    let interface = StoredInterface {
+        records: Vec::new(),
+        path: String::from(path),
+        start: head.len() as u64,
+        length,
+        checksum: checksum.into_vec(),
+    };
+    Ok((inputs, value, interface))
+}
+
+#[never_panics]
+fn stamped<T: Encode>(known: &KnownLogic, value: &T) -> [Vec<u8>; 2] {
+    [
+        header::new(Kind::Proof(known.is_wasm32), Versions::none()),
+        known.stamp(&encoding::to_bytes(value)),
+    ]
+}
+
+#[never_panics]
+#[unconfined]
+fn read<T: Encode>(known: &KnownLogic, path: &str) -> Result<T, String> {
+    decode(known, path, &disk::read(path)?)
+}
+
+#[never_panics]
+fn decode<T: Encode>(known: &KnownLogic, path: &str, file: &[u8]) -> Result<T, String> {
+    let (_, stamped) = header::check(path, file, Kind::Proof(known.is_wasm32))?;
+    let contents = match known.contents_of(stamped) {
+        Ok(contents) => contents,
+        Err(Lacks::Library) => return Err(format!("error: {path} wasn't made in this logic")),
+        Err(Lacks::Axiom(name)) => {
+            return Err(
+                format!("error: {path} was made with the axiom `{name}`, and no `--axiom` allows that"),
+            );
+        }
+    };
+    encoding::from_bytes(contents).map_err(|_| disk::damaged(path))
+}
