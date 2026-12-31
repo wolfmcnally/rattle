@@ -1,0 +1,1164 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bitmap is target metadata. A free page must contain no live
+-- source byte, even when a previous mapping still has a live tail.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use Ledger, refusals_in_by
+from RattleBehavior.Budget use mapped_bytes, unmappings
+from RattleDenotation.Operations use atomic, plain, remap_pages, swap
+from RattleDenotation.Platform use Event, calls_in, map_refused
+from RattleLanguage.Bytes use
+    Bytes, Range, end_of, from_list, from_offset, overwrite, range, read_number
+from RattleLanguage.MemoryOp use map_pages, unmap_pages
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Bytes use overwrite_outside
+from RattleLanguage.Syntax use Ordering, acquire_release, seq_cst
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use byte, no_provenance, uninit
+from RattleMachine.History use
+    Access, History, Message, collide, empty_history, learn, message_at_age, messages_at,
+    record_access, set_messages
+from RattleMachine.World use World, after_seq_cst, before_seq_cst, perform
+from RattleMemory.Memory use
+    Block, Memory, access, has_address, is_clear_of, load_bytes, new_block, pages, perform_memory,
+    pointer_into, store_bytes
+from RattleMemory.Proofs.Memory use Disjoint, stays_disjoint
+from RattleMemory.Result use done, undefined
+from RattleWasmModel.Binary use Bytes as Octets
+from RattleWasmModel.Semantics use
+    W32, WFrame, WMem, WReachable, WState, WStep, WVal, closed_host, mem_size, read_le,
+    step_i32_const, step_load_i32, step_memory_grow_ok, step_store_i32, vi32, w_running,
+    wreach_refl, wreach_step, write_byte, write_bytes, write_le, zero_mem
+from RattleWasmModel.Syntax use
+    Instrs, WasmModule, icons, inil, w_i32_const, w_i32_load, w_i32_store, w_local_get,
+    w_memory_grow, w_nop
+from RattleWasmModel.Validate use PAGE_SIZE
+from RattleWasmRefinement.Executable use wasm_ledger
+from RattleWasmRefinement.Hosted use
+    Account, Operation, advance_account, available, begin_request, charge, complete, growth,
+    hosted_wasm32, mapping, marked, moving, page_count, releasing, valid
+from RattleWasmRefinement.Memory use
+    Encodes, Image, Placed, Slice, access_slice, changed, empty_access, number_read, read_slice,
+    reference, snapshot, write_outside, write_slice
+from RattleWasmRefinement.Storage use read_bytes
+from native.Bool use all_below_of_forall, eqb, ltb
+from native.List use get_elem?, get_or, length, set
+from native.Nat use mod_self
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Live : Memory → ℕ → Type 0
+Live mem x = (i : ℕ) × (b : Block) × (get_elem? mem i ≡ some b) × (has_address b x ≡ true)
+
+abbrev pub Owned : Memory → WMem → ℕ → Type 0
+Owned mem m floor =
+    (x : ℕ) → Live mem x → (PAGE_SIZE ≤ x) × (floor ≤ x / PAGE_SIZE → m.bytes (x / PAGE_SIZE) ≡ 1)
+
+clear_range : (mem : Memory) (r : Range)
+    → ((x : ℕ) → r.start ≤ x → x < end_of r → Live mem x → ⊥)
+    → all (is_clear_of r) mem ≡ true
+clear_range [] _ _ = refl
+clear_range (b ∷ bs) r free =
+    let each =
+      all_below_of_forall r.size (λ i. not (has_address b (r.start + i)))
+        λ i lt.
+          let no : has_address b (r.start + i) ≡ true → ⊥ =
+            λ has. free _ omega (omega lt) (0, b, refl, has) in
+          grind_qf only no in
+    let head : is_clear_of r b ≡ true = grind_qf only each in
+    let tail =
+      clear_range bs r λ x lo hi (i, c, found, live). free x lo hi (suc i, c, found, live) in
+    rw (head, tail)
+
+pub free_pages : {mem : Memory} {m : WMem} {floor first n : ℕ}
+    → Placed mem m
+    → Owned mem m floor
+    → available m floor first (page_count n)
+    → all (is_clear_of (range (first * PAGE_SIZE) n)) mem ≡ true
+free_pages {mem} {m} {floor} {first} {n} rel owns (lo, _, _, _, unused) =
+    clear_range mem (range (first * PAGE_SIZE) n) λ x lower upper (i, b, found, has).
+      let p = x / PAGE_SIZE in
+      let here = (rel.cell i b x found has).0 in
+      let taken = (owns x (i, b, found, has)).1 (omega (lo, lower)) in
+      let vacant = unused (p - first) (omega (lower, upper)) (omega (here, lower)) in
+      let same : first + (p - first) ≡ p = omega lower in cc only (taken, vacant, same)
+
+added_at : (mem : Memory) (j : ℕ) (b : Block)
+    → get_elem? (mem ++ [ b ]) j ≡ cond (eqb j (length mem)) (some b) (get_elem? mem j)
+added_at [] zero _ = refl
+added_at (_ ∷ bs) (suc j) b = grind_qf only (added_at bs j b)
+added_at _ _ _ = grind_qf
+
+updated_at : (mem : Memory) (i j : ℕ) (old new : Block)
+    → get_elem? mem i ≡ some old
+    → get_elem? (set mem i new) j ≡ cond (eqb j i) (some new) (get_elem? mem j)
+updated_at [] _ _ _ _ bad = absurd (cc only bad)
+updated_at (_ ∷ _) zero zero _ _ _ = refl
+updated_at (_ ∷ bs) (suc i) (suc j) old new found = grind_qf only (updated_at bs i j old new found)
+updated_at (_ ∷ _) _ _ _ _ _ = grind_qf
+
+-- A frame obligation on the concrete writes. Retained bytes and
+-- their allocation bits cannot change, even for a partial unmap.
+abbrev pub Keeps : Memory → WMem → WMem → Type 0
+Keeps mem m out =
+    (x : ℕ)
+    → Live mem x
+    → (out.bytes x ≡ m.bytes x) × (out.bytes (x / PAGE_SIZE) ≡ m.bytes (x / PAGE_SIZE))
+
+abbrev fresh_block : ℕ → ℕ → Block
+fresh_block a n = new_block pages (range a n) λ _. byte 0 no_provenance
+
+mod _ {mem : Memory} {m out : WMem} {floor first n : ℕ} (rel : Placed mem m)
+    (owned : Owned mem m floor) (positive : 0 < n) (free : available m floor first (page_count n))
+    (marks : marked out first (page_count n) 1) (bounded : out.pages ≤ out.max_pages)
+    (limit : out.max_pages ≡ m.max_pages)
+    (growth : (out.pages ≡ m.pages) ⊎ ((first ≤ m.pages) × (out.pages ≡ first + page_count n)))
+    (no_shrink : m.pages ≤ out.pages) (kept : Keeps mem m out)
+    (fill : (i : ℕ) → i < n → out.bytes (first * PAGE_SIZE + i) ≡ 0) where
+  abbrev a : ℕ
+  a = first * PAGE_SIZE
+
+  abbrev after : Memory
+  after = mem ++ [ fresh_block a n ]
+
+  small : a + n < W32
+  small = omega (positive, free.2)
+
+  mapped :
+      perform_memory hosted_wasm32 (map_pages n) (some a) mem
+      ≡ done (some (pointer_into (length mem) a), after)
+  mapped =
+      let place : (ltb 0 a && eqb (a % PAGE_SIZE) 0) ≡ true = grind_qf only free.0 in
+      let fits : ltb (a + n) W32 ≡ true = grind_qf only small in
+      rw (place, fits, free_pages {n = n} rel owned free)
+
+  abbrev Cell : Block → ℕ → Type 0
+  Cell b x =
+      (x < mem_size out)
+      × Encodes (b.contents x) (out.bytes x)
+      × (PAGE_SIZE ≤ x)
+      × (floor ≤ x / PAGE_SIZE → out.bytes (x / PAGE_SIZE) ≡ 1)
+
+  inserted : (x : ℕ) → has_address (fresh_block a n) x ≡ true → Cell (fresh_block a n) x
+  inserted x has =
+      let lo : a ≤ x = grind_qf only has in
+      let hi : x < a + n = grind_qf only has in
+      let at : a + (x - a) ≡ x = omega lo in
+      let p = x / PAGE_SIZE in
+      let index : first + (p - first) ≡ p = omega lo in
+      (omega (hi, marks.0, positive),
+        (omega, ap out.bytes (sym at) ∙ fill (x - a) (omega (lo, hi))), omega (free.0, lo),
+        λ _. ap out.bytes (sym index) ∙ marks.1 (p - first) (omega (hi, lo)))
+
+  cells :
+      (i : ℕ) (b : Block) (x : ℕ) → get_elem? after i ≡ some b → has_address b x ≡ true → Cell b x
+  cells i b x found has =
+      let lookup = added_at mem i (fresh_block a n) in
+      let cases : (i ≡ length mem) ⊎ (i ≢ length mem) = omega in
+      elim cases [
+        | inl same ↦
+            let eq : b ≡ fresh_block a n = grind_qf only (same, lookup, found) in
+            subst (λ c. Cell c x) (sym eq) (inserted x (ap (λ c. has_address c x) (sym eq) ∙ has))
+        | inr diff ↦
+            let old : get_elem? mem i ≡ some b = grind_qf only (diff, lookup, found) in
+            let (bound, enc) = rel.cell i b x old has in
+            let (value, tag) = kept x (i, b, old, has) in
+            let (lo, bit) = owned x (i, b, old, has) in
+            (omega (bound, no_shrink), rw value enc, lo, λ ge. tag ∙ bit ge)
+      ]
+
+  pub map_effect :
+      (perform_memory hosted_wasm32 (map_pages n) (some a) mem
+        ≡ done (some (pointer_into (length mem) a), after))
+      × Placed after out
+      × Owned after out floor
+      × ((s : Slice after (length mem) a n) × (s.owner.writable ≡ true))
+      × (out.pages - m.pages ≤ page_count n)
+  map_effect = (mapped,
+      record {
+        pages = bounded;
+        limit = omega (limit, rel.limit);
+        separate =
+            stays_disjoint hosted_wasm32 (map_pages n) (some a) mem after _ mapped rel.separate;
+        cell = λ i b x f h. let c = cells i b x f h in (c.0, c.1);
+      },
+      λ x (i, b, f, h). let c = cells i b x f h in (c.2, c.3),
+      (record {
+        owner = fresh_block a n;
+        found = grind_qf only (added_at mem (length mem) (fresh_block a n));
+        live = refl;
+        lower = omega;
+        upper = omega;
+        clear = refl;
+        address = omega (small, positive);
+        end = omega small;
+      },
+        refl),
+      elim growth [ inl e ↦ omega e | inr (lo, e) ↦ omega (lo, e) ])
+
+abbrev removed : Block → ℕ → ℕ → Block
+removed b a n = record b { holes = range a n ∷ b.holes; live = b.live && ltb n b.addresses.size }
+
+mod _ {mem : Memory} {m out : WMem} {floor id a n : ℕ} (rel : Placed mem m)
+    (owned : Owned mem m floor) (s : Slice mem id a n) (kind : s.owner.kind ≡ pages) (pos : 0 < n)
+    (aligned : a % PAGE_SIZE ≡ 0) (ends : (n % PAGE_SIZE ≡ 0) ⊎ (a + n ≡ end_of s.owner.addresses))
+    (was : marked m (a / PAGE_SIZE) (page_count n) 1)
+    (now : marked out (a / PAGE_SIZE) (page_count n) 0) (same : out.pages ≡ m.pages)
+    (limit : out.max_pages ≡ m.max_pages)
+    (kept : Keeps (set mem id (removed s.owner a n)) m out) where
+  abbrev next : Memory
+  next = set mem id (removed s.owner a n)
+
+  released :
+      perform_memory hosted_wasm32 (unmap_pages (pointer_into id a) n) tt mem ≡ done (tt, next)
+  released =
+      let ok : (eqb (n % PAGE_SIZE) 0 || eqb (a + n) (end_of s.owner.addresses)) ≡ true =
+        elim ends [ inl page ↦ grind_qf only page | inr tail ↦ grind_qf only tail ] in
+      rw (access_slice s, kind, aligned, ok)
+
+  remains : (i x : ℕ) (b : Block)
+      → get_elem? next i ≡ some b
+      → has_address b x ≡ true
+      → Live mem x × (x < mem_size m) × Encodes (b.contents x) (m.bytes x)
+  remains i x b found has =
+      let lookup = updated_at mem id i s.owner (removed s.owner a n) s.found in
+      let cases : (i ≡ id) ⊎ (i ≢ id) = omega in
+      elim cases [
+        | inl hit ↦
+            let eq : b ≡ removed s.owner a n = grind_qf only (hit, found, lookup) in
+            let old : has_address s.owner x ≡ true = grind_qf only (has, eq) in
+            let c = rel.cell id s.owner x s.found old in
+            ((id, s.owner, s.found, old), c.0, rw eq c.1)
+        | inr miss ↦
+            let old : get_elem? mem i ≡ some b = grind_qf only (miss, found, lookup) in
+            let c = rel.cell i b x old has in ((i, b, old, has), c.0, c.1)
+      ]
+
+  pub release_effect :
+      (perform_memory hosted_wasm32 (unmap_pages (pointer_into id a) n) tt mem ≡ done (tt, next))
+      × Placed next out
+      × Owned next out floor
+      × (access next (pointer_into id a) n ≡ undefined)
+      × ((i : ℕ) → i < page_count n → m.bytes (a / PAGE_SIZE + i) ≢ out.bytes (a / PAGE_SIZE + i))
+  release_effect =
+      let gone : access next (pointer_into id a) n ≡ undefined =
+        let lookup : get_elem? next id ≡ some (removed s.owner a n) =
+          grind_qf only (updated_at mem id id s.owner (removed s.owner a n) s.found) in
+        rw lookup (grind_qf only pos) in
+      (released,
+        record {
+          pages = omega (same, limit, rel.pages);
+          limit = omega (limit, rel.limit);
+          separate =
+              stays_disjoint hosted_wasm32 (unmap_pages (pointer_into id a) n) tt mem next tt
+                released rel.separate;
+          cell = λ i b x f h.
+              let c = remains i x b f h in (omega (c.1, same), rw (kept x (i, b, f, h)).0 c.2);
+        },
+        λ x (i, b, f, h).
+          let (lo, bit) = owned x (remains i x b f h).0 in
+          (lo, λ ge. (kept x (i, b, f, h)).1 ∙ bit ge),
+        gone, λ i lt eq. cc only (eq, was.1 i lt, now.1 i lt))
+
+-- A move reads the original snapshot before releasing the old pages.
+-- Bytes beyond the old end are unspecified at source and zero in Wasm.
+abbrev pub transfer : WMem → ℕ → ℕ → ℕ → Octets
+transfer _ _ _ zero = []
+transfer m a zero (suc k) = 0 ∷ transfer m (a + 1) 0 k
+transfer m a (suc n) (suc k) = m.bytes a ∷ transfer m (a + 1) n k
+
+transfer_size : (m : WMem) (a n k : ℕ) → length (transfer m a n k) ≡ k
+transfer_size _ _ _ zero = refl
+transfer_size m a zero (suc k) = ap suc (transfer_size m (a + 1) 0 k)
+transfer_size m a (suc n) (suc k) = ap suc (transfer_size m (a + 1) n k)
+
+transfer_image : (m : WMem) (a n k : ℕ) (bs : Bytes)
+    → Image bs (read_bytes m a n)
+    → ((i : ℕ) → n ≤ i → bs i ≡ uninit)
+    → Image bs (transfer m a n k)
+transfer_image _ _ _ zero _ _ _ _ bad = absurd omega
+transfer_image m a zero (suc k) bs _ tail i _ = rw (tail i omega) tt
+transfer_image m a (suc n) (suc k) bs image tail zero _ = image 0 omega
+transfer_image m a (suc n) (suc k) bs image tail (suc i) lt =
+    transfer_image m (a + 1) n k (λ j. bs (suc j)) (λ j l. image (suc j) (omega l))
+      (λ j l. tail (suc j) (omega l)) i (omega lt)
+
+abbrev touch : ℕ → ℕ → ℕ → Bool → Access
+touch id a n writes = record {
+  location = record { block = id; addresses = range a n };
+  writes = writes;
+  is_atomic = false;
+}
+
+-- The history checks are explicit. They rule out a conflicting access
+-- that the caller's view has not seen.
+pub map_world : (w : World) (a n : ℕ) (next : Memory) (h : History)
+    → perform_memory hosted_wasm32 (map_pages n) (some a) w.memory
+      ≡ done (some (pointer_into (length w.memory) a), next)
+    → record_access 0 (touch (length w.memory) a n true) w.history ≡ done h
+    → perform hosted_wasm32 0 (plain (map_pages n)) (some a) w
+      ≡ done (some (pointer_into (length w.memory) a), record w { memory = next; history = h })
+map_world w a n next h effect seen = rw (effect, seen)
+
+pub release_world : (w : World) (id a n : ℕ) (next : Memory) (h : History)
+    → perform_memory hosted_wasm32 (unmap_pages (pointer_into id a) n) tt w.memory ≡ done (tt, next)
+    → record_access 0 (touch id a n true) w.history ≡ done h
+    → perform hosted_wasm32 0 (plain (unmap_pages (pointer_into id a) n)) tt w
+      ≡ done (tt, record w { memory = next; history = h })
+release_world w id a n next h effect seen = rw (effect, seen)
+
+-- Copying the snapshot into its reserved slot leaves page-zero
+-- metadata unchanged. A store does not change any source address.
+after_store :
+    {mem : Memory} {m : WMem} {id a n floor : ℕ} (s : Slice mem id a n) (bs : Bytes) (ws : Octets)
+    → PAGE_SIZE ≤ a
+    → Owned mem m floor
+    → Placed mem m
+    → Owned (set mem id (changed s.owner a n bs)) (write_bytes m a ws) floor
+after_store {mem} {m} {id} {a} {n} s bs ws lo owned rel x (i, b, f, has) =
+    let lookup = updated_at mem id i s.owner (changed s.owner a n bs) s.found in
+    let cases : (i ≡ id) ⊎ (i ≢ id) = omega in
+    let there : Live mem x = elim cases [
+      | inl hit ↦
+          let eq : b ≡ changed s.owner a n bs = grind_qf only (lookup, hit, f) in
+          (id, s.owner, s.found, rw eq at has)
+      | inr miss ↦ (i, b, grind_qf only (lookup, miss, f), has)
+    ] in
+    let (j, old, found, live) = there in
+    let bound = (rel.cell j old x found live).0 in
+    let bit : x / PAGE_SIZE < a = omega (bound, rel.pages, rel.limit, lo) in
+    let (low, taken) = owned x there in
+    (low, λ ge. write_outside m a ws (x / PAGE_SIZE) (inl bit) ∙ taken ge)
+
+pub move_world :
+    (w : World) (id a n b k : ℕ) (old fresh : WMem) (floor : ℕ) (freed allocated : Memory)
+    (h1 h2 h3 h4 : History) (s : Slice w.memory id a n) (dst : Slice allocated (length freed) b k)
+    → Placed w.memory old
+    → Placed allocated fresh
+    → Owned allocated fresh floor
+    → PAGE_SIZE ≤ b
+    → 0 < n
+    → 0 < k
+    → dst.owner.writable ≡ true
+    → perform_memory hosted_wasm32 (unmap_pages (pointer_into id a) n) tt w.memory
+      ≡ done (tt, freed)
+    → perform_memory hosted_wasm32 (map_pages k) (some b) freed
+      ≡ done (some (pointer_into (length freed) b), allocated)
+    → record_access 0 (touch id a n false) w.history ≡ done h1
+    → record_access 0 (touch id a n true) h1 ≡ done h2
+    → record_access 0 (touch (length freed) b k true) h2 ≡ done h3
+    → record_access 0 (touch (length freed) b k true) h3 ≡ done h4
+    → let moved = set allocated (length freed) (changed dst.owner b k (snapshot s.owner a n)) in
+      (perform hosted_wasm32 0 (remap_pages (pointer_into id a) n k) (some b) w
+        ≡ done (some (pointer_into (length freed) b), record w { memory = moved; history = h4 }))
+      × Placed moved (write_bytes fresh b (transfer old a n k))
+      × Owned moved (write_bytes fresh b (transfer old a n k)) floor
+move_world w id a n b k old fresh floor freed allocated h1 h2 h3 h4 s dst before after owned base
+      positive nonempty writable release reserve read free claim write =
+    let (loaded, image) = read_slice before s 1 omega positive in
+    let payload = snapshot s.owner a n in
+    let tail : (i : ℕ) → n ≤ i → payload i ≡ uninit = λ i ge.
+      overwrite_outside (range 0 n) (from_offset a s.owner.contents) (λ _. uninit) i
+        (grind_qf only ge) in
+    let (stored, result) =
+      write_slice after dst payload (transfer old a n k) (transfer_size old a n k)
+        (transfer_image old a n k payload image tail) 1 omega nonempty writable in
+    (rw (loaded, read, release, free, reserve, claim, stored, write), result,
+      after_store dst payload (transfer old a n k) base owned after)
+
+-- Only a failed map adds a refusal. Neither failure makes a platform
+-- call. A remap refusal leaves the old pointer and its history intact.
+unchanged_calls : (xs : List Event) (n : ℕ) → calls_in (xs ++ [ map_refused n ]) ≡ calls_in xs
+unchanged_calls [] _ = refl
+unchanged_calls (e ∷ es) n = rw (unchanged_calls es n)
+
+pub refused_map : (w : World) (n : ℕ)
+    → (perform hosted_wasm32 0 (plain (map_pages n)) none w
+        ≡ done (none, record w { trace = w.trace ++ [ map_refused n ] }))
+      × (calls_in (w.trace ++ [ map_refused n ]) ≡ calls_in w.trace)
+refused_map w n = (refl, unchanged_calls w.trace n)
+
+pub refused_move : (w : World) (id a n k : ℕ)
+    → perform hosted_wasm32 0 (remap_pages (pointer_into id a) n k) none w ≡ done (none, w)
+refused_move _ _ _ _ _ = refl
+
+abbrev begin : Ledger → Operation → WFrame → WMem → ℕ → Account
+begin l op fr m n =
+    advance_account (record { ledger = l; active = none }) (begin_request op) fr 0 m n
+
+pub refusal_count : (l : Ledger) (fr : WFrame) (m : WMem) (n : ℕ) (counts : ℕ → Bool)
+    → let a = begin l mapping fr m n in
+      (advance_account a complete fr 0 m 0).ledger.refused_maps counts
+      ≡ l.refused_maps counts + refusals_in_by charge counts (λ _. false) [ map_refused n ]
+refusal_count l fr m n counts = grind_qf
+
+pub failed_move : (l : Ledger) (fr : WFrame) (m : WMem) (p k n : ℕ)
+    → let a = begin l (moving p k) fr m n in
+      let end = (advance_account a complete fr 0 m 0).ledger in
+      (end.asked mapped_bytes ≡ l.asked mapped_bytes + charge n)
+      × (end.asked unmappings ≡ l.asked unmappings)
+      × ((test : ℕ → Bool) → end.refused_maps test ≡ l.refused_maps test)
+failed_move _ _ _ _ _ _ = (omega, omega, λ _. omega)
+
+-- Bind the same old and new memories to the checked request sites.
+-- These short paths fit in existing memory and require no growth.
+abbrev frame : ℕ → ℕ → ℕ → ℕ → WFrame
+frame size addr old result = record {
+  fn_idx = 0;
+  ret_arity = 0;
+  labels = [];
+  stack = [];
+  locals = [ vi32 size, vi32 addr, vi32 old, vi32 result ];
+  code = icons (w_local_get 0) inil;
+}
+
+abbrev checked : Operation → WMem → WMem → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+checked op m out n a old result cost frees refusals =
+    let fr = frame n a old result in
+    let last = record fr {
+      code = elim op [ releasing _ _ ↦ icons w_nop inil | _ ↦ icons (w_local_get 3) inil ];
+    } in
+    let start : Account = record { ledger = wasm_ledger; active = none } in
+    let pending = begin wasm_ledger op fr m n in
+    let final = advance_account pending complete last 0 out result in
+    valid 1 start (begin_request op) fr 0 m m n
+    × valid 1 pending complete last 0 out out result
+    × (final.ledger.asked mapped_bytes ≡ cost)
+    × (final.ledger.asked unmappings ≡ frees)
+    × (final.ledger.refused_maps (eqb (charge n)) ≡ refusals)
+
+abbrev room : WMem
+room = zero_mem 3 3
+
+abbrev full : WMem
+full = write_byte (write_byte room 1 1) 2 1
+
+abbrev initial : Memory → World
+initial mem = record { memory = mem; history = empty_history; sleepers = []; trace = [] }
+
+too_large : checked mapping room room 4294901761 0 0 0 0 0 0
+too_large = ((refl, (0, inil, refl, refl, omega), refl), (_, refl, (refl, refl), refl,
+      (3, inil, refl, refl, omega), (refl, tt, inr (refl, λ i free. omega free.1))),
+    refl, refl, refl)
+
+exhausted : checked mapping full full 1 0 0 0 65536 0 1
+exhausted = ((refl, (0, inil, refl, refl, omega), refl), (_, refl, (refl, refl), refl,
+      (3, inil, refl, refl, omega), (refl, tt,
+      inr (refl,
+        λ i free.
+          let empty = free.4 0 omega (omega free.1) in grind_qf only (free.0, free.1, empty)))),
+    refl, refl, refl)
+
+-- A short last page survives a hole. Reusing the released page
+-- allocates a new id, leaving both the old hole and the tail intact.
+abbrev one : WMem
+one = write_byte room 1 1
+
+abbrev tail_only : WMem
+tail_only = write_byte full 1 0
+
+abbrev span : Block
+span = fresh_block 65536 65537
+
+abbrev hole : Block
+hole = removed span 65536 65536
+
+empty_placed : Placed [] room
+empty_placed = record {
+  pages = omega;
+  limit = omega;
+  separate = λ i j x hi _. absurd (grind_qf only hi);
+  cell = λ i b x f _. absurd (cc only f);
+}
+
+abbrev vacant : Memory → Type 0
+vacant mem = (x : ℕ) → Live mem x → ⊥
+
+empty_live : vacant []
+empty_live _ (_, _, bad, _) = cc only bad
+
+span_ready : Placed [ span ] full × Owned [ span ] full 1
+span_ready =
+    let effect =
+      map_effect {out = full} {floor = 1} {first = 1} {n = 65537} empty_placed
+        (λ x l. absurd (empty_live x l)) omega
+        (omega, omega, omega, λ bad. absurd (omega bad), λ _ _ _. refl)
+        (omega, λ i lt. grind_qf only lt) omega refl (inl refl) omega
+        (λ x l. absurd (empty_live x l)) λ i lt. grind_qf only lt in
+    (effect.1, effect.2)
+
+abbrev front : Slice [ span ] 0 65536 65536
+front = record {
+  owner = span;
+  found = refl;
+  live = refl;
+  lower = omega;
+  upper = omega;
+  clear = refl;
+  address = omega;
+  end = omega;
+}
+
+last_byte : (x : ℕ) → Live [ hole ] x → x ≡ 131072
+last_byte x (zero, b, found, live) = let is : b ≡ hole = cc only found in grind_qf only (is, live)
+last_byte _ (suc _, _, bad, _) = cc only bad
+
+hole_ready : Placed [ hole ] tail_only × Owned [ hole ] tail_only 1
+hole_ready =
+    let r =
+      release_effect {out = tail_only} span_ready.0 span_ready.1 front refl omega refl (inl refl)
+        (omega, λ i lt. let eq : i ≡ 0 = omega lt in rw eq)
+        (omega, λ i lt. let eq : i ≡ 0 = omega lt in rw eq) refl refl
+        λ x l. rw (last_byte x l) (refl, refl) in
+    (r.1, r.2)
+
+abbrev reused : Memory
+reused = [ hole, fresh_block 65536 1 ]
+
+reuse :
+    Placed reused full
+    × Owned reused full 1
+    × (access reused (pointer_into 0 65536) 1 ≡ undefined)
+    × (access reused (pointer_into 0 131072) 1 ≡ done (0, hole))
+    × (access reused (pointer_into 1 65536) 1 ≡ done (1, fresh_block 65536 1))
+reuse =
+    let r =
+      map_effect {out = full} {first = 1} {n = 1} hole_ready.0 hole_ready.1 omega (omega, omega,
+          omega, λ bad. absurd (omega bad), λ i lt _. let eq : i ≡ 0 = omega lt in rw eq)
+        (omega, λ i lt. let eq : i ≡ 0 = omega lt in rw eq) omega refl (inl refl) omega
+        (λ x l. rw (last_byte x l) (refl, refl)) λ i lt. let eq : i ≡ 0 = omega lt in rw eq in
+    (r.1, r.2, refl, refl, refl)
+
+partial_charge : checked (releasing 1 2) full tail_only 65536 65536 65536 0 0 1 0
+partial_charge = ((refl, (0, inil, refl, refl, omega), refl), (_, refl, (refl, refl), refl,
+      (inil, refl), (refl, refl, (1, 65536, refl, refl, omega, omega, omega,
+      (omega, λ i lt. let eq : i ≡ 0 = omega lt in rw eq), (omega,
+      λ i lt. let eq : i ≡ 0 = omega lt in rw eq)))),
+    refl, refl, refl)
+
+reuse_charge : checked mapping tail_only full 1 0 0 65536 65536 0 0
+reuse_charge = ((refl, (0, inil, refl, refl, omega), refl), (_, refl, (refl, refl), refl,
+      (3, inil, refl, refl, omega), (refl, tt, refl, (omega, omega, omega,
+        λ bad. absurd (omega bad), λ i lt _. let eq : i ≡ 0 = omega lt in rw eq),
+      (omega, λ i lt. let eq : i ≡ 0 = omega lt in rw eq))),
+    refl, refl, refl)
+
+-- Replay a move with a nonzero payload and four real accesses.
+-- The source invalidates the entire old block. The target marks
+-- the replacement and keeps the old bytes inaccessible to the caller.
+abbrev original : Block
+original = new_block pages (range 65536 1) λ _. byte 73 no_provenance
+
+abbrev start : WMem
+start = write_byte one 65536 73
+
+abbrev dead : Block
+dead = removed original 65536 1
+
+abbrev reserved : WMem
+reserved = write_byte (write_byte start 1 0) 2 1
+
+abbrev destination : Memory
+destination = [ dead, fresh_block 131072 2 ]
+
+abbrev payload : Bytes
+payload = snapshot original 65536 1
+
+abbrev final_mem : Memory
+final_mem = [ dead, changed (fresh_block 131072 2) 131072 2 payload ]
+
+abbrev final_image : WMem
+final_image = write_bytes reserved 131072 (transfer start 65536 1 2)
+
+abbrev whole : Slice [ original ] 0 65536 1
+whole = record {
+  owner = original;
+  found = refl;
+  live = refl;
+  lower = omega;
+  upper = omega;
+  clear = refl;
+  address = omega;
+  end = omega;
+}
+
+ready : Placed [ original ] start
+ready = record { pages = omega; limit = omega; separate = distinct; cell = cell }
+  where
+    distinct : Disjoint [ original ]
+    distinct zero zero _ _ _ = refl
+    distinct (suc _) _ _ bad _ = absurd (cc only bad)
+    distinct _ (suc _) _ _ bad = absurd (cc only bad)
+
+    cell : (i : ℕ) (b : Block) (x : ℕ)
+        → get_elem? [ original ] i ≡ some b
+        → has_address b x ≡ true
+        → (x < mem_size start) × Encodes (b.contents x) (start.bytes x)
+    cell zero b x f h =
+        let eq : b ≡ original = cc only f in
+        let at : x ≡ 65536 = grind_qf only (eq, h) in rw (eq, at) (omega, (omega, refl))
+    cell (suc _) _ _ bad _ = absurd (cc only bad)
+
+owned_start : Owned [ original ] start 1
+owned_start x (zero, b, found, live) =
+    let is : b ≡ original = cc only found in
+    let at : x ≡ 65536 = grind_qf only (is, live) in rw at (omega, λ _. refl)
+owned_start _ (suc _, _, bad, _) = cc only bad
+
+dead_empty : vacant [ dead ]
+dead_empty x (zero, b, f, h) = grind_qf only (f, h)
+dead_empty _ (suc _, _, bad, _) = cc only bad
+
+abbrev cleared : WMem
+cleared = write_byte start 1 0
+
+abbrev replacement : Slice destination 1 131072 2
+replacement = record {
+  owner = fresh_block 131072 2;
+  found = refl;
+  live = refl;
+  lower = omega;
+  upper = omega;
+  clear = refl;
+  address = omega;
+  end = omega;
+}
+
+-- Give names to the concrete histories. A conflicting access still
+-- fails the corresponding record_access equality in move_world.
+abbrev seen : History → Access → History
+seen h e = learn 0 (eqb (length h.accesses)) (record h {
+  accesses = h.accesses ++ [ e ];
+  messages = λ loc. cond (e.writes && collide loc e.location) [] (h.messages loc);
+})
+
+abbrev h1 : History
+h1 = seen empty_history (touch 0 65536 1 false)
+
+abbrev h2 : History
+h2 = seen h1 (touch 0 65536 1 true)
+
+abbrev h3 : History
+h3 = seen h2 (touch 1 131072 2 true)
+
+abbrev h4 : History
+h4 = seen h3 (touch 1 131072 2 true)
+
+move :
+    (perform hosted_wasm32 0
+        (remap_pages (pointer_into 0 65536) 1 2)
+        (some 131072)
+        (initial [ original ])
+      ≡ done (some (pointer_into 1 131072), record (initial final_mem) { history = h4 }))
+    × Placed final_mem final_image
+    × Owned final_mem final_image 1
+move =
+    let r =
+      release_effect {out = cleared} ready owned_start whole refl omega refl (inr refl)
+        (omega, λ i lt. let eq : i ≡ 0 = omega lt in rw eq)
+        (omega, λ i lt. let eq : i ≡ 0 = omega lt in rw eq) refl refl
+        λ x l. absurd (dead_empty x l) in
+    let take =
+      map_effect {out = reserved} {first = 2} {n = 2} r.1 r.2 omega (omega, omega, omega,
+          λ bad. absurd (omega bad), λ i lt _. let eq : i ≡ 0 = omega lt in rw eq)
+        (omega, λ i lt. let eq : i ≡ 0 = omega lt in rw eq) omega refl (inl refl) omega
+        (λ x l. absurd (dead_empty x l)) λ i lt. grind_qf only lt in
+    move_world (initial [ original ]) 0 65536 1 131072 2 start reserved 1 [ dead ] destination h1 h2
+      h3 h4 whole replacement ready take.1 take.2 omega omega omega refl r.0 take.0 refl refl refl
+      refl
+
+moved_bytes :
+    (final_image.bytes 131072 ≡ 73)
+    × (final_image.bytes 131073 ≡ 0)
+    × (payload 1 ≡ uninit)
+    × (access final_mem (pointer_into 0 65536) 1 ≡ undefined)
+    × (transfer final_image 131072 2 1 ≡ [ 73 ])
+moved_bytes = (refl, refl, refl, refl, refl)
+
+move_charge : checked (moving 1 2) start final_image 2 65536 1 131072 65536 1 0
+move_charge = ((refl, (0, inil, refl, refl, omega), refl), (_, refl, (refl, refl), refl,
+      (3, inil, refl, refl, omega), (refl, (1, 1, refl, refl, omega, omega, omega,
+        (omega, λ i lt. let eq : i ≡ 0 = omega lt in rw eq), (omega,
+        λ i lt. let eq : i ≡ 0 = omega lt in rw eq)),
+      refl, (omega, omega, omega, λ bad. absurd (omega bad),
+        λ i lt _. let eq : i ≡ 0 = omega lt in rw eq),
+      (omega, λ i lt. let eq : i ≡ 0 = omega lt in rw eq))),
+    refl, refl, refl)
+
+move_refused :
+    checked (moving 1 2) start start 65537 65536 1 0 131072 0 0
+    × (perform hosted_wasm32 0
+          (remap_pages (pointer_into 0 65536) 1 65537)
+          none
+          (initial [ original ])
+        ≡ done (none, initial [ original ]))
+move_refused = (((refl, (0, inil, refl, refl, omega), refl), (_, refl, (refl, refl), refl,
+        (3, inil, refl, refl, omega), (refl, (1, 1, refl, refl, omega, omega, omega,
+          (omega, λ i lt. let eq : i ≡ 0 = omega lt in rw eq), (omega,
+          λ i lt. let eq : i ≡ 0 = omega lt in rw eq)),
+        inr (refl,
+          λ i free.
+            let eq : i ≡ 1 = omega (free.0, free.1) in
+            let no = free.4 0 omega (omega eq) in grind_qf only (no, eq)))),
+      refl, refl, refl),
+    refused_move (initial [ original ]) 0 65536 1 65537)
+
+-- One synchronous invocation on an exclusively owned, unshared instance.
+-- The closed host has no callbacks. No other frame can enter between
+-- the load and store. This argument does not apply to shared memory.
+abbrev local_state : WMem → List WVal → Instrs → WState closed_host
+local_state m stack code = record {
+  status = w_running;
+  host_state = tt;
+  mem = m;
+  trace = [];
+  frames = [ record (frame 0 0 0 0) { stack = stack; code = code } ];
+}
+
+abbrev load_swap : WMem → ℕ → ℕ → WState closed_host
+load_swap m a v = local_state m [ vi32 a ] (
+    icons (w_i32_load 2 0)
+      (icons (w_i32_const a) (icons (w_i32_const v) (icons (w_i32_store 2 0) inil))))
+
+abbrev octets : ℕ → Octets
+octets v = [ v % 256, v / 256 % 256, v / 256 / 256 % 256, v / 256 / 256 / 256 % 256 ]
+
+little_store : (m : WMem) (a v : ℕ) → write_le m a v 4 ≡ write_bytes m a (octets v)
+little_store _ _ _ = refl
+
+abbrev exchanged : WasmModule → WMem → ℕ → ℕ → ℕ → Type 0
+exchanged modl m a v old =
+    WReachable modl closed_host (load_swap m a v)
+      (local_state (write_bytes m a (octets v)) [ vi32 old ] inil)
+
+private_steps : (modl : WasmModule) (m : WMem) (a v : ℕ)
+    → a < W32
+    → v < W32
+    → a + 4 ≤ mem_size m
+    → exchanged modl m a v (read_le m a 4 % W32)
+private_steps modl m a v bound small fits =
+    let addr : a % W32 + 0 ≡ a = omega bound in
+    let value : v % W32 ≡ v = omega small in
+    let exact : a % W32 ≡ a = omega bound in
+    let old = vi32 (read_le m (a % W32 + 0) 4 % W32) in
+    let read : WReachable modl closed_host (load_swap m a v) (
+        local_state m [ old ]
+          (icons (w_i32_const a) (icons (w_i32_const v) (icons (w_i32_store 2 0) inil)))) =
+      wreach_step wreach_refl
+        (step_load_i32 {al = 2} {off = 0} {base = a} refl refl refl refl (omega (addr, fits))) in
+    let push : WReachable modl closed_host (load_swap m a v) (
+        local_state m [ vi32 (a % W32), old ]
+          (icons (w_i32_const v) (icons (w_i32_store 2 0) inil))) =
+      wreach_step read (step_i32_const {n = a} refl refl refl) in
+    let both : WReachable modl closed_host (load_swap m a v)
+        (local_state m [ vi32 (v % W32), vi32 (a % W32), old ] (icons (w_i32_store 2 0) inil)) =
+      wreach_step push (step_i32_const {n = v} refl refl refl) in
+    let end : WReachable modl closed_host (load_swap m a v)
+        (local_state (write_le m (a % W32 % W32 + 0) (v % W32 % W32) 4) [ old ] inil) =
+      wreach_step both (
+        step_store_i32 {al = 2} {off = 0} {base = a % W32} {val = v % W32} refl refl refl refl
+          (omega (exact, addr, fits))) in
+    let repeated : a % W32 % W32 + 0 ≡ a = omega exact in
+    let reduced : v % W32 % W32 ≡ v = omega value in
+    rw (repeated, reduced, addr, little_store m a v) at end
+
+abbrev prepare : Ordering → Bytes → World → World
+prepare acquire_release _ w = w
+prepare seq_cst bs w = before_seq_cst hosted_wasm32 0 (swap bs) w
+
+abbrev publish : Ordering → World → World
+publish acquire_release w = w
+publish seq_cst w = after_seq_cst hosted_wasm32 0 true w
+
+abbrev atomic_write : ℕ → ℕ → Access
+atomic_write id a = record (touch id a 4 true) { is_atomic = true }
+
+abbrev latest : World → ℕ → ℕ → Bytes → List Message
+latest w id a old = messages_at (atomic_write id a).location old w.history
+
+abbrev posted : World → ℕ → ℕ → Bytes → Bytes → History → Memory → World
+posted w id a old new h next =
+    let msg : Message = record {
+      access = length w.history.accesses;
+      bytes = overwrite (range 0 4) new λ _. uninit;
+      view = h.views 0;
+      is_update = true;
+    } in
+    record w {
+      memory = next;
+      history = set_messages (atomic_write id a).location (msg ∷ latest w id a old) h;
+    }
+
+swap_world :
+    (o : Ordering) (w : World) (id a : ℕ) (old new : Bytes) (found : Message) (h : History)
+    (next : Memory)
+    → load_bytes w.memory (pointer_into id a) 4 4 ≡ done old
+    → message_at_age ((prepare o new w).history.views 0) 0 (latest w id a old) ≡ done found
+    → record_access 0 (atomic_write id a) (learn 0 found.view (prepare o new w).history) ≡ done h
+    → store_bytes w.memory (pointer_into id a) 4 4 old ≡ done next
+    → (after : Memory) → store_bytes w.memory (pointer_into id a) 4 4 new ≡ done after
+    → perform hosted_wasm32 0 (atomic o (swap new) (pointer_into id a) 4) 0 w
+      ≡ done (found.bytes, publish o (posted (prepare o new w) id a old new h after))
+swap_world acquire_release w id a old new found h next loaded latest_ok allowed probe after write =
+    rw (loaded, latest_ok, probe, allowed, write)
+swap_world seq_cst w id a old new found h next loaded latest_ok allowed probe after write =
+    rw (loaded, latest_ok, probe, allowed, write)
+
+-- Age zero selects the newest message, which must agree with the
+-- four current source bytes, including their provenance. The other
+-- history premise is the machine's actual conflict check for thread 0.
+pub private_swap :
+    (modl : WasmModule) (o : Ordering) (w : World) (m : WMem) (id a v old : ℕ) (new : Bytes)
+    (s : Slice w.memory id a 4) (found : Message) (h : History)
+    → Placed w.memory m
+    → a % 4 ≡ 0
+    → s.owner.writable ≡ true
+    → v < W32
+    → old < W32
+    → Image new (octets v)
+    → read_number little_endian 4 found.bytes ≡ some old
+    → message_at_age ((prepare o new w).history.views 0) 0 (latest w id a (snapshot s.owner a 4))
+      ≡ done found
+    → ((i : ℕ) → i < 4 → found.bytes i ≡ snapshot s.owner a 4 i)
+    → record_access 0 (atomic_write id a) (learn 0 found.view (prepare o new w).history) ≡ done h
+    → let next = set w.memory id (changed s.owner a 4 new) in
+      (perform hosted_wasm32 0 (atomic o (swap new) (pointer_into id a) 4) 0 w
+        ≡ done (found.bytes,
+            publish o (posted (prepare o new w) id a (snapshot s.owner a 4) new h next)))
+      × exchanged modl m a v old
+      × Placed next (write_bytes m a (octets v))
+private_swap modl o w m id a v old new s found h rel aligned writable small word image number
+      current agrees allowed =
+    let (loaded, bytes) = read_slice rel s 4 aligned omega in
+    let raw = snapshot s.owner a 4 in
+    let probe = (write_slice rel s raw (read_bytes m a 4) refl bytes 4 aligned omega writable).0 in
+    let (store, kept) = write_slice rel s new (octets v) refl image 4 aligned omega writable in
+    let actual : Image found.bytes (read_bytes m a 4) = λ i lt. rw (agrees i lt) (bytes i lt) in
+    let equal = number_read m a 4 found.bytes old actual number in
+    let bits : read_le m a 4 % W32 ≡ old = omega (equal, word) in
+    (swap_world o w id a raw new found h _ loaded current allowed probe _ store,
+      rw bits at (private_steps modl m a v s.address small (reference rel s omega).1), kept)
+
+-- A small private client. The words on either side stay occupied.
+-- All steps below take their actual predecessor's memory and history.
+record Sample : Type 0 where
+  block : Block
+  history : History
+  target : WMem
+
+abbrev source : Sample → World
+source s = record (initial [ s.block ]) { history = s.history }
+
+abbrev flags : ℕ → Sample
+flags busy =
+    let m = write_byte (write_byte (write_byte (zero_mem 1 1) 4 1) 12 busy) 16 1 in
+    record {
+      block = new_block pages (range 4 24) λ x. byte (m.bytes x) no_provenance;
+      history = empty_history;
+      target = m;
+    }
+
+flags_ready : (busy : ℕ) → Placed [ (flags busy).block ] (flags busy).target
+flags_ready busy = record { pages = omega; limit = omega; separate = distinct; cell = cell }
+  where
+    distinct : Disjoint [ (flags busy).block ]
+    distinct zero zero _ _ _ = refl
+    distinct (suc _) _ _ bad _ = absurd (cc only bad)
+    distinct _ (suc _) _ _ bad = absurd (cc only bad)
+
+    cell : (i : ℕ) (b : Block) (x : ℕ)
+        → get_elem? [ (flags busy).block ] i ≡ some b
+        → has_address b x ≡ true
+        → (x < mem_size (flags busy).target) × Encodes (b.contents x) ((flags busy).target.bytes x)
+    cell zero b x f h =
+        let eq : b ≡ (flags busy).block = cc only f in
+        let bound : x < 28 = grind_qf only (eq, h) in rw eq (omega bound, (grind_qf, refl))
+    cell (suc _) _ _ bad _ = absurd (cc only bad)
+
+abbrev flag_word : ℕ → Bytes
+flag_word v =
+    from_list
+      [ byte v no_provenance, byte 0 no_provenance, byte 0 no_provenance, byte 0 no_provenance ]
+
+abbrev current : Sample → ℕ → Message
+current s a =
+    let old = snapshot s.block a 4 in
+    get_or (latest (source s) 0 a old) 0
+      (record { bytes = old; access = 0; view = λ _. false; is_update = false })
+
+abbrev logged : Ordering → Sample → ℕ → ℕ → History
+logged o s a v =
+    seen (learn 0 (current s a).view (prepare o (flag_word v) (source s)).history)
+      (atomic_write 0 a)
+
+abbrev put : Ordering → Sample → ℕ → ℕ → Sample
+put o s a v =
+    let bs = flag_word v in
+    let b = changed s.block a 4 bs in
+    let next =
+      posted (prepare o bs (source s)) 0 a (snapshot s.block a 4) bs (logged o s a v) [ b ] in
+    record {
+      block = b;
+      history = (publish o next).history;
+      target = write_bytes s.target a (octets v);
+    }
+
+abbrev Takes : WasmModule → Ordering → Sample → ℕ → ℕ → ℕ → Sample → Type 0
+Takes modl o s a v old t =
+    (perform hosted_wasm32 0 (atomic o (swap (flag_word v)) (pointer_into 0 a) 4) 0 (source s)
+      ≡ done ((current s a).bytes, source t))
+    × (read_number little_endian 4 (current s a).bytes ≡ some old)
+    × exchanged modl s.target a v old
+    × Placed [ t.block ] t.target
+
+four : (b c : Bytes) → b 0 ≡ c 0 → b 1 ≡ c 1 → b 2 ≡ c 2 → b 3 ≡ c 3 → (i : ℕ) → i < 4 → b i ≡ c i
+four _ _ h _ _ _ zero _ = h
+four _ _ _ h _ _ (suc zero) _ = h
+four _ _ _ _ h _ (suc (suc zero)) _ = h
+four _ _ _ _ _ h (suc (suc (suc zero))) _ = h
+four _ _ _ _ _ _ (suc (suc (suc (suc _)))) bad = absurd (omega bad)
+
+flag_image : (v : ℕ) → v < 2 → Image (flag_word v) (octets v)
+flag_image v small zero _ = (omega small, omega small)
+flag_image v small (suc zero) _ = (omega, omega small)
+flag_image v small (suc (suc zero)) _ = (omega, omega small)
+flag_image v small (suc (suc (suc zero))) _ = (omega, omega small)
+flag_image _ _ (suc (suc (suc (suc _)))) bad = absurd (omega bad)
+
+source_put : (o : Ordering) (s : Sample) (a v : ℕ)
+    → publish o (
+        posted
+          (prepare o (flag_word v) (source s))
+          0 a
+          (snapshot s.block a 4)
+          (flag_word v)
+          (logged o s a v)
+          [ changed s.block a 4 (flag_word v) ])
+      ≡ source (put o s a v)
+source_put acquire_release _ _ _ = refl
+source_put seq_cst _ _ _ = refl
+
+take : (modl : WasmModule) (o : Ordering) (s : Sample) (a v old : ℕ)
+    → Placed [ s.block ] s.target
+    → s.block.live ≡ true
+    → s.block.addresses ≡ range 4 24
+    → s.block.holes ≡ []
+    → s.block.writable ≡ true
+    → 4 ≤ a
+    → a ≤ 16
+    → a % 4 ≡ 0
+    → v < 2
+    → old < 2
+    → read_number little_endian 4 (current s a).bytes ≡ some old
+    → message_at_age
+        ((prepare o (flag_word v) (source s)).history.views 0)
+        0
+        (latest (source s) 0 a (snapshot s.block a 4))
+      ≡ done (current s a)
+    → ((i : ℕ) → i < 4 → (current s a).bytes i ≡ snapshot s.block a 4 i)
+    → record_access 0
+        (atomic_write 0 a)
+        (learn 0 (current s a).view (prepare o (flag_word v) (source s)).history)
+      ≡ done (logged o s a v)
+    → Takes modl o s a v old (put o s a v)
+take modl o s a v old rel live bounds holes writable lo hi aligned small word number age same ok =
+    let slot : Slice [ s.block ] 0 a 4 = record {
+      owner = s.block;
+      found = refl;
+      live = live;
+      lower = rw bounds lo;
+      upper = rw bounds (omega hi);
+      clear = rw holes;
+      address = omega hi;
+      end = omega hi;
+    } in
+    let step =
+      private_swap modl o (source s) s.target 0 a v old (flag_word v) slot (current s a)
+        (logged o s a v) rel aligned writable (omega small) (omega word) (flag_image v small) number
+        age same ok in
+    (rw (source_put o s a v) at step.0, number, step.1, step.2)
+
+abbrev held : ℕ → Sample
+held busy = put acquire_release (flags busy) 8 1
+
+abbrev attempt : ℕ → Sample
+attempt busy = put seq_cst (held busy) 12 1
+
+-- The busy word was never acquired. Undo exactly the successful prefix.
+abbrev undo : Sample → Sample
+undo s = put seq_cst s 8 0
+
+abbrev half : Sample
+half = undo (attempt 0)
+
+abbrev released_pair : Sample
+released_pair = put seq_cst half 12 0
+
+abbrev words : Sample → Octets
+words s =
+    [ read_le s.target 4 4, read_le s.target 8 4, read_le s.target 12 4, read_le s.target 16 4 ]
+
+rollback : (modl : WasmModule)
+    → Takes modl acquire_release (flags 1) 8 1 0 (held 1)
+      × Takes modl seq_cst (held 1) 12 1 1 (attempt 1)
+      × Takes modl seq_cst (attempt 1) 8 0 1 (undo (attempt 1))
+      × (words (undo (attempt 1)) ≡ [ 1, 0, 1, 1 ])
+      × (length (undo (attempt 1)).history.accesses ≡ 3)
+rollback modl =
+    let first =
+      take modl acquire_release (flags 1) 8 1 0 (flags_ready 1) refl refl refl refl omega omega refl
+        omega omega refl refl (four _ _ refl refl refl refl) refl in
+    let busy =
+      take modl seq_cst (held 1) 12 1 1 first.3 refl refl refl refl omega omega refl omega omega
+        refl refl (four _ _ refl refl refl refl) refl in
+    let restore =
+      take modl seq_cst (attempt 1) 8 0 1 busy.3 refl refl refl refl omega omega refl omega omega
+        refl refl (four _ _ refl refl refl refl) refl in
+    (first, busy, restore, refl, refl)
+
+release_pair : (modl : WasmModule)
+    → Takes modl acquire_release (flags 0) 8 1 0 (held 0)
+      × Takes modl seq_cst (held 0) 12 1 0 (attempt 0)
+      × Takes modl seq_cst (attempt 0) 8 0 1 half
+      × Takes modl seq_cst half 12 0 1 released_pair
+      × (words (attempt 0) ≡ [ 1, 1, 1, 1 ])
+      × (words released_pair ≡ [ 1, 0, 0, 1 ])
+      × (length released_pair.history.accesses ≡ 4)
+release_pair modl =
+    let first =
+      take modl acquire_release (flags 0) 8 1 0 (flags_ready 0) refl refl refl refl omega omega refl
+        omega omega refl refl (four _ _ refl refl refl refl) refl in
+    let second =
+      take modl seq_cst (held 0) 12 1 0 first.3 refl refl refl refl omega omega refl omega omega
+        refl refl (four _ _ refl refl refl refl) refl in
+    let lo =
+      take modl seq_cst (attempt 0) 8 0 1 second.3 refl refl refl refl omega omega refl omega omega
+        refl refl (four _ _ refl refl refl refl) refl in
+    let hi =
+      take modl seq_cst half 12 0 1 lo.3 refl refl refl refl omega omega refl omega omega refl refl
+        (four _ _ refl refl refl refl) refl in
+    (first, second, lo, hi, refl, refl, refl)
+
+-- A zero-length request needs alignment, but owns no bytes. Its
+-- non-null sentinel is distinct from exhaustion at positive sizes.
+empty : (align : ℕ)
+    → 0 < align
+    → align < W32
+    → let p = pointer_into 0 align in
+      (p.address ≢ 0)
+      × (load_bytes [] p 0 align ≡ done λ _. uninit)
+      × (store_bytes [] p 0 align payload ≡ done [])
+empty align pos _ =
+    let e = empty_access [] (pointer_into 0 align) align payload (mod_self align) in
+    (omega pos, e.0, e.1)
+
+-- The only candidate run here spans two words. Its result depends
+-- on the old values returned by both exchanges, not on the flags
+-- after the stores (which read as occupied in either case).
+abbrev acquired : ℕ → ℕ
+acquired busy =
+    let first = read_number little_endian 4 (current (flags busy) 8).bytes in
+    let second = read_number little_endian 4 (current (held busy) 12).bytes in
+    elim first [ some zero ↦ elim second [ some zero ↦ 20 | _ ↦ 0 ] | _ ↦ 0 ]
+
+buffer : (modl : WasmModule)
+    → (acquired 1 ≡ 0)
+      × (acquired 0 ≢ 0)
+      × (acquired 0 % 4 ≡ 0)
+      × (acquired 0 + 8 ≤ mem_size (attempt 0).target)
+      × ((s : Slice [ (attempt 0).block ] 0 (acquired 0) 8) × (s.owner.writable ≡ true))
+buffer modl =
+    let s : Slice [ (attempt 0).block ] 0 20 8 = record {
+      owner = (attempt 0).block;
+      found = refl;
+      live = refl;
+      lower = omega;
+      upper = omega;
+      clear = refl;
+      address = omega;
+      end = omega;
+    } in
+    (refl, omega, refl, (reference (release_pair modl).1.3 s omega).1, (s, refl))
+
+-- Growth changes the bound only. A dirty, previously inaccessible
+-- byte makes a missing fill observable even on the first allocation.
+abbrev tiny : WMem
+tiny = write_byte (zero_mem 1 2) 65536 97
+
+abbrev enlarged : WMem
+enlarged = record tiny { pages = 2 }
+
+abbrev clean : WMem
+clean = write_byte (write_byte enlarged 1 1) 65536 0
+
+abbrev ask : WFrame
+ask = frame 1 0 0 65536
+
+abbrev growing : WFrame
+growing = record ask { stack = [ vi32 1 ]; code = icons w_memory_grow inil }
+
+abbrev pending : Account
+pending = begin wasm_ledger mapping ask tiny 1
+
+abbrev paid : Account
+paid = advance_account pending growth growing 0 tiny 1
+
+abbrev returned : WFrame
+returned = record ask { code = icons (w_local_get 3) inil }
+
+grow : (modl : WasmModule)
+    → WStep modl closed_host
+        (local_state tiny [ vi32 1 ] (icons w_memory_grow inil))
+        (local_state enlarged [ vi32 1 ] inil)
+      × valid 1
+          (record { ledger = wasm_ledger; active = none })
+          (begin_request mapping)
+          ask 0 tiny tiny 1
+      × valid 1 pending growth growing 0 tiny enlarged 1
+      × valid 1 paid complete returned 0 clean clean 65536
+      × ((advance_account paid complete returned 0 clean 65536).ledger.asked mapped_bytes ≡ 65536)
+grow modl = (step_memory_grow_ok {delta = 1} refl refl refl refl omega,
+    (refl, (0, inil, refl, refl, omega), refl), (_, refl, (refl, refl), refl, refl, tt,
+      (inil, refl), (1, 1, [], refl,
+      (omega, omega, omega, λ bad. absurd (omega bad), λ i _ lt. absurd (omega lt)), omega, omega,
+      refl, inr (refl, refl))),
+    (_, refl, (refl, refl), refl, (3, inil, refl, refl, omega), (refl, tt, refl,
+      (omega, omega, omega, λ bad. absurd (omega bad), λ i _ lt. absurd (omega lt)), (omega,
+      λ i lt. let eq : i ≡ 0 = omega lt in rw eq))),
+    refl)
+
+abbrev allocated : Memory
+allocated = [ fresh_block 65536 1 ]
+
+abbrev outstanding : World
+outstanding = record (initial allocated) { history = seen empty_history (touch 0 65536 1 true) }
+
+grow_map :
+    (perform hosted_wasm32 0 (plain (map_pages 1)) (some 65536) (initial [])
+      ≡ done (some (pointer_into 0 65536), outstanding))
+    × Placed allocated clean
+    × Owned allocated clean 1
+grow_map =
+    let before : Placed [] tiny = record {
+      pages = omega;
+      limit = omega;
+      separate = empty_placed.separate;
+      cell = λ i b x bad _. absurd (cc only bad);
+    } in
+    let result =
+      map_effect {out = clean} {floor = 1} {first = 1} {n = 1} before
+        (λ x live. absurd (empty_live x live)) omega
+        (omega, omega, omega, λ bad. absurd (omega bad), λ i _ lt. absurd (omega lt))
+        (omega, λ i lt. let eq : i ≡ 0 = omega lt in rw eq) omega refl (inr (omega, refl)) omega
+        (λ x live. absurd (empty_live x live)) λ i lt. let eq : i ≡ 0 = omega lt in rw eq in
+    (map_world (initial []) 65536 1 allocated outstanding.history result.0 refl, result.1, result.2)
+
+release_after_grow :
+    let next = [ removed (fresh_block 65536 1) 65536 1 ] in
+    let h = seen outstanding.history (touch 0 65536 1 true) in
+    perform hosted_wasm32 0 (plain (unmap_pages (pointer_into 0 65536) 1)) tt outstanding
+    ≡ done (tt, record (initial next) { history = h })
+release_after_grow = release_world outstanding 0 65536 1 _ _ refl refl
