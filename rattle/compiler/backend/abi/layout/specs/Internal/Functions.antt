@@ -30,6 +30,7 @@ from Rattle.mir.types use ty-Ty as Ty
 from RattleGenerated.Prelude use Err, Ok, Result
 from RattleLanguage.Layout.Rules use Extent
 from RattleLanguage.Options use is_some
+from RattleLanguage.Target use x86_64
 use RattleLanguage.Types
 from RattleLanguage.Types use Declarations, instantiate, lookup
 from RattleLemmas.Options use IfSome, and_then, or_else
@@ -154,6 +155,7 @@ mod _ (layouts : Layouts) where
 
 pub record Reaches (layouts : Layouts) (program : Declarations) (home : Home) (ty : Types.Concrete)
     : Type 0 where
+  pub is_x86_64 : program.target ≡ x86_64
   pub items : HasAll program layouts.table.kept.shared
   pub memo : Memo
   pub has_memo : memo_at layouts home.owner ≡ Some memo
@@ -170,8 +172,9 @@ abbrev pub IsRightIn : Layouts → Declarations → Type 0
 IsRightIn layouts program =
     (m : Meaning)
     → m.program ≡ program
+    → m.program.target ≡ x86_64
     → Explains m layouts.table.nodes
-    → IsValid behind m layouts.table.kept.memo.entries layouts.table.kept.shared
+    → IsValid behind m layouts.table.kept.memo layouts.table.kept.shared
 
 -- The handle stands for this type, however the table grows.
 abbrev pub Denotes : Layouts → Declarations → Concrete → Types.Concrete → Type 0

@@ -66,7 +66,7 @@ impl Kind {
 impl<'a> Image<'a> {
     pub(super) fn compile(&mut self, env: Environment, f: Function<'_>) -> ResultOf<(u32, Code)> {
         if !matches!(f.entry, Entry::Start) { return Err("resumable function".into()); }
-        let result = self.kind(need(env.resolve(f.result))?)?;
+        let result = self.kind(need(env.resolve_wasm32(f.result))?)?;
         let mut params = vec![I32];
         if result.memory() { params.push(I32); }
         let mut frame = Frame {
@@ -178,7 +178,7 @@ impl Frame {
 
     pub fn slot(&self, id: u32) -> Slot { self.slots[id as usize] }
     pub fn kind(&self, image: &mut Image<'_>, ty: Ty) -> ResultOf<Kind> {
-        image.kind(need(self.env.resolve(ty))?)
+        image.kind(need(self.env.resolve_wasm32(ty))?)
     }
     pub fn of(&self, image: &mut Image<'_>, value: Operand) -> ResultOf<Kind> {
         match value {

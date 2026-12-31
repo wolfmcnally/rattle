@@ -4,7 +4,7 @@
 //! Evaluates terms, as `Types.antt` does.
 
 ghost { from Rattle.layout.specs.Errors use Gives, Relates, to_maybe };
-ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, value_of };
+ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, target_of, value_of };
 ghost { from Rattle.layout.specs.Internal.Nodes use Grows };
 ghost {
   from Rattle.layout.specs.Internal.Ranges use IsList, IsValue, Knows, KnowsAll, unknowns_in
@@ -14,7 +14,6 @@ ghost { from Rattle.layout.specs.Interpreting use IsMethod };
 ghost { from Rattle.layout.types use concrete-Node as Node };
 ghost { from Rattle.mir.specs.Items use generics_of };
 ghost { from RattleLanguage.Options use traverse };
-ghost { from RattleLanguage.Target use x86_64 };
 ghost { use RattleLanguage.Types };
 ghost { from RattleLanguage.Types use environment_by, lookup, part_of };
 ghost { from RattleLemmas.Results use IfOk };
@@ -39,13 +38,15 @@ pub(crate) fn instantiate<'a, S: Lookup<'a>>(
     nodes: &mut Interner,
     generics: &Generics<'_>,
     arguments: Environment,
+    logical_words: bool,
 ) -> Result<Environment, Error>
     requires { KnowsAll nodes.old arguments }
     ensures step {
         Step S-Lookup.source items.old items.new nodes.old nodes.new λ m. (values : List Types.Concrete)
+          → m.program.target ≡ target_of logical_words
           → Agrees m arguments (map some values)
           → Relates result (Agrees m) (
-              environment_by x86_64
+              environment_by m.program.target
                 (part_of m.program m.program.limits.max_type_depth)
                 (generics_of generics.now)
                 values)
@@ -55,7 +56,7 @@ pub(crate) fn instantiate<'a, S: Lookup<'a>>(
 {
     let depth = max_type_depth(items);
     let mut known = KnownParts::new();
-    parts::instantiate(items, nodes, &mut known, generics, arguments, depth)
+    parts::instantiate(items, nodes, &mut known, generics, arguments, depth, logical_words)
 }
 
 #[inline]
@@ -65,10 +66,12 @@ pub(crate) fn evaluate<'a, S: Lookup<'a>>(
     nodes: &mut Interner,
     earlier: &Environment,
     term: &Term<'_>,
+    logical_words: bool,
 ) -> Result<Concrete, Error>
     requires { KnowsAll nodes.old earlier.now }
     ensures step {
         Step S-Lookup.source items.old items.new nodes.old nodes.new λ m. (environment : Types.Environment)
+          → m.program.target ≡ target_of logical_words
           → Agrees m earlier.now environment
           → Gives result
               (value_of m)
@@ -79,7 +82,7 @@ pub(crate) fn evaluate<'a, S: Lookup<'a>>(
 {
     let depth = max_type_depth(items);
     let mut known = KnownParts::new();
-    parts::evaluate(items, nodes, &mut known, earlier, term, depth)
+    parts::evaluate(items, nodes, &mut known, earlier, term, depth, logical_words)
 }
 
 /// A witness's associated type, or the witness of one of its supertraits.
@@ -89,20 +92,22 @@ pub(crate) fn part<'a, S: Lookup<'a>>(
     nodes: &mut Interner,
     witness: Concrete,
     index: u32,
+    logical_words: bool,
 ) -> Result<Concrete, Error>
     requires { Knows nodes.old witness }
     ensures step {
         Step S-Lookup.source items.old items.new nodes.old nodes.new λ m.
-          Gives result
-            (value_of m)
-            (part_of m.program m.program.limits.max_type_depth (value_of m witness) index)
+          m.program.target ≡ target_of logical_words
+          → Gives result
+              (value_of m)
+              (part_of m.program m.program.limits.max_type_depth (value_of m witness) index)
     }
     ensures known { IfOk result (Knows nodes.new) }
     ensures closed { unknowns_in nodes.new ≡ unknowns_in nodes.old }
 {
     let depth = max_type_depth(items);
     let mut known = KnownParts::new();
-    parts::part(items, nodes, &mut known, witness, index, depth)
+    parts::part(items, nodes, &mut known, witness, index, depth, logical_words)
 }
 
 #[inline]
@@ -118,11 +123,13 @@ pub(crate) fn method<'a, S: Lookup<'a>>(
     witness: Concrete,
     trait_id: ItemId,
     index: u32,
+    logical_words: bool,
 ) -> Result<(ItemId, Vec<Concrete>), Error>
     requires { Knows nodes.old witness }
     ensures step {
         Step S-Lookup.source items.old items.new nodes.old nodes.new
-          λ m. IsMethod m (value_of m witness) trait_id index result
+          λ m. m.program.target ≡ target_of logical_words
+            → IsMethod m (value_of m witness) trait_id index result
     }
     ensures known { IfOk result λ found. Each (Knows nodes.new) found.1 }
     ensures closed { unknowns_in nodes.new ≡ unknowns_in nodes.old }
@@ -140,7 +147,7 @@ pub(crate) fn method<'a, S: Lookup<'a>>(
     }
 
     let arguments = nodes.unpack(arguments, Environment::new());
-    let environment = instantiate(items, nodes, &declaration.generics, arguments)?;
+    let environment = instantiate(items, nodes, &declaration.generics, arguments, logical_words)?;
     Ok((
         method.function,
         lookup_all(&environment, &method.arguments)?,
@@ -176,10 +183,12 @@ pub(crate) fn build(
     nodes: &mut Interner,
     earlier: &Environment,
     term: &Term<'_>,
+    logical_words: bool,
 ) -> Result<Concrete, Error>
     requires { KnowsAll nodes.old earlier.now }
     ensures step {
         Grows nodes.old nodes.new λ m. (depth : ℕ) (environment : Types.Environment)
+          → m.program.target ≡ target_of logical_words
           → Agrees m earlier.now environment
           → Gives result (value_of m) (term_value m depth environment term.now)
     }
@@ -187,19 +196,25 @@ pub(crate) fn build(
     ensures closed { unknowns_in nodes.new ≡ unknowns_in nodes.old }
 {
     match term {
-        Term::Type(ty) => earlier.resolve(*ty),
+        Term::Type(ty) => earlier.resolve_for(logical_words, *ty),
         _ => {
-            let node = node_for(nodes, earlier, term)?;
+            let node = node_for(nodes, earlier, term, logical_words)?;
             Ok(nodes.handle(node))
         }
     }
 }
 
 #[inline]
-fn node_for(nodes: &mut Interner, earlier: &Environment, term: &Term<'_>) -> Result<Node, Error>
+fn node_for(
+    nodes: &mut Interner,
+    earlier: &Environment,
+    term: &Term<'_>,
+    logical_words: bool,
+) -> Result<Node, Error>
     requires { KnowsAll nodes.old earlier.now }
     ensures step {
         Grows nodes.old nodes.new λ m. (depth : ℕ) (environment : Types.Environment)
+          → m.program.target ≡ target_of logical_words
           → Agrees m earlier.now environment
           → Relates result
               (λ node value. node_value m node ≡ some value)
@@ -209,10 +224,21 @@ fn node_for(nodes: &mut Interner, earlier: &Environment, term: &Term<'_>) -> Res
     ensures parts { IfOk result (IsValue nodes.new) }
 {
     match term {
-        Term::FixedArray(element, length) => Ok(Node::Array(earlier.resolve(*element)?, *length)),
-        Term::FixedSimd(lane, count) => Ok(Node::Simd(earlier.resolve(*lane)?, *count as u64)),
-        Term::MaybeUninit(inner) => Ok(Node::MaybeUninit(earlier.resolve(*inner)?)),
-        Term::Const(number) => Ok(Node::Const(*number)),
+        Term::FixedArray(element, length) => {
+            Ok(Node::Array(earlier.resolve_for(logical_words, *element)?, *length))
+        }
+        Term::FixedSimd(lane, count) => {
+            Ok(Node::Simd(earlier.resolve_for(logical_words, *lane)?, *count as u64))
+        }
+        Term::MaybeUninit(inner) => {
+            Ok(Node::MaybeUninit(earlier.resolve_for(logical_words, *inner)?))
+        }
+        Term::Const(number) => {
+            if !logical_words && *number > u32::MAX as u64 {
+                return Err(Error::Malformed);
+            }
+            Ok(Node::Const(*number))
+        }
         Term::Array(element, length) => Ok(Node::Array(
             earlier.lookup(*element)?,
             nodes.as_const(earlier.lookup(*length)?)?,

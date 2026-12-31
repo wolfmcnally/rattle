@@ -4,7 +4,7 @@
 -- The steps of laying out a type.
 
 from Prim.Native.Nat use suc, ℕ, ◌-◌
-from Rattle.layout.specs.Handles use Meaning, value_of
+from Rattle.layout.specs.Handles use Meaning, target_of, value_of
 from Rattle.layout.specs.Internal.Laying use
     CanStart, Follows, Inserts, IsAdmitted, LaysOut, Meant, Moves, Seen, WorksOut, laying
 from Rattle.layout.specs.Internal.Memos use HasLayout, IsEntryFor, IsRight
@@ -48,7 +48,7 @@ from RattleOwnership.References use RefValue as Bor
 from std.Bool use Bool, false
 from std.List use List
 from std.Logic use inl, inr
-from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub means_at : (m : Meaning) {nodes : List Node} {index : ℕ} {node : Node}
     → Explains m nodes
@@ -96,28 +96,32 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
       → LaysOut source shares now ty depth now known
   recalled (Ok _) it = record {
     within = it.within;
-    step = Step-stay λ m _ valid. (valid, it.measures m valid.entries);
+    step = Step-stay λ m _ valid. (valid, it.measures m valid.mode valid.entries);
     tends = λ _. Tends-stay;
     places = same_places;
     stored = it.stored;
     adds = Adds-none;
+    mode = refl;
   }
   recalled (Err _) it = record {
     within = tt;
-    step = Step-stay λ m _ valid. (valid, it.measures m valid.entries);
+    step = Step-stay λ m _ valid. (valid, it.measures m valid.mode valid.entries);
     tends = λ _. Tends-stay;
     places = same_places;
     stored = tt;
     adds = tt;
+    mode = refl;
   }
 
   mod _ {Given : Meaning → Type 0} {old : Seen S} {ty : Concrete} {depth : ℕ} where
     failed : {new : Seen S} (error : Error)
+        → new.kept.memo.logical_words ≡ old.kept.memo.logical_words
         → Moves source old new (λ m. Given m → IsEntryFor m depth ty (Err error))
         → (Meant source old new → TendsParts shares old.nodes new.nodes old.kept.memo new.kept.memo)
         → KeepPlaces old.kept.shared new.kept.shared
         → WorksOut source shares Given old ty depth new (Err error)
-    failed _ step tends places = record {
+    failed _ mode step tends places = record {
+      mode = mode;
       is_for = tt;
       place = tt;
       named = tt;
@@ -134,12 +138,13 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
         → WorksOut source shares Given old ty depth new after
     admitted _ it (inl same) = rw same it
     admitted _ it (inr refused) = rw refused (
-        failed _ (Step-so it.step λ _ _ step valid. ((step valid).0, λ _ never. absurd never))
+        failed _ it.mode (Step-so it.step λ _ _ step valid. ((step valid).0, λ _ never. absurd never))
           it.tends it.places)
 
     proceeded :
         {new : Seen S} {Named Full : List Node → Type 0} {Holds : Meaning → Type 0} {height : ℕ}
         (result : Result Progress Error)
+        → new.kept.memo.logical_words ≡ old.kept.memo.logical_words
         → Proceeds new.kept.memo ty depth Named Full Holds height result
         → Allows source old.items (suc depth)
         → Moves source old new (λ m. Given m → Holds m)
@@ -149,33 +154,37 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
         → (Meant source old new → Full new.nodes)
         → AddsBelow height old.kept.memo new.kept.memo
         → WorksOut source shares Given old ty depth new result
-    proceeded (Ok next) it allows step tends places named full adds = record {
+    proceeded (Ok next) mode it allows step tends places named full adds = record {
+      mode = mode;
       is_for = it.is_for;
       place = has_place _ next it.place;
       named = it.named _ named;
       step = Step-so (Step-knowing allows.1 step) λ m _ (limit, later) valid. ((later valid).0,
-          λ given. it.nears m (later valid).0.entries (omega only limit) ((later valid).1 given));
+          λ given. it.nears m (later valid).0.mode (later valid).0.entries (omega only limit) ((later valid).1 given));
       tends = tends;
       places = places;
       full = λ meant. is_full_anyway shares _ _ next (it.full _ named (full meant));
       adds = Adds-then adds Adds-none (it.higher, it.higher);
     }
-    proceeded (Err error) it allows step tends places _ _ _ =
-        failed error
+    proceeded (Err error) mode it allows step tends places _ _ _ =
+        failed error mode
           (Step-so (Step-knowing allows.1 step) λ m _ (limit, later) valid. ((later valid).0,
-            λ given. it.nears m (later valid).0.entries (omega only limit) ((later valid).1 given)))
+            λ given.
+              it.nears m (later valid).0.mode (later valid).0.entries (omega only limit)
+                ((later valid).1 given)))
           tends places
 
     -- Nothing has been laid out yet.
     mod _ {items : S} {nodes : List Node} (closed : unknowns_in nodes ≡ unknowns_in old.nodes) where
       pub fails_early : (error : Error)
           → steps.Step source old.items items old.nodes nodes
-              (λ m. Given m → IsEntryFor m depth ty (Err error))
+              (λ m. m.program.target ≡ target_of old.kept.memo.logical_words
+                → Given m → IsEntryFor m depth ty (Err error))
           → WorksOut source shares Given old ty depth
               (record { items = items; nodes = nodes; kept = old.kept })
               (Err error)
       fails_early error step =
-          failed error (Step-so step λ _ _ it valid. (valid, it))
+          failed error refl (Step-so step λ _ _ it valid. (valid, it valid.mode))
             (λ _. Tends-grow step.keeps closed) same_places
 
       pub begins :
@@ -183,14 +192,15 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
           (result : Result Progress Error)
           → Proceeds old.kept.memo ty depth Named Full Holds 0 result
           → Allows source old.items (suc depth)
-          → steps.Step source old.items items old.nodes nodes (λ m. Given m → Holds m)
+          → steps.Step source old.items items old.nodes nodes
+              (λ m. m.program.target ≡ target_of old.kept.memo.logical_words → Given m → Holds m)
           → Named nodes
           → Full nodes
           → WorksOut source shares Given old ty depth
               (record { items = items; nodes = nodes; kept = old.kept })
               result
       begins result it allows step named full =
-          proceeded result it allows (Step-so step λ _ _ holds valid. (valid, holds))
+          proceeded result refl it allows (Step-so step λ _ _ holds valid. (valid, holds valid.mode))
             (λ _. Tends-grow step.keeps closed) same_places named (λ _. full) Adds-none
 
     pub after_reading :
@@ -199,6 +209,7 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
         → WorksOut source shares Found (record old { items = items }) ty depth new result
         → WorksOut source shares Given old ty depth new result
     after_reading read it = record {
+      mode = it.mode;
       is_for = it.is_for;
       place = it.place;
       named = it.named;
@@ -222,7 +233,7 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
     goes_on (Ok _) result held resumes =
         let after = meant_after waits.step held.step in
         let keeps = held.step.keeps in
-        proceeded result resumes allows
+        proceeded result (held.mode ∙ waits.mode) resumes allows
           (Step-so (Step-then waits.step held.step) λ _ _ (earlier, later) valid.
             let (between, expects) = earlier valid in
             ((later between).0, λ given. (expects given, (later between).1)))
@@ -236,7 +247,7 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
               held.stored))
           (Adds-then waits.adds held.adds (omega only))
     goes_on (Err error) _ held resumes = rw resumes (
-        failed error
+        failed error (held.mode ∙ waits.mode)
           (Step-so (Step-then waits.step held.step) λ m _ (earlier, later) valid.
             let (between, expects) = earlier valid in
             ((later between).0,
@@ -286,10 +297,12 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
           step = Step-so it.step λ m _ step valid.
               let (_, _, right) = (step valid).1 tt in
               (record {
+                mode = (step valid).0.mode ∙ ap target_of (sym inserts.mode);
                 entries =
                     rw inserts.entries
                       (each_with_last (IsRight m) _ entry (step valid).0.entries right);
                 items = rw inserts.shared (step valid).0.items;
+                shared_mode = rw (inserts.shared, inserts.mode) (step valid).0.shared_mode;
               },
                 (omega only (low, new.room),
                 subst (λ ty. HasLayout m.program (value_of m ty) entry.measured) same right.0));
@@ -306,8 +319,9 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
                   (inserts.stays (rw same is_new)));
           places = rw inserts.shared it.places;
           stored =
-              (inr (record { entry = entry; found = found }), kept_has_size _ task.ty entry found);
+              (inr (record { entry = entry; found = found }), kept_has_size kept.memo task.ty entry found);
           adds = Adds-then it.adds inserts.adds (omega only);
+          mode = inserts.mode ∙ it.mode;
         }
 
     pub followed :
@@ -336,4 +350,5 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
             places = it.places;
             stored = tt;
             adds = tt;
+            mode = it.mode;
           })

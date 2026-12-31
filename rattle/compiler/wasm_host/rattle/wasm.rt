@@ -328,7 +328,7 @@ pub fn emit(entry: ItemId, units: &[Unit], config: CompilationConfig, target: Ta
     };
     let scoped = target == Target::ScopedJoin;
     let image = Image {
-        target, private_u32_swap, types: Types::new(&map), definitions, imports: HashMap::new(), stderr: None,
+        target, private_u32_swap, types: Types::new_wasm32(&map), definitions, imports: HashMap::new(), stderr: None,
         seen: HashSet::new(), first: 0, indices: HashMap::new(), queue: Vec::new(), fused: None, callbacks: Vec::new(),
         addresses: HashMap::new(), zeros: HashMap::new(),
         module: Module::new(start, shared, scoped),

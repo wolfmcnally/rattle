@@ -15,7 +15,7 @@ mod vectors;
 use base::ItemId;
 use binary::{Code, Module, I32, I64, VOID};
 use codegen::{Named, Unit};
-use wasm_layout::{Concrete, Environment, ItemMap, Types, View};
+use layout::{Concrete, Environment, ItemMap, Types, View};
 use limits::CompilationConfig;
 use mir::{FunctionRef, GenericArg, IntTy, PackedFunction, Ty};
 use std::collections::{HashMap, HashSet};
@@ -24,7 +24,7 @@ type Instance = (ItemId, Vec<Concrete>);
 type ResultOf<T> = Result<T, String>;
 
 #[never_panics]
-fn need<T: Drop>(value: Result<T, wasm_layout::Error>) -> ResultOf<T> {
+fn need<T: Drop>(value: Result<T, layout::Error>) -> ResultOf<T> {
     value.map_err(|error| panics_only_if { ⊥ } { format!("wasm32 layout: {error:?}") })
 }
 
@@ -203,7 +203,7 @@ pub fn emit(entry: ItemId, units: &[Unit], config: CompilationConfig) -> ResultO
         }
     }
     let image = Image {
-        types: Types::new(&map), definitions,
+        types: Types::new_wasm32(&map), definitions,
         seen: HashSet::new(), first: 0, indices: HashMap::new(), queue: Vec::new(), fused: None,
         addresses: HashMap::new(), zeros: HashMap::new(),
         module: Module::new(65536),

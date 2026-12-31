@@ -109,6 +109,7 @@ pub record AddsBelow (height : ℕ) (before after : Memo) : Type 0 where
       → (entry_for before ty ≡ Some entry) ⊎ (entry.measured.height < height)
 
 pub record Stays (before after : Memo) : Type 0 where
+  pub mode : after.logical_words ≡ before.logical_words
   pub at : (ty : Concrete) (entry : Entry)
       → entry_for before ty ≡ Some entry
       → entry_for after ty ≡ Some entry

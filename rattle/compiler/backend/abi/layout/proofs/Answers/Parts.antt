@@ -11,11 +11,11 @@ from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
 use Rattle.layout.crate.needs {𝓁} as goal
 from Rattle.layout.specs.Errors use Gives
 from Rattle.layout.specs.Handles use value_of
-from Rattle.layout.specs.Internal.Parts use IsPart
+from Rattle.layout.specs.Internal.Parts use IsPart, PartsStep, part_for
 from Rattle.layout.specs.Internal.Steps use term_value, with_terms
 from Rattle.layout.specs.Lemmas.Lists use each_with_last, in_by_get
 from Rattle.layout.specs.Lemmas.Meanings use Grows-so, Grows-then, Step-grows, Step-read, Step-so
-from Rattle.layout.specs.Lemmas.Parts use Parts-lift, Parts-so, Parts-then
+from Rattle.layout.specs.Lemmas.Parts use Parts-lift, Parts-so, Parts-so-on, Parts-then
 from Rattle.layout.specs.Lemmas.Ranges use
     knows_next_part, knows_one_more, still_knows_all, still_knows_parts
 from Rattle.layout.specs.Lemmas.Searching use supplied
@@ -121,7 +121,7 @@ parts-impl-Open-a-new-returns-in_err-terms-clause-step generics known =
       (Step-read generics.S-Lookup.source known.args.items.old known.args.items.new
         known.args.nodes.now known.in_ok-id.field-0.0 known.in-Some.field-0.now
         known.get-found.ensures.precedes (rw known.in-Some.is at known.get-found.ensures).item)
-      λ m explains (same, has) definite.
+      λ m explains (same, has) on_target definite.
         part_is m _ known.in_ok-id.field-0.0 (m.lists known.in_ok-id.field-0.1)
           (impl_of known.in_ok-declaration.field-0)
           ((rw known.in_ok-id.is at known.as_witness-id.ensures).witness m explains)
@@ -131,8 +131,8 @@ parts-impl-Open-a-new-returns-in_err-terms-clause-step generics known =
           known.args.wanted.depth known.args.wanted.index assumption
         ∙ rw (
             (rw known.in_err-terms.is at known.new-terms.ensures).values m
-              (m.lists known.in_ok-id.field-0.1) (known.unpack-arguments.ensures.agrees m explains)
-              definite)
+              (m.lists known.in_ok-id.field-0.1) on_target
+              (known.unpack-arguments.ensures.agrees m explains) definite)
 
 pub parts-impl-Open-a-new-returns-clause-step :
     ⦃hidden-0 : id-IdVec-read-Hidden⦄ ⦃hidden-1 : packed-PackedDeclaration-read-Hidden⦄
@@ -142,10 +142,11 @@ parts-impl-Open-a-new-returns-clause-step generics known =
       (Step-read generics.S-Lookup.source known.args.items.old known.args.items.new
         known.args.nodes.now known.in_ok-id.field-0.0 known.in-Some.field-0.now
         known.get-found.ensures.precedes (rw known.in-Some.is at known.get-found.ensures).item)
-      λ m explains (same, has).
+      λ m explains (same, has) on_target.
         let (values, found, lead) =
           (rw known.in_ok-terms.is at known.new-terms.ensures).values m
-            (m.lists known.in_ok-id.field-0.1) (known.unpack-arguments.ensures.agrees m explains) in
+            (m.lists known.in_ok-id.field-0.1) on_target
+            (known.unpack-arguments.ensures.agrees m explains) in
         (values, lead,
           part_is m _ known.in_ok-id.field-0.0 (m.lists known.in_ok-id.field-0.1)
               (impl_of known.in_ok-declaration.field-0)
@@ -165,14 +166,15 @@ parts-impl-Terms-b-advance-loop-self-preserved known =
     let so_far = known.loop-self.invariant in
     record {
       step = Grows-so so_far.step λ m _ earlier values lead.
-          let (done, agrees, rest) = earlier values lead in
+          let (on_target, done, agrees, rest) = earlier values lead in
           let value = term_value m known.args.self.old.depth done known.in-Some.field-0 in
-          (done ++ [ value ],
+          (on_target, done ++ [ value ],
             rw known.push.ensures.value (Agrees-push agrees _ value λ definite. absurd definite),
             rest
               ∙ ap (λ it. with_terms m known.args.self.old.depth it done)
                   (rw known.in-Some.is at known.next.ensures.value.lower));
       depth = so_far.depth;
+      mode = so_far.mode;
       known = rw known.push.ensures.value (knows_one_more _ _ so_far.known tt);
       closed = so_far.closed;
     }
@@ -185,15 +187,16 @@ parts-impl-Terms-b-advance-loop-self-preserved-2 known =
       step =
           Grows-so (Grows-then so_far.step known.build-value.ensures.step)
             λ m _ (earlier, gives) values lead.
-              let (done, agrees, rest) = earlier values lead in
+              let (on_target, done, agrees, rest) = earlier values lead in
               let value = term_value m known.args.self.old.depth done known.in-Some.field-0 in
-              (done ++ [ value ],
+              (on_target, done ++ [ value ],
                 rw known.push-else-term.ensures.value
-                  (Agrees-push agrees _ value (gives _ done agrees)),
+                  (Agrees-push agrees _ value (gives _ done on_target agrees)),
                 rest
                   ∙ ap (λ it. with_terms m known.args.self.old.depth it done)
                       (rw known.in-Some.is at known.next.ensures.value.lower));
       depth = so_far.depth;
+      mode = so_far.mode;
       known = rw known.push-else-term.ensures.value (
           knows_one_more _ _ (still_knows_all known.build-value.ensures.step.keeps so_far.known)
             known.build-value.ensures.known);
@@ -205,8 +208,8 @@ pub parts-impl-Terms-b-advance-returns-in-Ok-clause-step :
 parts-impl-Terms-b-advance-returns-in-Ok-clause-step known =
     rw (known.end-nodes, known.end-self)
       (Grows-so known.loop-self.invariant.step λ m _ earlier values lead.
-        let (done, agrees, rest) = earlier values lead in
-        (done, agrees,
+        let (on_target, done, agrees, rest) = earlier values lead in
+        (on_target, done, agrees,
           rest
             ∙ ap (λ it. with_terms m known.args.self.old.depth it done)
                 (rw known.in-Some.is at known.next.ensures.value.lower)
@@ -225,9 +228,9 @@ parts-impl-Terms-b-advance-loop-self-preserved-3 known =
     let so_far = known.loop-self.invariant in
     record {
       step = Grows-so so_far.step λ m _ earlier values lead.
-          let (done, agrees, rest) = earlier values lead in
+          let (on_target, done, agrees, rest) = earlier values lead in
           let value = term_value m known.args.self.old.depth done known.in-Some.field-0 in
-          (done ++ [ value ],
+          (on_target, done ++ [ value ],
             rw known.push-in-Err.ensures.value (
               Agrees-push agrees _ value λ definite. rw (known.in-Part.is,
                 (rw known.in-Err.is at known.lookup.ensures).agrees m done agrees definite)),
@@ -235,22 +238,23 @@ parts-impl-Terms-b-advance-loop-self-preserved-3 known =
               ∙ ap (λ it. with_terms m known.args.self.old.depth it done)
                   (rw known.in-Some.is at known.next.ensures.value.lower));
       depth = so_far.depth;
+      mode = so_far.mode;
       known = rw known.push-in-Err.ensures.value (knows_one_more _ _ so_far.known tt);
       closed = so_far.closed;
     }
 
 pub parts-impl-Terms-b-new-returns-then-len-parameter_count-clause-values :
     goal.parts-impl-Terms-b-new-returns-then-len-parameter_count-clause-values-goal
-parts-impl-Terms-b-new-returns-then-len-parameter_count-clause-values known = λ m values agrees _.
+parts-impl-Terms-b-new-returns-then-len-parameter_count-clause-values known = λ m values _ agrees _.
     wrong_count m known.args.depth known.args.generics.now values
       (grind_qf (Agrees-length known.args.arguments values agrees))
 
 pub parts-impl-Terms-b-new-returns-clause-values :
     goal.parts-impl-Terms-b-new-returns-clause-values-goal
-parts-impl-Terms-b-new-returns-clause-values known = λ m values agrees. (_,
+parts-impl-Terms-b-new-returns-clause-values known = λ m values on_target agrees. (_,
     right_count m known.args.depth known.args.generics.now values
       (grind_qf (Agrees-length known.args.arguments values agrees)),
-    (_, agrees, rw known.copy.ensures.value))
+    (on_target, _, agrees, rw known.copy.ensures.value))
 
 pub parts-instantiate-returns-in_err-terms-clause-step :
     ⦃hidden-0 : id-IdVec-read-Hidden⦄ ⦃hidden-1 : packed-PackedDeclaration-read-Hidden⦄
@@ -279,10 +283,22 @@ parts-instantiate-loop-terms-preserved generics known =
     record {
       step =
           Parts-so
-            (Parts-then (Parts-then so_far.step (Parts-lift (Step-grows next.step))) found.step)
+            (Parts-then (Parts-then so_far.step (Parts-lift (Step-grows next.step)))
+              (subst
+                (λ b. PartsStep generics.S-Lookup.source b known.loop-terms.items
+                  known.borrow-part.new known.borrow-advance-2.new known.borrow-part-in-Some.new
+                  known.loop-terms.known known.borrow-part-in-Some-2.new
+                  λ m. Gives known.part-value.result (value_of m)
+                    (part_for m (record {
+                      witness = known.in-Some.field-0.0;
+                      index = known.in-Some.field-0.1;
+                      depth = known.args.depth;
+                    })))
+                (next.mode ∙ so_far.mode) found.step))
             λ m _ ((earlier, stops), gives) values lead. rw known.push.ensures.value (
               supplied m known.borrow-advance.new known.part-value.result _ values
                 (stops values (earlier values lead)) (rw depth gives));
+      mode = next.mode ∙ so_far.mode;
       depth = depth;
       parts = found.parts;
       known =
@@ -296,12 +312,12 @@ pub parts-instantiate-returns-clause-step :
     → goal.parts-instantiate-returns-clause-step-goal
 parts-instantiate-returns-clause-step generics known =
     rw (known.end-known, known.end-nodes, known.end-items)
-      (Parts-so
+      (Parts-so-on
         (Parts-then known.loop-terms.invariant.step
           (Parts-lift (Step-grows (rw known.in-None.is at known.advance.ensures).step)))
-        λ m _ (earlier, stops) arguments agrees.
+        λ m _ on_target (earlier, stops) arguments agrees.
           let (values, found, lead) =
-            (rw known.in_ok-terms.is at known.new-terms.ensures).values m arguments agrees in
+            (rw known.in_ok-terms.is at known.new-terms.ensures).values m arguments on_target agrees in
           (values, found, stops values (earlier values lead)))
 
 pub parts-instantiate-returns-clause-parts :

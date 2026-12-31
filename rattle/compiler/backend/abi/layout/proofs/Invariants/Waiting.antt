@@ -5,7 +5,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod Waiting {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ◌-◌, ◌≤◌
 use Rattle.layout.crate.given {𝓁} as goal
-from Rattle.layout.specs.Handles use Agrees, Meaning
+from Rattle.layout.specs.Handles use Agrees, Meaning, target_of
 from Rattle.layout.specs.Internal.Memos use AreFieldsWithin, IsRight
 from Rattle.layout.specs.Internal.Opening use AreShallow, FieldsFilled, Fills
 from Rattle.layout.specs.Internal.Ranges use KnowsAll
@@ -17,6 +17,7 @@ from RattleGenerated.Prelude use Result
 use RattleLanguage.Types
 from RattleUsable.Conditions use Each
 from std.List use List
+from std.Path use ◌≡◌
 
 abbrev pub waiting-impl-Fields-a-fill : goal.waiting-impl-Fields-a-fill-given {0}
 waiting-impl-Fields-a-fill = record {
@@ -30,6 +31,7 @@ waiting-impl-Fields-a-fill = record {
         → FieldsFilled nodes now.memo.now now.self.old;
     so_far :
         (m : Meaning) (values : Types.Environment) (whole : List Ty)
+        → m.program.target ≡ target_of now.memo.now.logical_words
         → Each (IsRight m) now.memo.now.entries
         → Agrees m now.environment.now values
         → FieldsSoFar m now.depth values whole now.args.self.old.left now.args.self.old.done

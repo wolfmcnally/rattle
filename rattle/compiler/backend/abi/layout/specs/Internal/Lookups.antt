@@ -4,7 +4,7 @@
 -- What the smaller lookups return.
 
 from Prim.Native.Nat use ℕ, ◌/◌
-from Rattle.layout.specs.Handles use scalars
+from Rattle.layout.specs.Handles use scalars, target_of
 from Rattle.layout.specs.Types.Memo use Memo
 from Rattle.layout.specs.Types.MemoContents use Contents
 from Rattle.layout.specs.Types.MemoEntry use Entry
@@ -20,7 +20,7 @@ from RattleGenerated.Prelude use Err, Ok, Result
 from RattleLanguage.Layout use extent_of, scalar_layout
 from RattleLanguage.Layout.Rules use Extent
 from RattleLanguage.Layout.Scalars use unit_layout
-from RattleLanguage.Target use x86_64
+from RattleLanguage.Target use PointerSize, Target, word_bytes, x86_64
 from RattleLanguage.Value use width
 from RattleLemmas.Options use and_then
 from native.Bool use eqb
@@ -66,6 +66,12 @@ has_fields _ = true
 abbrev pub no_extent : Extent
 no_extent = extent_of unit_layout
 
+unfoldable pub scalar_extent_on : Target → Ty → Extent
+scalar_extent_on target ty = elim (scalar_layout target (ty_of ty)) [
+  | some layout ↦ extent_of layout
+  | none ↦ no_extent
+]
+
 unfoldable pub scalar_extent : Ty → Extent
 scalar_extent ty = elim (scalar_layout x86_64 (ty_of ty)) [
   | some layout ↦ extent_of layout
@@ -90,18 +96,20 @@ layout_with it = record {
 unfoldable pub scalar_at : Concrete → Option Ty
 scalar_at handle = get_elem? scalars handle.index
 
-abbrev pub scalar_size : Ty → ℕ
-scalar_size Ty.Unit = 0
-scalar_size Ty.Bool = 1
-scalar_size (Ty.Int ty) = width (int_ty_of ty) / 8
-scalar_size (Ty.Float Format.Binary32) = 4
-scalar_size (Ty.MaybeNan Format.Binary32) = 4
-scalar_size _ = 8
+abbrev pub scalar_size_on : Target → Ty → ℕ
+scalar_size_on _ Ty.Unit = 0
+scalar_size_on _ Ty.Bool = 1
+scalar_size_on _ (Ty.Int ty) = width (int_ty_of ty) / 8
+scalar_size_on _ (Ty.Float Format.Binary32) = 4
+scalar_size_on _ (Ty.Float Format.Binary64) = 8
+scalar_size_on _ (Ty.MaybeNan Format.Binary32) = 4
+scalar_size_on _ (Ty.MaybeNan Format.Binary64) = 8
+scalar_size_on target _ = word_bytes target
 
 -- The size of a scalar, or of a type that is laid out.
 abbrev pub size_for : Memo → Concrete → Option ℕ
 size_for memo ty = elim (scalar_at ty) [
-  | Some own ↦ Some (scalar_size own)
+  | Some own ↦ Some (scalar_size_on (target_of memo.logical_words) own)
   | None ↦ map (λ (it : Entry). it.measured.layout.size) (entry_for memo ty)
 ]
 
@@ -138,6 +146,16 @@ is_resolved Ty.Isize = false
 is_resolved (Ty.Term _) = false
 is_resolved _ = true
 
+abbrev pub resolved_on : Target → Ty → Ty
+resolved_on target Ty.Usize =
+    elim target.pointer_size [ PointerSize.bits32 ↦ Ty.Int IntTy.U32 | PointerSize.bits64 ↦ Ty.Int IntTy.U64 ]
+resolved_on target Ty.Isize =
+    elim target.pointer_size [ PointerSize.bits32 ↦ Ty.Int IntTy.I32 | PointerSize.bits64 ↦ Ty.Int IntTy.I64 ]
+resolved_on _ ty = ty
+
+abbrev pub scalar_index_on : Target → Ty → ℕ
+scalar_index_on target ty = scalar_index (resolved_on target ty)
+
 abbrev pub resolved : Ty → Ty
 resolved Ty.Usize = Ty.Int IntTy.U64
 resolved Ty.Isize = Ty.Int IntTy.I64
@@ -145,6 +163,10 @@ resolved ty = ty
 
 abbrev pub value_at : List (Result Concrete Error) → (index : ℕ) → Result Concrete Error
 value_at values index = get_or (get_elem? values index) (Err Error.Malformed)
+
+abbrev pub handle_for_on : Target → List (Result Concrete Error) → Ty → Result Concrete Error
+handle_for_on _ values (Ty.Term index) = value_at values index
+handle_for_on target _ ty = Ok (record { index = scalar_index_on target ty })
 
 abbrev pub handle_for : List (Result Concrete Error) → Ty → Result Concrete Error
 handle_for values (Ty.Term index) = value_at values index

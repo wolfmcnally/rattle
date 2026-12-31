@@ -51,7 +51,7 @@ impl<'a> Model for Types<'a> {
 impl<'a> Types<'a> {
     pub(crate) fn new(items: &'a ItemMap, max_elements: u64) -> Self {
         Types {
-            known: layout::Types::for_interpreter(items),
+            known: layout::Types::new(items),
             symbols: Symbols::new(),
             spawned: None,
             returned: None,

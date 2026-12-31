@@ -28,4 +28,5 @@ pub mod Searching
 pub mod Shapes
 pub mod Sizes
 pub mod Slots
+pub mod TargetPlans
 pub mod Terms

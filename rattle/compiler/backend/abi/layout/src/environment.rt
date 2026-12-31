@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 ghost { from Rattle.layout.specs.Errors use Gives };
-ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, value_of };
-ghost { from Rattle.layout.specs.Internal.Lookups use handle_for, value_at };
+ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, target_of, value_of };
+ghost { from Rattle.layout.specs.Internal.Lookups use handle_for, handle_for_on, value_at };
 ghost { from Rattle.layout.specs.Internal.Ranges use Knows, KnowsAll };
 ghost { from Rattle.layout.types use concrete-Node as Node };
 ghost { from Rattle.mir.specs.Meaning use ty_of };
 ghost { from RattleLanguage.Options use all as list_all };
 ghost { from RattleLanguage.Target use x86_64 };
+ghost { from RattleLanguage.Wasm32 use wasm32 };
 ghost { use RattleLanguage.Types };
 ghost { from RattleLanguage.Types use concrete_type, lookup };
 ghost { from RattleLemmas.Results use IfOk, is_ok };
@@ -66,6 +67,41 @@ impl Environment {
         match ty {
             Ty::Term(index) => self.lookup(index),
             _ => Ok(Concrete::scalar(ty)),
+        }
+    }
+
+    #[inline(always)]
+    pub fn resolve_wasm32(&self, ty: Ty) -> Result<Concrete, Error>
+        ensures value { result ≡ handle_for_on wasm32 self.now ty }
+        ensures agrees {
+            (m : Meaning) (environment : Types.Environment)
+            → Agrees m self.now environment
+            → Gives result (value_of m) (concrete_type wasm32 environment (ty_of ty))
+        }
+        ensures known { (nodes : List Node) → KnowsAll nodes self.now → IfOk result (Knows nodes) }
+    {
+        self.resolve_for(false, ty)
+    }
+
+    #[inline(always)]
+    pub(crate) fn resolve_for(&self, logical_words: bool, ty: Ty) -> Result<Concrete, Error>
+        ensures value { result ≡ handle_for_on (target_of logical_words) self.now ty }
+        ensures agrees {
+            (m : Meaning) (environment : Types.Environment)
+            → Agrees m self.now environment
+            → Gives result (value_of m) (concrete_type (target_of logical_words) environment (ty_of ty))
+        }
+        ensures known { (nodes : List Node) → KnowsAll nodes self.now → IfOk result (Knows nodes) }
+    {
+        match ty {
+            Ty::Term(index) => self.lookup(index),
+            _ => {
+                if logical_words {
+                    Ok(Concrete::scalar(ty))
+                } else {
+                    Ok(Concrete::scalar(Concrete::wasm32_type(ty)))
+                }
+            }
         }
     }
 

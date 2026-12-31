@@ -1,7 +1,0 @@
--- Copyright 2026 Anthropic PBC
--- SPDX-License-Identifier: Apache-2.0
-
-from Rattle.wasm_layout.specs.Handles use Env
-
-abbrev pub Environment : Type 0
-Environment = Env

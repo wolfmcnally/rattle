@@ -5,7 +5,8 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.layout.specs.Errors use IsDefinite
-from Rattle.layout.specs.Internal.Lookups use handle_for, scalar_index, value_at
+from Rattle.layout.specs.Internal.Lookups use
+    handle_for, handle_for_on, resolved_on, scalar_index, value_at
 from Rattle.layout.specs.Internal.Nodes use Keeps, first_node
 from Rattle.layout.specs.Internal.Ranges use
     HasParts, HaveParts, IsAt, IsList, Knows, KnowsAll, KnowsParts, is_list, is_unknown, unknowns_in
@@ -18,6 +19,7 @@ from Rattle.layout.types use
 from Rattle.mir.types use ty-Format as Format, ty-IntTy as IntTy, ty-Ty as Ty
 from RattleGenerated.Prelude use Err, Ok, Result
 from RattleLanguage.Options use all as list_all
+from RattleLanguage.Target use Target
 from RattleLemmas.Proofs.Lists.Appending use get_elem?-push
 from RattleLemmas.Results use IfErr, IfOk, is_ok, result_ok
 from RattleLists.Cases use same_some
@@ -268,6 +270,12 @@ mod _ (nodes : List Node) where
       → IfOk (handle_for values ty) (Knows nodes)
   knows_handle_for values (Ty.Term index) it = knows_value_at values index it
   knows_handle_for _ ty _ = knows_scalar nodes _ (scalar_is_first ty)
+
+  pub knows_handle_for_on : (target : Target) (values : List (Result Concrete Error)) (ty : Ty)
+      → KnowsAll nodes values
+      → IfOk (handle_for_on target values ty) (Knows nodes)
+  knows_handle_for_on _ values (Ty.Term index) it = knows_value_at values index it
+  knows_handle_for_on target _ ty _ = knows_scalar nodes _ (scalar_is_first (resolved_on target ty))
 
   pub knows_no_parts : KnowsParts nodes []
   knows_no_parts = record { values = knows_none }

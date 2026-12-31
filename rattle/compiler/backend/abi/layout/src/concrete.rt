@@ -4,7 +4,8 @@
 //! Handles for types, const arguments and witnesses.
 
 ghost { from Rattle.layout.specs.Handles use is_scalar };
-ghost { from Rattle.layout.specs.Internal.Lookups use scalar_at, scalar_index };
+ghost { from Rattle.layout.specs.Internal.Lookups use resolved_on, scalar_at, scalar_index };
+ghost { from RattleLanguage.Wasm32 use wasm32 };
 ghost { from Rattle.layout.specs.Internal.Ranges use is_list };
 ghost { from Rattle.layout.specs.TheConstants use concrete-FIRST_NODE as FIRST_NODE };
 ghost { from RattleLemmas.Tests use IsTrue };
@@ -86,7 +87,9 @@ impl Concrete {
     }
 
     /// The selected words for scalar evaluation. A term still needs its environment.
-    pub fn wasm32_type(ty: Ty) -> Ty {
+    pub fn wasm32_type(ty: Ty) -> Ty
+        ensures { result ≡ resolved_on wasm32 ty }
+    {
         match ty {
             Ty::Usize => Ty::Int(IntTy::U32),
             Ty::Isize => Ty::Int(IntTy::I32),

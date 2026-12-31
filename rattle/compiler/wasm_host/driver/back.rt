@@ -113,7 +113,7 @@ pub fn layout(context: &Passes, db: &mut Db<'_>, id: ItemId) -> Read<Option<Box<
     let mut item = layout::Item::from_packed(id, declaration.item().clone());
 
     let mut lookup = Lookup::new(db, context.limits, None);
-    let outcome = item.lay_out(&mut lookup);
+    let outcome = item.lay_out_wasm32(&mut lookup);
     let keys = lookup.into_keys();
     record_reads(db, &keys)?;
     Ok(if outcome.is_ok() {

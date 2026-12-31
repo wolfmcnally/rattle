@@ -387,7 +387,7 @@ impl<'a> Image<'a> {
         let mut f = def.item().get();
         let input = f.parameters.next().ok_or("expected at least one export argument")?;
         let env = need(self.types.instantiate(&f.generics, &[]))?;
-        let ty = need(env.resolve(input))?;
+        let ty = need(env.resolve_wasm32(input))?;
         let scalar = ty == Concrete::scalar(DOUBLE);
         if self.private_u32_swap && (scalar || staging.is_none()) {
             return Err("private library exports require staged byte slices".into());
@@ -397,7 +397,7 @@ impl<'a> Image<'a> {
                 let (table, slot, reserve_fn) = staging.ok_or("missing staging slot")?;
                 self.check_span(ty, shared)?;
                 if let Some(second) = f.parameters.next() {
-                    let output = need(env.resolve(second))?;
+                    let output = need(env.resolve_wasm32(second))?;
                     if f.parameters.len() != 0 || f.result != Ty::Int(IntTy::U32) {
                         return Err("expected (&[u8], &mut [u8]) -> u32".into());
                     }
@@ -431,7 +431,7 @@ impl<'a> Image<'a> {
         let sig = if scalar {
             let mut params = vec![F64];
             for parameter in f.parameters {
-                if need(env.resolve(parameter))? != ty { return Err("expected only f64 arguments".into()); }
+                if need(env.resolve_wasm32(parameter))? != ty { return Err("expected only f64 arguments".into()); }
                 params.push(F64);
             }
             // The internal ABI carries each f64 in an i64 register, in declaration order.
@@ -477,7 +477,7 @@ impl<'a> Image<'a> {
     fn export_return(&mut self, env: &Environment, ret: Ty, name: &str, zero: bool) -> ResultOf<(u8, Option<u32>)> {
         if ret == DOUBLE { return Ok((F64, None)); }
         if ret == BYTE { return Ok((I32, None)); }
-        let ty = need(env.resolve(ret))?;
+        let ty = need(env.resolve_wasm32(ret))?;
         let View::Array(element, n) = self.types.view(ty) else {
             return Err("expected f64, u8 or a fixed array of either".into());
         };
@@ -616,7 +616,7 @@ impl<'a> Image<'a> {
         }
         let env = need(self.types.instantiate(&f.generics, &[]))?;
         for expected in [slices.0, slices.1] {
-            let ty = need(env.resolve(f.parameters.next().ok_or("missing shared parameter")?))?;
+            let ty = need(env.resolve_wasm32(f.parameters.next().ok_or("missing shared parameter")?))?;
             self.check_span(ty, expected)?;
         }
 

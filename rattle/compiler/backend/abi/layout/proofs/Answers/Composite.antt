@@ -7,6 +7,7 @@ from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌
 from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
 use Rattle.goal_lemmas.specs.Loops as loops
 use Rattle.layout.crate.needs {𝓁} as goal
+from Rattle.layout.specs.Handles use target_of
 from Rattle.layout.specs.Internal.Composite use extents_in, field_extents
 from Rattle.layout.specs.Internal.Variants use IsPreparedAs
 from Rattle.layout.specs.Lemmas.Bounds use least_is_aligned, plan_is_aligned
@@ -21,9 +22,9 @@ from Rattle.mir.specs.Items use integer_of, repr_of, type_definition_of
 use RattleLanguage.Layout.Rules
 from RattleLanguage.Layout.Rules use Case
 from RattleLanguage.Proofs.Usable.Lists use in_map, map_at
-from RattleLanguage.Target use max_type_size, x86_64
+from Rattle.layout.specs.Lemmas.TargetPlans use align_is_power_on
+from RattleLanguage.Target use max_type_size
 from RattleLemmas.Proofs.Rules use elements
-from RattleUsable.Proofs.Repr use align_is_power
 use native.List as ours
 from native.List use drop, drop-drop, length, length-map
 from native.Numerals use add-one
@@ -65,7 +66,7 @@ composite-lay_out_variants-returns-clause-proper known =
     plan_gives_proper (type_definition_of known.args.definition.now) planned.0 planned.1
       known.any_has_values.result known.in-Some.field-0 known.unless_hidden.result
       (rw known.as_slice-2.ensures.value at
-        (rw known.in-Some.is at known.restrict-gap.ensures.value))
+        (rw known.in-Some.is at known.restrict-gap.ensures.value) (target_of known.args.logical_words))
       known.unless_hidden.ensures.value known.requires.proper
 
 pub composite-lay_out_variants-returns-clause-aligned :
@@ -73,7 +74,8 @@ pub composite-lay_out_variants-returns-clause-aligned :
 composite-lay_out_variants-returns-clause-aligned known =
     let planned = (rw known.in_ok-plan.is at known.make_plan-plan.ensures.value).0 in
     rw (← ap (λ (it : Rules.Plan). it.align) planned.is) at (
-      plan_is_aligned (repr_of known.args.definition.now.repr) _ planned.supported
+      plan_is_aligned (target_of known.args.logical_words)
+        (repr_of known.args.definition.now.repr) _ planned.supported
         known.requires.aligned)
 
 pub composite-lay_out_variants-returns-clause-inside :
@@ -100,34 +102,35 @@ pub composite-lay_out_variants-returns-clause-shape :
     goal.composite-lay_out_variants-returns-clause-shape-goal
 composite-lay_out_variants-returns-clause-shape known =
     let planned = rw known.in_ok-plan.is at known.make_plan-plan.ensures.value in
-    λ m layouts same.
+    λ m layouts on_target same.
       plan_gives_the_shape (type_definition_of known.args.definition.now) planned.0 planned.1
         known.any_has_values.result
         (rw known.as_slice.ensures.value at known.any_has_values.ensures.value)
         known.in-Some.field-0 known.unless_hidden.result
         (rw known.as_slice-2.ensures.value at
-          (rw known.in-Some.is at known.restrict-gap.ensures.value))
+          (rw known.in-Some.is at known.restrict-gap.ensures.value) (target_of known.args.logical_words))
         known.unless_hidden.ensures.value
         (record {
           tag = known.tag.result;
           untagged = known.untagged.result;
           parts = Parts-variants.Variants known.borrow-make_plan.new;
         })
-        refl known.tag.ensures.value known.untagged.ensures.value m layouts same
+        refl known.tag.ensures.value known.untagged.ensures.value m layouts on_target same
         known.requires.proper
 
 pub composite-make_plan-returns-in_err-prepare_all :
     goal.composite-make_plan-returns-in_err-prepare_all-goal
 composite-make_plan-returns-in_err-prepare_all known = λ definite.
-    large_case_is_too_large (repr_of known.args.repr.now) (extents_in known.args.variants.old)
-      (known.is_supported.ensures.value grind_qf)
+    large_case_is_too_large (target_of known.args.logical_words)
+      (repr_of known.args.repr.now) (extents_in known.args.variants.old)
+      (known.is_supported_for.ensures.value grind_qf)
       ((rw known.in_err-prepare_all.is at known.prepare_all.ensures).cases definite)
 
 pub composite-make_plan-choose_plan-plan-requires-clause-fields :
     goal.composite-make_plan-choose_plan-plan-requires-clause-fields-goal
 composite-make_plan-choose_plan-plan-requires-clause-fields known =
     let repr = repr_of known.args.repr.now in
-    let supported = known.is_supported.ensures.value known.if-not-is_supported.is in
+    let supported = known.is_supported_for.ensures.value known.if-not-is_supported_for.is in
     let arranged = (rw known.in_ok-prepare_all.is at known.prepare_all.ensures).cases in
     let extents = extents_in known.args.variants.old in
     record {
@@ -136,24 +139,27 @@ composite-make_plan-choose_plan-plan-requires-clause-fields known =
       is = arranged.cases;
       proper = known.requires.proper;
       aligned = known.requires.aligned;
-      least = least_is_aligned repr supported;
-      align = align_is_power repr supported;
+      least = least_is_aligned (target_of known.args.logical_words) repr supported;
+      align = align_is_power_on (target_of known.args.logical_words) repr.align
+          (grind_qf only supported) (grind_qf only supported);
       few = omega only ((rw known.in_ok-prepare_all.is at known.prepare_all.ensures).few,
           ap length arranged.cases, case_count repr 0 extents,
           length-map known.args.variants.old λ (it : Variant). field_extents it.fields);
     }
 
-pub composite-make_plan-returns-then-size-gt9223372036854775807 :
-    goal.composite-make_plan-returns-then-size-gt9223372036854775807-goal
-composite-make_plan-returns-then-size-gt9223372036854775807 known =
+pub composite-make_plan-returns-then-size-max_type_bytes :
+    goal.composite-make_plan-returns-then-size-max_type_bytes-goal
+composite-make_plan-returns-then-size-max_type_bytes known =
     let is =
-      is_plan_for (repr_of known.args.repr.now) known.in-Some.field-0
-        (known.is_supported.ensures.value known.if-not-is_supported.is)
+      is_plan_for (target_of known.args.logical_words)
+        (repr_of known.args.repr.now) known.in-Some.field-0
+        (known.is_supported_for.ensures.value known.if-not-is_supported_for.is)
         (rw known.in_ok-prepare_all.is at known.prepare_all.ensures).cases
         (rw known.in-Some.is at known.choose_plan-plan.ensures.value).0.1
         (rw known.in-Some.is at known.choose_plan-plan.ensures.value).0.0
         (rw known.in-Some.is at known.choose_plan-plan.ensures.value).1 in
-    λ _ _. subst (λ (it : Rules.Plan). max_type_size x86_64 < it.size) is.is omega
+    λ _ _. subst (λ (it : Rules.Plan). max_type_size (target_of known.args.logical_words) < it.size)
+      is.is (omega known.max_type_bytes.ensures.value)
 
 same_drop : {A : Type 0} (items : List A) → ours.drop 1 items ≡ drop 1 items
 same_drop [] = refl
@@ -207,7 +213,7 @@ composite-prepare_all-returns-in_err-prepare-clause-cases known =
         (map_at (λ (it : Variant). field_extents it.fields) known.args.variants.old index variant
           (to_get_elem known.args.variants.old index old)) in
     λ definite. (_, (index, member),
-      subst (λ (it : Case). max_type_size x86_64 < it.size) case
+      subst (λ (it : Case). max_type_size (target_of known.args.logical_words) < it.size) case
         ((rw known.in_err-prepare.is at known.prepare.ensures.value) definite))
 
 pub composite-prepare_all-loop-index-preserved :

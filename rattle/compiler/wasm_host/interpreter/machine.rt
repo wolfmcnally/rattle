@@ -67,7 +67,7 @@ impl<'a> Machine<'a> {
             program,
             evaluator: Evaluator {
                 is_wasm32: options.is_wasm32,
-                physical: if options.is_wasm32 { Some(layout::Types::new(program.items())) } else { None },
+                physical: if options.is_wasm32 { Some(layout::Types::new_wasm32(program.items())) } else { None },
                 types: Types::new(program.items(), options.limits.max_interpreted_elements),
                 program,
                 world: World::new(options),

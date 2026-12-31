@@ -52,7 +52,7 @@ pub struct Types<'a> {
         HasMeanings (known_of items.now table)
           × ((m : Meaning)
               → IsMeaningOf m (known_of items.now table)
-              → IsValid behind m table.kept.memo.entries table.kept.shared)
+              → IsValid behind m table.kept.memo table.kept.shared)
           × IsClosed table
     },
 }
@@ -79,12 +79,23 @@ pub enum View {
 }
 
 impl<'a> Types<'a> {
+    /// Logical 64-bit (`x86_64`) type layouts, used by native code and the interpreter.
     pub fn new(items: &'a ItemMap) -> Self
-        ensures { result.items ≡ items.now }
+        ensures { (result.items ≡ items.now) × (result.memo.logical_words ≡ true) }
     {
         Types {
             items,
-            table: Table::with_capacity(0),
+            table: Table::with_capacity_for(0, true),
+        }
+    }
+
+    /// Physical 32-bit (`wasm32`) type layouts.
+    pub fn new_wasm32(items: &'a ItemMap) -> Self
+        ensures { (result.items ≡ items.now) × (result.memo.logical_words ≡ false) }
+    {
+        Types {
+            items,
+            table: Table::with_capacity_for(0, false),
         }
     }
 
@@ -261,7 +272,13 @@ impl<'a> Types<'a> {
         );
 
         let mut items = Unshared { map: self.items };
-        evaluate::instantiate(&mut items, &mut self.table.nodes, generics, environment)
+        evaluate::instantiate(
+            &mut items,
+            &mut self.table.nodes,
+            generics,
+            environment,
+            self.table.kept.is_logical(),
+        )
     }
 
     /// A witness's associated type, or the witness of one of its supertraits.
@@ -277,7 +294,13 @@ impl<'a> Types<'a> {
         ensures owned { IfOk result (Owns self.new) }
     {
         let mut items = Unshared { map: self.items };
-        evaluate::part(&mut items, &mut self.table.nodes, witness, index)
+        evaluate::part(
+            &mut items,
+            &mut self.table.nodes,
+            witness,
+            index,
+            self.table.kept.is_logical(),
+        )
     }
 
     /// A witness's method, as a function and its first generic arguments.
@@ -295,7 +318,14 @@ impl<'a> Types<'a> {
         ensures owned { IfOk result λ it. Each (Owns self.new) it.1 }
     {
         let mut items = Unshared { map: self.items };
-        evaluate::method(&mut items, &mut self.table.nodes, witness, trait_id, index)
+        evaluate::method(
+            &mut items,
+            &mut self.table.nodes,
+            witness,
+            trait_id,
+            index,
+            self.table.kept.is_logical(),
+        )
     }
 
     #[partial]

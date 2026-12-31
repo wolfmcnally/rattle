@@ -110,7 +110,7 @@ impl<'a> Image<'a> {
             };
             let g = Generics { parameter_count: 0, terms };
             let env = need(self.types.instantiate(&g, &[]))?;
-            let kind = self.kind(need(env.resolve(ty))?)?;
+            let kind = self.kind(need(env.resolve_wasm32(ty))?)?;
             if self.target.borrowed() && !matches!(self.types.view(kind.ty), layout::View::Array(t, _)
                 if t == Concrete::scalar(mir::Ty::Int(mir::IntTy::U8))) {
                 return Err("expected byte array initializer".into());
@@ -130,7 +130,7 @@ impl<'a> Image<'a> {
                 if bits == 0 && matches!(self.types.view(kind.ty), layout::View::MaybeUninit(_)) {
                     return Ok(());
                 }
-                if Concrete::wide_word(ty, bits) || kind.size > 16 || need(env.resolve(ty))? != kind.ty {
+                if Concrete::wide_word(ty, bits) || kind.size > 16 || need(env.resolve_wasm32(ty))? != kind.ty {
                     return Err("invalid scalar initializer".into());
                 }
                 self.write(at, &bits.to_le_bytes()[..kind.size as usize]);
@@ -150,7 +150,7 @@ impl<'a> Image<'a> {
             }
             Constant::Aggregate(ty, variant, fields) => {
                 let shape = self.shape(kind.ty)?;
-                if need(env.resolve(ty))? != kind.ty || shape.field_count(variant) != Some(fields.len() as u64) {
+                if need(env.resolve_wasm32(ty))? != kind.ty || shape.field_count(variant) != Some(fields.len() as u64) {
                     return Err("aggregate initializer".into());
                 }
                 if let Some(bytes) = fields.as_bytes() {
@@ -170,7 +170,7 @@ impl<'a> Image<'a> {
                 }
             }
             Constant::Repeat(ty, length, element) => {
-                if need(env.resolve(ty))? != kind.ty || self.shape(kind.ty)?.field_count(0) != Some(length) {
+                if need(env.resolve_wasm32(ty))? != kind.ty || self.shape(kind.ty)?.field_count(0) != Some(length) {
                     return Err("repeated initializer".into());
                 }
                 if length > 0 && kind.size != 0 {

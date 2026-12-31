@@ -122,8 +122,19 @@ fn add_parts(shape: &Shape, out: &mut Vec<Concrete>) {
 
 #[inline]
 fn set<T: Copy>(all: &mut Vec<T>, index: u32, value: T, none: T) {
-    if all.len() <= index as usize {
-        all.resize(2 * index as usize + 1, none);
+    let at = index as usize;
+    if all.len() <= at {
+        let Some(next) = at.checked_add(1) else {
+            base::table_is_full();
+        };
+        let grown = match at.checked_mul(2) {
+            Some(doubled) => match doubled.checked_add(1) {
+                Some(size) => size,
+                None => next,
+            },
+            None => next,
+        };
+        all.resize(grown, none);
     }
-    all[index as usize] = value;
+    all[at] = value;
 }

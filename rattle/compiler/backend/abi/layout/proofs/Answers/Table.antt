@@ -12,7 +12,7 @@ use Rattle.goal_lemmas.specs.Bridge {𝓁} as bridge
 from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
 use Rattle.layout.crate.needs {𝓁} as goal
 use Rattle.layout.crate.proofs.Entries {𝓁} as entries
-from Rattle.layout.specs.Handles use value_of
+from Rattle.layout.specs.Handles use target_of, value_of
 from Rattle.layout.specs.Internal.Memos use Has, HasLayout, IsRight, Measures, behind
 from Rattle.layout.specs.Lemmas.Finding use one_more_place
 from Rattle.layout.specs.Lemmas.Laying use after_reading, begins, fails_early, means_at, resumed
@@ -44,12 +44,13 @@ pub table-impl-Table-a-defined-returns-in_err-environment :
 table-impl-Table-a-defined-returns-in_err-environment generics known = rw known.end-self λ id at.
     fails_early (rw known.in_err-environment.is at known.instantiate-environment.ensures).closed _ (
       Step-so (rw known.in_err-environment.is at known.instantiate-environment.ensures).step
-        λ m explains fails found definite.
+        λ m explains fails on_target found definite.
           ap (layout_within m.program (suc known.args.depth)) (means_at m explains at)
           ∙ instance_fails m id _ (type_definition_of known.args.definition) found known.args.depth
               (ap (λ it. bind it (traverse (traverse (layout_within m.program known.args.depth))))
                 (variants_are m id (m.lists known.args.arguments) known.args.definition found none (
                   fails (m.lists known.args.arguments)
+                    (rw (← known.is_logical.ensures.value) at on_target)
                     (known.unpack-arguments.ensures.agrees m explains) definite))))
 
 pub table-impl-Table-a-defined-returns :
@@ -59,9 +60,10 @@ table-impl-Table-a-defined-returns generics known = rw known.end-self λ id at.
     let it = rw known.in_ok-environment.is at known.instantiate-environment.ensures in
     begins it.closed known.start.result (rw known.memo.ensures.value at known.start.ensures.value)
       known.requires.shallow
-      (Step-so it.step λ m explains evaluates found.
+      (Step-so it.step λ m explains evaluates on_target found.
         let (values, has_values, agrees) =
           evaluates (m.lists known.args.arguments)
+            (rw (← known.is_logical.ensures.value) at on_target)
             (known.unpack-arguments.ensures.agrees m explains) in
         record {
           id = id;
@@ -99,7 +101,19 @@ table-impl-Table-a-instance-returns-in-Some generics known = bridge.but known.ar
       (rw
           (entries.view_is known.args.ty known.in-Some-shared_layout.field-0
             (entries.Held.Shared known.args.id known.borrow-place.result) (grind_qf)).1
-          (record {
+          (let same_mode :
+                known.in-Some.field-0.now.memo.logical_words
+                  ≡ known.args.self.old.kept.memo.logical_words =
+              grind (usual,
+                (simp (known.end-items, known.end-self) at
+                  (bridge.beside known.args.items.new known.is_logical.ensures.value)).0,
+                known.if-logical_words-is_logical.is) in
+          record {
+            mode =
+                rw
+                  ((simp (known.end-items, known.end-self) at
+                    (bridge.beside known.args.items.new known.borrow-place.ensures.memo)).0)
+                  refl;
             is_for = (refl, grind);
             place = grind length-append;
             named = record { node = _; at = known.requires.at; suits = tt };
@@ -112,6 +126,12 @@ table-impl-Table-a-instance-returns-in-Some generics known = bridge.but known.ar
                     (rw known.in-Some.is at known.get-found.ensures).item)
                   λ m explains (same, has) valid.
                     (record {
+                      mode =
+                          rw
+                            ((simp (known.end-items, known.end-self) at
+                              (bridge.beside known.args.items.new
+                                known.borrow-place.ensures.memo)).0)
+                            valid.mode;
                       entries =
                           rw
                             ((simp (known.end-items, known.end-self) at
@@ -125,13 +145,26 @@ table-impl-Table-a-instance-returns-in-Some generics known = bridge.but known.ar
                                 known.borrow-place.ensures.shared)).0)
                             (each_with_last (λ it. Has m.program (behind it)) _
                               known.in-Some.field-0 valid.items has);
+                      shared_mode =
+                          rw
+                            ((simp (known.end-items, known.end-self) at
+                              (bridge.beside known.args.items.new
+                                known.borrow-place.ensures.shared)).0,
+                            (simp (known.end-items, known.end-self) at
+                              (bridge.beside known.args.items.new
+                                known.borrow-place.ensures.memo)).0)
+                            (each_with_last
+                              (λ it. (behind it).memo.logical_words
+                                ≡ known.args.self.old.kept.memo.logical_words)
+                              _ known.in-Some.field-0 valid.shared_mode same_mode);
                     },
                       λ _.
+                        let on_target = valid.mode ∙ ap target_of (sym same_mode) in
                         let it =
                           shared_is_right m known.in-Some.field-0.now known.args.id
                             (value_of m known.args.ty) (m.lists known.args.arguments)
                             known.count-count.result known.args.depth
-                            known.in-Some-shared_layout.field-0 same has
+                            known.in-Some-shared_layout.field-0 same has on_target
                             (means_at m explains known.requires.at)
                             (((simp (known.end-items, known.end-self) at
                                 (bridge.beside known.args.items.new
@@ -190,6 +223,12 @@ table-impl-Table-a-instance-returns generics known =
           rw (← same) (
             (rw known.in_ok-definition.is at known.as_type-definition.ensures.value) m.program has))
       (known.defined.ensures.value known.args.id known.requires.at)
+
+pub table-impl-Table-a-lay_out_fully-returns-clause-mode :
+    ⦃hidden-0 : id-IdVec-read-Hidden⦄ ⦃hidden-1 : packed-PackedDeclaration-read-Hidden⦄
+    → goal.table-impl-Table-a-lay_out_fully-returns-clause-mode-goal
+table-impl-Table-a-lay_out_fully-returns-clause-mode generics known =
+    known.lay_out.ensures.value.mode
 
 pub table-impl-Table-a-lay_out_fully-returns-clause-step :
     ⦃hidden-0 : id-IdVec-read-Hidden⦄ ⦃hidden-1 : packed-PackedDeclaration-read-Hidden⦄

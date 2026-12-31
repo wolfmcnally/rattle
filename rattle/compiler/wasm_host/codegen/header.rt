@@ -25,7 +25,7 @@ impl Header {
         let (reads_layouts, gave_up) = {
             let raw = function.item().get();
             let reads = passes_a_term(&raw);
-            (reads, reads && Layouts::new(&raw.generics, items)?.gave_up())
+            (reads, reads && Layouts::wasm32_gave_up(&raw.generics, items)?)
         };
         Ok(Header { function, reads_layouts, gave_up })
     }

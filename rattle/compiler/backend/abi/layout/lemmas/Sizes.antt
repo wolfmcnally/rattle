@@ -5,12 +5,13 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.layout.specs.Errors use to_maybe
-from Rattle.layout.specs.Handles use is_scalar
+from Rattle.layout.specs.Handles use is_scalar, target_of
 from Rattle.layout.specs.Internal.Composite use field_extents
 from Rattle.layout.specs.Internal.Ends use HasUntagged, end_of_parts
 from Rattle.layout.specs.Internal.Lookups use
-    entry_for, is_resolved, resolved, scalar_at, scalar_extent, scalar_index, scalar_size,
+    entry_for, is_resolved, resolved_on, scalar_at, scalar_extent_on, scalar_index_on, scalar_size_on,
     shape_for, shape_in, size_for
+from RattleLanguage.Target use PointerSize, Target
 from Rattle.layout.specs.Internal.Memos use FixedItems
 from Rattle.layout.specs.Internal.Owning use
     AreOwn, AreSized, HaveSizes, IsClosed, IsOwn, Stays, Suits, field_types
@@ -55,38 +56,65 @@ from std.Path use refl, sym, ◌∙◌, ◌≡◌
 
 pub shown_scalar_size : (known : Known) (handle : Concrete) (ty : Ty)
     → Shows known handle (View.Scalar ty)
-    → size_in known handle ≡ Some (scalar_size ty)
+    → size_in known handle ≡ Some (scalar_size_on (target_of known.memo.logical_words) ty)
 shown_scalar_size _ _ _ shown = rw shown
 
 -- For `Concrete::scalar`.
 pub scalar_has_size : (known : Known) (handle : Concrete) (ty : Ty)
     → is_scalar ty ≡ true
-    → handle.index ≡ scalar_index ty
-    → size_in known handle ≡ Some (scalar_size (resolved ty))
+    → handle.index ≡ scalar_index_on (target_of known.memo.logical_words) ty
+    → size_in known handle ≡ Some (scalar_size_on (target_of known.memo.logical_words) (resolved_on (target_of known.memo.logical_words) ty))
 unfolding scalar_at
 scalar_has_size _ _ (Ty.Term _) never _ = absurd (cc only never)
+scalar_has_size known handle Ty.Usize _ same =
+    elim known.memo.logical_words
+      as (λ l.
+        handle.index ≡ scalar_index_on (target_of l) Ty.Usize
+        → elim (get_elem? Rattle.layout.specs.Handles.scalars handle.index) [
+            | Some own ↦ Some (scalar_size_on (target_of l) own)
+            | None ↦ std.Option.map (λ (it : Rattle.layout.specs.Types.MemoEntry.Entry). it.measured.layout.size)
+                (entry_for known.memo handle)
+          ] ≡ Some (scalar_size_on (target_of l) (resolved_on (target_of l) Ty.Usize))) [
+      | std.Bool.true ↦ λ h. rw h
+      | std.Bool.false ↦ λ h. rw h
+    ] same
+scalar_has_size known handle Ty.Isize _ same =
+    elim known.memo.logical_words
+      as (λ l.
+        handle.index ≡ scalar_index_on (target_of l) Ty.Isize
+        → elim (get_elem? Rattle.layout.specs.Handles.scalars handle.index) [
+            | Some own ↦ Some (scalar_size_on (target_of l) own)
+            | None ↦ std.Option.map (λ (it : Rattle.layout.specs.Types.MemoEntry.Entry). it.measured.layout.size)
+                (entry_for known.memo handle)
+          ] ≡ Some (scalar_size_on (target_of l) (resolved_on (target_of l) Ty.Isize))) [
+      | std.Bool.true ↦ λ h. rw h
+      | std.Bool.false ↦ λ h. rw h
+    ] same
 scalar_has_size _ _ (Ty.Int IntTy.U8) _ same = rw same
 scalar_has_size _ _ (Ty.Float Format.Binary32) _ same = rw same
 scalar_has_size _ _ (Ty.MaybeNan Format.Binary32) _ same = rw same
 scalar_has_size _ _ _ _ same = rw same
 
-extent_has_size : (ty : Ty) → is_resolved ty ≡ true → (scalar_extent ty).size ≡ scalar_size ty
-unfolding scalar_extent
-extent_has_size Ty.Usize never = absurd (cc only never)
-extent_has_size Ty.Isize never = absurd (cc only never)
-extent_has_size (Ty.Term _) never = absurd (cc only never)
-extent_has_size (Ty.Int IntTy.U8) _ = refl
-extent_has_size (Ty.Float Format.Binary32) _ = refl
-extent_has_size (Ty.MaybeNan Format.Binary32) _ = refl
-extent_has_size _ _ = refl
+extent_has_size : (target : Target) (ty : Ty)
+    → is_resolved ty ≡ true → (scalar_extent_on target ty).size ≡ scalar_size_on target ty
+unfolding scalar_extent_on
+extent_has_size _ Ty.Usize never = absurd (cc only never)
+extent_has_size _ Ty.Isize never = absurd (cc only never)
+extent_has_size _ (Ty.Term _) never = absurd (cc only never)
+extent_has_size _ (Ty.Int IntTy.U8) _ = refl
+extent_has_size _ (Ty.Float Format.Binary32) _ = refl
+extent_has_size _ (Ty.MaybeNan Format.Binary32) _ = refl
+extent_has_size _ _ _ = refl
 
 pub scalar_is_sized : (memo : Memo) (handle : Concrete) (extent : Extent)
     → is_some (scalar_at handle) ≡ true
-    → ((own : Ty) → scalar_at handle ≡ Some own → extent ≡ scalar_extent own)
+    → ((own : Ty) → scalar_at handle ≡ Some own → extent ≡ scalar_extent_on (target_of memo.logical_words) own)
     → size_for memo handle ≡ Some extent.size
-scalar_is_sized _ handle _ has same = elim (split_found (scalar_at handle)) [
+scalar_is_sized memo handle _ has same = elim (split_found (scalar_at handle)) [
   | inl missing ↦ absurd (cc only (rw missing at has))
-  | inr (own, is) ↦ rw (is, same own is, extent_has_size own (scalar_at_is_resolved handle own is))
+  | inr (own, is) ↦
+      rw (is, same own is,
+        extent_has_size (target_of memo.logical_words) own (scalar_at_is_resolved handle own is))
 ]
 
 -- ---- Fields

@@ -3,7 +3,7 @@
 
 use super::{Image, Kind, ResultOf, I32, I64};
 use super::frame::{Frame, Slot};
-use wasm_layout::View;
+use layout::View;
 use mir::{BinaryOp as B, IntTy, Mask, Mode, Operand, Rvalue as R, Ty, VectorOp as V};
 
 #[never_panics]

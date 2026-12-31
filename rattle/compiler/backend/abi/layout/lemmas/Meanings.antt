@@ -12,11 +12,11 @@ from Rattle.layout.specs.Lemmas.Lists use get_with_last
 from Rattle.layout.specs.Lemmas.Loops use at_end
 from Rattle.layout.specs.Sources use Source
 from Rattle.layout.specs.Types.Item use Item
+from Rattle.layout.specs.Types.Memo use Memo
 from Rattle.layout.specs.Types.MemoEntry use Entry
 from Rattle.layout.types use concrete-Node as Node
 from Rattle.mir.specs.Meaning use ty_of
 from Rattle.mir.types use ty-Ty as Ty
-from RattleLanguage.Target use x86_64
 use RattleLanguage.Types
 from RattleLanguage.Types use Declarations, a_const, scalar
 from RattleLemmas.Proofs.Lists.Appending use get_elem?-push
@@ -120,7 +120,7 @@ mod _ {S : Type 0} {source : Source S} {P : Meaning → Type 0} where
   }
 
 mod _ {S R : Type 0} {source : Source S} {target : R → Item} {y z : S} {b c : List Node}
-    {memo : List Entry} {shared : List R} where
+    {memo : Memo} {shared : List R} where
   unfoldable pub meant_before : {P : Meaning → Type 0}
       → Step source y z b c P
       → HasMeaning source target z c memo shared
@@ -133,7 +133,7 @@ mod _ {S R : Type 0} {source : Source S} {target : R → Item} {y z : S} {b c : 
   }
 
   pub meant_after :
-      {P Q : Meaning → Type 0} {x : S} {a : List Node} {later : List Entry} {more : List R}
+      {P Q : Meaning → Type 0} {x : S} {a : List Node} {later : Memo} {more : List R}
       → Step source x y a b (λ m. IsValid target m memo shared → IsValid target m later more × P m)
       → Step source y z b c Q
       → HasMeaning source target z c memo shared
@@ -314,15 +314,14 @@ explain_from (first ∷ rest) start m high acyclic =
 
 pub has_meaning : (nodes : List Node)
     → IsAcyclic nodes
-    → (program : Declarations) → program.target ≡ x86_64
+    → (program : Declarations)
     → (unknowns : ℕ → Types.Concrete)
     → (m : Meaning) × (m.program ≡ program)
       × Explains m nodes
       × ((term : ℕ) → m.unknowns term ≡ unknowns term)
-has_meaning nodes acyclic program is_x86_64 unknowns =
+has_meaning nodes acyclic program unknowns =
     let start : Meaning = record {
       program = program;
-      is_x86_64 = is_x86_64;
       values = λ index. scalar (ty_of (get_or scalars index Ty.Unit));
       lists = λ _. [];
       unknowns = unknowns;

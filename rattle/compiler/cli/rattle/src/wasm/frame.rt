@@ -4,7 +4,7 @@
 //! pointers to values copied on entry. Zero-size values have no operand.
 
 use super::{Code, Image, Kind, ResultOf, I32, I64, VOID, align, need};
-use wasm_layout::{Environment, View};
+use layout::{Environment, View};
 use mir::{Body, Entry, Function, Operand, Place, Projection, Statement, Ty};
 
 #[derive(Clone, Copy)]
@@ -71,7 +71,7 @@ impl<'a> Image<'a> {
     #[never_panics]
     pub(super) fn compile(&mut self, env: Environment, f: Function<'_>) -> ResultOf<(u32, Code)> {
         if !matches!(f.entry, Entry::Start) { return Err("resumable function".into()); }
-        let result = self.kind(need(env.resolve(f.result))?)?;
+        let result = self.kind(need(env.resolve_wasm32(f.result))?)?;
         let mut params = vec![I32];
         if result.memory() { params.push(I32); }
         let mut frame = Frame {
@@ -180,7 +180,7 @@ impl Frame {
     }
     #[never_panics]
     pub fn kind(&self, image: &mut Image<'_>, ty: Ty) -> ResultOf<Kind> {
-        image.kind(need(self.env.resolve(ty))?)
+        image.kind(need(self.env.resolve_wasm32(ty))?)
     }
     #[never_panics]
     pub fn of(&self, image: &mut Image<'_>, value: Operand) -> ResultOf<Kind> {
@@ -201,7 +201,7 @@ impl Frame {
             Operand::Constant(ty, bits) => (ty, bits as u128),
             Operand::WideConstant(ty, bits) => (ty, bits),
         };
-        if wasm_layout::Concrete::wide_word(ty, bits) { return Err("wide machine word".into()); }
+        if layout::Concrete::wide_word(ty, bits) { return Err("wide machine word".into()); }
         let k = self.kind(image, ty)?;
         match image.view(k.ty)? {
             View::MaybeUninit(_) if bits == 0 => {

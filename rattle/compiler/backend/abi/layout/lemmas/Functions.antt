@@ -5,16 +5,16 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌
 from Rattle.layout.specs.Errors use Gives
-from Rattle.layout.specs.Handles use Agrees, Meaning, scalars, value_of
+from Rattle.layout.specs.Handles use Agrees, Meaning, scalars, target_of, value_of
 from Rattle.layout.specs.Internal.Functions use
     Denotes, HasHandles, IsRightIn, Reaches, StandsFor, answers_of, entry_at, extent_of_id,
     first_found, home_in, home_of, id_at, id_for, id_of_element, id_of_field, id_of_handle,
     id_of_type, kind_of_id, memo_at, root_at, root_for, root_in, root_of_term, shape_at
 from Rattle.layout.specs.Internal.Lookups use
-    elements_within, entry_for, handle_for, is_resolved, kind_in, layout_with, scalar_at,
-    scalar_extent, scalar_index, shape_in, value_at
+    elements_within, entry_for, handle_for, handle_for_on, is_resolved, kind_in, layout_with,
+    resolved_on, scalar_at, scalar_extent, scalar_extent_on, scalar_index, shape_in, value_at
 from Rattle.layout.specs.Internal.Memos use
-    HasAll, HasContents, HasLayout, HasShape, IsInstance, IsRight, IsRoot, IsValid, behind
+    Has, HasAll, HasContents, HasLayout, HasShape, IsInstance, IsRight, IsRoot, IsValid, behind
 from Rattle.layout.specs.Internal.Nodes use Explains, first_node
 from Rattle.layout.specs.Internal.Places use ArePlaced
 from Rattle.layout.specs.Internal.Steps use AddsTerms, IsAcyclic, first_unknowns, with_terms
@@ -56,7 +56,7 @@ from RattleLanguage.Proofs.Usable.Cases use placed
 from RattleLanguage.Proofs.Usable.Layouts use simd_is_proper
 from RattleLanguage.Proofs.Usable.Lists use all_at, map_at, split_bool, split_option
 use RattleLanguage.Syntax
-from RattleLanguage.Target use x86_64
+from RattleLanguage.Target use PointerSize, Target, x86_64
 use RattleLanguage.Types
 from RattleLanguage.Types use
     Declarations, a_const, concrete_type, instance_of, instantiate, scalar, to_args, variants_of
@@ -72,7 +72,7 @@ from RattleUsable.Conditions use Each, In, IsPowerOfTwo
 from native.Bool use eqb
 from native.List use get_elem?, get_elem? as slice_get, get_elem?-eq-get_or, get_or, length
 from native.Nat use add-zero
-from std.Bool use cond, false, true, true≢false
+from std.Bool use Bool, cond, false, true, true≢false
 from std.List use List, [], map, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none as None, some, some as Some
@@ -116,13 +116,25 @@ pub scalar_at_is : (m : Meaning) (handle : Concrete) (ty : Ty)
 unfolding scalar_at
 scalar_at_is m handle = m.at_scalars handle.index
 
+scalar_is_resolved_on : (target : Target) (handle : Concrete) (ty : Ty)
+    → scalar_at handle ≡ Some ty
+    → Options.is_some (scalar_layout target (ty_of ty)) ≡ true
+unfolding scalar_at
+scalar_is_resolved_on target handle ty found =
+    elim target.pointer_size
+      as (λ p. Options.is_some (scalar_layout (record target { pointer_size = p }) (ty_of ty)) ≡ true) [
+        | PointerSize.bits32 ↦
+            all_at (λ it. Options.is_some (scalar_layout (record target { pointer_size = PointerSize.bits32 }) (ty_of it)))
+              scalars refl ty (in_by_get scalars handle.index ty found)
+        | PointerSize.bits64 ↦
+            all_at (λ it. Options.is_some (scalar_layout (record target { pointer_size = PointerSize.bits64 }) (ty_of it)))
+              scalars refl ty (in_by_get scalars handle.index ty found)
+      ]
+
 scalar_is_resolved : (handle : Concrete) (ty : Ty)
     → scalar_at handle ≡ Some ty
     → Options.is_some (scalar_layout x86_64 (ty_of ty)) ≡ true
-unfolding scalar_at
-scalar_is_resolved handle ty found =
-    all_at (λ it. Options.is_some (scalar_layout x86_64 (ty_of it))) scalars refl ty
-      (in_by_get scalars handle.index ty found)
+scalar_is_resolved = scalar_is_resolved_on x86_64
 
 pub scalar_at_is_resolved :
     (handle : Concrete) (ty : Ty) → scalar_at handle ≡ Some ty → is_resolved ty ≡ true
@@ -140,18 +152,24 @@ pub scalar_is_low :
 unfolding scalar_at
 scalar_is_low handle = λ x'. is_below scalars handle.index {a = x'}
 
-pub lanes_are_power : (lane : Concrete) (count : ℕ) (own : Extent)
+pub lanes_are_power : (target : Target) (lane : Concrete) (count : ℕ) (own : Extent)
     → ((ty : Ty) × (scalar_at lane ≡ Some ty) × (is_vector (scalar (ty_of ty)) count ≡ true))
-    → ((ty : Ty) → scalar_at lane ≡ Some ty → own ≡ scalar_extent ty)
+    → ((ty : Ty) → scalar_at lane ≡ Some ty → own ≡ scalar_extent_on target ty)
     → IsPowerOfTwo (count * own.size)
-unfolding scalar_extent
-lanes_are_power lane count own (ty, found, vector) extent =
-    elim (split_option (scalar_layout x86_64 (ty_of ty))) [
-      | inl missing ↦ absurd (cc only (rw missing at (scalar_is_resolved lane ty found)))
+unfolding scalar_extent_on
+lanes_are_power target lane count own (ty, found, vector) extent =
+    elim (split_option (scalar_layout target (ty_of ty))) [
+      | inl missing ↦ absurd (cc only (rw missing at (scalar_is_resolved_on target lane ty found)))
       | inr (layout, is) ↦
           let same : own ≡ extent_of layout = extent ty found ∙ rw is in
-          rw same (simd_is_proper x86_64 (ty_of ty) count layout vector is).align
+          rw same (simd_is_proper target (ty_of ty) count layout vector is).align
     ]
+
+pub scalar_extent_on_is : (target : Target) (ty : Ty) (layout : Scalars.Layout)
+    → scalar_layout target (ty_of ty) ≡ some layout
+    → extent_of layout ≡ scalar_extent_on target ty
+unfolding scalar_extent_on
+scalar_extent_on_is _ _ _ found = rw found
 
 pub scalar_extent_is : (ty : Ty) (layout : Scalars.Layout)
     → scalar_layout x86_64 (ty_of ty) ≡ some layout
@@ -165,30 +183,46 @@ pub is_layout_with : (own : Layout) (it : Extent)
     → own ≡ layout_with it
 is_layout_with own _ plain same = rw (← same, ← plain, plain, add-zero)
 
-pub handle_for_is :
-    (m : Meaning) (values : List (Result Concrete Error)) (environment : Types.Environment)
-    (ty : Ty)
+pub handle_for_on_is :
+    (target : Target) (m : Meaning) (values : List (Result Concrete Error))
+    (environment : Types.Environment) (ty : Ty)
     → Agrees m values environment
-    → Gives (handle_for values ty) (value_of m) (concrete_type x86_64 environment (ty_of ty))
-handle_for_is m values environment (Ty.Term index) agrees =
+    → Gives (handle_for_on target values ty) (value_of m) (concrete_type target environment (ty_of ty))
+handle_for_on_is _ m values environment (Ty.Term index) agrees =
     Agrees-lookup values environment index agrees
-handle_for_is m _ _ Ty.Usize _ = ap some (sym (m.at_scalars 14 (Ty.Int IntTy.U64) refl))
-handle_for_is m _ _ Ty.Isize _ = ap some (sym (m.at_scalars 15 (Ty.Int IntTy.I64) refl))
-handle_for_is m _ _ (Ty.Int own) _ = ap some (
+handle_for_on_is target m values environment Ty.Usize _ =
+    elim target.pointer_size
+      as (λ p.
+        let t : Target = record target { pointer_size = p } in
+        Gives (handle_for_on t values Ty.Usize) (value_of m)
+          (concrete_type t environment (ty_of Ty.Usize))) [
+        | PointerSize.bits32 ↦ ap some (sym (m.at_scalars 12 (Ty.Int IntTy.U32) refl))
+        | PointerSize.bits64 ↦ ap some (sym (m.at_scalars 14 (Ty.Int IntTy.U64) refl))
+      ]
+handle_for_on_is target m values environment Ty.Isize _ =
+    elim target.pointer_size
+      as (λ p.
+        let t : Target = record target { pointer_size = p } in
+        Gives (handle_for_on t values Ty.Isize) (value_of m)
+          (concrete_type t environment (ty_of Ty.Isize))) [
+        | PointerSize.bits32 ↦ ap some (sym (m.at_scalars 13 (Ty.Int IntTy.I32) refl))
+        | PointerSize.bits64 ↦ ap some (sym (m.at_scalars 15 (Ty.Int IntTy.I64) refl))
+      ]
+handle_for_on_is _ m _ _ (Ty.Int own) _ = ap some (
     sym (
       m.at_scalars (scalar_index (Ty.Int own)) (Ty.Int own)
         (elim own as (λ it. slice_get scalars (scalar_index (Ty.Int it)) ≡ Some (Ty.Int it)) [
           | IntTy.U8 ↦ refl
           | _ ↦ refl
         ])))
-handle_for_is m _ _ (Ty.Float own) _ = ap some (
+handle_for_on_is _ m _ _ (Ty.Float own) _ = ap some (
     sym (
       m.at_scalars (scalar_index (Ty.Float own)) (Ty.Float own)
         (elim own as (λ it. slice_get scalars (scalar_index (Ty.Float it)) ≡ Some (Ty.Float it)) [
           | Format.Binary32 ↦ refl
           | _ ↦ refl
         ])))
-handle_for_is m _ _ (Ty.MaybeNan own) _ = ap some (
+handle_for_on_is _ m _ _ (Ty.MaybeNan own) _ = ap some (
     sym (
       m.at_scalars (scalar_index (Ty.MaybeNan own)) (Ty.MaybeNan own)
         (elim own
@@ -196,7 +230,14 @@ handle_for_is m _ _ (Ty.MaybeNan own) _ = ap some (
             | Format.Binary32 ↦ refl
             | _ ↦ refl
           ])))
-handle_for_is m _ _ ty _ = ap some (sym (m.at_scalars (scalar_index ty) ty refl))
+handle_for_on_is _ m _ _ ty _ = ap some (sym (m.at_scalars (scalar_index ty) ty refl))
+
+pub handle_for_is :
+    (m : Meaning) (values : List (Result Concrete Error)) (environment : Types.Environment)
+    (ty : Ty)
+    → Agrees m values environment
+    → Gives (handle_for values ty) (value_of m) (concrete_type x86_64 environment (ty_of ty))
+handle_for_is = handle_for_on_is x86_64
 
 first_found_is : {A : Type 0} (f : ℕ → Option A) (count : ℕ) (a : A)
     → first_found f count ≡ Some a
@@ -329,6 +370,10 @@ element_is_right _ _ (Contents-variants.Simd _) it (_, (other, parts, is)) found
     rw (is, same_some {a = other} {b = it} (rw parts at found))
 element_is_right _ _ _ _ _ found = absurd (not_none found)
 
+is_logical_of_x86_64 : (b : Bool) → target_of b ≡ x86_64 → b ≡ true
+is_logical_of_x86_64 true _ = refl
+is_logical_of_x86_64 false never = absurd cc
+
 mod _ (layouts : Layouts) (program : Declarations) where
   unfolding entry_at id_at shape_at home_of id_for id_of_type id_of_field id_of_element extent_of_id
       kind_of_id
@@ -338,7 +383,7 @@ mod _ (layouts : Layouts) (program : Declarations) where
     meaning = reaches.records.meaning
 
     is_x86_64 : program.target ≡ x86_64
-    is_x86_64 = rw (← reaches.records.same_program) meaning.is_x86_64
+    is_x86_64 = reaches.is_x86_64
 
     is_scalar : (own : Ty) → scalar_at id.ty ≡ Some own → ty ≡ scalar (ty_of own)
     is_scalar own found = sym reaches.records.value ∙ scalar_at_is meaning id.ty own found
@@ -366,6 +411,7 @@ mod _ (layouts : Layouts) (program : Declarations) where
             (record { owner = id.owner; ty = handle })
             (value_of meaning handle)
     reaches_part handle = record {
+      is_x86_64 = is_x86_64;
       items = reaches.items;
       memo = reaches.memo;
       has_memo = reaches.has_memo;
@@ -384,10 +430,12 @@ mod _ (layouts : Layouts) (program : Declarations) where
     reaches_root item_id place found is_instance is =
         let (index, item, root, at_index, same_id, has_root, owner, handle) =
           root_for_is layouts item_id found id.owner place is in
+        let (has_item, item_mode) =
+          reaches.items item (in_by_get layouts.table.kept.shared index item at_index) in
         let is_root =
-          (reaches.items item (in_by_get layouts.table.kept.shared index item at_index)).root root
-            has_root is_x86_64 in
+          has_item.root root has_root (is_x86_64 ∙ sym (ap target_of item_mode)) in
         record {
+          is_x86_64 = is_x86_64;
           items = reaches.items;
           memo = item.now.memo;
           has_memo = unfold memo_at in rw (owner, at_index);
@@ -530,10 +578,15 @@ mod _ (layouts : Layouts) (program : Declarations) where
 
   pub answers_are_sound : (m : Meaning) (environment : Types.Environment)
       → m.program ≡ program
-      → IsValid behind m layouts.table.kept.memo.entries layouts.table.kept.shared
+      → program.target ≡ x86_64
+      → IsValid behind m layouts.table.kept.memo layouts.table.kept.shared
       → Agrees m layouts.environment environment
       → AreSound (answers_of layouts) program environment (StandsFor layouts program)
-  answers_are_sound m environment same valid agrees = record {
+  answers_are_sound m environment same is_x86_64 valid agrees =
+    let is_logical : layouts.table.kept.memo.logical_words ≡ true =
+      is_logical_of_x86_64 layouts.table.kept.memo.logical_words
+        (sym valid.mode ∙ ap (λ p. p.target) same ∙ is_x86_64) in
+    record {
     shape = λ written id.
         (elim (handle_for layouts.environment written)
             as (λ it.
@@ -545,8 +598,10 @@ mod _ (layouts : Layouts) (program : Declarations) where
                   | Ok handle ↦ λ gives found. (value_of m handle, gives,
                       id_for_stands None handle _ id
                         (record {
-                          items =
-                              subst (λ it. HasAll it layouts.table.kept.shared) same valid.items;
+                          is_x86_64 = is_x86_64;
+                          items = λ item is_in.
+                              (subst (λ it. Has it item.now) same (valid.items item is_in),
+                                valid.shared_mode item is_in ∙ is_logical);
                           memo = layouts.table.kept.memo;
                           has_memo = unfold memo_at in refl;
                           records = record {
@@ -582,14 +637,15 @@ pub loaded_is_for :
 loaded_is_for layouts program generics parameters acyclic is_x86_64 right loaded =
     let call =
       meaning_for_call layouts.table.nodes program generics parameters layouts.environment
-        layouts.terms_have_values acyclic is_x86_64 loaded in
+        layouts.terms_have_values acyclic loaded in
     record {
       can_load = right;
       has_values = λ arguments environment found. (call arguments environment found).3;
       sound = λ arguments environment found all_values.
           let (m, same, explains, _, agrees) = call arguments environment found in
-          answers_are_sound layouts program m environment same (right m same explains)
-            (agrees all_values);
+          let m_x86 = ap (λ p. p.target) same ∙ is_x86_64 in
+          answers_are_sound layouts program m environment same is_x86_64
+            (right m same m_x86 explains) (agrees all_values);
     }
 
 -- None of this depends on the item that was loaded last.
@@ -617,11 +673,18 @@ pub handle_stands :
     → IfSome (id_for layouts None handle) λ id. StandsFor layouts program id ty
 handle_stands layouts program handle ty acyclic is_x86_64 right denotes =
     let (m, same, explains, _) =
-      has_meaning layouts.table.nodes acyclic program is_x86_64 λ _. a_const 0 in
-    let valid = right m same explains in
+      has_meaning layouts.table.nodes acyclic program λ _. a_const 0 in
+    let m_x86 = ap (λ p. p.target) same ∙ is_x86_64 in
+    let valid = right m same m_x86 explains in
+    let is_logical : layouts.table.kept.memo.logical_words ≡ true =
+      is_logical_of_x86_64 layouts.table.kept.memo.logical_words
+        (sym valid.mode ∙ m_x86) in
     match_by_cases (id_for layouts None handle) ⊤ (λ id. StandsFor layouts program id ty) (λ _. tt)
       λ id. id_for_stands layouts program None handle ty id (record {
-        items = subst (λ it. HasAll it layouts.table.kept.shared) same valid.items;
+        is_x86_64 = is_x86_64;
+        items = λ item is_in.
+            (subst (λ it. Has it item.now) same (valid.items item is_in),
+              valid.shared_mode item is_in ∙ is_logical);
         memo = layouts.table.kept.memo;
         has_memo = unfold memo_at in refl;
         records = record {
@@ -663,7 +726,6 @@ pub laid_out_is_root :
     (nodes : List Node) (program : Declarations) (id : ℕ) (definition : Syntax.TypeDefinition)
     (memo : List Entry) (root : Root)
     → IsAcyclic nodes
-    → program.target ≡ x86_64
     → program.types id ≡ some definition
     → definition.generics.parameter_count ≡ root.parameter_count
     → ((m : Meaning)
@@ -673,14 +735,14 @@ pub laid_out_is_root :
           × HasLayout m.program (value_of m root.ty) root.measured
           × (value_of m root.ty ≡ instance_of id (to_args (first_unknowns m root.parameter_count))))
     → IsRoot program id memo root
-laid_out_is_root nodes program id definition memo root acyclic is_x86_64 found count laid_out =
+laid_out_is_root nodes program id definition memo root acyclic found count laid_out =
     record {
       definition = definition;
       found = found;
       count = count;
       instances = λ ty it.
           let (m, same, explains, unknowns) =
-            has_meaning nodes acyclic program is_x86_64
+            has_meaning nodes acyclic program
               λ index. get_or it.arguments index (a_const 0) in
           let (entries, has, value) = laid_out m same explains in
           let counted : length it.arguments ≡ root.parameter_count =

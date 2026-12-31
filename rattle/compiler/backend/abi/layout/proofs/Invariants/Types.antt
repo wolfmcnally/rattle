@@ -13,6 +13,7 @@ from RattleUsable.Conditions use Each
 from native.List use take
 from std.List use map
 from std.Option use some
+from std.Path use ◌≡◌
 
 abbrev pub types-environment_of : goal.types-environment_of-given {0}
 types-environment_of = record {

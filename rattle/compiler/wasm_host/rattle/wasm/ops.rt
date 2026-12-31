@@ -87,7 +87,7 @@ impl Frame {
     }
 
     fn construct(&mut self, image: &mut Image<'_>, dst: Slot, ty: Ty, variant: u32, fields: List<'_, Operand>) -> ResultOf<()> {
-        let t = need(self.env.resolve(ty))?;
+        let t = need(self.env.resolve_wasm32(ty))?;
         let shape = image.shape(t)?;
         if t != dst.kind.ty || shape.field_count(variant) != Some(fields.len() as u64) {
             return Err("invalid constructor".into());

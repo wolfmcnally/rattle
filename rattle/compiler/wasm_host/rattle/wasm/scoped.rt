@@ -19,9 +19,9 @@ impl<'a> Image<'a> {
         let env = need(self.types.instantiate(&f.generics, &args))?;
         let unit = Concrete::scalar(Ty::Unit);
         if !self.kind(receiver)?.memory() || f.parameters.len() != 2
-            || need(env.resolve(f.parameters.next().ok_or("missing receiver")?))? != receiver
-            || need(env.resolve(f.parameters.next().ok_or("missing arguments")?))? != unit
-            || need(env.resolve(f.result))? != unit
+            || need(env.resolve_wasm32(f.parameters.next().ok_or("missing receiver")?))? != receiver
+            || need(env.resolve_wasm32(f.parameters.next().ok_or("missing arguments")?))? != unit
+            || need(env.resolve_wasm32(f.result))? != unit
         {
             return Err("expected captured FnOnce() -> ()".into());
         }
@@ -35,7 +35,7 @@ impl<'a> Image<'a> {
     pub(super) fn scoped_join(&mut self, env: Environment, f: mir::Function<'_>, args: &[Concrete]) -> ResultOf<(u32, Code)> {
         let [a, b, first, second, left, right] = args else { return Err("join generics".into()); };
         let unit = Concrete::scalar(Ty::Unit);
-        let pair = need(env.resolve(f.result))?;
+        let pair = need(env.resolve_wasm32(f.result))?;
         if *a != unit || *b != unit || !f.parameters.eq([Ty::Term(2), Ty::Term(3)])
             || self.types.view(pair) != View::Instance(ItemId::root("{tuple}").child("_").child("_"))
             || !self.types.arguments_of(pair).into_iter().eq([unit, unit])

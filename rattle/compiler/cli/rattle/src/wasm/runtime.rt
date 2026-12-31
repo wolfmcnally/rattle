@@ -3,7 +3,7 @@
 
 use super::{Image, ResultOf, I32, VOID};
 use super::frame::{Frame, Slot};
-use wasm_layout::View;
+use layout::View;
 use mir::{BulkOp, Operand, Intrinsic, List};
 
 impl Frame {

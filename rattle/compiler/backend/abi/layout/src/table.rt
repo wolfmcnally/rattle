@@ -4,7 +4,7 @@
 //! Lays types out, as `Layout.antt` does. `depth` is how deeply a type may nest.
 
 ghost { from Prim.Native.Nat use suc };
-ghost { from Rattle.layout.specs.Handles use Meaning, value_of };
+ghost { from Rattle.layout.specs.Handles use Meaning, target_of, value_of };
 ghost {
   from Rattle.layout.specs.Internal.Laying use Follows, IsAdmitted, LaysOut, WorksOut, laying, seen
 };
@@ -23,6 +23,7 @@ ghost { from Rattle.layout.specs.Internal.Steps use Allows, IsAcyclic, first_unk
 ghost { from Rattle.layout.types use concrete-Node as Node };
 ghost { from Rattle.mir.specs.Items use type_definition_of };
 ghost { from Rattle.stack.specs.Machine use borrowed, lifted };
+ghost { from RattleLanguage.Target use x86_64 };
 ghost { from RattleLanguage.Types use instance_of, to_args };
 ghost { from RattleLemmas.Results use IfOk, OnOk };
 ghost { from RattleUsable.Conditions use Each };
@@ -55,17 +56,33 @@ pub(crate) struct Table<'a> {
 }
 
 impl<'a> Table<'a> {
-    /// Has room for about this many terms.
+    /// Has room for about this many terms (on x86-64).
     pub(crate) fn with_capacity(terms: usize) -> Self
         ensures nodes { result.nodes ≡ [] }
         ensures entries { result.kept.memo.entries ≡ [] }
+        ensures mode { result.kept.memo.logical_words ≡ true }
         ensures valid {
-            (m : Meaning) → IsValid behind m result.kept.memo.entries result.kept.shared
+            (m : Meaning)
+            → m.program.target ≡ x86_64
+            → IsValid behind m result.kept.memo result.kept.shared
+        }
+    {
+        Self::with_capacity_for(terms, true)
+    }
+
+    pub(crate) fn with_capacity_for(terms: usize, logical_words: bool) -> Self
+        ensures nodes { result.nodes ≡ [] }
+        ensures entries { result.kept.memo.entries ≡ [] }
+        ensures mode { result.kept.memo.logical_words ≡ logical_words }
+        ensures valid {
+            (m : Meaning)
+            → m.program.target ≡ target_of logical_words
+            → IsValid behind m result.kept.memo result.kept.shared
         }
     {
         Table {
             nodes: Interner::with_capacity(terms.saturating_mul(3)),
-            kept: Kept::with_capacity(terms),
+            kept: Kept::with_capacity_for(terms, logical_words),
             spares: Spares::new(),
             budget: Budget::new(),
             held: Held::new(),
@@ -74,7 +91,12 @@ impl<'a> Table<'a> {
     }
 
     pub(crate) fn clear(&mut self)
-        ensures { (m : Meaning) → IsValid behind m self.new.kept.memo.entries self.new.kept.shared }
+        ensures mode { self.new.kept.memo.logical_words ≡ self.old.kept.memo.logical_words }
+        ensures valid {
+            (m : Meaning)
+            → m.program.target ≡ target_of self.new.kept.memo.logical_words
+            → IsValid behind m self.new.kept.memo self.new.kept.shared
+        }
     {
         self.budget = Budget::new();
         self.nodes.clear();
@@ -101,6 +123,7 @@ impl<'a> Table<'a> {
         ensures places { KeepPlaces self.old.kept.shared self.new.kept.shared }
         ensures kept { OnOk result (IsScalarOrKept self.new.kept.memo ty) }
         ensures size { IfOk result λ it. size_for self.new.kept.memo ty ≡ Some it.layout.size }
+        ensures mode { self.new.kept.memo.logical_words ≡ self.old.kept.memo.logical_words }
     {
         let max_depth = max_type_depth(items);
         self.lay_out(items, ty, max_depth as u64 + 1)
@@ -230,7 +253,9 @@ impl<'a> Table<'a> {
         };
 
         let count = self.nodes.count(arguments);
-        if let Some(measured) = found.shared_layout(count, depth) {
+        if found.memo.logical_words == self.kept.is_logical()
+            && let Some(measured) = found.shared_layout(count, depth)
+        {
             let place = self.kept.borrow(found);
             return Ok(Progress::Made(Entry {
                 ty,
@@ -280,7 +305,13 @@ impl<'a> Table<'a> {
     {
         let spare = self.spares.take_environment();
         let arguments = self.nodes.unpack(arguments, spare);
-        let environment = instantiate(items, &mut self.nodes, &definition.generics, arguments)?;
+        let environment = instantiate(
+            items,
+            &mut self.nodes,
+            &definition.generics,
+            arguments,
+            self.kept.is_logical(),
+        )?;
         Instance::start(
             ty,
             depth,
@@ -299,7 +330,9 @@ impl<'a> Table<'a> {
         outcome: Result<Measured, Error>,
     ) -> Result<Progress<'b>, Error>
         requires shallow { IsShallow waiting }
-        requires within { IfOk outcome (IsWithin waiting.depth waiting.held) }
+        requires within {
+            IfOk outcome (IsWithin (target_of self.old.kept.memo.logical_words) waiting.depth waiting.held)
+        }
         ensures resumes { Resumes self.old.kept.memo waiting outcome result }
         ensures nodes { self.new.nodes ≡ self.old.nodes }
         ensures kept { self.new.kept ≡ self.old.kept }
@@ -339,9 +372,10 @@ impl<'a> Table<'a> {
         definition: TypeDefinition<'_>,
     ) -> Result<(Concrete, Measured), Error>
         ensures acyclic { OnOk result (IsAcyclic self.new.nodes) }
+        ensures mode { self.new.kept.memo.logical_words ≡ self.old.kept.memo.logical_words }
         ensures root {
             steps.Step S-Lookup.source items.old items.new self.old.nodes self.new.nodes λ m.
-              IsValid behind m self.old.kept.memo.entries self.old.kept.shared
+              IsValid behind m self.old.kept.memo self.old.kept.shared
               → m.program.types id ≡ some (type_definition_of definition)
               → IfOk result λ root.
                 Each (IsRight m) self.new.kept.memo.entries

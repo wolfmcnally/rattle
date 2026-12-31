@@ -292,7 +292,9 @@ interner-impl-Interner-with_capacity-invariant_of-result known = record {
 pub interner-make_room-returns-clause-size : goal.interner-make_room-returns-clause-size-goal
 interner-make_room-returns-clause-size known =
     let old = length known.args.slots.old in
-    let new : length known.args.slots.new ≡ max (old * 2 * 2) 64 = grind usual in
+    let quad : known.in-Some.field-0 ≡ old * 2 * 2 =
+      omega (rw known.in-Some.is at known.checked_mul-quad.ensures.value) in
+    let new : length known.args.slots.new ≡ max (old * 2 * 2) 64 = grind (usual, quad) in
     rw new (
       IsPowerOfTwo-max (old * 2 * 2)
         (IsPowerOfTwo-double (old * 2) (IsPowerOfTwo-double old known.requires.room.size)))

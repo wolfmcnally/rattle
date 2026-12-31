@@ -7,17 +7,19 @@ from Prim.Native.Nat use ℕ, ◌-◌
 use Rattle.core.specs.Lemmas.Traits.Listing as listing
 from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
 use Rattle.layout.crate.needs {𝓁} as goal
-from Rattle.layout.specs.Internal.Lookups use handle_for, scalar_index
-from Rattle.layout.specs.Lemmas.Functions use handle_for_is
+from Rattle.layout.specs.Handles use target_of
+from Rattle.layout.specs.Internal.Lookups use handle_for, handle_for_on, resolved_on, scalar_index
+from Rattle.layout.specs.Lemmas.Functions use handle_for_is, handle_for_on_is
 from Rattle.layout.specs.Lemmas.Terms use lookup_gives
 from Rattle.layout.types use concrete-Concrete as Concrete, error-Error as Error
 from Rattle.mir.types use ty-Ty as Ty
 from RattleGenerated.Prelude use Err, Ok, Result
 from RattleLemmas.Results use is_ok
 from native.List use get_elem?-eq-none
+from std.Bool use Bool, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
-from std.Path use refl, ◌≡◌
+from std.Path use refl, ◌∙◌, ◌≡◌
 
 pub environment-impl-Environment-all_have_values-returns :
     goal.environment-impl-Environment-all_have_values-returns-goal
@@ -59,4 +61,47 @@ environment-impl-Environment-resolve-returns-clause-agrees known = elim known.ma
           (λ _ same. grind_qf only (same, way.in_default.is)) way.scalar.ensures.value in
       rw way.value-is λ m environment agrees.
         rw (← is) at (handle_for_is m known.args.self.now environment known.args.ty agrees)
+]
+
+same_index_x86 : (ty : Ty) → scalar_index ty ≡ scalar_index (resolved_on (target_of true) ty)
+same_index_x86 Ty.Usize = refl
+same_index_x86 Ty.Isize = refl
+same_index_x86 _ = refl
+
+scalar_handle_on : (logical_words : Bool) (values : List (Result Concrete Error)) (ty : Ty)
+    (handle : Concrete)
+    → ((index : ℕ) → ty ≡ Ty.Term index → ⊥)
+    → handle.index ≡ scalar_index (resolved_on (target_of logical_words) ty)
+    → Ok handle ≡ handle_for_on (target_of logical_words) values ty
+scalar_handle_on _ _ (Ty.Term index) _ no_term _ = absurd (no_term index refl)
+scalar_handle_on _ _ _ _ _ same = λ i. Ok (record { index = same i })
+
+pub environment-impl-Environment-resolve_for-returns-clause-agrees :
+    goal.environment-impl-Environment-resolve_for-returns-clause-agrees-goal
+environment-impl-Environment-resolve_for-returns-clause-agrees known = elim known.match-ty.branch [
+  | inl way ↦ grind_qf
+  | inr way ↦
+      elim way.if-logical_words.branch [
+        | inl logical ↦
+            let is =
+              scalar_handle_on known.args.logical_words known.args.self.now known.args.ty
+                logical.scalar.result
+                (λ _ same. grind_qf only (same, way.in_default.is))
+                (rw logical.if-logical_words.is
+                  (logical.scalar.ensures.value ∙ same_index_x86 known.args.ty)) in
+            rw (way.value-is, logical.value-is) λ m environment agrees.
+              rw (← is) at (handle_for_on_is (target_of known.args.logical_words) m
+                known.args.self.now environment known.args.ty agrees)
+        | inr physical ↦
+            let is =
+              scalar_handle_on known.args.logical_words known.args.self.now known.args.ty
+                physical.scalar-else-logical_words.result
+                (λ _ same. grind_qf only (same, way.in_default.is))
+                (rw physical.if-logical_words.is
+                  (physical.scalar-else-logical_words.ensures.value
+                    ∙ rw physical.wasm32_type.ensures.value)) in
+            rw (way.value-is, physical.value-is) λ m environment agrees.
+              rw (← is) at (handle_for_on_is (target_of known.args.logical_words) m
+                known.args.self.now environment known.args.ty agrees)
+      ]
 ]

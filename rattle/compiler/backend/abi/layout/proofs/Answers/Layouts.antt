@@ -121,7 +121,7 @@ layouts-add_term-returns-clause-step generics known =
           adds_known m _ _ known.in-Some.field-0 λ environment agrees.
             evaluated known.evaluate-outcome.result m _ _
               (cc (rw known.in_ok-unless_missing.is at known.unless_missing.ensures.value))
-              (gives environment agrees)))
+              (gives environment (rw known.is_logical.ensures.value valid.mode) agrees)))
 
 pub layouts-add_term-returns-clause-known :
     ⦃hidden-0 : id-IdVec-read-Hidden⦄ ⦃hidden-1 : packed-PackedDeclaration-read-Hidden⦄
@@ -172,6 +172,9 @@ layouts-add_terms-loop-term-preserved generics known = rw known.are_known.is (re
                   rw (rw known.in-Some.is at known.next.ensures.value.lower)
                     (adds_more (next between).1 adds))));
   known = (rw known.in_ok-is_known.is at known.add_term-is_known.ensures).known;
+  mode =
+      (rw known.in_ok-is_known.is at known.add_term-is_known.ensures).mode
+      ∙ known.loop-term.invariant.mode;
 })
 
 pub layouts-add_terms-returns :
@@ -207,7 +210,7 @@ layouts-impl-Layouts-a-add-returns-in_err-outcome-clause-found generics known =
       simp known.end-self
         (λ program is_x86_64 is_in right.
             let (m, same, explains, _) =
-              has_meaning _ known.note_acyclic.ensures.value program is_x86_64 λ _. a_const 0 in
+              has_meaning _ known.note_acyclic.ensures.value program λ _. a_const 0 in
             let is_meant = subst (λ it. generics.S-Items.source.is_in _ it) (sym same) is_in in
             let formed =
               (((simp known.end-self at
@@ -221,7 +224,7 @@ layouts-impl-Layouts-a-add-returns-in_err-outcome-clause-found generics known =
                   is_in = is_meant;
                   explains = explains;
                   valid =
-                      right m same
+                      right m same (ap (λ p. p.target) same ∙ is_x86_64)
                         (((simp known.end-self at (
                             bridge.beside known.args.self.new known.form-handle.ensures.step.at)).0)
                           m formed).0;
@@ -247,7 +250,7 @@ layouts-impl-Layouts-a-add-returns-clause-found generics known = bridge.but know
     simp known.end-self
       (λ program is_x86_64 is_in right.
           let (m, same, explains, _) =
-            has_meaning _ known.note_acyclic.ensures.value program is_x86_64 λ _. a_const 0 in
+            has_meaning _ known.note_acyclic.ensures.value program λ _. a_const 0 in
           let is_meant = subst (λ it. generics.S-Items.source.is_in _ it) (sym same) is_in in
           let formed =
             (((simp known.end-self at
@@ -261,7 +264,7 @@ layouts-impl-Layouts-a-add-returns-clause-found generics known = bridge.but know
                 is_in = is_meant;
                 explains = explains;
                 valid =
-                    right m same
+                    right m same (ap (λ p. p.target) same ∙ is_x86_64)
                       (((simp known.end-self at
                           (bridge.beside known.args.self.new known.form-handle.ensures.step.at)).0)
                         m formed).0;
@@ -487,17 +490,19 @@ layouts-impl-Layouts-a-load-returns-clause-sound generics known =
       let step =
         λ (m : Meaning) (same : m.program ≡ program)
             (explains : Explains m known.borrow-add_terms.new.nodes).
-          (later m same explains).1 (was_right m same (earlier m same explains).0) in
-      (λ m same explains. (step m same explains).0,
+          (later m same explains).1
+            (was_right m same (ap (λ p. p.target) same ∙ is_x86_64) (earlier m same explains).0) in
+      (λ m same _ explains. (step m same explains).0,
         loaded_is_for _ program known.args.generics.now known.borrow-add_parameters-2.new
-          known.note_acyclic.ensures.value is_x86_64 (λ m same explains. (step m same explains).0)
+          known.note_acyclic.ensures.value is_x86_64
+          (λ m same _ explains. (step m same explains).0)
           λ m same explains. ((earlier m same explains).1, (step m same explains).1))
 
 pub layouts-impl-Layouts-a-load-returns-clause-handles :
     ⦃hidden-0 : id-IdVec-read-Hidden⦄ ⦃hidden-1 : packed-PackedDeclaration-read-Hidden⦄
     → goal.layouts-impl-Layouts-a-load-returns-clause-handles-goal
 layouts-impl-Layouts-a-load-returns-clause-handles generics known =
-    rw known.end-self λ program _ is_in was_right has_none are_known.
+    rw known.end-self λ program is_x86_64 is_in was_right has_none are_known.
       loaded_has_handles _ program known.args.generics.now known.borrow-add_parameters-2.new
         has_none are_known
         λ m same explains.
@@ -507,7 +512,8 @@ layouts-impl-Layouts-a-load-returns-clause-handles generics known =
               m (subst (generics.S-Items.source.is_in known.args.items.new) (sym same) is_in)
               explains in
           let earlier = known.add_parameters.ensures.step.at m later.0 in
-          (earlier.1, (later.1 (was_right m same earlier.0)).1)
+          (earlier.1,
+            (later.1 (was_right m same (ap (λ p. p.target) same ∙ is_x86_64) earlier.0)).1)
 
 pub layouts-impl-Layouts-a-memo_of-returns-else-owner :
     goal.layouts-impl-Layouts-a-memo_of-returns-else-owner-goal

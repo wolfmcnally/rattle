@@ -40,16 +40,33 @@ impl<'a> Kept<'a> {
     pub(crate) fn with_capacity(capacity: usize) -> Self
         ensures entries { result.memo.entries ≡ [] }
         ensures shared { result.shared ≡ [] }
+        ensures mode { result.memo.logical_words ≡ true }
+    {
+        Self::with_capacity_for(capacity, true)
+    }
+
+    pub(crate) fn with_capacity_for(capacity: usize, logical_words: bool) -> Self
+        ensures entries { result.memo.entries ≡ [] }
+        ensures shared { result.shared ≡ [] }
+        ensures mode { result.memo.logical_words ≡ logical_words }
     {
         Kept {
-            memo: Memo::with_capacity(capacity),
+            memo: Memo::with_capacity_for(capacity, logical_words),
             shared: IdVec::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_logical(&self) -> bool
+        ensures { result ≡ self.now.memo.logical_words }
+    {
+        self.memo.logical_words
     }
 
     pub(crate) fn clear(&mut self, spares: &mut Spares)
         ensures entries { self.new.memo.entries ≡ [] }
         ensures shared { self.new.shared ≡ [] }
+        ensures mode { self.new.memo.logical_words ≡ self.old.memo.logical_words }
     {
         self.memo.clear(spares);
         self.shared.clear();
@@ -102,6 +119,7 @@ impl<'a> Kept<'a> {
         }
         ensures adds { AddsBelow (suc entry.measured.height) self.old.memo self.new.memo }
         ensures shared { self.new.shared ≡ self.old.shared }
+        ensures mode { self.new.memo.logical_words ≡ self.old.memo.logical_words }
     {
         self.memo.insert(entry);
     }

@@ -8,7 +8,7 @@
 //! up.
 
 ghost { from Rattle.layout.specs.Errors use Gives, Relates };
-ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, value_of };
+ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, target_of, value_of };
 ghost { from Rattle.layout.specs.Internal.Nodes use Grows };
 ghost { from Rattle.layout.specs.Internal.Parts use IsPart, PartsStep, part_for };
 ghost { from Rattle.layout.specs.Internal.Ranges use Knows, KnowsAll, KnowsParts, unknowns_in };
@@ -16,7 +16,6 @@ ghost { use Rattle.layout.specs.Internal.Steps as steps };
 ghost { from Rattle.layout.specs.Internal.Steps use term_value };
 ghost { from Rattle.layout.types use concrete-Node as Node };
 ghost { from Rattle.mir.specs.Items use generics_of };
-ghost { from RattleLanguage.Target use x86_64 };
 ghost { use RattleLanguage.Types };
 ghost { from RattleLanguage.Types use environment_by, part_of };
 ghost { from RattleLemmas.Options use IfSome };
@@ -63,24 +62,33 @@ pub(crate) fn instantiate<'a, S: Lookup<'a>>(
     generics: &Generics<'_>,
     arguments: Environment,
     depth: u32,
+    logical_words: bool,
 ) -> Result<Environment, Error>
     requires known { KnowsAll nodes.old arguments }
     requires parts { KnowsParts nodes.old known.old }
     ensures step {
-        PartsStep S-Lookup.source items.old items.new nodes.old nodes.new known.old known.new λ m.
+        PartsStep S-Lookup.source logical_words items.old items.new nodes.old nodes.new known.old known.new λ m.
           (values : List Types.Concrete)
           → Agrees m arguments (map some values)
           → Relates result
               (Agrees m)
-              (environment_by x86_64 (part_of m.program depth) (generics_of generics.now) values)
+              (environment_by m.program.target (part_of m.program depth) (generics_of generics.now) values)
     }
     ensures parts { KnowsParts nodes.new known.new }
     ensures known { IfOk result (KnowsAll nodes.new) }
     ensures closed { unknowns_in nodes.new ≡ unknowns_in nodes.old }
 {
-    let mut terms = Terms::new(generics, arguments, depth)?;
+    let mut terms = Terms::new(generics, arguments, depth, logical_words)?;
     while let Some((witness, index)) = terms.advance(nodes, &[]) {
-        let value = part(items, nodes, known, witness, index, depth);
+        let value = part(
+            items,
+            nodes,
+            known,
+            witness,
+            index,
+            depth,
+            terms.logical_words,
+        );
         terms.environment.push(value);
     }
     Ok(terms.environment)
@@ -95,11 +103,12 @@ pub(crate) fn evaluate<'a, S: Lookup<'a>>(
     earlier: &Environment,
     term: &Term<'_>,
     depth: u32,
+    logical_words: bool,
 ) -> Result<Concrete, Error>
     requires known { KnowsAll nodes.old earlier.now }
     requires parts { KnowsParts nodes.old known.old }
     ensures step {
-        PartsStep S-Lookup.source items.old items.new nodes.old nodes.new known.old known.new λ m.
+        PartsStep S-Lookup.source logical_words items.old items.new nodes.old nodes.new known.old known.new λ m.
           (environment : Types.Environment)
           → Agrees m earlier.now environment
           → Gives result (value_of m) (term_value m depth environment term.now)
@@ -116,8 +125,9 @@ pub(crate) fn evaluate<'a, S: Lookup<'a>>(
             earlier.lookup(*witness)?,
             *index,
             depth,
+            logical_words,
         ),
-        _ => build(nodes, earlier, term),
+        _ => build(nodes, earlier, term, logical_words),
     }
 }
 
@@ -129,11 +139,12 @@ pub(crate) fn part<'a, S: Lookup<'a>>(
     witness: Concrete,
     index: u32,
     depth: u32,
+    logical_words: bool,
 ) -> Result<Concrete, Error>
     requires known { Knows nodes.old witness }
     requires parts { KnowsParts nodes.old known.old }
     ensures step {
-        PartsStep S-Lookup.source items.old items.new nodes.old nodes.new known.old known.new
+        PartsStep S-Lookup.source logical_words items.old items.new nodes.old nodes.new known.old known.new
           λ m. Gives result (value_of m) (part_of m.program depth (value_of m witness) index)
     }
     ensures parts { KnowsParts nodes.new known.new }
@@ -144,6 +155,7 @@ pub(crate) fn part<'a, S: Lookup<'a>>(
         items,
         nodes,
         known,
+        logical_words,
         found: PhantomData,
     };
     let wanted = Wanted {
@@ -159,6 +171,7 @@ struct Search<'s, 'a, S> {
     items: &'s mut S,
     nodes: &'s mut Interner,
     known: &'s mut KnownParts,
+    logical_words: bool,
     found: PhantomData<&'a Item>,
 }
 
@@ -178,9 +191,9 @@ impl<'s, 'a, S: Lookup<'a>> Machine<Wanted> for Search<'s, 'a, S> {
     type Value = Result<Concrete, Error>;
 
     ghost contract = {
-        borrowed {Names = _ × _ × _}
-          (λ it. record { items = it.items.old; nodes = it.nodes.old; known = it.known.old })
-          (λ it. (it.items.new, it.nodes.new, it.known.new))
+        borrowed {Names = _ × _ × _ × _}
+          (λ it. record { items = it.items.old; nodes = it.nodes.old; known = it.known.old; logical = it.logical_words })
+          (λ it. (it.items.new, it.nodes.new, it.known.new, it.logical_words))
           (lifted (searching S-Lookup.source))
     };
 
@@ -192,7 +205,7 @@ impl<'s, 'a, S: Lookup<'a>> Machine<Wanted> for Search<'s, 'a, S> {
         if let Some(value) = recall(self.known, task) {
             return Step::Done(value);
         }
-        match Open::new(self.items, self.nodes, task) {
+        match Open::new(self.items, self.nodes, task, self.logical_words) {
             Ok(waiting) => waiting.go_on(self.nodes, self.known),
             Err(error) => Step::Done(remember(self.known, task, Err(error))),
         }
@@ -224,10 +237,16 @@ impl<'a> Open<'a> {
     ghost { from Rattle.layout.specs.Internal.Searching use GoesOn, Opens };
 
     #[partial]
-    fn new<S: Lookup<'a>>(items: &mut S, nodes: &Interner, wanted: Wanted) -> Result<Self, Error>
+    fn new<S: Lookup<'a>>(
+        items: &mut S,
+        nodes: &Interner,
+        wanted: Wanted,
+        logical_words: bool,
+    ) -> Result<Self, Error>
         requires { Knows nodes.now wanted.witness }
         ensures step {
-            steps.Step S-Lookup.source items.old items.new nodes.now nodes.now λ m. Opens m wanted result
+            steps.Step S-Lookup.source items.old items.new nodes.now nodes.now
+              λ m. m.program.target ≡ target_of logical_words → Opens m wanted result
         }
         ensures wanted { IfOk result λ it. it.wanted ≡ wanted }
         ensures known { IfOk result λ it. KnowsAll nodes.now it.terms.environment }
@@ -247,7 +266,7 @@ impl<'a> Open<'a> {
 
         let skipped = unused_terms(&declaration.generics, term);
         let arguments = nodes.unpack(arguments, Environment::new());
-        let terms = Terms::new(&declaration.generics, arguments, wanted.depth - 1)?;
+        let terms = Terms::new(&declaration.generics, arguments, wanted.depth - 1, logical_words)?;
         Ok(Open {
             wanted,
             term,
@@ -285,21 +304,31 @@ struct Terms<'b> {
     environment: Environment,
     left: mir::List<'b, Term<'b>>,
     depth: u32,
+    logical_words: bool,
 }
 
 impl<'b> Terms<'b> {
     ghost { from Rattle.layout.specs.Internal.Searching use LeadTo, StopAt };
 
     #[inline]
-    fn new(generics: &Generics<'b>, arguments: Environment, depth: u32) -> Result<Self, Error>
+    fn new(
+        generics: &Generics<'b>,
+        arguments: Environment,
+        depth: u32,
+        logical_words: bool,
+    ) -> Result<Self, Error>
         ensures values {
             (m : Meaning) (values : List Types.Concrete)
+            → m.program.target ≡ target_of logical_words
             → Agrees m arguments (map some values)
             → Relates result
                 (LeadTo m)
-                (environment_by x86_64 (part_of m.program depth) (generics_of generics.now) values)
+                (environment_by m.program.target (part_of m.program depth) (generics_of generics.now) values)
         }
-        ensures fields { IfOk result λ it. (it.environment ≡ arguments) × (it.depth ≡ depth) }
+        ensures fields {
+            IfOk result λ it.
+              (it.environment ≡ arguments) × (it.depth ≡ depth) × (it.logical_words ≡ logical_words)
+        }
     {
         if arguments.len() != generics.parameter_count {
             return Err(Error::Malformed);
@@ -308,6 +337,7 @@ impl<'b> Terms<'b> {
             environment: arguments,
             left: generics.terms.copy(),
             depth,
+            logical_words,
         })
     }
 
@@ -322,6 +352,7 @@ impl<'b> Terms<'b> {
               → StopAt m self.new result values
         }
         ensures depth { self.new.depth ≡ self.old.depth }
+        ensures mode { self.new.logical_words ≡ self.old.logical_words }
         ensures known { KnowsAll nodes.new self.new.environment }
         ensures witness { IfSome result λ it. Knows nodes.new it.0 }
         ensures closed { unknowns_in nodes.new ≡ unknowns_in nodes.old }
@@ -332,7 +363,7 @@ impl<'b> Terms<'b> {
                 continue;
             }
             let Term::Part(witness, index) = term else {
-                let value = build(nodes, &self.environment, &term);
+                let value = build(nodes, &self.environment, &term, self.logical_words);
                 self.environment.push(value);
                 continue;
             };

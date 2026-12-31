@@ -129,7 +129,8 @@ types-impl-Types-a-array-invariant_of-self known = record {
       let new = record known.fields_of-self.table { nodes = known.borrow-handle.new } in
       (has_meanings known.fields_of-self.items.now new
           known.ranges-returned-self-table-nodes.self-table-nodes-facts,
-        λ m (has, explains). known.invariant_of-self.invariant.1 m (has, (it.step.at m explains).0),
+        λ m (has, explains, on_target).
+          known.invariant_of-self.invariant.1 m (has, (it.step.at m explains).0, on_target),
         still_closed (Tends-grow it.step.keeps (it.closed refl))
           known.invariant_of-self.invariant.2);
 }
@@ -179,7 +180,7 @@ types-impl-Types-a-instantiate-invariant_of-self known = record {
       let new = record old { nodes = known.borrow-instantiate-2.new } in
       (has_meanings known.fields_of-self.items.now new
           known.ranges-returned-self-table-nodes.self-table-nodes-facts,
-        λ m fits. known.invariant_of-self.invariant.1 m (step_at old new it.step _ refl m fits).0,
+        λ m fits. known.invariant_of-self.invariant.1 m (step_at old new it.step _ refl m refl fits).0,
         still_closed (Tends-grow it.step.keeps it.closed) known.invariant_of-self.invariant.2);
 }
 
@@ -190,12 +191,13 @@ types-impl-Types-a-instantiate-returns known =
     rw known.end-self (
       learns_by_step old (record old { nodes = known.borrow-instantiate-2.new }) it.step _ refl
         (sym known.fields_of-self.is) (Tends-grow it.step.keeps it.closed)
-        λ m _ gives.
+        λ m fits gives.
           subst (Relates known.instantiate.result (Agrees m))
             (sym (
               instantiate_is m (generics_of known.args.generics.now)
                 (map (value_of m) known.args.arguments.now)))
             (gives (map (value_of m) known.args.arguments.now)
+              (rw (← known.is_logical.ensures.value) at fits.2)
               (known.environment_of-environment.ensures.agrees m)))
 
 pub types-impl-Types-a-layout-invariant_of-self :
@@ -211,10 +213,10 @@ types-impl-Types-a-layout-invariant_of-self known = record {
       let own = own_meaning _ noted.unshared noted.distinct meanings in
       (meanings,
         λ m fits.
-          let (before, step) = step_at old new it.step _ refl m fits in
+          let (before, step) = step_at old new it.step _ refl m it.mode fits in
           (step (known.invariant_of-self.invariant.1 m before)).0,
         still_closed
-          (it.tends (is_meant old new it.step _ refl own known.invariant_of-self.invariant.1))
+          (it.tends (is_meant old new it.step _ refl it.mode own known.invariant_of-self.invariant.1))
           known.invariant_of-self.invariant.2);
 }
 
@@ -229,7 +231,7 @@ types-impl-Types-a-layout-returns known =
         (has_meanings known.fields_of-self.items.now new known.note_acyclic.ensures.value) in
     rw known.end-self (
       learns_by_step old new it.step _ refl (sym known.fields_of-self.is)
-        (it.tends (is_meant old new it.step _ refl own known.invariant_of-self.invariant.1))
+        (it.tends (is_meant old new it.step _ refl it.mode own known.invariant_of-self.invariant.1))
         λ m fits step.
           let measures = (step (known.invariant_of-self.invariant.1 m fits)).1 in
           let Measured =
@@ -251,7 +253,7 @@ types-impl-Types-a-method-invariant_of-self known = record {
       let new = record old { nodes = known.borrow-method-2.new } in
       (has_meanings known.fields_of-self.items.now new
           known.ranges-returned-self-table-nodes.self-table-nodes-facts,
-        λ m fits. known.invariant_of-self.invariant.1 m (step_at old new it.step _ refl m fits).0,
+        λ m fits. known.invariant_of-self.invariant.1 m (step_at old new it.step _ refl m refl fits).0,
         still_closed (Tends-grow it.step.keeps it.closed) known.invariant_of-self.invariant.2);
 }
 
@@ -261,16 +263,35 @@ types-impl-Types-a-method-returns known =
     let old = known.fields_of-self.table in
     rw known.end-self (
       learns_by_step old (record old { nodes = known.borrow-method-2.new }) it.step _ refl
-        (sym known.fields_of-self.is) (Tends-grow it.step.keeps it.closed) λ _ _ gives. gives)
+        (sym known.fields_of-self.is) (Tends-grow it.step.keeps it.closed)
+        λ _ fits gives. gives (rw (← known.is_logical.ensures.value) at fits.2))
 
 pub types-impl-Types-a-new-invariant_of-result :
     goal.types-impl-Types-a-new-invariant_of-result-goal
 types-impl-Types-a-new-invariant_of-result known = record {
   invariant =
-      let it = known.with_capacity.ensures in
-      (has_meanings known.args.items.now known.with_capacity.result
+      let it = known.with_capacity_for.ensures in
+      (has_meanings known.args.items.now known.with_capacity_for.result
           λ _ _ found. absurd (not_none (rw it.nodes at found)),
-        λ m _. it.valid m,
+        λ m fits. it.valid m (rw it.mode at fits.2),
+        record {
+          known = rw it.nodes no_unknowns;
+          own = record {
+            each = rw it.entries (each_of_none _);
+            sized = rw it.entries (each_of_none _);
+            suited = rw it.entries (each_of_none _);
+          };
+        });
+}
+
+pub types-impl-Types-a-new_wasm32-invariant_of-result :
+    goal.types-impl-Types-a-new_wasm32-invariant_of-result-goal
+types-impl-Types-a-new_wasm32-invariant_of-result known = record {
+  invariant =
+      let it = known.with_capacity_for.ensures in
+      (has_meanings known.args.items.now known.with_capacity_for.result
+          λ _ _ found. absurd (not_none (rw it.nodes at found)),
+        λ m fits. it.valid m (rw it.mode at fits.2),
         record {
           known = rw it.nodes no_unknowns;
           own = record {
@@ -339,7 +360,7 @@ types-impl-Types-a-part-invariant_of-self known = record {
       let new = record old { nodes = known.borrow-part-2.new } in
       (has_meanings known.fields_of-self.items.now new
           known.ranges-returned-self-table-nodes.self-table-nodes-facts,
-        λ m fits. known.invariant_of-self.invariant.1 m (step_at old new it.step _ refl m fits).0,
+        λ m fits. known.invariant_of-self.invariant.1 m (step_at old new it.step _ refl m refl fits).0,
         still_closed (Tends-grow it.step.keeps it.closed) known.invariant_of-self.invariant.2);
 }
 
@@ -349,7 +370,8 @@ types-impl-Types-a-part-returns known =
     let old = known.fields_of-self.table in
     rw known.end-self (
       learns_by_step old (record old { nodes = known.borrow-part-2.new }) it.step _ refl
-        (sym known.fields_of-self.is) (Tends-grow it.step.keeps it.closed) λ _ _ gives. gives)
+        (sym known.fields_of-self.is) (Tends-grow it.step.keeps it.closed)
+        λ _ fits gives. gives (rw (← known.is_logical.ensures.value) at fits.2))
 
 pub types-impl-Types-a-show-returns : goal.types-impl-Types-a-show-returns-goal
 types-impl-Types-a-show-returns known =
@@ -363,7 +385,8 @@ types-impl-Types-a-simd-invariant_of-self known = record {
       let new = record known.fields_of-self.table { nodes = known.borrow-handle.new } in
       (has_meanings known.fields_of-self.items.now new
           known.ranges-returned-self-table-nodes.self-table-nodes-facts,
-        λ m (has, explains). known.invariant_of-self.invariant.1 m (has, (it.step.at m explains).0),
+        λ m (has, explains, on_target).
+          known.invariant_of-self.invariant.1 m (has, (it.step.at m explains).0, on_target),
         still_closed (Tends-grow it.step.keeps (it.closed refl))
           known.invariant_of-self.invariant.2);
 }

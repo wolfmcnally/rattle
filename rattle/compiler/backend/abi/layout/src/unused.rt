@@ -14,7 +14,10 @@ pub(crate) fn unused_terms(generics: &Generics<'_>, wanted: TermIndex) -> Vec<bo
     }
 
     let first = generics.parameter_count as usize;
-    let mut unused = vec![true; first + terms.len()];
+    let Some(total) = first.checked_add(terms.len()) else {
+        base::table_is_full();
+    };
+    let mut unused = vec![true; total];
     use_index(&mut unused, wanted);
 
     for position in (0..terms.len()).rev() {

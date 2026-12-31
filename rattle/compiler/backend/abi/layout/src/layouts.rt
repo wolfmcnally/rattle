@@ -61,6 +61,7 @@ pub struct Layouts<'a> {
     table: Table<'a>,
     /// The handles that have been terms, and so needn't be laid out again.
     seen: Vec<bool>,
+    ghost is_x86_64: { table.kept.memo.logical_words ≡ true },
 }
 
 /// A type whose layout a `Layouts` knows.
@@ -121,6 +122,26 @@ impl<'a> Layouts<'a> {
         );
         layouts.load(generics, items)?;
         Ok(layouts)
+    }
+
+    /// Whether laying out a function's terms under `wasm32` exhausts the held-type budget.
+    #[partial]
+    pub fn wasm32_gave_up<S: Items<'a>>(
+        generics: &Generics<'_>,
+        items: &mut S,
+    ) -> Result<bool, Missing>
+        ensures precedes { S-Items.source.precedes items.old items.new }
+    {
+        let terms = generics
+            .terms
+            .len()
+            .saturating_add(generics.parameter_count as usize);
+        let mut environment = Environment::with_capacity(terms);
+        let mut table: Table<'a> = Table::with_capacity_for(terms, false);
+        let mut seen = Vec::new();
+        add_parameters(&mut table.nodes, &mut environment, generics.parameter_count);
+        add_terms(items, &mut table, &mut seen, &mut environment, &generics.terms)?;
+        Ok(table.budget.has_run_out)
     }
 
     /// Has no item's terms yet, and room for about this many.
@@ -596,10 +617,11 @@ fn add_terms<'a, 'b, S: Lookup<'a>>(
     terms: &List<'b, Term<'b>>,
 ) -> Result<bool, Missing>
     requires { KnowsAll table.old.nodes environment.old }
-    ensures {
+    ensures value {
         TableStep S-Lookup.source behind items.old items.new table.old table.new
           λ m. IfOk result (AddsTerms m terms.now environment.old environment.new)
     }
+    ensures mode { table.new.kept.memo.logical_words ≡ table.old.kept.memo.logical_words }
 {
     let mut are_known = true;
     for term in terms.copy() {
@@ -624,8 +646,15 @@ fn add_term<'a, S: Lookup<'a>>(
           λ m. IfOk result (AddsTerms m [ term.now ] environment.old environment.new)
     }
     ensures known { OnOk result (KnowsAll table.new.nodes environment.new) }
+    ensures mode { table.new.kept.memo.logical_words ≡ table.old.kept.memo.logical_words }
 {
-    let outcome = evaluate(items, &mut table.nodes, environment, term);
+    let outcome = evaluate(
+        items,
+        &mut table.nodes,
+        environment,
+        term,
+        table.kept.is_logical(),
+    );
     let Some(value) = unless_missing(outcome)? else {
         // A later term may not depend on this one's value.
         let index = environment.len();
@@ -653,6 +682,7 @@ fn lay_out_once<'a, S: Lookup<'a>>(
         IsMeant S-Lookup.source behind items.new table.old table.new
         → Stays table.old.kept.memo table.new.kept.memo
     }
+    ensures mode { table.new.kept.memo.logical_words ≡ table.old.kept.memo.logical_words }
     ensures places { KeepPlaces table.old.kept.shared table.new.kept.shared }
 {
     if is_marked(seen, value.index) {
@@ -667,8 +697,19 @@ fn lay_out_once<'a, S: Lookup<'a>>(
 }
 
 fn mark(marks: &mut Vec<bool>, index: u32) {
-    if marks.len() <= index as usize {
-        marks.resize(2 * index as usize + 1, false);
+    let at = index as usize;
+    if marks.len() <= at {
+        let Some(next) = at.checked_add(1) else {
+            base::table_is_full();
+        };
+        let grown = match at.checked_mul(2) {
+            Some(doubled) => match doubled.checked_add(1) {
+                Some(size) => size,
+                None => next,
+            },
+            None => next,
+        };
+        marks.resize(grown, false);
     }
-    marks[index as usize] = true;
+    marks[at] = true;
 }

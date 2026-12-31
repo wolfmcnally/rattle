@@ -5,7 +5,7 @@
 
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌
 from Rattle.layout.specs.Errors use IsDefinite
-from Rattle.layout.specs.Handles use Meaning, value_of
+from Rattle.layout.specs.Handles use Meaning, target_of, value_of
 from Rattle.layout.specs.Internal.Lookups use entry_for, shape_in
 from Rattle.layout.specs.Internal.Memos use
     FixedItems, HasContents, HasShape, Includes, IsMeant, IsRight, IsValid, behind
@@ -56,8 +56,8 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 pub has_meanings : (items : FixedItems) (table : Table (Bor Item))
     → IsAcyclic table.nodes
     → HasMeanings (known_of items table)
-has_meanings _ table acyclic program is_x86_64 =
-    let it = has_meaning table.nodes acyclic program is_x86_64 λ _. a_const 0 in (it.0, it.1, it.2)
+has_meanings _ table acyclic program _ =
+    let it = has_meaning table.nodes acyclic program λ _. a_const 0 in (it.0, it.1, it.2)
 
 -- ---- The meaning in which the items are all that is declared
 
@@ -74,9 +74,13 @@ pub own_meaning : (known : Known)
     → HasMeanings known
     → OwnMeaning known
 own_meaning known unshared distinct has =
-    let own = own_program known.items unshared distinct in
-    let (m, same, explains) = has own.program own.is_x86_64 in
-    record { meaning = m; fits = (rw same own.includes, explains); types = rw same own.types }
+    let own = own_program (target_of known.memo.logical_words) known.items unshared distinct in
+    let (m, same, explains) = has own.program own.is_target in
+    record {
+      meaning = m;
+      fits = (rw same own.includes, explains, ap (λ p. p.target) same ∙ own.is_target);
+      types = rw same own.types;
+    }
 
 mod _ (known : Known) (own : OwnMeaning known)
     (right : Each (IsRight own.meaning) known.memo.entries) (ty : Concrete)
@@ -102,6 +106,7 @@ pub learns_nothing :
     {P : Meaning → Type 0} {known : Known} → ((m : Meaning) → P m) → Learns known known P
 learns_nothing holds = record {
   items = refl;
+  mode = refl;
   owns = λ _ it. it;
   laid_out = λ _ it. it;
   shows = λ _ _ it. it;
@@ -182,22 +187,26 @@ mod _ {before after : Unshared} {P : Meaning → Type 0} (old new : Table (Bor I
     (step : Step unshared_source before after old.nodes new.nodes P) (items : FixedItems)
     (same : before.map.now ≡ items) where
   pub step_at :
-      (m : Meaning) → IsMeaningOf m (known_of items new) → IsMeaningOf m (known_of items old) × P m
-  step_at m (has, explains) =
+      (m : Meaning)
+      → new.kept.memo.logical_words ≡ old.kept.memo.logical_words
+      → IsMeaningOf m (known_of items new)
+      → IsMeaningOf m (known_of items old) × P m
+  step_at m same_mode (has, explains, on_target) =
       let it = step.at m (subst (Includes m.program) (sym same ∙ step.precedes) has) explains in
-      ((has, it.0), it.1)
+      ((has, it.0, on_target ∙ ap target_of same_mode), it.1)
 
   pub is_meant :
-      OwnMeaning (known_of items new)
+      new.kept.memo.logical_words ≡ old.kept.memo.logical_words
+      → OwnMeaning (known_of items new)
       → ((m : Meaning)
           → IsMeaningOf m (known_of items old)
-          → IsValid behind m old.kept.memo.entries old.kept.shared)
+          → IsValid behind m old.kept.memo old.kept.shared)
       → IsMeant unshared_source behind after old new
-  is_meant own valid = record {
+  is_meant same_mode own valid = record {
     meaning = own.meaning;
     is_in = subst (Includes own.meaning.program) (sym same ∙ step.precedes) own.fits.0;
     explains = own.fits.1;
-    valid = valid own.meaning (step_at own.meaning own.fits).0;
+    valid = valid own.meaning (step_at own.meaning same_mode own.fits).0;
   }
 
   pub learns_by_step : {Q : Meaning → Type 0} {known : Known}
@@ -209,12 +218,13 @@ mod _ {before after : Unshared} {P : Meaning → Type 0} (old new : Table (Bor I
       subst (λ it. Learns it (known_of items new) Q) is
         (record {
           items = refl;
+          mode = tends.stays.mode;
           owns = λ _. still_knows step.keeps;
           laid_out = still_laid_out tends.stays;
           shows = still_shows items old new step.keeps;
           sizes = still_has_size tends.stays;
           shapes = still_has_shape tends.stays;
-          at = λ m fits. let it = step_at m fits in (it.0, follows m it.0 it.1);
+          at = λ m fits. let it = step_at m tends.stays.mode fits in (it.0, follows m it.0 it.1);
         })
 
 pub learns_by_growth :
@@ -227,10 +237,13 @@ learns_by_growth {P} {items} old new grows is same =
     subst (λ it. Learns it (known_of items new) P) is
       (record {
         items = refl;
+        mode = ap (λ it. it.logical_words) same;
         owns = λ _. still_knows grows.keeps;
         laid_out = λ _ it. rw same it;
         shows = still_shows items old new grows.keeps;
         sizes = λ _ _ it. rw same it;
         shapes = λ _ _ it. rw same it;
-        at = λ m (has, explains). let it = grows.at m explains in ((has, it.0), it.1);
+        at = λ m (has, explains, on_target).
+            let it = grows.at m explains in
+            ((has, it.0, rw same at on_target), it.1);
       })

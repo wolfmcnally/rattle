@@ -3,7 +3,7 @@
 
 use super::{Image, Kind, ResultOf, align, need};
 use base::ItemId;
-use wasm_layout::{Concrete, Environment, Shape};
+use layout::{Concrete, Environment, Shape};
 use mir::{Constant, Declaration, Generics};
 
 impl<'a> Image<'a> {
@@ -81,7 +81,7 @@ impl<'a> Image<'a> {
             };
             let g = Generics { parameter_count: 0, terms };
             let env = need(self.types.instantiate(&g, &[]))?;
-            let kind = self.kind(need(env.resolve(ty))?)?;
+            let kind = self.kind(need(env.resolve_wasm32(ty))?)?;
             let base = self.reserve(kind.size, kind.align)?;
             self.addresses.insert(id, (base, kind.size));
             self.initialize(&env, base, kind, value)?;
@@ -95,10 +95,10 @@ impl<'a> Image<'a> {
     fn initialize(&mut self, env: &Environment, at: u32, kind: Kind, c: Constant<'_>) -> ResultOf<()> {
         match c {
             Constant::Scalar(ty, bits) => {
-                if bits == 0 && matches!(self.view(kind.ty)?, wasm_layout::View::MaybeUninit(_)) {
+                if bits == 0 && matches!(self.view(kind.ty)?, layout::View::MaybeUninit(_)) {
                     return Ok(());
                 }
-                if Concrete::wide_word(ty, bits) || kind.size > 16 || need(env.resolve(ty))? != kind.ty {
+                if Concrete::wide_word(ty, bits) || kind.size > 16 || need(env.resolve_wasm32(ty))? != kind.ty {
                     return Err("invalid scalar initializer".into());
                 }
                 self.write(at, &bits.to_le_bytes()[..kind.size as usize])?;
@@ -118,7 +118,7 @@ impl<'a> Image<'a> {
             }
             Constant::Aggregate(ty, variant, fields) => {
                 let shape = self.shape(kind.ty)?;
-                if need(env.resolve(ty))? != kind.ty || shape.field_count(variant) != Some(fields.len() as u64) {
+                if need(env.resolve_wasm32(ty))? != kind.ty || shape.field_count(variant) != Some(fields.len() as u64) {
                     return Err("aggregate initializer".into());
                 }
                 if let Some(bytes) = fields.as_bytes() {
@@ -141,7 +141,7 @@ impl<'a> Image<'a> {
                 }
             }
             Constant::Repeat(ty, length, element) => {
-                if need(env.resolve(ty))? != kind.ty || self.shape(kind.ty)?.field_count(0) != Some(length) {
+                if need(env.resolve_wasm32(ty))? != kind.ty || self.shape(kind.ty)?.field_count(0) != Some(length) {
                     return Err("repeated initializer".into());
                 }
                 if length > 0 && kind.size != 0 {

@@ -9,6 +9,7 @@ use Rattle.goal_lemmas.specs.Bridge {𝓁} as bridge
 from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
 use Rattle.goal_lemmas.specs.Loops as loops
 use Rattle.layout.crate.needs {𝓁} as goal
+from Rattle.layout.specs.Handles use target_of
 from Rattle.layout.specs.Internal.Variants use
     AreArranged, CarriesOut, as_case, cases_in, end_of_variant, first_align_in, guests_of,
     hosted_by, hosted_plan, in_front, plan_with, tags_in_front
@@ -35,14 +36,14 @@ from RattleLanguage.Layout.Scalars use niche
 from RattleLanguage.Options use bind
 from RattleLanguage.Proofs.Usable.Lists use in_map, last_best_is_member
 from RattleLanguage.Proofs.Usable.TagInFront use tag_size_is_valid
-from RattleLanguage.Target use x86_64
+from RattleLanguage.Target use Target, x86_64
 from RattleLemmas.Proofs.Rules use bounds, common_steps, elements
 from RattleLists.Cases use same_some
 from RattleUsable.Conditions use are_distinct
 from native.Bool use ltb
-from native.List use length, length-map
+from native.List use drop_of_length-le, length, length-map
 from std.Bool use cond, false, true
-from std.List use List, append_assoc, map, ◌++◌, ◌∷◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub third_party-enum_layout-arrange-all_fit_beside-fits_beside-requires :
@@ -71,18 +72,26 @@ third_party-enum_layout-arrange-all_fit_beside-loop-variant-preserved known =
       loops.counted_item variant-loop variant-same variant-steps known.in-Some.field-0.now in
     loops.counted_step variant-loop variant-steps (grind (usual, entry_fields, common_steps))
 
-abbrev IsInFront : (old new : List Variant) → Plan → (size : ℕ) → Type 0
-IsInFront old new plan size =
-    CarriesOut (with_tag_in_front x86_64 (cases_in old) size) old new plan
-    × (are_distinct (tags_in_front size (cases_in old)) ≡ true)
+abbrev IsInFront : Target → (old new : List Variant) → Plan → (size : ℕ) → Type 0
+IsInFront target old new plan size =
+    CarriesOut (with_tag_in_front target (cases_in old) size) old new plan
+    × (are_distinct (tags_in_front target size (cases_in old)) ≡ true)
+
+pub third_party-enum_layout-arrange-arrange-returns :
+    goal.third_party-enum_layout-arrange-arrange-returns-goal
+third_party-enum_layout-arrange-arrange-returns known =
+    let target = target_of known.args.logical_words in
+    let plan = known.with_tag_in_niche-in_niche.ensures.plan target in
+    grind (usual, entry_fields, common_steps, plan)
 
 pub third_party-enum_layout-arrange-arrange-put_tag_in_front-plain-requires-clause-size :
     goal.third_party-enum_layout-arrange-arrange-put_tag_in_front-plain-requires-clause-size-goal
 third_party-enum_layout-arrange-arrange-put_tag_in_front-plain-requires-clause-size known =
-    let size : known.tag_size-size.result ≡ tag_size x86_64 (cases_in known.args.variants.old) =
+    let target = target_of known.args.logical_words in
+    let size : known.tag_size-size.result ≡ tag_size target (cases_in known.args.variants.old) =
       cc in
     rw size (
-      tag_size_is_valid x86_64 _
+      tag_size_is_valid target _
         (from_fields known.args.variants.old known.requires.prepared known.requires.fields))
 
 pub third_party-enum_layout-arrange-count_present-loop-variant-preserved :
@@ -138,9 +147,14 @@ third_party-enum_layout-arrange-discriminant_bounds-loop-variant-preserved known
     loops.counted_step variant-loop variant-steps
       let item = item_is known.args.variants.now variant-loop.index variant-item variant-test in
         past_item variant-holds item λ rest before.
-          let same =
-            discriminants_skip (known.requires _ item.member) rest known.if-not-inhabited.is in
-          (omega (ap (largest negative_part) same), omega (ap (largest positive_part) same))
+          (λ target.
+              let same =
+                discriminants_skip (known.requires _ item.member) rest target known.if-not-inhabited.is in
+              omega (before.0 target, ap (largest negative_part) same),
+            λ target.
+              let same =
+                discriminants_skip (known.requires _ item.member) rest target known.if-not-inhabited.is in
+              omega (before.1 target, ap (largest positive_part) same))
 
 pub third_party-enum_layout-arrange-discriminant_bounds-loop-variant-preserved-2 : ⦃hidden-0 : id-IdVec-read-Hidden⦄
     → goal.third_party-enum_layout-arrange-discriminant_bounds-loop-variant-preserved-2-goal
@@ -162,10 +176,14 @@ third_party-enum_layout-arrange-discriminant_bounds-loop-variant-preserved-2 kno
             refl in
           let below = ap (λ it. negative_part (integer_of it)) exact in
           let above = ap (λ it. positive_part (integer_of it)) exact in
-          let same =
-            discriminants_keep (known.requires _ item.member) rest known.if-not-inhabited.is in
-          (grind (usual, ap (largest negative_part) same),
-            grind (usual, ap (largest positive_part) same))
+          (λ target.
+              let same =
+                discriminants_keep (known.requires _ item.member) rest target known.if-not-inhabited.is in
+              grind (usual, before.0 target, ap (largest negative_part) same),
+            λ target.
+              let same =
+                discriminants_keep (known.requires _ item.member) rest target known.if-not-inhabited.is in
+              grind (usual, before.1 target, ap (largest positive_part) same))
 
 pub third_party-enum_layout-arrange-first_present-returns-then-not-is_absent :
     goal.third_party-enum_layout-arrange-first_present-returns-then-not-is_absent-goal
@@ -414,9 +432,11 @@ third_party-enum_layout-arrange-last_largest-returns known = grind (usual, entry
 pub third_party-enum_layout-arrange-put_tag_in_front-longest_gap-gap-requires-clause-used :
     goal.third_party-enum_layout-arrange-put_tag_in_front-longest_gap-gap-requires-clause-used-goal
 third_party-enum_layout-arrange-put_tag_in_front-longest_gap-gap-requires-clause-used known =
+    let target = target_of known.args.logical_words in
     let cases = cases_in known.args.variants.old in
-    let used : known.as_slice-2.result.now ≡ tags_in_front known.args.size cases = cc in
-    rw used (tags_are_small known.args.size cases)
+    let used : known.as_slice-2.result.now ≡ tags_in_front target known.args.size cases =
+      cc (known.used_tags.ensures.value target) in
+    rw used (tags_are_small target known.args.size cases)
 
 pub third_party-enum_layout-arrange-put_tag_in_front-follow-requires-clause-fits :
     goal.third_party-enum_layout-arrange-put_tag_in_front-follow-requires-clause-fits-goal
@@ -434,9 +454,11 @@ third_party-enum_layout-arrange-put_tag_in_front-variants_end-requires known = r
 pub third_party-enum_layout-arrange-put_tag_in_front-padded-requires-clause-fits :
     goal.third_party-enum_layout-arrange-put_tag_in_front-padded-requires-clause-fits-goal
 third_party-enum_layout-arrange-put_tag_in_front-padded-requires-clause-fits known =
+    let target = target_of known.args.logical_words in
     let align : known.max-align.result ≡ max known.args.size
-          (cases_align x86_64 (cases_in known.args.variants.old)) =
-      grind (usual, ap (λ it. cases_align x86_64 (cases_in it)) known.as_slice-3.ensures.value) in
+          (cases_align target (cases_in known.args.variants.old)) =
+      grind (usual, known.variants_align.ensures.value target,
+        ap (λ it. cases_align target (cases_in it)) known.as_slice-3.ensures.value) in
     let end : known.max-end.result ≡ max known.args.size
           (largest end_of_variant known.borrow-follow.new) =
       grind (usual, ap (largest end_of_variant) known.as_slice-4.ensures.value) in
@@ -447,6 +469,7 @@ third_party-enum_layout-arrange-put_tag_in_front-padded-requires-clause-fits kno
 
 pub third_party-enum_layout-arrange-put_tag_in_front-returns : goal.third_party-enum_layout-arrange-put_tag_in_front-returns-goal
 third_party-enum_layout-arrange-put_tag_in_front-returns known =
+    let target = target_of known.args.logical_words in
     let cases = cases_in known.args.variants.old in
     let size = known.args.size in
     let arranged : AreArranged (in_front size) cases known.args.variants.old
@@ -454,15 +477,18 @@ third_party-enum_layout-arrange-put_tag_in_front-returns known =
       rw known.new.ensures.value at (
         (simp (known.end-used, known.end-variants) at
           (bridge.beside known.args.used.new known.follow.ensures.value)).0) in
-    let wanted = with_tag_in_front x86_64 cases size in
-    let used : known.as_slice-2.result.now ≡ tags_in_front size cases = cc in
+    let wanted = with_tag_in_front target cases size in
+    let used : known.as_slice-2.result.now ≡ tags_in_front target size cases =
+      cc (known.used_tags.ensures.value target) in
     let gap =
       subst
         (λ it.
           (niche_of known.in_ok-gap.field-0 ≡ niche (range 0 size) (longest_gap (256 ^ size) it))
           × (are_distinct it ≡ true))
         used (rw known.in_ok-gap.is at known.longest_gap-gap.ensures.value) in
-    let align : known.max-align.result ≡ wanted.align = cc in
+    let align : known.max-align.result ≡ wanted.align =
+      grind (usual, known.variants_align.ensures.value target,
+        ap (λ it. cases_align target (cases_in it)) known.as_slice-3.ensures.value) in
     bridge.but known.args.used.new (
       simp (known.end-used, known.end-variants)
         (let end_of_case =
@@ -528,12 +554,12 @@ third_party-enum_layout-arrange-used_tags-loop-variant-preserved known =
       loops.counted_item variant-loop variant-same variant-steps known.in-Some.field-0.now in
     loops.counted_step variant-loop variant-steps
       let item = item_is known.args.variants.now variant-loop.index variant-item variant-test in
-        past_item variant-holds item λ rest before.
+        past_item variant-holds item λ rest before target.
           ap (λ it. known.loop-variant.used ++ map (λ n. modulo n (256 ^ known.args.size)) it)
             (sym (
-              discriminants_skip (known.requires.prepared _ item.member) rest
+              discriminants_skip (known.requires.prepared _ item.member) rest target
                 known.if-not-inhabited.is))
-          ∙ before
+          ∙ before target
 
 pub third_party-enum_layout-arrange-used_tags-loop-variant-preserved-2 :
     ⦃hidden-0 : id-IdVec-read-Hidden⦄ → goal.third_party-enum_layout-arrange-used_tags-loop-variant-preserved-2-goal
@@ -549,13 +575,13 @@ third_party-enum_layout-arrange-used_tags-loop-variant-preserved-2 known =
       loops.counted_item variant-loop variant-same variant-steps known.in-Some.field-0.now in
     loops.counted_step variant-loop variant-steps
       let item = item_is known.args.variants.now variant-loop.index variant-item variant-test in
-        past_item variant-holds item λ rest before.
+        past_item variant-holds item λ rest before target.
           let kept =
             ap (λ it. known.loop-variant.used ++ map (λ n. modulo n (256 ^ known.args.size)) it)
               (sym (
-                discriminants_keep (known.requires.prepared _ item.member) rest
+                discriminants_keep (known.requires.prepared _ item.member) rest target
                   known.if-not-inhabited.is))
-            ∙ before in
+            ∙ before target in
           let exact : known.in-Some.field-0.now.discriminant
               ≡ known.in-Some.field-0.now.discriminant =
             refl in
@@ -566,7 +592,15 @@ third_party-enum_layout-arrange-used_tags-loop-variant-preserved-2 known =
 
 pub third_party-enum_layout-arrange-used_tags-returns :
     ⦃hidden-0 : id-IdVec-read-Hidden⦄ → goal.third_party-enum_layout-arrange-used_tags-returns-goal
-third_party-enum_layout-arrange-used_tags-returns known = search (bounds, entry_fields)
+third_party-enum_layout-arrange-used_tags-returns known =
+    let variant-same : known.into_iter.result ≡ known.args.variants.now = grind_qf in
+    let variant-loop = known.loop-variant.invariant in
+    let variant-steps : known.loop-variant.variant-iterator ≡ [] =
+      (rw known.in-None.is at known.next.ensures.value.lower).0 in
+    let variant-end = loops.counted_ended variant-loop variant-same variant-steps in
+    λ target.
+      let empty = drop_of_length-le known.args.variants.now {i = variant-loop.index} omega in
+      rw (known.end-used, ← variant-loop.holds.holds target, empty, append-nil)
 
 pub third_party-enum_layout-arrange-variants_align-loop-variant-preserved :
     goal.third_party-enum_layout-arrange-variants_align-loop-variant-preserved-goal
@@ -582,7 +616,7 @@ third_party-enum_layout-arrange-variants_align-loop-variant-preserved known =
       loops.counted_item variant-loop variant-same variant-steps known.in-Some.field-0.now in
     loops.counted_step variant-loop variant-steps
       let item = item_is known.args.variants.now variant-loop.index variant-item variant-test in
-        past_item variant-holds item λ _ before. grind usual
+        past_item variant-holds item λ _ before target. grind (usual, before target)
 
 pub third_party-enum_layout-arrange-variants_end-fields_end-requires : goal.third_party-enum_layout-arrange-variants_end-fields_end-requires-goal
 third_party-enum_layout-arrange-variants_end-fields_end-requires known =
@@ -610,7 +644,7 @@ third_party-enum_layout-arrange-variants_end-loop-variant-preserved known =
 pub third_party-enum_layout-arrange-with_no_tag-padded-size-requires-clause-fits :
     goal.third_party-enum_layout-arrange-with_no_tag-padded-size-requires-clause-fits-goal
 third_party-enum_layout-arrange-with_no_tag-padded-size-requires-clause-fits known =
-    rw (known.largest_size.ensures.value, known.variants_align-align.ensures.value)
+    rw (known.largest_size.ensures.value, known.variants_align-align.ensures.value x86_64)
       (largest_pads known.args.variants.now known.requires.prepared known.requires.fields)
 
 pub third_party-enum_layout-arrange-with_tag_in_niche-padded-size-requires-clause-fits :
@@ -618,7 +652,7 @@ pub third_party-enum_layout-arrange-with_tag_in_niche-padded-size-requires-claus
 third_party-enum_layout-arrange-with_tag_in_niche-padded-size-requires-clause-fits known =
     let cases = cases_in known.args.variants.now in
     let member = last_best_is_member _ cases _ known.last_largest-host.ensures.value in
-    rw known.variants_align-align.ensures.value
+    rw (known.variants_align-align.ensures.value x86_64)
       (host_pads known.args.variants.now known.requires.prepared known.requires.fields _ member)
 
 pub third_party-enum_layout-arrange-with_tag_in_niche-guests_of-guests-requires-clause-some_guest :
@@ -647,19 +681,19 @@ pub third_party-enum_layout-arrange-with_tag_in_niche-returns-clause-fits :
 third_party-enum_layout-arrange-with_tag_in_niche-returns-clause-fits known =
     let cases = cases_in known.args.variants.now in
     let host = as_case known.last_largest-host.result.now in
-    let align = known.variants_align-align.ensures.value in
+    let align = known.variants_align-align.ensures.value x86_64 in
     let size = known.padded-size.ensures.value ∙ ap (round_up host.size) align in
     let same : hosted_plan cases host.index known.padded-size.result host.niche
           (range known.guests_of-guests.result.0 known.guests_of-guests.result.1)
           known.variants_align-align.result
-        ≡ hosted_by cases host =
+        ≡ hosted_by x86_64 cases host =
       λ i.
         hosted_plan cases host.index (size i) host.niche (known.guests_of-guests.ensures.value i)
           (align i) in
     let plan =
       known.hosted.ensures.plan
       ∙ same
-      ∙ ap (λ it. bind it (hosted_by cases)) (sym known.last_largest-host.ensures.value) in
+      ∙ ap (λ it. bind it (hosted_by x86_64 cases)) (sym known.last_largest-host.ensures.value) in
     let member = last_best_is_member _ cases _ known.last_largest-host.ensures.value in
     let small =
       host_pads known.args.variants.now known.requires.prepared known.requires.fields _ member in
@@ -669,20 +703,20 @@ third_party-enum_layout-arrange-with_tag_in_niche-returns-clause-fits known =
 
 pub third_party-enum_layout-arrange-with_tag_in_niche-returns-clause-plan :
     goal.third_party-enum_layout-arrange-with_tag_in_niche-returns-clause-plan-goal
-third_party-enum_layout-arrange-with_tag_in_niche-returns-clause-plan known =
+third_party-enum_layout-arrange-with_tag_in_niche-returns-clause-plan known = λ target.
     let cases = cases_in known.args.variants.now in
     let host = as_case known.last_largest-host.result.now in
-    let align = known.variants_align-align.ensures.value in
+    let align = known.variants_align-align.ensures.value target in
     let size = known.padded-size.ensures.value ∙ ap (round_up host.size) align in
     let same : hosted_plan cases host.index known.padded-size.result host.niche
           (range known.guests_of-guests.result.0 known.guests_of-guests.result.1)
           known.variants_align-align.result
-        ≡ hosted_by cases host =
+        ≡ hosted_by target cases host =
       λ i.
         hosted_plan cases host.index (size i) host.niche (known.guests_of-guests.ensures.value i)
           (align i) in
     let plan =
       known.hosted.ensures.plan
       ∙ same
-      ∙ ap (λ it. bind it (hosted_by cases)) (sym known.last_largest-host.ensures.value) in
+      ∙ ap (λ it. bind it (hosted_by target cases)) (sym known.last_largest-host.ensures.value) in
     plan

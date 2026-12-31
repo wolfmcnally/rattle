@@ -35,7 +35,8 @@ from RattleLanguage.Proofs.Usable.Numbers use
     round_up_is_multiple, small_power, tag_size_is_power, tag_size_is_small
 from RattleLanguage.Proofs.Usable.TagInNiche use tag_in_niche_works
 from RattleLanguage.Syntax use IntTy, Repr
-from RattleLanguage.Target use max_align, max_type_size, x86_64
+from Rattle.layout.specs.Internal.Variants use is_supported_repr_on
+from RattleLanguage.Target use PointerSize, Target, max_align, max_type_size, x86_64
 from RattleLanguage.Value use width
 from RattleLemmas.Options use IfSome
 from RattleUsable.Conditions use
@@ -69,15 +70,28 @@ pub array_extent_is_aligned :
 array_extent_is_aligned _ zero aligned = aligned
 array_extent_is_aligned _ (suc _) aligned = aligned
 
-pub least_is_aligned : (repr : Repr) → is_supported_repr repr ≡ true → repr.align ≤ max_align x86_64
-least_is_aligned repr supported =
-    let divides : max_align x86_64 % repr.align ≡ 0 = grind_qf only supported in
-    le_of_dvd omega (dvd_of_mod-eq-zero repr.align divides)
+pub least_is_aligned :
+    (target : Target) (repr : Repr) → is_supported_repr_on target repr ≡ true → repr.align ≤ max_align x86_64
+least_is_aligned target repr supported =
+    let divides : max_align target % repr.align ≡ 0 = grind_qf only supported in
+    let pos_max : 0 < max_align target =
+      elim target.pointer_size
+        as (λ p. 0 < 256 ^ (elim p [ PointerSize.bits32 ↦ 4 | PointerSize.bits64 ↦ 8 ]) / 4) [
+        | PointerSize.bits32 ↦ omega
+        | PointerSize.bits64 ↦ omega
+      ] in
+    let bound : max_align target ≤ max_align x86_64 =
+      elim target.pointer_size
+        as (λ p. 256 ^ (elim p [ PointerSize.bits32 ↦ 4 | PointerSize.bits64 ↦ 8 ]) / 4 ≤ max_align x86_64) [
+        | PointerSize.bits32 ↦ omega
+        | PointerSize.bits64 ↦ omega
+      ] in
+    omega only (le_of_dvd pos_max (dvd_of_mod-eq-zero repr.align divides), bound)
 
 abbrev better : maybe.Option Rules.Plan → Rules.Plan → (Rules.Plan → Bool) → Rules.Plan
 better found plain P = elim found [ some other ↦ cond (P other) other plain | none ↦ plain ]
 
-mod _ (repr : Repr) (extents : List (List Extent)) (least : repr.align ≤ max_align x86_64)
+mod _ (target : Target) (repr : Repr) (extents : List (List Extent)) (least : repr.align ≤ max_align x86_64)
     (aligned : Each (Each IsAligned) extents) where
   abbrev all_cases : List Case
   all_cases = cases_from repr 0 extents
@@ -90,13 +104,13 @@ mod _ (repr : Repr) (extents : List (List Extent)) (least : repr.align ≤ max_a
           largest_is_least (λ (it : Extent). it.align) (max_align x86_64) own
             (aligned own (index, is_own))))
 
-  all_are_aligned : cases_align x86_64 all_cases ≤ max_align x86_64
+  all_are_aligned : cases_align target all_cases ≤ max_align x86_64
   all_are_aligned = omega only (
       largest_is_least (λ (case : Case). case.align) (max_align x86_64) all_cases cases_are_aligned)
 
   in_niche_is_aligned :
       (found : maybe.Option Rules.Plan) (plain : Rules.Plan) (P : Rules.Plan → Bool)
-      → with_tag_in_niche x86_64 all_cases ≡ found
+      → with_tag_in_niche target all_cases ≡ found
       → plain.align ≤ max_align x86_64
       → (better found plain P).align ≤ max_align x86_64
   in_niche_is_aligned none _ _ _ small = small
@@ -109,24 +123,26 @@ mod _ (repr : Repr) (extents : List (List Extent)) (least : repr.align ≤ max_a
         ]
       ]
 
-  by_tag : (tag : maybe.Option IntTy) → (plan_by_tag all_cases tag).align ≤ max_align x86_64
-  by_tag (some _) = omega only all_are_aligned
+  by_tag : (tag : maybe.Option IntTy) → (plan_by_tag target all_cases tag).align ≤ max_align x86_64
+  by_tag (some ty) = grind only all_are_aligned
   by_tag none =
-      let plain = with_tag_in_front x86_64 all_cases (tag_size x86_64 all_cases) in
+      let plain = with_tag_in_front target all_cases (tag_size target all_cases) in
       let wins = λ (other : Rules.Plan). beats other plain in
-      let best = better (with_tag_in_niche x86_64 all_cases) plain wins in
+      let best = better (with_tag_in_niche target all_cases) plain wins in
+      let tag_small : tag_size target all_cases ≤ 8 =
+        grind_qf only in
       elim (leb (length (present all_cases)) 1)
-        as (λ it. (cond it (with_no_tag x86_64 all_cases) best).align ≤ max_align x86_64) [
+        as (λ it. (cond it (with_no_tag target all_cases) best).align ≤ max_align x86_64) [
           | true ↦ all_are_aligned
-          | false ↦ in_niche_is_aligned _ plain wins refl (omega only all_are_aligned)
+          | false ↦ in_niche_is_aligned _ plain wins refl (omega only (all_are_aligned, tag_small))
         ]
 
-pub plan_is_aligned : (repr : Repr) (extents : List (List Extent))
-    → is_supported_repr repr ≡ true
+pub plan_is_aligned : (target : Target) (repr : Repr) (extents : List (List Extent))
+    → is_supported_repr_on target repr ≡ true
     → Each (Each IsAligned) extents
-    → (plan_by_tag (cases_from repr 0 extents) repr.tag).align ≤ max_align x86_64
-plan_is_aligned repr extents supported aligned =
-    by_tag repr extents (least_is_aligned repr supported) aligned repr.tag
+    → (plan_by_tag target (cases_from repr 0 extents) repr.tag).align ≤ max_align x86_64
+plan_is_aligned target repr extents supported aligned =
+    by_tag target repr extents (least_is_aligned target repr supported) aligned repr.tag
 
 -- More than any variant needs with a tag in front, and a multiple of each alignment.
 abbrev most : ℕ
@@ -193,10 +209,11 @@ mod _ (is_absent : Case → Bool) (host : ℕ) where
       ]
 
 pub tags_are_small :
-    (size : ℕ) (cases : List Case) → Each (λ number. number < 256 ^ size) (tags_in_front size cases)
-tags_are_small size cases =
+    (target : Target) (size : ℕ) (cases : List Case)
+    → Each (λ number. number < 256 ^ size) (tags_in_front target size cases)
+tags_are_small target size cases =
     let positive = pow-le-pow_right {n = 256} omega {i = 0} {j = size} omega in
-    each_map (λ number. number < 256 ^ size) _ (discriminants x86_64 cases)
+    each_map (λ number. number < 256 ^ size) _ (discriminants target cases)
       λ discriminant _. modulo-lt (256 ^ size) (omega only positive) discriminant
 
 pub gap_is_short : (count from : ℕ) (used : List ℕ)
@@ -266,7 +283,7 @@ mod _ (variants : List Variant) (prepared : Each IsPrepared variants)
         λ it member. (prepared it member).small
 
   aligns : Each (λ (case : Case). case.align ≤ max_align x86_64) cases
-  aligns = rw fields.is (cases_are_aligned fields.repr fields.extents fields.least fields.aligned)
+  aligns = rw fields.is (cases_are_aligned x86_64 fields.repr fields.extents fields.least fields.aligned)
 
   align_is_small : cases_align x86_64 cases ≤ max_align x86_64
   align_is_small =

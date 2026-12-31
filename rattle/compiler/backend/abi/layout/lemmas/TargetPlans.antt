@@ -4,13 +4,13 @@
 -- Target-generic arrangement and repr theorems over `RattleLanguage.Proofs.Usable`.
 
 from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Internal.Variants use is_supported_repr_on
 from RattleIntegers.Integer use modulo, ℤ
 from RattleLanguage.Layout use
     arrange, can_restrict, extent_of, is_order as is_order_of, is_supported, layout_within,
     shape_from
 from RattleLanguage.Layout.Rules use
-    Case, Extent, arrangement_of, cases_from, discriminants, fits_in, has_no_values, present,
-    tag_size
+    Case, Extent, arrangement_of, cases_from, discriminants, has_no_values, present, tag_size
 from RattleLanguage.Layout.Scalars use Layout
 from RattleLanguage.Layout.Shapes use Shape, is_number, tags_differ
 from RattleLanguage.Options use all, any, only_if, pair_up
@@ -31,23 +31,16 @@ from RattleLanguage.Target use PointerSize, Target, max_align, x86_64
 from RattleLanguage.Types use Concrete, Declarations
 from RattleLanguage.Value use width
 from RattleUsable.Conditions use
-    Each, HasDistinctTags, In, IsPowerOfTwo, IsProper, are_distinct, is_order, widest_tag
+    Each, HasDistinctTags, In, IsPowerOfTwo, IsProper, are_distinct, is_order
 from RattleUsable.Proofs.Repr use align_is_power
-from native.Bool use eqb, leb, ltb
+from native.Bool use eqb
 from native.List use get_elem?, get_or, length
 from native.Nat use mul-mod_right
-from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Bool use Bool, false, true, ◌&&◌
 from std.List use List, [], map, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-
-abbrev pub is_supported_repr_on : Target → Repr → Bool
-is_supported_repr_on target repr =
-    leb (widest_tag repr) 8
-    && fits_in (widest_tag repr) repr.discriminants
-    && ltb 0 repr.align
-    && eqb (max_align target % repr.align) 0
 
 pub record SuitsOn (target : Target) (repr : Repr) (variants : List (List Extent)) : Type 0 where
   pub orders : (index : ℕ) (extents : List Extent)

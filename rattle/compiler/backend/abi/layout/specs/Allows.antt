@@ -105,6 +105,7 @@ allowances = [
   ("memo::impl-Memo::is_same", fallible_allocations),
   ("memo::impl-Memo::recall", allocations),
   ("memo::impl-Memo::with_capacity", allocations),
+  ("memo::impl-Memo::with_capacity_for", allocations),
   ("memo::set_position", allocations),
   ("parts::KnownPart::impl-Drop::drop", no_more),
   ("parts::Open::impl-Drop::drop", fallible_allocations),

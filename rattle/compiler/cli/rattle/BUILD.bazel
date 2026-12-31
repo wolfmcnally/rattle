@@ -23,7 +23,6 @@ rattle_binary(
         "//compiler/backend/abi/ffi/adapters",
         "//compiler/backend/abi/ffi/hosted",
         "//compiler/backend/abi/layout",
-        "//compiler/backend/abi/wasm_layout",
         "//compiler/backend/bodies:mir_library",
         "//compiler/backend/build/assembled",
         "//compiler/backend/build/objects",

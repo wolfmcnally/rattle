@@ -83,6 +83,10 @@ fn try_all(own: &OwnMir<'_>, finished: &Finished, ids: &[ItemId]) -> Tried {
 
 fn try_one(own: &OwnMir<'_>, mut finished: &Finished, id: ItemId) -> Option<Box<Item>> {
     let mut item = Item::from_packed(id, own.any_declaration(id)?.item().clone());
-    item.lay_out(&mut finished).ok()?;
+    if own.session.configuration.is_wasm32 {
+        item.lay_out_wasm32(&mut finished).ok()?;
+    } else {
+        item.lay_out(&mut finished).ok()?;
+    }
     Some(Box::new(item))
 }

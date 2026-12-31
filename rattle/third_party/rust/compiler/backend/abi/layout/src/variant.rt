@@ -2,6 +2,7 @@
 
 //! A struct, or one variant of an enum.
 
+ghost { from Rattle.layout.specs.Handles use target_of };
 ghost { from Rattle.layout.specs.Internal.Bounds use CanFollow };
 ghost { from Rattle.layout.specs.Internal.Composite use field_extents };
 ghost {
@@ -13,7 +14,7 @@ ghost { from Rattle.layout.types use variant-Field as Field };
 ghost { from Rattle.mir.specs.Items use integer_of };
 ghost { from RattleLanguage.Layout.Rules use fields_end, takes_no_room };
 ghost { from RattleLanguage.Options use all };
-ghost { from RattleLanguage.Target use max_type_size, x86_64 };
+ghost { from RattleLanguage.Target use max_type_size };
 ghost { from RattleLemmas.Options use IfSome, MatchOption };
 ghost { from RattleLemmas.Tests use MatchBool };
 ghost { from RattleUsable.Conditions use Each, IsProper, is_order };
@@ -24,10 +25,9 @@ use crate::concrete::Concrete;
 use crate::fields::{
     all_take_no_room, any_lacks_values, best_niche, fields_end, largest_align, place, round_up,
 };
-use crate::layout::{Layout, NO_NICHE};
+use crate::layout::{Layout, NO_NICHE, max_type_bytes};
 use crate::third_party::enum_layout::plan::Tagging;
 use base::IdVec;
-use limits::MAX_TYPE_BYTES;
 
 #[derive(Drop, PartialEq, Eq)]
 pub(crate) struct Variant {
@@ -81,6 +81,7 @@ impl Variant {
         discriminant: i64,
         order: IdVec<u32, u32>,
         least_align: u64,
+        logical_words: bool,
     ) -> bool
         requires order { is_order (length self.old.fields) order ≡ true }
         requires proper { Each IsProper (field_extents self.old.fields) }
@@ -92,13 +93,13 @@ impl Variant {
                 (field_extents self.old.fields) in
             MatchBool result
               (IsPreparedAs case self.old self.new)
-              (max_type_size x86_64 < case.size)
+              (max_type_size (target_of logical_words) < case.size)
         }
     {
         if !place(&mut self.fields, order.as_slice(), 0) {
             return false;
         }
-        let Some(layout) = struct_layout(self.fields.as_slice(), least_align) else {
+        let Some(layout) = struct_layout(self.fields.as_slice(), least_align, logical_words) else {
             return false;
         };
 
@@ -133,10 +134,13 @@ impl Variant {
         ensures ty { second_of_pair result ≡ get_elem__ (field_types self.now.fields) index }
     {
         let fields = self.fields.as_slice();
-        if index as usize >= fields.len() {
+        let Ok(at) = usize::try_from(index) else {
+            return None;
+        };
+        if at >= fields.len() {
             return None;
         }
-        let field = &fields[index as usize];
+        let field = &fields[at];
         Some((field.offset, field.ty))
     }
 }
@@ -150,23 +154,24 @@ fn is_absent(fields: &[Field], inhabited: bool) -> bool
 
 /// `None` if it is too large.
 #[inline]
-fn struct_layout(fields: &[Field], least_align: u64) -> Option<Layout>
+fn struct_layout(fields: &[Field], least_align: u64, logical_words: bool) -> Option<Layout>
     requires proper { Each IsProper (field_extents fields.now) }
     requires fits { fields_end (map as_slot fields.now) < 2 ^ 64 }
     ensures small {
-        IfSome result λ layout. (layout.size ≤ max_type_size x86_64) × (layout.align < 2 ^ 64)
+        IfSome result λ layout.
+          (layout.size ≤ max_type_size (target_of logical_words)) × (layout.align < 2 ^ 64)
     }
     ensures extent {
         let extent =
           struct_extent least_align (field_extents fields.now) (map as_slot fields.now) in
         MatchOption result
-          (max_type_size x86_64 < extent.size)
+          (max_type_size (target_of logical_words) < extent.size)
           (λ layout. as_extent layout ≡ extent)
     }
 {
     let align = least_align.max(1).max(largest_align(fields));
     let size = round_up(fields_end(fields), align)?;
-    if size > MAX_TYPE_BYTES {
+    if size > max_type_bytes(logical_words) {
         return None;
     }
     Some(Layout {

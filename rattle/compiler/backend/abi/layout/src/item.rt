@@ -123,6 +123,7 @@ impl Item {
         ensures precedes { S-Items.source.precedes items.old items.new }
         ensures id { self.new.id ≡ self.old.id }
         ensures declaration { self.new.declaration ≡ self.old.declaration }
+        ensures mode { self.new.memo.logical_words ≡ true }
         ensures holds {
             (program : Declarations)
             → S-Items.source.is_in items.new program
@@ -130,13 +131,54 @@ impl Item {
             → Has program self.new
         }
     {
+        self.lay_out_for(items, true)
+    }
+
+    /// Keeps a type's `wasm32` layout if that doesn't depend on its arguments.
+    #[partial]
+    pub fn lay_out_wasm32<'a, S: Items<'a>>(&mut self, items: &mut S) -> Result<(), Missing>
+        ensures precedes { S-Items.source.precedes items.old items.new }
+        ensures id { self.new.id ≡ self.old.id }
+        ensures declaration { self.new.declaration ≡ self.old.declaration }
+        ensures mode { self.new.memo.logical_words ≡ false }
+        ensures holds {
+            (program : Declarations)
+            → S-Items.source.is_in items.new program
+            → Has program self.old
+            → Has program self.new
+        }
+    {
+        self.lay_out_for(items, false)
+    }
+
+    #[partial]
+    fn lay_out_for<'a, S: Items<'a>>(
+        &mut self,
+        items: &mut S,
+        logical_words: bool,
+    ) -> Result<(), Missing>
+        ensures precedes { S-Items.source.precedes items.old items.new }
+        ensures id { self.new.id ≡ self.old.id }
+        ensures declaration { self.new.declaration ≡ self.old.declaration }
+        ensures mode { self.new.memo.logical_words ≡ logical_words }
+        ensures holds {
+            (program : Declarations)
+            → S-Items.source.is_in items.new program
+            → Has program self.old
+            → Has program self.new
+        }
+    {
+        self.root = None;
+        self.stop = None;
+        self.memo = Memo::with_capacity_for(0, logical_words);
         let Declaration::Type(definition) = self.declaration.get() else {
             return Ok(());
         };
 
         let parameter_count = definition.generics.parameter_count;
-        let mut table: Table<'a> = Table::with_capacity(
+        let mut table: Table<'a> = Table::with_capacity_for(
             definition.generics.terms.len().saturating_add(1),
+            logical_words,
         );
         let Some((ty, measured)) = unless_missing(table.lay_out_generic(
             items, self.id, definition,

@@ -12,7 +12,8 @@ from Rattle.layout.types use concrete-Concrete as Concrete, error-Error as Error
 from Rattle.mir.specs.Meaning use ty_of
 from Rattle.mir.types use ty-Format as Format, ty-IntTy as IntTy, ty-Ty as Ty
 from RattleGenerated.Prelude use Result
-from RattleLanguage.Target use x86_64
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Wasm32 use wasm32
 use RattleLanguage.Types
 from RattleLanguage.Types use Declarations, scalar
 from RattleLemmas.Quantifiers use AllZip
@@ -33,9 +34,12 @@ abbrev pub is_scalar : Ty → Bool
 is_scalar (Ty.Term _) = false
 is_scalar _ = true
 
+abbrev pub target_of : Bool → Target
+target_of true = x86_64
+target_of false = wasm32
+
 pub record Meaning : Type 0 where
   pub program : Declarations
-  pub is_x86_64 : program.target ≡ x86_64
   pub values : (index : ℕ) → Types.Concrete
   pub lists : (index : ℕ) → List Types.Concrete
   pub unknowns : (term : ℕ) → Types.Concrete

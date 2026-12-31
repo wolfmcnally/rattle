@@ -7,7 +7,7 @@
 //! of the `repr` that are made here.
 
 ghost { from Rattle.layout.specs.Errors use IsDefinite, Relates };
-ghost { from Rattle.layout.specs.Handles use Meaning, value_of };
+ghost { from Rattle.layout.specs.Handles use Meaning, target_of, value_of };
 ghost { from Rattle.layout.specs.Internal.Bounds use AreFromFields };
 ghost {
   from Rattle.layout.specs.Internal.Composite use
@@ -18,7 +18,7 @@ ghost { from Rattle.layout.specs.Internal.Owning use AreSized };
 ghost {
   from Rattle.layout.specs.Internal.Variants use
     AreArranged, CarriesOut, HasOwnTags, IsPlaced, IsPlanFor, IsPrepared, IsPreparedAs, IsTooLarge,
-    case_with, cases_in, plan_by_tag
+    case_with, cases_in, is_supported_repr_on, plan_by_tag
 };
 ghost { from Rattle.layout.specs.Shape use as_extent, niche_of, types_in };
 ghost { from Rattle.layout.specs.Types.Memo use Memo };
@@ -32,22 +32,21 @@ ghost { from RattleLanguage.Layout.Rules use Case, cases_from, has_no_values };
 ghost { use RattleLanguage.Layout.Scalars };
 ghost { from RattleLanguage.Layout.Scalars use no_niche };
 ghost { from RattleLanguage.Options use all, bind };
-ghost { from RattleLanguage.Target use max_type_size, x86_64 };
+ghost { from RattleLanguage.Target use max_type_size };
 ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Results use IfOk, MatchResult };
-ghost { from RattleUsable.Conditions use Each, In, IsProper, is_supported_repr };
+ghost { from RattleUsable.Conditions use Each, In, IsProper };
 ghost { from std.List use map };
 ghost { from std.Option use none };
 
 use crate::error::Error;
-use crate::layout::{Layout, NO_NICHE, Niche, int_size};
-use crate::repr::{is_order, is_supported, next_discriminant, next_order, restrict};
+use crate::layout::{Layout, NO_NICHE, Niche, int_size, max_type_bytes};
+use crate::repr::{is_order, is_supported_for, next_discriminant, next_order, restrict};
 use crate::shape::{Parts, Shape};
 use crate::third_party::enum_layout::arrange::{arrange, put_tag_in_front};
 use crate::third_party::enum_layout::plan::Plan;
 use crate::variant::Variant;
 use base::{Id, IdVec};
-use limits::MAX_TYPE_BYTES;
 use mir::{Element, Repr, TypeDefinition};
 
 /// `used` is a spare buffer, for the tags.
@@ -55,6 +54,7 @@ pub(crate) fn lay_out_variants(
     definition: &TypeDefinition<'_>,
     unplaced: IdVec<Variant, Variant>,
     used: &mut Vec<u64>,
+    logical_words: bool,
 ) -> Result<(Layout, Shape), Error>
     requires proper { Each (Each IsProper) (extents_in unplaced) }
     requires aligned { Each (Each IsAligned) (extents_in unplaced) }
@@ -70,16 +70,17 @@ pub(crate) fn lay_out_variants(
     }
     ensures shape {
         (m : Meaning) (layouts : List (List Scalars.Layout))
+        → m.program.target ≡ target_of logical_words
         → map (map extent_of) layouts ≡ extents_in unplaced
         → let types = map (map (value_of m)) (types_in (Parts_variants_.Variants unplaced)) in
-          Relates result (IsInstanceOfShape (type_definition_of definition.now)) (
+          Relates result (IsInstanceOfShape m.program.target (type_definition_of definition.now)) (
             bind
               (arrange m.program (repr_of definition.now.repr) types layouts)
               (if_small m.program))
     }
 {
     let mut variants = unplaced;
-    let plan = make_plan(&definition.repr, &mut variants, used)?;
+    let plan = make_plan(&definition.repr, &mut variants, used, logical_words)?;
 
     let plain = Layout {
         size: plan.size,
@@ -108,26 +109,28 @@ fn make_plan(
     repr: &Repr<'_>,
     variants: &mut IdVec<Variant, Variant>,
     used: &mut Vec<u64>,
+    logical_words: bool,
 ) -> Result<Plan, Error>
     requires proper { Each (Each IsProper) (extents_in variants.old) }
     requires aligned { Each (Each IsAligned) (extents_in variants.old) }
     ensures {
+        let target = target_of logical_words in
         MatchResult result
           (λ plan.
-            IsPlanFor (repr_of repr.now) variants.old variants.new plan
-            × (plan.size ≤ max_type_size x86_64))
-          (λ error. IsDefinite error → IsTooLarge (repr_of repr.now) (extents_in variants.old))
+            IsPlanFor target (repr_of repr.now) variants.old variants.new plan
+            × (plan.size ≤ max_type_size target))
+          (λ error. IsDefinite error → IsTooLarge target (repr_of repr.now) (extents_in variants.old))
     }
 {
-    if !is_supported(repr) {
+    if !is_supported_for(repr, logical_words) {
         return Err(Error::BadRepr);
     }
-    prepare_all(repr, variants)?;
+    prepare_all(repr, variants, logical_words)?;
 
-    let Some(plan) = choose_plan(repr, variants, used) else {
+    let Some(plan) = choose_plan(repr, variants, used, logical_words) else {
         return Err(Error::BadRepr);
     };
-    if plan.size > MAX_TYPE_BYTES {
+    if plan.size > max_type_bytes(logical_words) {
         return Err(Error::TooLarge);
     }
     Ok(plan)
@@ -138,27 +141,33 @@ fn choose_plan(
     repr: &Repr<'_>,
     variants: &mut IdVec<Variant, Variant>,
     used: &mut Vec<u64>,
+    logical_words: bool,
 ) -> Option<Plan>
     requires prepared { Each IsPrepared variants.old }
     requires placed { Each (IsPlaced 0 none) variants.old }
     requires fields { AreFromFields (cases_in variants.old) }
-    requires supported { is_supported_repr (repr_of repr.now) ≡ true }
+    requires supported { is_supported_repr_on (target_of logical_words) (repr_of repr.now) ≡ true }
     ensures {
+        let target = target_of logical_words in
         let cases = cases_in variants.old in
         IfSome result λ plan.
-          CarriesOut (plan_by_tag cases (repr_of repr.now).tag) variants.old variants.new plan
-          × HasOwnTags cases (repr_of repr.now).tag
+          CarriesOut (plan_by_tag target cases (repr_of repr.now).tag) variants.old variants.new plan
+          × HasOwnTags target cases (repr_of repr.now).tag
     }
 {
     match repr.tag {
-        Some(int) => put_tag_in_front(variants, int_size(int), used),
-        None => arrange(variants, used),
+        Some(int) => put_tag_in_front(variants, int_size(int), used, logical_words),
+        None => arrange(variants, used, logical_words),
     }
 }
 
 /// Lays out each variant as a struct.
 #[inline]
-fn prepare_all(repr: &Repr<'_>, variants: &mut IdVec<Variant, Variant>) -> Result<(), Error>
+fn prepare_all(
+    repr: &Repr<'_>,
+    variants: &mut IdVec<Variant, Variant>,
+    logical_words: bool,
+) -> Result<(), Error>
     requires { Each (Each IsProper) (extents_in variants.old) }
     ensures few { length variants.old < 2 ^ 32 }
     ensures cases {
@@ -166,7 +175,8 @@ fn prepare_all(repr: &Repr<'_>, variants: &mut IdVec<Variant, Variant>) -> Resul
         MatchResult result
           (λ _. AreArranged (Tagging_variants_.Absent None) cases variants.old variants.new)
           (λ error.
-            IsDefinite error → (case : Case) × In case cases × (max_type_size x86_64 < case.size))
+            IsDefinite error
+            → (case : Case) × In case cases × (max_type_size (target_of logical_words) < case.size))
     }
 {
     let mut orders = repr.orders.copy();
@@ -176,7 +186,7 @@ fn prepare_all(repr: &Repr<'_>, variants: &mut IdVec<Variant, Variant>) -> Resul
         let order = next_order(&mut orders);
         let discriminant = next_discriminant(&mut given, index);
         let variant = variants.at_mut(Id::new(index));
-        prepare(variant, index, discriminant, order, repr.align)?;
+        prepare(variant, index, discriminant, order, repr.align, logical_words)?;
     }
     Ok(())
 }
@@ -188,6 +198,7 @@ fn prepare(
     discriminant: i64,
     order: IdVec<u32, u32>,
     least_align: u64,
+    logical_words: bool,
 ) -> Result<(), Error>
     requires { Each IsProper (field_extents variant.old.fields) }
     ensures {
@@ -198,13 +209,13 @@ fn prepare(
             (field_extents variant.old.fields) in
         MatchResult result
           (λ _. IsPreparedAs case variant.old variant.new)
-          (λ error. IsDefinite error → max_type_size x86_64 < case.size)
+          (λ error. IsDefinite error → max_type_size (target_of logical_words) < case.size)
     }
 {
     if !is_order(variant.fields.len(), order.as_slice()) {
         return Err(Error::BadRepr);
     }
-    if !variant.prepare(index, discriminant, order, least_align) {
+    if !variant.prepare(index, discriminant, order, least_align, logical_words) {
         return Err(Error::TooLarge);
     }
     Ok(())
