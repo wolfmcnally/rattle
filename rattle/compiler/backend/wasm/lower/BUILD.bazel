@@ -11,7 +11,7 @@ rattle_library(
     specs = glob(["specs/**/*.antt"], allow_empty = False),
     visibility = ["//compiler:__subpackages__"],
     deps = [
-        "//bazel:std",
+        "//library/std",
         "//compiler/backend/wasm/binary:wasm_binary",
         "//compiler/mir",
     ],

@@ -5,14 +5,16 @@
 #![total(derives)]
 
 mod argv;
-mod wasm;
-mod support;
-mod inputs;
 mod build;
+mod exports;
 mod ids;
+mod inputs;
 mod proofs;
 mod sources;
+mod support;
+
 use cli::arguments::{Arguments, Step};
+use wasm_backend::Target;
 
 fn main() -> u8 {
     if failed() {
@@ -155,7 +157,6 @@ struct ParsedFlags<'a> {
     antt_list: Option<&'a str>,
     spec_list: Option<&'a str>,
     export: Option<(&'a str, bool)>,
-    private_u32_swap: bool,
 }
 
 /// Parse graph, upstream-library, and export flags for each subcommand.
@@ -178,7 +179,6 @@ fn parse_flags<'a>(
         antt_list: None,
         spec_list: None,
         export: None,
-        private_u32_swap: false,
     };
     let mut i = 0usize;
     while i < words.len() {
@@ -188,14 +188,6 @@ fn parse_flags<'a>(
                 return Err("duplicate `--sliced`".into());
             }
             parsed.sliced = true;
-            i += 1;
-            continue;
-        }
-        if flag == "--private-u32-swap" && allow_export {
-            if parsed.private_u32_swap {
-                return Err("duplicate `--private-u32-swap`".into());
-            }
-            parsed.private_u32_swap = true;
             i += 1;
             continue;
         }
@@ -265,12 +257,11 @@ fn print_usage() -> Result<(), String> {
          STEP: interface, codegen-interface, contracts, theorem, verdict\n\
          Proof steps need --logic-hashes FILE and repeated --logic NAME=FOLDER.\n\
          Use fresh out/*.contracts, out/*.theorem and out/client.wasm slots.\n\
-         For staged slices only, --library-exports accepts --private-u32-swap before --inspect.\n\
          verdict --scoped-join --emit-wasm uses the Mac host. Threaded execution is unverified.\n\
          For exports append to verdict --emit-wasm after the theorem paths:\n\
            (--export NAME | --library-exports NAME,...) --inspect interface OPTIONS src/main.rt\n\
          Shared slices instead: --shared-slices NAME --inspect interface OPTIONS src/main.rt\n\
-         Private calls instead: --named-calls NAMES --private-u32-swap --inspect interface OPTIONS src/main.rt\n\
+         Private calls instead: --named-calls NAMES --inspect interface OPTIONS src/main.rt\n\
          Both sections need --target wasm32 matching type depth and matching crate and library names.\n\
          Inspect with --output out/export.rti and the proved direct --interface and --codegen-interface pairs.\n\
          Other modes with packaged inputs: library-contracts, library-theorem, prove-client, link, project, src/main.rt, --self.\n\
@@ -321,16 +312,12 @@ fn export_section(words: &[String], inspect: bool) -> Result<Arguments<'_>, Stri
 }
 
 fn run_export(args: &[String], split: usize) -> Result<(), String> {
-    let (flag, names, rest, private_u32_swap) = match &args[split..] {
-        [flag, names, swap, rest @ ..] if (flag == "--named-calls" || flag == "--library-exports")
-            && swap == "--private-u32-swap" =>
-            (flag, names, rest, true),
-        [flag, names, rest @ ..] => (flag, names, rest, false),
-        _ => return Err("expected export flag and names".into()),
+    let [flag, names, rest @ ..] = &args[split..] else {
+        return Err("expected export flag and names".into());
     };
-    let named = private_u32_swap && flag == "--named-calls";
-    let [marker, step, ..] = rest else { return Err("expected --inspect interface".into()); };
+    let named = flag == "--named-calls";
     let shared = flag == "--shared-slices";
+    let [marker, step, ..] = rest else { return Err("expected --inspect interface".into()); };
     if shared && (names.is_empty() || names.contains(',')) {
         return Err("expected one shared slice export".into());
     }
@@ -373,7 +360,7 @@ fn run_export(args: &[String], split: usize) -> Result<(), String> {
     }
     check_host_proof_slots(&verdict)?;
     let pool = pool::Pool::single();
-    proofs::verdict_linked(&verdict, &inspect, Some(export), private_u32_swap, named, shared, &pool)
+    proofs::verdict_linked(&verdict, &inspect, Some(export), named, shared, &pool)
 }
 
 fn check_host_proof_slots(arguments: &Arguments<'_>) -> Result<(), String> {
@@ -444,12 +431,12 @@ fn run_native_step(args: &[String]) -> Result<(), String> {
         }
         Step::Theorem => {
             check_host_proof_slots(&arguments)?;
-            let _ = proofs::theorem(&arguments, &pool, None, false)?;
+            let _ = proofs::theorem(&arguments, &pool, None)?;
             Ok(())
         }
         Step::Verdict => {
             check_host_proof_slots(&arguments)?;
-            let target = if scoped { wasm::Target::ScopedJoin } else { wasm::Target::Browser };
+            let target = if scoped { Target::ScopedJoin } else { Target::Browser };
             proofs::verdict(&arguments, &pool, target)
         }
         _ => Err(String::from("error: unsupported step")),
@@ -469,7 +456,7 @@ fn run() -> Result<(), String> {
     }
     if matches!(args.first(), Some(word) if word == "verdict") {
         if let Some(split) = args.iter().position(|word| {
-            matches!(word.as_str(), "--export" | "--library-exports" | "--shared-slices" | "--named-calls" | "--private-u32-swap" | "--inspect")
+            matches!(word.as_str(), "--export" | "--library-exports" | "--shared-slices" | "--named-calls" | "--inspect")
         }) {
             return run_export(&args, split);
         }
@@ -553,14 +540,10 @@ fn run() -> Result<(), String> {
         }
         inspect.push(String::from("project/src/main.rt"));
 
-        if flags.private_u32_swap && !matches!(flags.export, Some((_, true))) {
-            return Err("--private-u32-swap requires --library-exports".into());
-        }
         return proofs::verdict_linked(
             &Arguments::parse(&verdict)?,
             &Arguments::parse(&inspect)?,
             flags.export,
-            flags.private_u32_swap,
             false,
             false,
             &pool,
@@ -654,7 +637,7 @@ fn run() -> Result<(), String> {
             }
         }
         cmd.push(format!("deps/{name}/src/lib.rt"));
-        proofs::theorem(&Arguments::parse(&cmd)?, &pool, None, false)?;
+        proofs::theorem(&Arguments::parse(&cmd)?, &pool, None)?;
         cli::disk::diagnostic("library theorem accepted\n")?;
         return Ok(());
     }
@@ -698,24 +681,16 @@ fn run() -> Result<(), String> {
             }
         }
         client.push(String::from("project/src/main.rt"));
-        if flags.private_u32_swap && !matches!(flags.export, Some((_, true))) {
-            return Err("--private-u32-swap requires --library-exports".into());
-        }
-        let _ = proofs::theorem(&Arguments::parse(&client)?, &pool, flags.export, flags.private_u32_swap)?;
+        let _ = proofs::theorem(&Arguments::parse(&client)?, &pool, flags.export)?;
         cli::disk::diagnostic("fresh client theorem accepted, checking closed program\n")?;
         return Ok(());
     }
 
     // Preserved single-crate route (no library dependencies).
-    let (entry, export, private_u32_swap) = match args.as_slice() {
-        [src, out] if out == "out/client.wasm" => (src.as_str(), None, false),
+    let (entry, export) = match args.as_slice() {
+        [src, out] if out == "out/client.wasm" => (src.as_str(), None),
         [src, out, flag, names] if out == "out/client.wasm" => {
-            (src.as_str(), Some(parse_export(flag, names)?), false)
-        }
-        [src, out, flag, names, cap] if out == "out/client.wasm" && cap == "--private-u32-swap" => {
-            let exp = parse_export(flag, names)?;
-            if !exp.1 { return Err("--private-u32-swap requires --library-exports".into()); }
-            (src.as_str(), Some(exp), true)
+            (src.as_str(), Some(parse_export(flag, names)?))
         }
         _ => return Err("expected a client, library-contracts, library-theorem, prove-client or link".into()),
     };
@@ -742,7 +717,7 @@ fn run() -> Result<(), String> {
         ].map(String::from)),
         _ => return Err("expected src/main.rt or project".into()),
     }
-    let target = proofs::theorem(&Arguments::parse(&client)?, &pool, export, private_u32_swap)?;
+    let target = proofs::theorem(&Arguments::parse(&client)?, &pool, export)?;
     cli::disk::diagnostic("fresh client theorem accepted, checking closed program\n")?;
     let link = make_command(
         &common,

@@ -1,0 +1,287 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Host-specific proof steps, slot transport, and cache paths for the wasm32 compiler.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+use super::{
+    CHECKSUM_BYTES, finish_theorem, note_limits, open_for_proofs, read_theorems,
+    read_theorems_with_inputs, start, without_sources,
+};
+use crate::exports;
+use crate::ids::Ids;
+use antt::StoredInterface;
+use cli::arguments::Arguments;
+use cli::{disk, render};
+use driver::Tests;
+use pool::Pool;
+use prover::{Prover, Theorem, Wasm32Profile};
+use wasm_backend::Target;
+
+/// Map library step outputs onto the pinned host facade's fixed cache slots.
+///
+/// The host accepts four cache keys (`core.contracts`, `core.theorem`,
+/// `client.theorem`, `client.wasm`). Library `contracts` checks reuse `core.cache`
+/// and library `theorem` checks reuse `contracts.cache`, each in a fresh directory.
+#[never_panics]
+fn cache_slot(path: &str) -> &str {
+    if matches!(
+        path,
+        "out/core.contracts" | "out/core.theorem" | "out/client.theorem" | "out/client.wasm"
+    ) {
+        path
+    } else if path.ends_with(".contracts") {
+        "out/core.theorem"
+    } else if path.ends_with(".theorem") {
+        "out/core.contracts"
+    } else {
+        path
+    }
+}
+
+#[never_panics]
+pub(super) fn cache_path(arguments: &Arguments<'_>) -> String {
+    if arguments.is_wasm32 {
+        format!("{}.wasm32.cache", cache_slot(arguments.output))
+    } else {
+        format!("{}.cache", arguments.output)
+    }
+}
+
+/// Append one non-core stored interface tail into a contiguous transport buffer
+/// backed by the single unused host slot file.
+///
+/// Each crate keeps its logical file under `out/deps/<crate>.{contracts,theorem}`
+/// for header, logic-stamp, `Inputs::check`, `beside::read` and `check_interfaces`
+/// validation. `antt-facade::Stored::open(path, start, length)` independently reads
+/// each disjoint `[start .. start + length)` slice and verifies its checksum.
+#[never_panics]
+#[unconfined]
+fn pack_interface(
+    it: &mut StoredInterface,
+    slot_path: &str,
+    keep_direct: &[&str],
+    pack: &mut Vec<u8>,
+) -> Result<(), String> {
+    if keep_direct.iter().any(|p| *p == it.path.as_str()) {
+        return Ok(());
+    }
+    let file = disk::read(&it.path)?;
+    let end = it.start.checked_add(it.length)
+        .ok_or_else(|| String::from("error: stored interface range overflow"))?;
+    let expected_len = end.checked_add(8)
+        .ok_or_else(|| String::from("error: stored interface footer overflow"))?;
+    if expected_len != file.len() as u64 {
+        return Err(disk::damaged(&it.path));
+    }
+    let start_idx = usize::try_from(it.start)
+        .map_err(|_| String::from("error: stored interface offset exceeds address space"))?;
+    let end_idx = usize::try_from(end)
+        .map_err(|_| String::from("error: stored interface end exceeds address space"))?;
+    let Some(tail) = file.get(start_idx..end_idx) else {
+        return Err(disk::damaged(&it.path));
+    };
+    let tail_sum = tail.get(..CHECKSUM_BYTES).unwrap_or(tail);
+    if tail_sum != it.checksum.as_slice() {
+        return Err(disk::damaged(&it.path));
+    }
+    let offset = u64::try_from(pack.len())
+        .map_err(|_| String::from("error: interface transport offset overflow"))?;
+    let next_end = offset.checked_add(it.length)
+        .ok_or_else(|| String::from("error: interface transport length overflow"))?;
+    if usize::try_from(next_end).is_err() {
+        return Err(String::from("error: interface transport exceeds address space"));
+    }
+    pack.extend_from_slice(tail);
+    if pack.len() as u64 != next_end {
+        return Err(String::from("error: interface transport length mismatch"));
+    }
+    it.path = String::from(slot_path);
+    it.start = offset;
+    Ok(())
+}
+
+#[never_panics]
+#[unconfined]
+pub(super) fn pack_contracts(
+    interface: &mut StoredInterface,
+    pack: &mut Vec<u8>,
+) -> Result<(), String> {
+    pack_interface(interface, "out/core.theorem", &["out/core.contracts"], pack)
+}
+
+#[never_panics]
+#[unconfined]
+pub(super) fn flush_contracts(pack: &[u8]) -> Result<(), String> {
+    if !pack.is_empty() {
+        disk::write("out/core.theorem", pack)?;
+    }
+    Ok(())
+}
+
+#[never_panics]
+#[unconfined]
+pub(super) fn pack_theorems(proved: &mut [StoredInterface]) -> Result<(), String> {
+    let mut pack = Vec::new();
+    for it in proved {
+        pack_interface(
+            it,
+            "out/core.contracts",
+            &["out/core.theorem", "out/client.theorem"],
+            &mut pack,
+        )?;
+    }
+    if !pack.is_empty() {
+        disk::write("out/core.contracts", &pack)?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+pub fn theorem(
+    arguments: &Arguments<'_>,
+    pool: &Pool,
+    export: Option<(&str, bool)>,
+) -> Result<Target, String>
+    panics_only_if { AnttMayPanic }
+{
+    if arguments.tests == Tests::Kept { return Err("tests not supported".into()); }
+    let (prover, known) = start(arguments)?;
+    let (mut session, summed) = open_for_proofs(arguments, pool)?;
+    let batches = session.check(pool).map_err(
+        |errors|
+            panics_only_if { ⊥ }
+        { render::errors(&session, &errors) },
+    )?;
+
+    let target = exports::browser(&session, arguments.crate_name, export)?;
+    if !finish_theorem(prover, known, arguments, session, summed, batches, pool)? {
+        return Err("no checked theorem".into());
+    }
+    Ok(target)
+}
+
+#[unconfined]
+pub fn verdict(arguments: &Arguments<'_>, pool: &Pool, target: Target) -> Result<(), String>
+    panics_only_if { AnttMayPanic }
+{
+    let (prover, known) = start(arguments)?;
+    let (theorems, proved, ids) = read_theorems(arguments, &known, pool)?;
+    emit_verdict(&prover, arguments, theorems, &proved, ids, target)
+}
+
+/// Whole-graph linked verdict with optional named exports. Verifies every theorem's
+/// recorded source/interface inputs and cross-crate interface bindings before
+/// inspecting the client root for export eligibility.
+#[unconfined]
+pub fn verdict_linked(
+    arguments: &Arguments<'_>,
+    inspect: &Arguments<'_>,
+    export: Option<(&str, bool)>,
+    named: bool,
+    shared: bool,
+    pool: &Pool,
+) -> Result<(), String>
+    panics_only_if { AnttMayPanic }
+{
+    let (prover, known) = start(arguments)?;
+    let (theorems, proved, ids, made_from) = read_theorems_with_inputs(arguments, &known, pool)?;
+    let target = match export {
+        Some(_) => {
+            if inspect.crate_name != arguments.crate_name
+                || inspect.is_wasm32 != arguments.is_wasm32
+                || !inspect.limits.is_same(arguments.limits)
+            {
+                return Err(String::from("error: inspected client identity disagrees with linked verdict"));
+            }
+            let (Some(client_path), Some(client_inputs)) = (arguments.inputs.last(), made_from.last()) else {
+                return Err(String::from("error: linked verdict requires a proved client theorem"));
+            };
+            let (session, summed) = open_for_proofs(inspect, pool)?;
+            client_inputs.check_inspected_client(client_path, arguments.crate_name, &session, &summed)?;
+            if shared {
+                let Some((name, true)) = export else { return Err("expected one shared slice export".into()); };
+                if named || !arguments.writes_wasm || !arguments.is_wasm32 {
+                    return Err("expected --shared-slices NAME with wasm32 emission".into());
+                }
+                exports::shared_slices(&session, inspect.crate_name, name)?
+            } else if named {
+                let Some((names, true)) = export else { return Err("expected named library".into()); };
+                if !arguments.writes_wasm || !arguments.is_wasm32 {
+                    return Err("named calls require wasm32 emission".into());
+                }
+                exports::named_calls(&session, inspect.crate_name, names)?
+            } else {
+                exports::browser(&session, inspect.crate_name, export)?
+            }
+        }
+        None => {
+            if shared || named {
+                return Err("export mode requires export names".into());
+            }
+            Target::Browser
+        }
+    };
+    emit_verdict(&prover, arguments, theorems, &proved, ids, target)
+}
+
+#[unconfined]
+fn emit_verdict(
+    prover: &Prover,
+    arguments: &Arguments<'_>,
+    theorems: Vec<Theorem>,
+    proved: &[StoredInterface],
+    ids: Ids,
+    target: Target,
+) -> Result<(), String>
+    panics_only_if { AnttMayPanic }
+{
+    if arguments.is_wasm32 {
+        let profile = if matches!(&target, Target::ScopedJoin) {
+            Wasm32Profile::Threaded
+        } else if target.is_private_instance() {
+            Wasm32Profile::PrivateInstance
+        } else {
+            Wasm32Profile::Freestanding
+        };
+        let threaded = profile == Wasm32Profile::Threaded;
+        if threaded && !arguments.writes_wasm {
+            return Err("threaded profile requires wasm output".into());
+        }
+        let (main, crates) = prover
+            .check_wasm32(
+                theorems,
+                proved,
+                arguments.crate_name,
+                arguments.limits,
+                profile,
+            )
+            .map_err(without_sources)?;
+        note_limits(arguments.limits)?;
+        if arguments.writes_wasm {
+            ids.with_own()?;
+            if target == Target::Hosted { return Err("expected a browser target".into()); }
+            if matches!(&target, Target::NamedCalls { .. }) {
+                disk::note("the checked claim is for main only. Private call sequences are unverified")?;
+            }
+            if matches!(&target, Target::SharedSlices { .. }) {
+                disk::note("the checked claim is for main only. Shared calls and lane ownership are unverified")?;
+            }
+            let bytes = wasm_backend::emit(main, &crates, arguments.limits, target)?;
+            if threaded {
+                disk::note("the checked claim covers the sequential MIR only. Scoped threads, translation and output bytes are unverified")?;
+            } else {
+                disk::note("checked closed wasm32 MIR. Layout, translation, external calls and output bytes are unverified")?;
+            }
+            return disk::write(arguments.output, &bytes);
+        }
+        let report = format!(
+            "checked MIR: {}::main on wasm32\nstatement: RattleGuarantees.Verified.IsVerified\nclaim: claim_of main-claim on the empty model\nloader: no_loader, calls: bare_calls\npointer and word: 4 bytes, alignment 4, little endian\npage: 65536 bytes\naxioms: none\n",
+            arguments.crate_name
+        );
+        return disk::write(arguments.output, report.as_bytes());
+    }
+
+    Err("wasm32 only".into())
+}

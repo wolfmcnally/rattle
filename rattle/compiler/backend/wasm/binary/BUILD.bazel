@@ -10,7 +10,7 @@ rattle_library(
     proofs = glob(["proofs/**/*.antt"], allow_empty = False),
     specs = glob(["specs/**/*.antt"], allow_empty = False),
     visibility = ["//compiler:__subpackages__"],
-    deps = ["//bazel:std"],
+    deps = ["//library/std"],
 )
 
 theorem_test(

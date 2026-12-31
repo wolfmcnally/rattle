@@ -24,6 +24,18 @@ use mir::{AllStatements, Constant, Declaration, Format, FunctionRef, IntTy, Intr
 use mir::{BinaryOp as B, Mask, Mode, VectorOp as V};
 use quote::{cite, quote_id};
 
+/// Execution profile checked for a closed wasm32 verdict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Wasm32Profile {
+    /// Closed sequential freestanding module (no atomic intrinsics).
+    Freestanding,
+    /// Import-free private-memory library instance (unshared linear memory,
+    /// function-only exports, no tables or re-entry): permits u32 Swap in program order.
+    PrivateInstance,
+    /// Scoped-join threaded host module: permits naturally aligned 32-bit atomics.
+    Threaded,
+}
+
 impl Prover {
     /// Always reconstruct typing and static initialization in the selected target.
     pub fn check_wasm32(
@@ -32,8 +44,7 @@ impl Prover {
         proved: &[StoredInterface],
         main_crate: &str,
         limits: CompilationConfig,
-        private_u32_swap: bool,
-        threaded: bool,
+        profile: Wasm32Profile,
     ) -> Result<(ItemId, Vec<Unit>), Vec<Error>>
         panics_only_if { AnttMayPanic }
     {
@@ -52,7 +63,7 @@ impl Prover {
                     return Err(vec![Error::Wasm32(assembly.name().clone(), "assembly code")]);
                 }
             }
-            closed(it, private_u32_swap, threaded).map_err(|error| vec![error])?;
+            closed(it, profile).map_err(|error| vec![error])?;
         }
         let mut missing = find_missing(&theorems, main_crate);
         missing.append(&mut find_too_deep(&theorems, limits));
@@ -147,7 +158,7 @@ fn layouts() -> Term {
 
 /// The semantics permits atomics even on a target without threads. A closed verdict also
 /// excludes indirect calls, so no table or foreign function can supply a service at runtime.
-fn closed(theorem: &Theorem, private_u32_swap: bool, threaded: bool) -> Result<(), Error> {
+fn closed(theorem: &Theorem, profile: Wasm32Profile) -> Result<(), Error> {
     for it in theorem.mir.declarations() {
         match it.item().get() {
             Declaration::ThreadLocal(_) => return Err(Error::Wasm32(it.name().clone(), "thread local")),
@@ -198,16 +209,16 @@ fn closed(theorem: &Theorem, private_u32_swap: bool, threaded: bool) -> Result<(
                     | Intrinsic::Transmute(..) | Intrinsic::SpinLoop => {}
                     Intrinsic::SystemCall(call) if call.name() == b"report" => {}
                     // The allocator uses an AcquireRelease swap. Scoped joins lower it to
-                    // an actual atomic instruction. Private calls have exclusive memory.
-                    // Both orderings survive the library match. The shared profile
-                    // uses atomic exchange. Only a private instance can lower swap
-                    // to a load and store in program order without re-entry.
+                    // an actual atomic instruction. Private instances have exclusive unshared
+                    // memory with function-only exports and no re-entry, so they may lower
+                    // u32 swap to a load and store in program order.
                     Intrinsic::Swap(mir::Ordering::AcquireRelease | mir::Ordering::SeqCst,
-                        Ty::Int(IntTy::U32)) if private_u32_swap || threaded => {}
+                        Ty::Int(IntTy::U32))
+                        if matches!(profile, Wasm32Profile::PrivateInstance | Wasm32Profile::Threaded) => {}
                     Intrinsic::AtomicLoad(mir::Ordering::AcquireRelease | mir::Ordering::SeqCst, Ty::Usize)
                     | Intrinsic::Fetch(B::Add(mir::Mode::Wrapping),
                         mir::Ordering::AcquireRelease | mir::Ordering::SeqCst, Ty::Usize)
-                        if threaded && !private_u32_swap => {}
+                        if profile == Wasm32Profile::Threaded => {}
                     Intrinsic::AtomicLoad(..) | Intrinsic::AtomicStore(..) | Intrinsic::Swap(..)
                     | Intrinsic::CompareExchange(..) | Intrinsic::Fetch(..) | Intrinsic::Fence =>
                         return Err(reject("atomic operations are unsupported")),

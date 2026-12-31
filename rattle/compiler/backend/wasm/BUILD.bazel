@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "wasm_backend",
+    proves_on_build = False,
+    visibility = ["//compiler:__subpackages__"],
+    deps = [
+        "//compiler/backend/abi/ffi/foreign",
+        "//compiler/backend/abi/layout",
+        "//compiler/backend/codegen",
+        "//compiler/backend/object",
+        "//compiler/backend/wasm/binary:wasm_binary",
+        "//compiler/backend/wasm/lower:wasm_lower",
+        "//compiler/base",
+        "//compiler/limits",
+        "//compiler/mir",
+        "//compiler/proving/goals",
+        "//library/std",
+    ],
+)

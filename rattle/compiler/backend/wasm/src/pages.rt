@@ -8,6 +8,7 @@ use super::{Image, ResultOf, I32, VOID};
 use mir::Operand;
 
 impl Frame {
+    #[never_panics]
     fn pages(&mut self, im: &mut Image<'_>, size: Operand) -> ResultOf<()> {
         self.value(im, size)?;
         self.code.word(1); self.code.op(0x6b);
@@ -16,11 +17,12 @@ impl Frame {
         Ok(())
     }
 
+    #[never_panics]
     pub(super) fn map(&mut self, im: &mut Image<'_>, size: Operand) -> ResultOf<()> {
-        let start = self.temp(I32, 0);
-        let cursor = self.temp(I32, 1);
-        let pages = self.temp(I32, 2);
-        let end = self.temp(I32, 3);
+        let start = self.temp(I32, 0)?;
+        let cursor = self.temp(I32, 1)?;
+        let pages = self.temp(I32, 2)?;
+        let end = self.temp(I32, 3)?;
         self.pages(im, size)?;
         self.code.set(pages);
         self.code.raw(&[0x23, 0]);
@@ -68,12 +70,13 @@ impl Frame {
     // A failing map cannot allocate to format an error. Count all free pages,
     // including the uncommitted tail, using only locals and scratch space in
     // the part of the page map below the first possible heap page.
+    #[never_panics]
     fn map_refused(&mut self, im: &Image<'_>, pages: u32) -> ResultOf<()> {
         let write = im.stderr.ok_or("mapping diagnostic requires WASI")?;
-        let cursor = self.temp(I32, 1);
-        let gap = self.temp(I32, 3);
-        let free = self.temp(I32, 5);
-        let largest = self.temp(I32, 6);
+        let cursor = self.temp(I32, 1)?;
+        let gap = self.temp(I32, 3)?;
+        let free = self.temp(I32, 5)?;
+        let largest = self.temp(I32, 6)?;
         self.code.raw(&[0x23, 0]); self.code.set(cursor);
         for local in [gap, free, largest] { self.code.word(0); self.code.set(local); }
         self.code.raw(&[3, VOID]);
@@ -87,29 +90,30 @@ impl Frame {
         self.code.end(); self.code.end();
         self.code.addr(cursor, 1); self.code.tee(cursor);
         self.code.word(65535); self.code.raw(&[0x49, 0x0d, 0, 0x0b]);
-        let mut at = 32;
+        let mut at = 32u32;
         for (label, local) in [("map refused: pages=", pages), (" free=", free), (" largest=", largest)] {
             for &b in label.as_bytes() {
                 self.code.word(at); self.code.word(b as u32); self.code.mem(0x3a, 0);
-                at += 1;
+                at = at.checked_add(1).ok_or("diagnostic offset")?;
             }
             for place in [10000, 1000, 100, 10, 1] {
                 self.code.word(at); self.code.get(local); self.code.word(place); self.code.op(0x6e);
                 self.code.word(10); self.code.op(0x70); self.code.plus(48); self.code.mem(0x3a, 0);
-                at += 1;
+                at = at.checked_add(1).ok_or("diagnostic offset")?;
             }
         }
         self.code.word(at); self.code.word(10); self.code.mem(0x3a, 0);
         self.code.word(16); self.code.word(32); self.code.mem(0x36, 0);
-        self.code.word(20); self.code.word(at - 31); self.code.mem(0x36, 0);
+        self.code.word(20); self.code.word(at.checked_sub(31).ok_or("diagnostic length")?); self.code.mem(0x36, 0);
         self.code.word(2); self.code.word(16); self.code.word(1); self.code.word(24);
         self.code.index(0x10, write); self.code.op(0x1a);
         Ok(())
     }
 
+    #[never_panics]
     pub(super) fn release(&mut self, im: &mut Image<'_>, ptr: Operand, size: Operand) -> ResultOf<()> {
-        let first = self.temp(I32, 0);
-        let count = self.temp(I32, 1);
+        let first = self.temp(I32, 0)?;
+        let count = self.temp(I32, 1)?;
         self.value(im, ptr)?;
         self.code.word(65535); self.code.op(0x71); self.code.trap_if();
         self.value(im, ptr)?;
@@ -122,8 +126,9 @@ impl Frame {
         Ok(())
     }
 
+    #[never_panics]
     pub(super) fn remap(&mut self, im: &mut Image<'_>, old: Operand, length: Operand, size: Operand) -> ResultOf<()> {
-        let new = self.temp(I32, 4);
+        let new = self.temp(I32, 4)?;
         self.map(im, size)?;
         self.code.tee(new);
         self.code.raw(&[4, VOID]);

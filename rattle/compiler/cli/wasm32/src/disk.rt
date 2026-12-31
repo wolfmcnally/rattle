@@ -5,6 +5,11 @@ use crate::header::{self, Kind};
 use base::Name;
 use files::wasi::File;
 pub use files::wasi::{exists, is_file};
+
+#[unconfined]
+pub fn try_is_file(path: &str) -> Result<bool, String> {
+    is_file(path).map_err(|error| cannot("inspect", path, &error))
+}
 use files::{Disk, Files};
 use link_versions::Versions;
 use mir_library::{Layouts, StoredUnit};

@@ -24,7 +24,6 @@ mod proofs;
 mod proved;
 mod sources;
 mod testing;
-mod wasm;
 
 use cli::arguments::{Arguments, Level, Step, USAGE};
 use cli::disk;

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Inspect resolved client roots and their parsed contracts for wasm32 exports.
+
+use base::ItemId;
+use wasm_backend::Target;
+
+/// Inspect the resolved public item and its parsed contract before the theorem
+/// consumes the session. Library roots must also occur in the checked MIR.
+pub fn browser(
+    session: &driver::Session,
+    krate: &str,
+    export: Option<(&str, bool)>,
+) -> Result<Target, String> {
+    let Some((names, library)) = export else {
+        return Ok(Target::Browser);
+    };
+    let slice = session.items().lang(types::LangItem::RefSlice).ok_or("missing core shared slice")?;
+    let mutable = session.items().lang(types::LangItem::MutSlice).ok_or("missing core mutable slice")?;
+    let mut functions = Vec::new();
+    for name in names.split(',') {
+        let id = checked_function(session, krate, name)?;
+        if functions.contains(&id) { return Err("duplicate export".into()); }
+        functions.push(id);
+    }
+    Ok(Target::Exports { functions, slice, mutable, library })
+}
+
+pub fn shared_slices(session: &driver::Session, krate: &str, name: &str) -> Result<Target, String> {
+    let function = checked_function(session, krate, name)?;
+    let slice = session.items().lang(types::LangItem::RefSlice).ok_or("missing core shared slice")?;
+    let mutable = session.items().lang(types::LangItem::MutSlice).ok_or("missing core mutable slice")?;
+    Ok(Target::SharedSlices { function, slice, mutable })
+}
+
+fn checked_function(session: &driver::Session, krate: &str, name: &str) -> Result<ItemId, String> {
+    if matches!(name, "" | "memory" | "main") { return Err("reserved export name".into()); }
+    let root = ItemId::root(krate);
+    let function = root.child(name);
+    let (module, item) = session.written(function).ok_or("missing export in root module")?;
+    let syntax::ItemKind::Function(f) = item.kind() else { return Err("expected a function".into()); };
+    let header = session.items().find(function).ok_or("missing export header")?;
+    if module != root || !header.is_public() || header.name() != name || item.is_unsafe()
+        || f.abi().is_some() || f.body().is_none() || item.is_async() || !f.generics().is_empty()
+    {
+        return Err("expected a safe public root function".into());
+    }
+    let mut total = false;
+    let items = session.modules().first().ok_or("missing root")?.file().file().items();
+    for i in 0..items.len() {
+        if let syntax::ItemKind::InnerAttribute(a) = items.element(i).kind() {
+            match a.name().as_str() {
+                "total" => total = a.arguments().is_empty(),
+                "unconfined" | "dialect" => return Err("expected confined Rattle code".into()),
+                _ => {}
+            }
+        }
+    }
+    let attributes = item.attributes();
+    for i in 0..attributes.len() {
+        match attributes.element(i).name().as_str() {
+            "total" => total = true,
+            "partial" | "unconfined" => return Err("expected a total confined export".into()),
+            _ => {}
+        }
+    }
+    let clauses = f.clauses();
+    if !total || clauses.is_empty() { return Err("expected a total export with a postcondition".into()); }
+    for i in 0..clauses.len() {
+        let clause = clauses.element(i);
+        if clause.keyword().as_str() != "ensures" || clause.has_star()
+            || clause.name().is_some_and(|n| n.as_str() == "io")
+        {
+            return Err("export accepts only plain ensures clauses".into());
+        }
+    }
+    Ok(function)
+}
+
+pub fn named_calls(session: &driver::Session, krate: &str, names: &str) -> Result<Target, String> {
+    let items = session.modules().first().ok_or("missing root")?.file().file().items();
+    let mut rust = false;
+    for i in 0..items.len() {
+        if let syntax::ItemKind::InnerAttribute(a) = items.element(i).kind() {
+            if a.name().as_str() == "targets" { continue; }
+            if a.name().as_str() != "dialect" || rust || a.arguments().len() != 1
+                || !matches!(a.arguments().element(0).kind(), syntax::ExprKind::Path(p)
+                    if p.as_ident().is_some_and(|n| n.as_str() == "Rust"))
+            {
+                return Err("unexpected private root attribute".into());
+            }
+            rust = true;
+        }
+    }
+    if !rust { return Err("private calls require explicit Rust dialect".into()); }
+    let root = ItemId::root(krate);
+    let mut functions = Vec::new();
+    for name in names.split(',') {
+        if matches!(name, "" | "memory" | "main") { return Err("reserved private call".into()); }
+        let id = root.child(name);
+        let (module, item) = session.written(id).ok_or("missing private root")?;
+        let syntax::ItemKind::Function(f) = item.kind() else { return Err("expected a function".into()); };
+        let header = session.items().find(id).ok_or("missing private header")?;
+        if module != root || !header.is_public() || header.name() != name || f.name().as_str() != name
+            || item.is_unsafe() || item.is_async() || item.is_const() || item.is_asm()
+            || !item.attributes().is_empty() || f.abi().is_some() || f.body().is_none()
+            || !f.generics().is_empty() || !f.predicates().is_empty() || !f.clauses().is_empty()
+            || functions.contains(&id)
+        {
+            return Err(format!("expected unique safe unconditional public root {name}"));
+        }
+        functions.push(id);
+    }
+    if functions.is_empty() { return Err("expected a private call".into()); }
+    Ok(Target::NamedCalls { functions })
+}

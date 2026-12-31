@@ -2,7 +2,7 @@
 //! Keep integer locals sign- or zero-extended. Only wrapping arithmetic may
 //! discard high bits. Lossless casts and strict arithmetic trap on overflow.
 
-use super::{Code, Image, Kind, ResultOf, I32, I64};
+use super::{Code, Image, Kind, ResultOf, Target, I32, I64};
 use super::frame::{Frame, Slot};
 use mir::{BinaryOp as B, Mode, Operand, Ty, UnaryOp as U};
 
@@ -20,8 +20,10 @@ impl Code {
                 self.op(0x74);
                 self.word(shift);
                 self.op(0x75);
+            } else {
+                self.word(if k.size == 1 { 255 } else { 65535 });
+                self.op(0x71);
             }
-            else { self.word(if k.size == 1 { 255 } else { 65535 }); self.op(0x71); }
         }
     }
     #[never_panics]
@@ -128,11 +130,11 @@ impl Frame {
                     if op == U::TrailingZeros { self.code.word(1u32 << bits); self.code.op(0x72); }
                 }
                 let n = if op == U::LeadingZeros { 0 } else if op == U::TrailingZeros { 1 } else { 2 };
-                self.code.op(if long {0x79 + n} else {0x67 + n});
+                self.code.op(if long { 0x79 + n } else { 0x67 + n });
                 if long && dst.kind.reg == I32 { self.code.op(0xa7); }
                 if k.size < 4 && op == U::LeadingZeros { self.code.word(32 - k.size * 8); self.code.op(0x6b); }
             }
-            U::Neg if k.signed => {
+            U::Neg if k.signed && matches!(&im.target, Target::Browser | Target::ScopedJoin) => {
                 // Negating MIN overflows at the source width. Narrow operands
                 // arrive sign extended, including when the result is unused.
                 self.value(im, a)?;
@@ -252,7 +254,7 @@ impl Frame {
                 self.value(im, b)?;
                 self.value(im, a)?;
                 self.value(im, b)?;
-                self.code.op((if matches!(op, B::Min(_)) {0x48} else {0x4a}) + cmp + sign);
+                self.code.op((if matches!(op, B::Min(_)) { 0x48 } else { 0x4a }) + cmp + sign);
                 self.code.op(0x1b);
             }
             B::Shr(_) | B::Shl(_) | B::RotateLeft | B::RotateRight => {
@@ -302,7 +304,7 @@ impl Frame {
         let sub = matches!(op, B::Sub(_));
         let mul = matches!(op, B::Mul(_));
         let sat = mode == Mode::Saturating;
-        let instr = if sub {0x7d} else if mul {0x7e} else {0x7c};
+        let instr = if sub { 0x7d } else if mul { 0x7e } else { 0x7c };
         if mode != Mode::Strict && !sat { return Err("integer arithmetic mode".into()); }
         if k.size <= 4 && !sat {
             self.value(im, a)?;
@@ -372,14 +374,14 @@ impl Frame {
             self.code.get(temp);
             self.code.op(0x85);
             self.code.get(right);
-            self.code.get(if sub {left} else {temp});
+            self.code.get(if sub { left } else { temp });
             self.code.raw(&[0x85, 0x83]);
             self.code.long(0);
             self.code.op(0x53);
         } else {
             self.code.get(temp);
             self.code.get(left);
-            self.code.op(if sub {0x56} else {0x54});
+            self.code.op(if sub { 0x56 } else { 0x54 });
         }
         if sat {
             self.code.raw(&[0x04, I64]);
@@ -396,7 +398,7 @@ impl Frame {
                 self.code.long(0);
                 self.code.raw(&[0x53, 0x1b]);
             } else {
-                self.code.long(if sub {0} else {max});
+                self.code.long(if sub { 0 } else { max });
             }
             self.code.op(5);
             self.code.get(temp);

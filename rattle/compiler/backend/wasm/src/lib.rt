@@ -1,21 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
-//! One wasm32 image from the reachable typed MIR. This pass is not verified.
-//! The hosted entry is a construction tool. Only the verdict may supply a browser root.
+//! Unified wasm32 backend shared by native and self-hosted compiler builds.
+//!
+//! LEB128 encoding delegates directly to the proved `wasm_binary` crate, and closed
+//! freestanding `Target::Browser` programs attempt the proved `wasm_lower::compile_function`
+//! path before falling through to the full linear-frame emitter.
+
+#![targets("x86_64-linux", "wasm32")]
+#![total(derives)]
 
 mod binary;
-mod scoped;
 mod bytes;
-mod imports;
-mod frame;
 mod data;
-mod ops;
-mod runtime;
-mod pages;
-mod math;
-mod wide;
 mod float;
+mod frame;
 mod fused;
+mod imports;
+mod math;
+mod ops;
+mod pages;
+mod runtime;
+mod scoped;
 mod vectors;
+mod wide;
 
 use base::ItemId;
 use binary::{Code, Module, I32, I64, VOID};
@@ -24,14 +30,13 @@ use layout::{Concrete, Environment, ItemMap, Types, View};
 use limits::CompilationConfig;
 use mir::{FunctionRef, GenericArg, IntTy, PackedFunction, Ty};
 use std::collections::{HashMap, HashSet};
-pub use bytes::{browser, named_calls, shared_slices};
 
 #[derive(Drop, PartialEq, Eq)]
 pub enum Target {
     Hosted,
     Wasi,
     Browser,
-    Exports { functions: Vec<ItemId>, slice: ItemId, mutable: ItemId, library: bool, private_u32_swap: bool },
+    Exports { functions: Vec<ItemId>, slice: ItemId, mutable: ItemId, library: bool },
     NamedCalls { functions: Vec<ItemId> },
     SharedSlices { function: ItemId, slice: ItemId, mutable: ItemId },
     Bytes { slice: ItemId },
@@ -40,10 +45,21 @@ pub enum Target {
 
 impl Target {
     // A single command instance has one thread and no host re-entry.
-    fn command(&self) -> bool { matches!(self, Target::Hosted | Target::Wasi) }
+    #[never_panics]
+    pub fn command(&self) -> bool { matches!(self, Target::Hosted | Target::Wasi) }
 
+    #[never_panics]
     fn borrowed(&self) -> bool { matches!(self, Target::Bytes { .. }) }
 
+    /// True only for closed, import-free, private-memory library instances
+    /// (`--library-exports` and `--named-calls`). Explicitly false for `Browser`,
+    /// `Bytes`, ordinary `--export`, `SharedSlices`, `ScopedJoin`, `Hosted`, and `Wasi`.
+    #[never_panics]
+    pub fn is_private_instance(&self) -> bool {
+        matches!(self, Target::Exports { library: true, .. } | Target::NamedCalls { .. })
+    }
+
+    #[never_panics]
     fn base(&self) -> u32 {
         if self.command() { 65536 } else if self.borrowed() { 0 } else { 32 }
     }
@@ -52,13 +68,16 @@ impl Target {
 type Instance = (ItemId, Vec<Concrete>);
 type ResultOf<T> = Result<T, String>;
 
+#[never_panics]
 fn need<T: Drop>(value: Result<T, layout::Error>) -> ResultOf<T> {
-    value.map_err(|error| format!("wasm32 layout: {error:?}"))
+    value.map_err(|error| panics_only_if { ⊥ } { format!("wasm32 layout: {error:?}") })
 }
 
+#[never_panics]
 fn align(value: u32, by: u32) -> ResultOf<u32> {
     if !by.is_power_of_two() { return Err("invalid alignment".into()); }
-    Ok(value.checked_add(by - 1).ok_or("wasm32 alignment overflow")? & !(by - 1))
+    let mask = by.checked_sub(1).ok_or("invalid alignment")?;
+    Ok(value.checked_add(mask).ok_or("wasm32 alignment overflow")? & !mask)
 }
 
 #[derive(Clone, Copy)]
@@ -72,14 +91,16 @@ struct Kind {
 }
 
 impl Kind {
+    #[never_panics]
     fn memory(self) -> bool { self.reg == VOID && self.size != 0 }
+    #[never_panics]
     fn argument(self) -> u8 { if self.memory() { I32 } else { self.reg } }
 }
 
 #[derive(Drop)]
 struct Image<'a> {
     target: Target,
-    private_u32_swap: bool,
+    private_instance: bool,
     types: Types<'a>,
     definitions: HashMap<ItemId, &'a Named<PackedFunction>>,
     imports: HashMap<ItemId, u32>,
@@ -95,17 +116,24 @@ struct Image<'a> {
     module: Module,
 }
 
+#[never_panics]
 fn generic(env: &Environment, arg: GenericArg) -> ResultOf<Concrete> {
     let GenericArg::Known(i) = arg else { return Err("dynamic witness".into()); };
     need(env.lookup(i))
 }
 
 impl<'a> Image<'a> {
+    #[never_panics]
+    fn view(&self, ty: Concrete) -> ResultOf<View> {
+        Ok(self.types.try_view(ty).ok_or("unknown wasm32 type")?)
+    }
+
     /// Runtime helpers are ordinary typed Rattle functions in the hosted closure.
+    #[never_panics]
     fn support(&mut self, name: &str, parameters: &[Ty], result: Ty) -> ResultOf<u32> {
         if self.target != Target::Hosted { return Err(format!("hosted operation {name}")); }
         let id = ItemId::root("rattle").child("support").child(name);
-        let def = self.definitions.get(&id).ok_or_else(|| format!("missing runtime function {name}"))?;
+        let def = self.definitions.get(&id).ok_or_else(|| panics_only_if { ⊥ } { format!("missing runtime function {name}") })?;
         let f = def.item().get();
         if f.generics.parameter_count != 0 || f.result != result || !f.parameters.eq(parameters.iter().copied()) {
             return Err(format!("runtime function signature {name}"));
@@ -113,16 +141,18 @@ impl<'a> Image<'a> {
         self.index(id, Vec::new())
     }
 
+    #[never_panics]
     fn kind(&mut self, ty: Concrete) -> ResultOf<Kind> {
+        if !self.types.owns(ty) { return Err("unknown wasm32 type".into()); }
         let layout = need(self.types.layout(ty))?;
-        let size = u32::try_from(layout.size()).map_err(|_| "wasm32 type size")?;
-        let align = u32::try_from(layout.align()).map_err(|_| "wasm32 type alignment")?;
+        let size = u32::try_from(layout.size()).map_err(|_| panics_only_if { ⊥ } { "wasm32 type size" })?;
+        let align = u32::try_from(layout.align()).map_err(|_| panics_only_if { ⊥ } { "wasm32 type alignment" })?;
         let mut reg = VOID;
         let mut signed = false;
         if self.byte_slice(ty) {
             // Pass the two words in a register. Every byte of the page is caller-owned.
             reg = I64;
-        } else if let View::Scalar(t) = self.types.view(ty) {
+        } else if let View::Scalar(t) = self.view(ty)? {
             if let Ty::Int(i) = t { signed = i.is_signed(); }
             if size == 8 { reg = I64; }
             if matches!(size, 1 | 2 | 4) { reg = I32; }
@@ -130,34 +160,41 @@ impl<'a> Image<'a> {
         Ok(Kind { ty, size, align, reg, signed })
     }
 
+    #[never_panics]
     fn index(&mut self, id: ItemId, args: Vec<Concrete>) -> ResultOf<u32> {
         let key = (id, args);
         if let Some(i) = self.indices.get(&key) { return Ok(*i); }
-        let f = self.definitions.get(&id).ok_or_else(|| format!("no body for {id:?}"))?;
+        let f = self.definitions.get(&id).ok_or_else(|| panics_only_if { ⊥ } { format!("no body for {id:?}") })?;
         if self.seen.insert(id) && goals::has_wide_word(f.item().get()) {
             return Err(format!("unsupported wasm32 word in {}", f.name().as_str()));
         }
-        let index = self.first.checked_add(self.queue.len() as u32).ok_or("function count")?;
+        let Ok(n) = u32::try_from(self.queue.len()) else { return Err("function count".into()); };
+        let index = self.first.checked_add(n).ok_or("function count")?;
         if index >= 1000000 { return Err("too many concrete Wasm functions".into()); }
         self.indices.insert(key.clone(), index);
         self.queue.push(Some(key));
         Ok(index)
     }
 
-    pub(super) fn browser_fused(&mut self) -> ResultOf<u32> {
+    #[never_panics]
+    fn browser_fused(&mut self) -> ResultOf<u32> {
         if let Some(i) = self.fused { return Ok(i); }
-        let index = self.first.checked_add(self.queue.len() as u32).ok_or("function count")?;
+        let Ok(n) = u32::try_from(self.queue.len()) else { return Err("function count".into()); };
+        let index = self.first.checked_add(n).ok_or("function count")?;
         if index >= 1000000 { return Err("too many concrete Wasm functions".into()); }
         self.fused = Some(index);
         self.queue.push(None);
         Ok(index)
     }
 
+    #[never_panics]
     fn function(&mut self, env: &Environment, f: FunctionRef<'_>) -> ResultOf<(u32, bool)> {
         let (id, mut args, extra) = match f {
             FunctionRef::Function(id, extra) => (id, Vec::new(), extra),
             FunctionRef::Method(arg, tr, i, extra) => {
-                let (id, args) = need(self.types.method(generic(env, arg)?, tr, i))?;
+                let witness = generic(env, arg)?;
+                if !self.types.owns(witness) { return Err("unknown method witness".into()); }
+                let (id, args) = need(self.types.method(witness, tr, i))?;
                 (id, args, extra)
             }
             _ => return Err("indirect call".into()),
@@ -170,7 +207,15 @@ impl<'a> Image<'a> {
         Ok((self.index(id, args)?, false))
     }
 
-    fn build(mut self, entry: ItemId, exports: Vec<ItemId>, library: bool, named: bool, slices: Option<(ItemId, ItemId)>) -> ResultOf<Vec<u8>> {
+    #[never_panics]
+    fn build(
+        mut self,
+        entry: ItemId,
+        exports: Vec<ItemId>,
+        library: bool,
+        named: bool,
+        slices: Option<(ItemId, ItemId)>,
+    ) -> ResultOf<Vec<u8>> {
         let hosted = self.target == Target::Hosted;
         if hosted { self.host_imports()?; }
         let exit = if self.target == Target::Wasi { Some(self.wasi_imports()?) } else { None };
@@ -180,10 +225,19 @@ impl<'a> Image<'a> {
             own.result != Ty::Int(IntTy::U8) {
             return Err("expected main() -> u8".into());
         }
-        if self.target == Target::Browser { self.module.browser_memory(); }
+        // Closed freestanding browser programs attempt the proved wasm_lower -> wasm_binary
+        // path first, falling through to full linear-frame emission outside the proved subset.
+        if self.target == Target::Browser && exports.is_empty() && !library && !named
+            && !self.module.shared && !self.module.scoped
+        {
+            if let Ok(bytes) = wasm_lower::compile_function(own) {
+                return Ok(bytes);
+            }
+        }
+        if self.target == Target::Browser { self.module.browser_memory()?; }
         if self.module.scoped {
-            let sig = self.module.signature(&[I32, I32, I32, I32, I32], I32);
-            self.module.import("rattle", "fork_join", sig);
+            let sig = self.module.signature(&[I32, I32, I32, I32, I32], I32)?;
+            self.module.import("rattle", "fork_join", sig)?;
         }
         self.first = self.module.next_function();
         if self.module.scoped {
@@ -195,7 +249,7 @@ impl<'a> Image<'a> {
             for id in &exports { self.index(*id, Vec::new())?; }
         } else {
             let wrapper = self.first;
-            self.first += 1;
+            self.first = self.first.checked_add(1).ok_or("function count")?;
             let start = self.index(entry, Vec::new())?;
             let mut code = Code::new();
             code.op(0);
@@ -208,45 +262,48 @@ impl<'a> Image<'a> {
                 code.op(0x00);
             }
             code.end();
-            let sig = self.module.signature(&[], if command { VOID } else { I32 });
+            let sig = self.module.signature(&[], if command { VOID } else { I32 })?;
             let name = if command { "_start" } else { "main" };
-            self.module.define(wrapper, sig, name, &code);
-            self.module.export(name, 0, wrapper);
-            if command { self.module.export("memory", 2, 0); }
+            self.module.define(wrapper, sig, name, &code)?;
+            self.module.export(name, 0, wrapper)?;
+            if command { self.module.export("memory", 2, 0)?; }
         }
         let mut i = 0;
         while i < self.queue.len() {
-            let (sig, name, code) = if let Some((id, args)) = self.queue[i].clone() {
+            let item = self.queue.get(i).ok_or("function queue")?.clone();
+            let (sig, name, code) = if let Some((id, args)) = item {
                 let node = *self.definitions.get(&id).ok_or("lost function")?;
                 let name = node.name().as_str();
                 let f = node.item().get();
+                if !self.types.owns_all(&args) { return Err("unknown type argument".into()); }
                 let env = need(self.types.instantiate(&f.generics, &args))?;
                 let body = if self.module.scoped && id == ItemId::root("std").child("thread").child("join") {
                     self.scoped_join(env, f, &args)
                 } else {
                     self.compile(env, f)
                 };
-                let (sig, code) = body.map_err(|why| format!("{name}: {why}"))?;
+                let (sig, code) = body.map_err(|why| panics_only_if { ⊥ } { format!("{name}: {why}") })?;
                 (sig, name, code)
             } else {
-                let (sig, code) = self.emit_fused();
+                let (sig, code) = self.emit_fused()?;
                 (sig, "fused", code)
             };
-            self.module.define(self.first + i as u32, sig, name, &code);
+            let Ok(n) = u32::try_from(i) else { return Err("function index".into()); };
+            self.module.define(self.first.checked_add(n).ok_or("function index")?, sig, name, &code)?;
             i += 1;
         }
         if self.module.scoped {
             self.scoped_exports(self.first)?;
-            return self.module.finish(command, self.private_u32_swap);
+            return self.module.finish(command, self.private_instance);
         }
         if self.module.shared {
             let [function] = exports.as_slice() else { return Err("expected one shared root".into()); };
             self.shared_transform(entry, *function, slices.ok_or("missing slice types")?)?;
-            return self.module.finish(command, self.private_u32_swap);
+            return self.module.finish(command, self.private_instance);
         }
         if named {
             self.export_calls(entry, exports)?;
-            return self.module.finish(command, self.private_u32_swap);
+            return self.module.finish(command, self.private_instance);
         }
         let mut deferred = Vec::new();
         for function in exports {
@@ -258,18 +315,21 @@ impl<'a> Image<'a> {
             }
         }
         let staging = if slices.is_some() && !deferred.is_empty() {
-            Some(self.init_staging(deferred.len() as u32)?)
+            let Ok(count) = u32::try_from(deferred.len()) else { return Err("staging slot count".into()); };
+            Some(self.init_staging(count)?)
         } else {
             None
         };
         for (slot, function) in deferred.into_iter().enumerate() {
-            let slot_info = staging.map(|(table, reserve_fn)| (table, slot as u32, reserve_fn));
+            let Ok(slot_idx) = u32::try_from(slot) else { return Err("staging slot index".into()); };
+            let slot_info = staging.map(|(table, reserve_fn)| (table, slot_idx, reserve_fn));
             self.export_function(function, slices, slot_info)?;
         }
-        self.module.finish(command, self.private_u32_swap)
+        self.module.finish(command, self.private_instance)
     }
 }
 
+#[never_panics]
 pub fn emit(entry: ItemId, units: &[Unit], config: CompilationConfig, target: Target) -> ResultOf<Vec<u8>> {
     let mut map = ItemMap::new(config);
     let mut definitions = HashMap::new();
@@ -288,21 +348,20 @@ pub fn emit(entry: ItemId, units: &[Unit], config: CompilationConfig, target: Ta
             }
         }
     }
-    // Only a slice lends the entire page to the caller. A scalar export uses
-    // the same checked frame layout as main, with no exported memory.
+    // Derive private-instance eligibility once from the unnormalized target before normalization.
+    let private_instance = target.is_private_instance();
     let shared = matches!(&target, Target::SharedSlices { .. });
     let named = matches!(&target, Target::NamedCalls { .. });
-    let (target, exports, library, slices, private_u32_swap) = match target {
+    // Only a slice lends the entire page to the caller. A scalar export uses
+    // the same checked frame layout as main, with no exported memory.
+    let (target, exports, library, slices) = match target {
         Target::SharedSlices { function, slice, mutable } =>
-            (Target::Browser, vec![function], true, Some((slice, mutable)), false),
-        Target::NamedCalls { functions } => (Target::Browser, functions, true, None, true),
-        Target::Exports { functions, slice, mutable, library, private_u32_swap } => {
+            (Target::Browser, vec![function], true, Some((slice, mutable))),
+        Target::NamedCalls { functions } => (Target::Browser, functions, true, None),
+        Target::Exports { functions, slice, mutable, library } => {
             if library {
-                (Target::Browser, functions, true, Some((slice, mutable)), private_u32_swap)
+                (Target::Browser, functions, true, Some((slice, mutable)))
             } else {
-                if private_u32_swap {
-                    return Err("private u32 swap requires freestanding library exports".into());
-                }
                 let mut mode = Target::Browser;
                 for id in &functions {
                     let def = definitions.get(id).ok_or("missing export in checked MIR")?;
@@ -311,26 +370,29 @@ pub fn emit(entry: ItemId, units: &[Unit], config: CompilationConfig, target: Ta
                         mode = Target::Bytes { slice };
                     }
                 }
-                (mode, functions, false, None, false)
+                (mode, functions, false, None)
             }
         }
-        other => (other, Vec::new(), false, None, false),
+        other => (other, Vec::new(), false, None),
     };
     let start = match target {
         Target::Hosted | Target::Wasi => 32 << 20,
         // Private exports construct large aggregates before boxing them.
         // Keep their checked stack below statics, descriptors and staging.
-        Target::Browser if private_u32_swap => 2 << 20,
+        Target::Browser if private_instance => 2 << 20,
         Target::Browser => 65536,
         Target::ScopedJoin => scoped::LANES * bytes::PAGE,
         Target::Bytes { .. } => 0,
-        Target::Exports { .. } | Target::NamedCalls { .. } | Target::SharedSlices { .. } => return Err("unresolved exports".into()),
+        Target::Exports { .. } | Target::NamedCalls { .. } | Target::SharedSlices { .. } => {
+            return Err("unresolved exports".into());
+        }
     };
     let scoped = target == Target::ScopedJoin;
     let image = Image {
-        target, private_u32_swap, types: Types::new_wasm32(&map), definitions, imports: HashMap::new(), stderr: None,
-        seen: HashSet::new(), first: 0, indices: HashMap::new(), queue: Vec::new(), fused: None, callbacks: Vec::new(),
-        addresses: HashMap::new(), zeros: HashMap::new(),
+        target, private_instance, types: Types::new_wasm32(&map), definitions,
+        imports: HashMap::new(), stderr: None,
+        seen: HashSet::new(), first: 0, indices: HashMap::new(), queue: Vec::new(), fused: None,
+        callbacks: Vec::new(), addresses: HashMap::new(), zeros: HashMap::new(),
         module: Module::new(start, shared, scoped),
     };
     image.build(entry, exports, library, named, slices)

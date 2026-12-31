@@ -42,6 +42,20 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    #[never_panics]
+    fn empty() -> Self {
+        Inputs {
+            files: Checksums::new(),
+            antt_files: Checksums::new(),
+            beside: Checksums::new(),
+            missing: IdVec::new(),
+            options: Checksums::new(),
+            read_interfaces: Checksums::new(),
+            own_interfaces: Checksums::new(),
+            by_path: HashMap::new(),
+        }
+    }
+
     /// The crate's own files and options, and its dependencies' interfaces. The checksums are of what the
     /// step read, since a file may have changed by now.
     #[never_panics]
@@ -51,16 +65,7 @@ impl Inputs {
         interfaces: &[Summed],
         sources: &Sources<'_>,
     ) -> Result<Self, String> {
-        let mut inputs = Inputs {
-            files: Checksums::new(),
-            antt_files: Checksums::new(),
-            beside: Checksums::new(),
-            missing: IdVec::new(),
-            options: Checksums::new(),
-            read_interfaces: Checksums::new(),
-            own_interfaces: Checksums::new(),
-            by_path: HashMap::new(),
-        };
+        let mut inputs = Self::empty();
         if arguments.is_untracked {
             return Ok(inputs);
         }
@@ -180,7 +185,7 @@ impl Inputs {
         let (files, antt_files) = (self.files.as_slice(), self.antt_files.as_slice());
         for (path, recorded) in files.iter().chain(antt_files) {
             let path = path.as_str();
-            if !matches!(std::fs::read(path), Ok(bytes) if checksum(&bytes) == *recorded) {
+            if !matches!(cli::disk::read(path), Ok(bytes) if checksum(&bytes) == *recorded) {
                 return Err(format!(
                     "error: {proof} is out of date, since {path} has changed or can't be read"
                 ));
@@ -189,7 +194,7 @@ impl Inputs {
 
         for path in self.missing.as_slice() {
             let path = path.as_str();
-            if std::fs::metadata(path).is_ok_and(|it| it.is_file()) {
+            if cli::disk::try_is_file(path)? {
                 return Err(format!(
                     "error: {proof} is out of date, since {path} is a second file for its module"
                 ));
@@ -201,6 +206,58 @@ impl Inputs {
             if options_of(arguments, krate) != *recorded {
                 return Err(format!(
                     "error: {proof} was made with another `--target`, `--feature`, `--no-debug-assertions`, `--edition` or `--env` for `{krate}` than this step has"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Binds an inspected client session and its dependency interfaces to the proved client theorem.
+    #[never_panics]
+    pub fn check_inspected_client(
+        &self,
+        proof: &str,
+        krate: &str,
+        session: &Session,
+        interfaces: &[Summed],
+    ) -> Result<(), String> {
+        if self.files.is_empty()
+            || !self.own_interfaces.as_slice().iter().any(|it| it.0.as_str() == krate)
+        {
+            return Err(format!(
+                "error: {proof} does not record tracked proved identity for `{krate}`"
+            ));
+        }
+        let mut inspected = Self::empty();
+        inspected.add_session(session, interfaces)?;
+        // Membership alone accepts a strict subset. The root is recorded first,
+        // then the session records its files and direct interface inputs.
+        let recorded = self.files.as_slice();
+        let current = inspected.files.as_slice();
+        if current.len() != recorded.len()
+            || current.first() != recorded.first()
+            || interfaces.len() != self.read_interfaces.as_slice().len()
+        {
+            return Err(format!("error: incomplete or different inspected client for {proof}"));
+        }
+        for (name, sum) in self.read_interfaces.as_slice() {
+            if !interfaces.iter().any(|it| it.krate == *name && it.of_contents == *sum) {
+                return Err(format!("error: missing proved interface for {} in inspection", name.as_str()));
+            }
+        }
+        for (path, sum) in inspected.files.as_slice() {
+            if !has(&self.files, path, *sum) {
+                return Err(format!(
+                    "error: inspected input {} does not match proved client theorem {proof}",
+                    path.as_str()
+                ));
+            }
+        }
+        for it in interfaces {
+            if !has(&self.read_interfaces, &it.krate, it.of_contents) {
+                return Err(format!(
+                    "error: inspected interface {} does not match proved client theorem {proof}",
+                    it.path
                 ));
             }
         }

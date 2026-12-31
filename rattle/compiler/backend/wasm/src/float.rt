@@ -4,8 +4,9 @@
 use super::{Image, Kind, ResultOf, I32};
 use super::frame::{Frame, Slot};
 use layout::View;
-use mir::{BinaryOp as B, Format, Mode, Operand, Rounding, Ty, UnaryOp as U};
+use mir::{BinaryOp as B, Format, IntTy, Mode, Operand, Rounding, Ty, UnaryOp as U};
 
+const U64: Ty = Ty::Int(IntTy::U64);
 
 impl Frame {
     #[never_panics]
@@ -106,6 +107,14 @@ impl Frame {
                 let convert = if single { 0xb4 } else { 0xb9 };
                 self.code.op(if a.signed { convert } else { convert + 1 });
                 self.code.op(if single { 0xbc } else { 0xbd });
+            }
+            (3, View::Scalar(Ty::Int(IntTy::U128)), View::Scalar(Ty::Float(_))) => {
+                let idx = im.support("nearest", &[Ty::Int(IntTy::U128), Ty::Bool], U64)?;
+                self.code.get(self.next);
+                self.value(im, op)?;
+                self.code.word((dst.kind.size == 4) as u32);
+                self.code.index(0x10, idx);
+                if dst.kind.size == 4 { self.code.op(0xa7); }
             }
             _ => return Err("unsupported float cast".into()),
         }
@@ -319,7 +328,13 @@ impl Frame {
             return Err("unsupported fused multiply-add mode".into());
         }
         let single = ty == Ty::MaybeNan(Format::Binary32);
-        let idx = im.browser_fused()?;
+        let hosted = im.target == super::Target::Hosted;
+        let idx = if hosted {
+            im.support("fused", &[U64, U64, U64, Ty::Bool], U64)?
+        } else {
+            im.browser_fused()?
+        };
+        if hosted { self.code.get(self.next); }
         for arg in [a, b, c] {
             self.value(im, arg)?;
             if single { self.code.op(0xad); }

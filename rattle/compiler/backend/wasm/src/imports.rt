@@ -2,13 +2,14 @@
 //! Only the compiler imports AnTT. User commands import only Preview 1 calls.
 //! Derive each index and type from the compiler's own crossing and its forwarder.
 
-use super::{Image, I32, I64, VOID, ResultOf};
+use super::{Image, ResultOf, I32, I64, VOID};
 use base::ItemId;
 use foreign::{Crossing, Role};
 use mir::{Constant, Declaration, Entry, Function, FunctionRef, IntTy, Operand, Statement, Term, Ty};
 
 const WASI: &str = "wasi_snapshot_preview1";
 
+#[never_panics]
 fn signature(name: &str, f: &Function<'_>) -> Option<(Vec<u8>, u8)> {
     use Ty::RawPointer as Ptr;
     let word = Ty::Int(IntTy::U32);
@@ -56,66 +57,72 @@ fn signature(name: &str, f: &Function<'_>) -> Option<(Vec<u8>, u8)> {
 }
 
 impl<'a> Image<'a> {
-    fn import(&mut self, module: &str, root: ItemId, name: &str) -> Option<u32> {
+    #[never_panics]
+    fn import(&mut self, module: &str, root: ItemId, name: &str) -> ResultOf<Option<u32>> {
         let id = root.child(name);
         let key = Crossing::constant_of(id);
-        let Declaration::Static(mut data) = self.types.declaration(key)? else { return None; };
-        let Constant::Aggregate(Ty::Term(0), 0, fields) = data.initial else { return None; };
-        let bytes = fields.as_bytes()?;
+        let Some(Declaration::Static(mut data)) = self.types.declaration(key) else { return Ok(None); };
+        let Constant::Aggregate(Ty::Term(0), 0, fields) = data.initial else { return Ok(None); };
+        let Some(bytes) = fields.as_bytes() else { return Ok(None); };
         if data.id != key || data.writable || data.ty != Ty::Term(0) || data.terms.len() != 1
-            || !matches!(data.terms.next()?, Term::FixedArray(Ty::Int(IntTy::U8), n) if n == bytes.len() as u64)
-        { return None; }
-        let crossing = Crossing::from_bytes(bytes)?;
-        let definition = self.definitions.get(&id)?;
+            || !matches!(data.terms.next(), Some(Term::FixedArray(Ty::Int(IntTy::U8), n)) if n == bytes.len() as u64)
+        { return Ok(None); }
+        let Some(crossing) = Crossing::from_bytes(bytes) else { return Ok(None); };
+        let Some(definition) = self.definitions.get(&id) else { return Ok(None); };
         if crossing.function() != id || crossing.role() != Role::Import
-            || crossing.symbol()?.as_str() != name || crossing.name().as_str() != definition.name().as_str()
+            || crossing.symbol().map(|s| panics_only_if { ⊥ } { s.as_str() }) != Some(name)
+            || crossing.name().as_str() != definition.name().as_str()
             || !crossing.header().is_same(&codegen::without_body(definition.item()))
-        { return None; }
+        { return Ok(None); }
         let f = crossing.header().get();
-        let (params, result) = signature(name, &f)?;
+        let Some((params, result)) = signature(name, &f) else { return Ok(None); };
         let mut body = definition.item().get();
-        let n = f.parameters.len() as u32;
-        let Statement::Call(dst, FunctionRef::Function(adapter, types), args) = body.body.next()? else { return None; };
+        let Ok(n) = u32::try_from(f.parameters.len()) else { return Ok(None); };
+        let Some(Statement::Call(dst, FunctionRef::Function(adapter, types), args)) = body.body.next() else {
+            return Ok(None);
+        };
         let symbol = foreign::adapter_name(crossing.name().as_str());
         if f.generics.parameter_count != 0 || !matches!(body.entry, Entry::Start)
             || !body.variables.eq([f.result]) || adapter != object::foreign_id(symbol.as_str())
             || types.len() != 0 || dst != n || args.len() != f.parameters.len()
-            || !matches!(body.body.next()?, Statement::Return(Operand::Copy(i)) if i == dst)
+            || !matches!(body.body.next(), Some(Statement::Return(Operand::Copy(i))) if i == dst)
             || !body.body.is_empty() || self.definitions.contains_key(&adapter)
-        { return None; }
+        { return Ok(None); }
         for (i, arg) in args.enumerate() {
-            if crossing.is_slice(i) || !matches!(arg, Operand::Copy(j) if j as usize == i) { return None; }
+            if crossing.is_slice(i) || !matches!(arg, Operand::Copy(j) if j as usize == i) { return Ok(None); }
         }
-        let sig = self.module.signature(&params, result);
-        let slot = self.module.import(module, name, sig);
+        let sig = self.module.signature(&params, result)?;
+        let slot = self.module.import(module, name, sig)?;
         if name == "fd_write" { self.stderr = Some(slot); }
-        if self.imports.insert(adapter, slot).is_some() { return None; }
-        Some(slot)
+        if self.imports.insert(adapter, slot).is_some() { return Ok(None); }
+        Ok(Some(slot))
     }
 
+    #[never_panics]
     pub(super) fn wasi_imports(&mut self) -> ResultOf<u32> {
         let root = ItemId::root("wasi");
         for name in ["args_sizes_get", "args_get", "fd_read", "fd_write",
                      "fd_prestat_get", "fd_prestat_dir_name", "path_open", "fd_close"] {
-            self.import(WASI, root, name).ok_or_else(|| format!("invalid WASI {name} import"))?;
+            self.import(WASI, root, name)?.ok_or_else(|| panics_only_if { ⊥ } { format!("invalid WASI {name} import") })?;
         }
-        Ok(self.import(WASI, root, "proc_exit").ok_or("invalid WASI proc_exit import")?)
+        self.import(WASI, root, "proc_exit")?.ok_or_else(|| panics_only_if { ⊥ } { String::from("invalid WASI proc_exit import") })
     }
 
+    #[never_panics]
     pub(super) fn host_imports(&mut self) -> ResultOf<()> {
         let argv = ItemId::root("rattle").child("argv");
         let files = ItemId::root("files").child("wasi");
         let antt = ItemId::root("antt").child("facade").child("host");
         for name in ["args_sizes_get", "args_get", "proc_exit"] {
-            self.import(WASI, argv, name).ok_or_else(|| format!("invalid argument import: {name}"))?;
+            self.import(WASI, argv, name)?.ok_or_else(|| panics_only_if { ⊥ } { format!("invalid argument import: {name}") })?;
         }
         for name in ["fd_prestat_get", "fd_prestat_dir_name", "path_open", "path_filestat_get",
             "fd_read", "fd_readdir", "fd_write", "fd_seek", "fd_close"] {
-            self.import(WASI, files, name).ok_or_else(|| format!("invalid file import: {name}"))?;
+            self.import(WASI, files, name)?.ok_or_else(|| panics_only_if { ⊥ } { format!("invalid file import: {name}") })?;
         }
         for name in ["has_hash", "parsed", "outline", "product", "arguments", "binds_elsewhere",
             "whole_paths", "antt_read", "project", "records_length"] {
-            self.import("rattle_antt", antt, name).ok_or_else(|| format!("invalid AnTT import: {name}"))?;
+            self.import("rattle_antt", antt, name)?.ok_or_else(|| panics_only_if { ⊥ } { format!("invalid AnTT import: {name}") })?;
         }
         Ok(())
     }

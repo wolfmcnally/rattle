@@ -31,7 +31,8 @@ impl Frame {
             R::IsSame(a, b) => self.code.word((generic(&self.env, a)? == generic(&self.env, b)?) as u32),
             R::StaticPointer(id) | R::ThreadLocalPointer(id) => {
                 let address = image.address(id, 0)?;
-                self.code.word(address);
+                let shifted = address.checked_add(image.target.borrowed() as u32).ok_or("static address")?;
+                self.code.word(shifted);
             }
             R::FunctionPointer(f) => {
                 let (index, imported) = image.function(&self.env, f)?;
@@ -40,6 +41,13 @@ impl Frame {
             }
             R::Load(place) => {
                 let kind = self.place(image, place)?;
+                if image.target.borrowed() {
+                    if image.view(kind.ty)? != View::Scalar(Ty::Int(mir::IntTy::U8)) {
+                        return Err("byte export can only read bytes".into());
+                    }
+                    self.code.word(1);
+                    self.code.op(0x6b); // one-based pointer to zero-based byte offset
+                }
                 kind.load(&mut self.code, 0);
             }
             R::AddressOf(place) => { self.place(image, place)?; }
@@ -49,7 +57,12 @@ impl Frame {
                 let (off, kind) = image.field(source.ty, v, i as u64)?;
                 if kind.size == 0 { return Ok(()); }
                 self.value(image, op)?;
-                kind.load(&mut self.code, off);
+                if image.byte_slice(source.ty) {
+                    if i == 1 { self.code.long(32); self.code.op(0x88); }
+                    self.code.op(0xa7);
+                } else {
+                    kind.load(&mut self.code, off);
+                }
             }
             R::VariantOf(op) => {
                 let source = self.of(image, op)?;
@@ -68,6 +81,7 @@ impl Frame {
             R::RoundingCast(_, a, b, op) => return self.cast(image, dst, a, b, op, 3),
             R::SaturatingCast(a, b, op) => return self.cast(image, dst, a, b, op, 4),
             R::MulAdd(mode, ty, a, b, c) => return self.mul_add(image, dst, mode, ty, a, b, c),
+            R::Intrinsic(..) if image.target.borrowed() => return Err("intrinsic in byte export".into()),
             R::Intrinsic(name, args) => return self.intrinsic(image, dst, name, args),
             R::CFunctionPointer(_) | R::TablePointer(_) => return Err("foreign or witness pointer".into()),
         }
@@ -81,6 +95,15 @@ impl Frame {
         let shape = image.shape(t)?;
         if t != dst.kind.ty || shape.field_count(variant) != Some(fields.len() as u64) {
             return Err("invalid constructor".into());
+        }
+        if image.byte_slice(t) {
+            let mut args = fields;
+            self.value(image, args.next().ok_or("missing slice pointer")?)?;
+            self.code.op(0xad);
+            self.value(image, args.next().ok_or("missing slice length")?)?;
+            self.code.pack_length();
+            self.save(dst)?;
+            return Ok(());
         }
         if let Some(bits) = shape.tag_of_variant(variant) {
             let tag = shape.tag();
@@ -124,7 +147,7 @@ impl Frame {
         let Ok(offset) = u32::try_from(tag.offset()) else { return Err("tag offset".into()); };
         self.code.mem(op, offset);
         let long = tag.size() == 8;
-        let temp = self.temp(if long {I64} else {I32}, 0)?;
+        let temp = self.temp(if long { I64 } else { I32 }, 0)?;
         self.code.set(temp);
         if !long && shape.untagged().is_none() && (0..count).all(|i| panics_only_if { ⊥ } { shape.tag_of_variant(i) == Some(i as u64) }) {
             self.code.get(temp);

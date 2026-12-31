@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Two little-endian limbs for a 128-bit integer.
 
-use super::{Image, Kind, ResultOf, I32, I64, VOID};
+use super::{Image, Kind, ResultOf, Target, I32, I64, VOID};
 use super::frame::{Frame, Slot};
 use mir::{BinaryOp as B, IntTy, Mode, Operand, Ty, UnaryOp as U, WideOp};
 
 const U64: Ty = Ty::Int(IntTy::U64);
+const U128: Ty = Ty::Int(IntTy::U128);
 
 impl Frame {
     #[never_panics]
@@ -22,6 +23,7 @@ impl Frame {
         self.code.set(hi);
         Ok((lo, hi))
     }
+
     #[never_panics]
     fn store_pair(&mut self, pos: u32, lo: u32, hi: u32) -> ResultOf<()> {
         let upper = pos.checked_add(8).ok_or("upper limb offset")?;
@@ -29,6 +31,7 @@ impl Frame {
         self.code.get(0); self.code.get(hi); self.code.mem(0x37, upper);
         Ok(())
     }
+
     #[never_panics]
     fn nonnegative(&mut self, limb: u32) {
         self.code.get(limb);
@@ -36,6 +39,7 @@ impl Frame {
         self.code.op(0x53);
         self.code.trap_if();
     }
+
     #[never_panics]
     pub(super) fn cast_wide(&mut self, im: &mut Image<'_>, dst: Slot, a: Kind, op: Operand, exact: bool) -> ResultOf<()> {
         let b = dst.kind;
@@ -94,7 +98,7 @@ impl Frame {
         self.store_pair(pos, lo, hi)?;
         if signed {
             self.code.get(hi); self.code.get(y); self.code.op(0x85);
-            self.code.get(v); self.code.get(if sub {y} else {hi});
+            self.code.get(v); self.code.get(if sub { y } else { hi });
             self.code.raw(&[0x85, 0x83]);
             self.code.long(0); self.code.op(0x53);
         } else {
@@ -172,22 +176,30 @@ impl Frame {
         let pos = dst.pos.checked_add(left).ok_or("low pair offset")?;
         let flag = dst.pos.checked_add(right).ok_or("high pair offset")?;
         match (op, args) {
-            (WideOp::WideningMul, [_,_,_,_]) if left == 0 && right == 8 && low.size == 8 && high.size == 8 && !low.signed => {
+            (WideOp::WideningMul, [a, b, c, d]) if left == 0 && right == 8 && low.size == 8 && high.size == 8 && !low.signed => {
+                if matches!(&im.target, Target::Browser | Target::ScopedJoin) {
                     if im.view(low.ty)? != layout::View::Scalar(U64)
-                        || im.view(high.ty)? != layout::View::Scalar(U64) {
+                        || im.view(high.ty)? != layout::View::Scalar(U64)
+                    {
                         return Err("unsigned widening pair".into());
                     }
                     return self.widening_product(im, pos, args);
+                }
+                let callee = im.support("widening", &[U64, U64, U64, U64], U128)?;
+                self.code.get(self.next); self.code.addr(0, pos);
+                for x in [a, b, c, d] { self.value(im, *x)?; }
+                self.code.index(0x10, callee);
             }
-            (WideOp::OverflowingAdd | WideOp::OverflowingSub, [a,b]) if low.size == 16 && high.size == 1 => {
+            (WideOp::OverflowingAdd | WideOp::OverflowingSub, [a, b]) if low.size == 16 && high.size == 1 => {
                 self.code.get(0);
                 self.add_pair(im, pos, op == WideOp::OverflowingSub, low.signed, *a, *b)?;
                 self.code.mem(0x3a, flag);
             }
-            (WideOp::OverflowingMul, [a,b])
+            (WideOp::OverflowingMul, [a, b])
                 if matches!(low.size, 1 | 2 | 4 | 8) && high.size == 1
                     && matches!(im.view(low.ty)?, layout::View::Scalar(Ty::Int(_)))
-                    && im.view(high.ty)? == layout::View::Scalar(Ty::Bool) => {
+                    && im.view(high.ty)? == layout::View::Scalar(Ty::Bool) =>
+            {
                 let product = self.temp(I64, 0)?;
                 self.code.get(0);
                 self.value(im, *a)?; self.code.extend(low);
@@ -321,21 +333,33 @@ impl Frame {
                 }
             }
             B::Mul(mode) if mode == Mode::Wrapping || (mode == Mode::Strict && !k.signed) => {
+                if im.target == Target::Browser {
                     return self.browser_product(im, dst.pos, a, b, mode == Mode::Strict);
+                }
+                let index = im.support("product", &[U128, U128, Ty::Bool], U128)?;
+                self.code.get(self.next); self.code.addr(0, dst.pos);
+                self.value(im, a)?; self.value(im, b)?;
+                self.code.word((mode == Mode::Strict) as u32);
+                self.code.index(0x10, index);
             }
             B::Div(Mode::Strict) | B::Rem(Mode::Strict) => {
-                if !k.signed {
+                if im.target == Target::Browser && !k.signed {
                     return self.browser_divide(im, dst.pos, a, b, matches!(op, B::Rem(_)));
                 }
-                return Err("hosted operation divide".into());
+                let index = im.support("divide", &[U128, U128, Ty::Bool, Ty::Bool], U128)?;
+                self.code.get(self.next); self.code.addr(0, dst.pos);
+                self.value(im, a)?; self.value(im, b)?;
+                self.code.word(k.signed as u32);
+                self.code.word(matches!(op, B::Rem(_)) as u32);
+                self.code.index(0x10, index);
             }
             B::Shl(mode) | B::Shr(mode) => {
                 let (x, y) = self.pair(im, a, 0)?;
                 let bits = self.temp(I64, 2)?;
                 let left = matches!(op, B::Shl(_));
-                let (near, far) = if left {(x,y)} else {(y,x)};
-                let shift = if left {0x86} else {0x88};
-                let back = if left {0x88} else {0x86};
+                let (near, far) = if left { (x, y) } else { (y, x) };
+                let shift = if left { 0x86 } else { 0x88 };
+                let back = if left { 0x88 } else { 0x86 };
                 let arithmetic = !left && k.signed;
                 self.shift(im, b, 128, mode == Mode::Strict)?;
                 self.code.op(0xad); self.code.tee(bits);
@@ -346,10 +370,10 @@ impl Frame {
                 self.code.get(near); self.code.long(64); self.code.get(bits);
                 self.code.raw(&[0x7d, back, 0x0b, 0x84]); self.code.set(far);
                 self.code.get(near); self.code.get(bits);
-                self.code.op(if arithmetic {0x87} else {shift}); self.code.set(near);
+                self.code.op(if arithmetic { 0x87 } else { shift }); self.code.set(near);
                 self.code.op(5);
                 self.code.get(near); self.code.get(bits);
-                self.code.op(if arithmetic {0x87} else {shift}); self.code.set(far);
+                self.code.op(if arithmetic { 0x87 } else { shift }); self.code.set(far);
                 if arithmetic {
                     self.code.get(near); self.code.long(63); self.code.op(0x87);
                 } else { self.code.long(0); }
@@ -360,7 +384,7 @@ impl Frame {
             B::BitAnd | B::BitOr | B::BitXor => {
                 let (x, y) = self.pair(im, a, 0)?;
                 let (u, v) = self.pair(im, b, 2)?;
-                let ins = if op == B::BitAnd {0x83} else if op == B::BitOr {0x84} else {0x85};
+                let ins = if op == B::BitAnd { 0x83 } else if op == B::BitOr { 0x84 } else { 0x85 };
                 self.code.get(x); self.code.get(u); self.code.op(ins); self.code.set(x);
                 self.code.get(y); self.code.get(v); self.code.op(ins); self.code.set(y);
                 self.store_pair(dst.pos, x, y)?;
@@ -374,9 +398,9 @@ impl Frame {
                     if op == B::Ne { self.code.op(0x45); }
                 } else {
                     let reversed = matches!(op, B::Gt | B::Le);
-                    let (al, ah, bl, bh) = if reversed {(u,v,x,y)} else {(x,y,u,v)};
+                    let (al, ah, bl, bh) = if reversed { (u, v, x, y) } else { (x, y, u, v) };
                     if matches!(op, B::Min(_)) { self.value(im, a)?; self.value(im, b)?; }
-                    self.code.get(ah); self.code.get(bh); self.code.op(if k.signed {0x53} else {0x54});
+                    self.code.get(ah); self.code.get(bh); self.code.op(if k.signed { 0x53 } else { 0x54 });
                     self.code.get(ah); self.code.get(bh); self.code.op(0x51);
                     self.code.get(al); self.code.get(bl); self.code.raw(&[0x54, 0x71, 0x72]);
                     if matches!(op, B::Ge | B::Le) { self.code.op(0x45); }
@@ -395,7 +419,7 @@ impl Frame {
         match op {
             U::LeadingZeros | U::TrailingZeros => {
                 let leading = op == U::LeadingZeros;
-                let (first, last) = if leading {(y,x)} else {(x,y)};
+                let (first, last) = if leading { (y, x) } else { (x, y) };
                 let count = if leading { 0x79 } else { 0x7a };
                 self.code.get(first); self.code.raw(&[0x50, 4, I64]);
                 self.code.get(last); self.code.op(count); self.code.long(64); self.code.raw(&[0x7c, 5]);
@@ -407,7 +431,7 @@ impl Frame {
                 self.save_count(dst, x, y)?;
             }
             U::Not => {
-                for i in [x,y] {
+                for i in [x, y] {
                     self.code.get(i); self.code.long(u64::MAX); self.code.op(0x85); self.code.set(i);
                 }
                 self.store_pair(dst.pos, x, y)?;
@@ -422,8 +446,8 @@ impl Frame {
                 self.store_pair(dst.pos, x, y)?;
             }
             U::ReverseBits | U::SwapBytes => {
-                for i in [x,y] {
-                    for step in [1u32,2,4,8,16,32] {
+                for i in [x, y] {
+                    for step in [1u32, 2, 4, 8, 16, 32] {
                         if step < 8 && op == U::SwapBytes { continue; }
                         self.code.swap_groups(i, step)?;
                     }

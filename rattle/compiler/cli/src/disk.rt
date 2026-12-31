@@ -494,6 +494,11 @@ pub fn is_file(path: &str) -> bool {
     fs::metadata(path).is_ok_and(|it| it.is_file())
 }
 
+#[unconfined]
+pub fn try_is_file(path: &str) -> Result<bool, String> {
+    Ok(is_file(path))
+}
+
 pub fn damaged(path: &str) -> String {
     format!("error: {path} is damaged, or is the wrong kind of file")
 }

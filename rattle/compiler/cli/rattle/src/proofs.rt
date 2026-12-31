@@ -6,9 +6,10 @@
 ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
 
 mod beside;
+mod host;
 
-use crate::axioms;
-use crate::wasm;
+pub use host::*;
+
 use crate::ids::{Ids, StoredIds};
 use crate::inputs::{Inputs, StoredInputs};
 use crate::sources::Sources;
@@ -19,60 +20,21 @@ use cli::disk::Summed;
 use cli::header::{self, Kind};
 use cli::steps::{open_summed, whole_crate};
 use cli::{disk, messages, render};
-use driver::{Session, Tests};
+use driver::Session;
 use elaborate::Elaborated;
 use encoding::{Encode, SharedBytes};
 use known_logic::{Files, KnownLogic, Lacks};
-use limits::{CompilationConfig, DEFAULT_STACK_BYTES, DEFAULT_TABLE_SPACE_BYTES};
+use limits::CompilationConfig;
 use link_versions::Versions;
 use pool::Pool;
 use prover::{
-    Computed, Contracts, Interfaces, Layers, Layouts, Logic, Prover, Selection, Theorem, all_layers,
+    Computed, Contracts, Interfaces, Layers, Logic, Prover, Selection, Theorem, all_layers,
 };
 use resolve::Expansion;
-use runtime::RuntimeConfig;
 use types::Items;
 
 /// An interface with no records begins with its checksum, which ties it to the rest of its file.
 const CHECKSUM_BYTES: usize = 16;
-
-#[unconfined]
-pub fn logic(arguments: &Arguments<'_>) -> Result<(), String>
-    panics_only_if { AnttMayPanic }
-{
-    if arguments.checked_logic.is_some() {
-        return Err(String::from("error: this step doesn't take `--checked-logic`"));
-    }
-    let ((known, files), list) = (known_logic_of(arguments)?, list_in(arguments.output));
-    begin_logic(&known, arguments.output)?;
-    disk::remove_old(&list)?;
-    let prover = Prover::new(
-        logic_of(arguments, files)?,
-        arguments.output,
-        arguments.threads.unwrap_or(1),
-    );
-    prover.check_logic().map_err(without_sources)?;
-    disk::write(&list, &known.stamp(&[]))
-}
-
-/// antt trusts what the folder has already, so that has to be from these libraries too.
-#[never_panics]
-#[unconfined]
-fn begin_logic(known: &KnownLogic, folder: &str) -> Result<(), String> {
-    let begun = format!("{folder}/begun");
-    let is_used = std::fs::read_dir(folder).is_ok_and(|mut it| it.next().is_some());
-    if is_used {
-        match disk::read(&begun) {
-            Ok(list) if known.adds_to(&list) => {}
-            Ok(list) if known.other_target(&list) => {
-                return Err(header::wrong_target(folder, known.is_wasm32));
-            }
-            _ => return Err(format!("error: {folder} was made from other files; empty it")),
-        }
-    }
-    std::fs::create_dir_all(folder).map_err(|error| disk::cannot("create", folder, &error))?;
-    disk::write(&begun, &known.stamp(&[]))
-}
 
 /// The file that says which libraries a checked logic has.
 #[never_panics]
@@ -252,9 +214,9 @@ fn read_contracts(
         read_with_passed(arguments, known, path, records)
     });
 
-    let (mut all, mut interfaces) = (Vec::new(), Interfaces::new());
+    let (mut all, mut interfaces, mut pack) = (Vec::new(), Interfaces::new(), Vec::new());
     for file in files {
-        let (passed, (made_from, whole, interface)) = file?;
+        let (passed, (made_from, whole, mut interface)) = file?;
         for part in passed.as_slice() {
             if part.krate() == own {
                 return Err(format!(
@@ -266,6 +228,7 @@ fn read_contracts(
         }
 
         inputs.add_antt_files(&made_from);
+        host::pack_contracts(&mut interface, &mut pack)?;
         if interfaces
             .insert(Name::new(whole.krate()), interface)
             .is_some()
@@ -274,6 +237,7 @@ fn read_contracts(
         }
         whole.add_to(&mut all);
     }
+    host::flush_contracts(&pack)?;
     Ok((all, interfaces))
 }
 
@@ -318,23 +282,19 @@ fn given_twice(krate: &str) -> String {
     format!("error: there are two contracts files for `{krate}`")
 }
 
+/// Shared body for theorem checking once the caller has checked `session` and inspected any target.
 #[unconfined]
-pub fn theorem(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
+fn finish_theorem(
+    prover: Prover,
+    known: KnownLogic,
+    arguments: &Arguments<'_>,
+    mut session: Session,
+    summed: Vec<Summed>,
+    batches: Vec<std::sync::Arc<codegen::Unit>>,
+    pool: &Pool,
+) -> Result<bool, String>
     panics_only_if { AnttMayPanic }
 {
-    // Every proved build runs this with `--tests` too. With no tests there is no harness to read the output.
-    if arguments.tests == Tests::Kept && !crate::testing::has_test_code(arguments, pool)? {
-        return disk::write(arguments.output, &[]);
-    }
-
-    let (prover, known) = start(arguments)?;
-    let (mut session, summed) = open_for_proofs(arguments, pool)?;
-    let batches = session.check(pool).map_err(
-        |errors|
-            panics_only_if { ⊥ }
-        { render::errors(&session, &errors) },
-    )?;
-
     let mir = whole_crate(&batches);
     let mut written = with_bodies(&mir, session.items());
     for item in session.items().added() {
@@ -396,15 +356,18 @@ pub fn theorem(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
     std::mem::forget(sources);
     std::mem::forget((bodies, mir, batches, session));
     match proved? {
-        Some((theorem, interface)) => write_theorem(
-            &known,
-            arguments.output,
-            inputs,
-            Ids::new(),
-            theorem,
-            &interface,
-        ),
-        None => Ok(()),
+        Some((theorem, interface)) => {
+            write_theorem(
+                &known,
+                arguments.output,
+                inputs,
+                Ids::new(),
+                theorem,
+                &interface,
+            )?;
+            Ok(true)
+        }
+        None => Ok(false),
     }
 }
 
@@ -469,113 +432,6 @@ fn add_computed_scalars(ids: &mut Vec<base::ItemId>, items: &types::Items) {
     }
 }
 
-#[unconfined]
-pub fn typing(arguments: &Arguments<'_>) -> Result<(), String>
-    panics_only_if { AnttMayPanic }
-{
-    let (prover, known) = start(arguments)?;
-    let [path] = arguments.inputs.as_slice() else {
-        return Err(String::from("error: the typing step takes one theorem"));
-    };
-
-    let (mut contracts, mut interfaces) = (Vec::new(), Interfaces::new());
-    let mut layouts: Vec<Layouts> = Vec::new();
-    for below in &arguments.contracts {
-        let (made_from, whole, interface) = read_whole(arguments, &known, below, None, &[])?;
-        layouts.push(beside::read(&known, below, beside::LAYOUTS, &made_from)?);
-        if interfaces
-            .insert(Name::new(whole.krate()), interface)
-            .is_some()
-        {
-            return Err(given_twice(whole.krate()));
-        }
-        contracts.push(whole);
-    }
-
-    let (inputs, made, untyped, proved) = read_theorem(arguments, &known, path)?;
-    let theorem = prover
-        .check_typing(
-            untyped,
-            &proved,
-            &contracts,
-            &interfaces,
-            &layouts,
-            arguments.limits,
-        )
-        .map_err(without_sources)?;
-
-    // A verdict reads the untyped theorem, and type checks its own slice.
-    if arguments.is_sliced {
-        Ids::new().with_own()?;
-        return disk::write(arguments.output, b"passed\n");
-    }
-    let proved = read_stored(proved)?;
-    let mut ids = Ids::new();
-    ids.add_all(made.into_vec())?;
-    write_theorem(&known, arguments.output, inputs, ids, theorem, &proved)
-}
-
-/// antt compares the MIR in the theorems' files with what they prove.
-#[unconfined]
-pub fn verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
-    panics_only_if { AnttMayPanic }
-{
-    let (prover, known) = start(arguments)?;
-    let (theorems, proved, ids) = read_theorems(arguments, &known, pool)?;
-
-    if arguments.is_wasm32 {
-        let (main, crates) = prover
-            .check_wasm32(theorems, &proved, arguments.crate_name, arguments.limits, false, false)
-            .map_err(without_sources)?;
-        if arguments.writes_wasm {
-            ids.with_own()?;
-            let bytes = wasm::emit(main, &crates, arguments.limits)?;
-            note_limits(arguments.limits)?;
-            disk::note("checked closed wasm32 MIR. Layout, translation, external calls and output bytes are unverified")?;
-            return disk::write(arguments.output, &bytes);
-        }
-        note_limits(arguments.limits)?;
-        let report = format!(
-            "checked MIR: {}::main on wasm32\nstatement: RattleGuarantees.Verified.IsVerified\nclaim: claim_of main-claim on the empty model\nloader: no_loader, calls: bare_calls\npointer and word: 4 bytes, alignment 4, little endian\npage: 65536 bytes\naxioms: none\n",
-            arguments.crate_name
-        );
-        return disk::write(arguments.output, report.as_bytes());
-    }
-
-    let verdict = prover
-        .check_program(
-            theorems,
-            &proved,
-            arguments.crate_name,
-            arguments.limits,
-            arguments.uses_avx512,
-        )
-        .map_err(without_sources)?;
-
-    crate::assembly::check_references(&verdict)?;
-    let described = prover
-        .describe_axioms(verdict.axioms())
-        .map_err(without_sources)?;
-    note_limits(verdict.limits())?;
-    note_processor(&verdict)?;
-    let config = arguments.runtime();
-    if !arguments.writes_mir {
-        note_space(config)?;
-    }
-
-    list_axioms(arguments.output, &described)?;
-    let written = if arguments.writes_mir {
-        crate::proved::write_mir(arguments, verdict, ids)
-    } else {
-        crate::proved::write_executable(arguments, &verdict, ids, config, pool)
-    };
-    if let Err(message) = written {
-        disk::remove_old(&disk::axioms_beside(arguments.output))?;
-        return Err(message);
-    }
-    Ok(())
-}
-
 /// All the crates' layers, each crate's interface, and the ids that their steps made.
 #[never_panics]
 #[unconfined]
@@ -584,6 +440,17 @@ fn read_theorems(
     known: &KnownLogic,
     pool: &Pool,
 ) -> Result<(Vec<Theorem>, Vec<StoredInterface>, Ids), String> {
+    let (theorems, proved, ids, _) = read_theorems_with_inputs(arguments, known, pool)?;
+    Ok((theorems, proved, ids))
+}
+
+#[never_panics]
+#[unconfined]
+fn read_theorems_with_inputs(
+    arguments: &Arguments<'_>,
+    known: &KnownLogic,
+    pool: &Pool,
+) -> Result<(Vec<Theorem>, Vec<StoredInterface>, Ids, Vec<Inputs>), String> {
     let (mut made_from, mut crates, mut proved) = (Vec::new(), Vec::new(), Vec::new());
     let mut ids = Ids::new();
     for file in pool.map(
@@ -600,39 +467,8 @@ fn read_theorems(
     for (path, inputs) in arguments.inputs.iter().zip(&made_from) {
         inputs.check_interfaces(path, &made_from)?;
     }
-    Ok((all_layers(crates), proved, ids))
-}
-
-/// For a program that calls foreign code.
-#[unconfined]
-pub fn conditional_verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
-    panics_only_if { AnttMayPanic }
-{
-    let (prover, known) = start(arguments)?;
-    let (theorems, proved, ids) = read_theorems(arguments, &known, pool)?;
-
-    let verdict = prover
-        .check_assuming(theorems, &proved, arguments.crate_name, arguments.limits)
-        .map_err(without_sources)?;
-
-    let described = prover
-        .describe_axioms(verdict.axioms())
-        .map_err(without_sources)?;
-    note_limits(verdict.limits())?;
-    note_space(arguments.runtime())?;
-    crate::hosted::write_executable(arguments, &verdict, ids, &described, pool)
-}
-
-/// This and the notes come before the executable, so that none is left without them.
-#[never_panics]
-#[unconfined]
-fn list_axioms(executable: &str, descriptions: &[String]) -> Result<(), String> {
-    if descriptions.is_empty() {
-        return Ok(());
-    }
-    let list = axioms::list_of_logic(descriptions);
-    disk::write(&disk::axioms_beside(executable), list.as_bytes())?;
-    disk::note(list.trim_end())
+    host::pack_theorems(&mut proved)?;
+    Ok((all_layers(crates), proved, ids, made_from))
 }
 
 /// A contract allows a program to abort at its limits, so smaller ones make the verdict say less.
@@ -645,39 +481,6 @@ fn note_limits(limits: CompilationConfig) -> Result<(), String> {
     disk::note(&format!(
         "this verdict is for {}, and the program may abort where it exceeds that",
         messages::limits(limits)
-    ))
-}
-
-#[never_panics]
-#[unconfined]
-fn note_processor(verdict: &prover::Verdict) -> Result<(), String> {
-    for name in verdict.kept() {
-        disk::note(&format!(
-            "`{}` needs AVX-512, so without `--processor` its body runs and not its machine code",
-            name.as_str()
-        ))?;
-    }
-    if !verdict.uses_avx512() {
-        return Ok(());
-    }
-    disk::note(
-        "this verdict is for `--processor x86-64-v4+vbmi2+vnni+vpopcntdq`, which needs VBMI too, and says nothing of others",
-    )
-}
-
-/// It may also abort where the stack or the tables are full.
-#[never_panics]
-#[unconfined]
-fn note_space(config: RuntimeConfig) -> Result<(), String> {
-    if config.stack_size() >= DEFAULT_STACK_BYTES
-        && config.table_space() >= DEFAULT_TABLE_SPACE_BYTES
-    {
-        return Ok(());
-    }
-    disk::note(&format!(
-        "this verdict is for `--stack-size {} --table-space {}`, and the program may abort where it needs more",
-        config.stack_size(),
-        config.table_space()
     ))
 }
 
@@ -717,7 +520,7 @@ fn known_logic_of(arguments: &Arguments<'_>) -> Result<(KnownLogic, Vec<Files>),
     }
 }
 
-/// A step calls this before it makes any id that it goes on to use. Each keeps antt's cache beside its output.
+/// A step calls this before it makes any id that it goes on to use.
 #[unconfined]
 fn start(arguments: &Arguments<'_>) -> Result<(Prover, KnownLogic), String>
     panics_only_if { AnttMayPanic }
@@ -741,11 +544,7 @@ fn start(arguments: &Arguments<'_>) -> Result<(Prover, KnownLogic), String>
         known.accept_axiom(accepted);
     }
 
-    let cache = if arguments.is_wasm32 {
-        format!("{}.wasm32.cache", arguments.output)
-    } else {
-        format!("{}.cache", arguments.output)
-    };
+    let cache = host::cache_path(arguments);
     let mut prover = Prover::new(
         logic_of(arguments, files)?,
         &cache,
@@ -814,25 +613,6 @@ fn read_before<T: Encode + Drop>(
         checksum: checksum.into_vec(),
     };
     Ok((inputs, value, interface))
-}
-
-/// For a step that writes it again.
-#[never_panics]
-#[unconfined]
-fn read_stored(stored: StoredInterface) -> Result<Interface, String> {
-    let StoredInterface {
-        records: mut bytes,
-        path,
-        start,
-        checksum,
-        ..
-    } = stored;
-    let first = bytes.len();
-    disk::append_tail(&path, start, &mut bytes)?;
-    match bytes.get(first..) {
-        Some(rest) if rest.starts_with(&checksum) => Ok(Interface::from_bytes(bytes)),
-        _ => Err(disk::damaged(&path)),
-    }
 }
 
 #[never_panics]

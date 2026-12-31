@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Lane zero is the low byte. Browser modules use only Wasm 1.0 instructions.
 
-use super::{Image, Kind, ResultOf, I32, I64};
+use super::{Image, Kind, ResultOf, Target, I32, I64};
 use super::frame::{Frame, Slot};
 use layout::View;
 use mir::{BinaryOp as B, IntTy, Mask, Mode, Operand, Rvalue as R, Ty, VectorOp as V};
@@ -10,7 +10,8 @@ use mir::{BinaryOp as B, IntTy, Mask, Mode, Operand, Rvalue as R, Ty, VectorOp a
 fn lanes(im: &Image<'_>, k: Kind) -> ResultOf<u32> {
     if let View::Simd(t, n) = im.view(k.ty)?
         && matches!(n, 16 | 32)
-        && matches!(im.view(t)?, View::Scalar(Ty::Int(IntTy::U8 | IntTy::I8))) {
+        && matches!(im.view(t)?, View::Scalar(Ty::Int(IntTy::U8 | IntTy::I8)))
+    {
         return Ok(k.size);
     }
     Err("expected 16 or 32 byte lanes".into())
@@ -21,7 +22,8 @@ impl Frame {
     fn mask_lane(&mut self, im: &mut Image<'_>, op: Operand, dst: Kind, i: u32) -> ResultOf<()> {
         if let View::Simd(t, _) = im.view(dst.ty)?
             && im.view(t)? == View::Scalar(Ty::Int(IntTy::I8))
-            && self.of(im, op)?.ty == dst.ty {
+            && self.of(im, op)?.ty == dst.ty
+        {
             return self.byte_lane(im, op, dst.size, i);
         }
         Err("expected matching i8 mask lanes".into())
@@ -48,7 +50,7 @@ impl Frame {
 
     #[never_panics]
     pub(super) fn vector(&mut self, im: &mut Image<'_>, dst: Slot, op: V<'_>) -> ResultOf<()> {
-        let scalar = true;
+        let scalar = matches!(&im.target, Target::Browser | Target::ScopedJoin);
         match &op {
             V::FromArray(a) | V::ToArray(a) => {
                 let src = self.of(im, *a)?;
@@ -101,7 +103,8 @@ impl Frame {
             let end = dst.pos.checked_add(n).ok_or("vector extent")?;
             if let V::Shuffle(a, b, indices) = &op {
                 if self.of(im, *a)?.ty != dst.kind.ty || self.of(im, *b)?.ty != dst.kind.ty
-                    || indices.len() != n as usize {
+                    || indices.len() != n as usize
+                {
                     return Err("expected matching byte shuffle shapes".into());
                 }
                 // Snapshot every selected byte on the Wasm stack. A reversal
@@ -189,13 +192,13 @@ impl Frame {
                         self.code.word(255);
                         self.code.op(0x6c);
                     }
-                    _ => return Err("unsupported byte vector operation".into()),
+                    _ => return Err(format!("unsupported byte vector {op:?}")),
                 }
-                self.code.mem(0x3a, dst.pos + i);
+                self.code.mem(0x3a, dst.pos.checked_add(i).ok_or("vector extent")?);
             }
             return Ok(());
         }
-        let mut off = 0;
+        let mut off = 0u32;
         while off < n {
             self.code.get(0);
             let opcode = match &op {
@@ -238,8 +241,8 @@ impl Frame {
                 _ => return Err(format!("unsupported vector {op:?}")),
             };
             self.code.raw(&[0xfd, opcode, 0xfd]);
-            self.code.mem(11, dst.pos + off);
-            off += 16;
+            self.code.mem(11, dst.pos.checked_add(off).ok_or("vector extent")?);
+            off = off.checked_add(16).ok_or("vector extent")?;
         }
         Ok(())
     }

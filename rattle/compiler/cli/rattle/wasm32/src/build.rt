@@ -2,7 +2,6 @@
 //! Unverified construction. Compiler bootstrapping and separate user units
 //! have distinct entry points and neither produces or consumes a verdict.
 
-use crate::wasm::{self, Target};
 use base::ItemId;
 use cli::arguments::{Arguments, Step, parse_name};
 use cli::header::{self, Kind};
@@ -10,6 +9,7 @@ use cli::{disk, render, steps};
 use codegen::Unit;
 use limits::CompilationConfig;
 use pool::Pool;
+use wasm_backend::{self, Target};
 
 /// Interfaces carry signatures and layouts. The linker also needs the bodies.
 /// Use the native version sets so a body-only edit can leave callers untouched.
@@ -53,7 +53,7 @@ pub fn wasi_link(words: &[String]) -> Result<(), String> {
         versions.push(version);
     }
     link_versions::check(&versions).map_err(|error| cli::messages::version_error(&error))?;
-    let image = wasm::emit(entry, &units, CompilationConfig::default(), Target::Wasi)?;
+    let image = wasm_backend::emit(entry, &units, CompilationConfig::default(), Target::Wasi)?;
     disk::note("unverified WASI link. No proof or verdict")?;
     disk::write("out/client.wasm", &image)
 }
@@ -114,7 +114,7 @@ pub fn compiler() -> Result<(), String> {
     }
     let entry = ItemId::root("rattle").child("main");
     disk::diagnostic("emitting hosted compiler from prepared MIR\n")?;
-    let image = wasm::emit(entry, &units, config, Target::Hosted)?;
+    let image = wasm_backend::emit(entry, &units, config, Target::Hosted)?;
     disk::note("hosted compiler construction only. No theorem for the compiler or its translation")?;
     disk::write(dest, &image)
 }

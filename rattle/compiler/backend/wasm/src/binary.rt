@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Browser module encoding.
+//! Core Wasm binary sections shared by the command and its browser output.
+//! LEB128 integer encoding delegates directly to the proved `wasm_binary` crate.
 
 use super::ResultOf;
 use std::collections::HashMap;
@@ -19,13 +20,7 @@ impl Code {
     #[never_panics]
     pub fn raw(&mut self, bytes: &[u8]) { self.0.extend_from_slice(bytes); }
     #[never_panics]
-    pub fn u(&mut self, mut x: u32) {
-        while x > 127 {
-            self.op((x & 127) as u8 | 128);
-            x >>= 7;
-        }
-        self.op(x as u8);
-    }
+    pub fn u(&mut self, x: u32) { wasm_binary::push_u32(&mut self.0, x); }
     #[never_panics]
     pub fn count(&mut self, n: usize) -> ResultOf<()> {
         let Ok(value) = u32::try_from(n) else { return Err("Wasm length".into()); };
@@ -41,21 +36,15 @@ impl Code {
     #[never_panics]
     pub fn name(&mut self, text: &str) -> ResultOf<()> { self.sized(text.as_bytes()) }
     #[never_panics]
-    fn signed(&mut self, mut n: i64) {
-        loop {
-            let b = (n & 127) as u8;
-            n >>= 7;
-            if (n == 0 && b < 64) || (n == -1 && b >= 64) {
-                self.op(b);
-                break;
-            }
-            self.op(b | 128);
-        }
+    pub fn word(&mut self, x: u32) {
+        self.op(0x41);
+        wasm_binary::push_s32(&mut self.0, x);
     }
     #[never_panics]
-    pub fn word(&mut self, x: u32) { self.op(0x41); self.signed(i32::from_le_bytes(x.to_le_bytes()) as i64); }
-    #[never_panics]
-    pub fn long(&mut self, x: u64) { self.op(0x42); self.signed(i64::from_le_bytes(x.to_le_bytes())); }
+    pub fn long(&mut self, x: u64) {
+        self.op(0x42);
+        wasm_binary::push_s64(&mut self.0, x);
+    }
     #[never_panics]
     pub fn index(&mut self, op: u8, i: u32) { self.op(op); self.u(i); }
     #[never_panics]
@@ -106,28 +95,41 @@ impl Code {
 pub struct Module {
     type_ids: HashMap<Vec<u8>, u32>,
     types: Code,
+    pub imports: Code,
+    pub imported: u32,
     funcs: Code,
     code: Code,
     names: Code,
     count: u32,
     exports: Code,
     exported: usize,
+    memory_exported: bool,
+    non_func_exported: bool,
     table: Vec<u32>,
     pub data: Vec<u8>,
+    // Logical offset and length of one implicit zero region in data.
+    pub gap_at: usize,
+    pub gap_len: usize,
+    pub zero: u32,
     pub start: u32,
+    pub growable: bool,
+    pub shared: bool,
+    pub scoped: bool,
 }
 
 impl Module {
     #[never_panics]
-    pub fn new(start: u32) -> Self {
+    pub fn new(start: u32, shared: bool, scoped: bool) -> Self {
         Self {
-            type_ids: HashMap::new(), types: Code::new(),
-            funcs: Code::new(), code: Code::new(), names: Code::new(),
-            count: 0, exports: Code::new(), exported: 0,
-            table: Vec::new(),
-            data: Vec::new(), start,
+            type_ids: HashMap::new(), types: Code::new(), imports: Code::new(),
+            imported: 0, funcs: Code::new(), code: Code::new(), names: Code::new(),
+            count: 0, exports: Code::new(), exported: 0, memory_exported: false,
+            non_func_exported: false, table: Vec::new(),
+            data: Vec::new(), gap_at: 0, gap_len: 0, zero: 0, start,
+            growable: false, shared, scoped,
         }
     }
+
     #[never_panics]
     pub fn signature(&mut self, parameters: &[u8], result: u8) -> ResultOf<u32> {
         let mut t = Code::new();
@@ -140,8 +142,20 @@ impl Module {
         self.type_ids.insert(t.0, index);
         Ok(index)
     }
+
     #[never_panics]
-    pub fn next_function(&self) -> u32 { self.count }
+    pub fn import(&mut self, module: &str, name: &str, signature: u32) -> ResultOf<u32> {
+        if self.count != 0 { return Err("Wasm import after definition".into()); }
+        self.imports.name(module)?;
+        self.imports.name(name)?;
+        self.imports.index(0, signature);
+        let i = self.imported;
+        self.imported = self.imported.checked_add(1).ok_or("Wasm import count")?;
+        Ok(i)
+    }
+
+    #[never_panics]
+    pub fn next_function(&self) -> u32 { self.imported.saturating_add(self.count) }
 
     /// Wasm 1 has no memory.copy or memory.fill. Check both complete spans
     /// before any write and walk backwards for overlap with a higher destination.
@@ -181,9 +195,11 @@ impl Module {
         }
         Ok(())
     }
+
     #[never_panics]
     pub fn define(&mut self, index: u32, signature: u32, name: &str, body: &Code) -> ResultOf<()> {
-        if index != self.count { return Err("Wasm function order".into()); }
+        let expected = self.imported.checked_add(self.count).ok_or("Wasm function count")?;
+        if index != expected { return Err("Wasm function order".into()); }
         self.funcs.u(signature);
         self.code.sized(&body.0)?;
         self.names.u(index);
@@ -191,13 +207,17 @@ impl Module {
         self.count = self.count.checked_add(1).ok_or("Wasm function count")?;
         Ok(())
     }
+
     #[never_panics]
     pub fn export(&mut self, name: &str, kind: u8, index: u32) -> ResultOf<()> {
+        if kind == 2 { self.memory_exported = true; }
+        if kind != 0 { self.non_func_exported = true; }
         self.exports.name(name)?;
         self.exports.index(kind, index);
         self.exported = self.exported.checked_add(1).ok_or("Wasm export count")?;
         Ok(())
     }
+
     #[never_panics]
     pub fn pointer(&mut self, function: u32) -> ResultOf<u32> {
         let found = self.table.iter().position(|i| panics_only_if { ⊥ } { *i == function });
@@ -208,17 +228,63 @@ impl Module {
         if found.is_none() { self.table.push(function); }
         Ok(pointer)
     }
+
     #[never_panics]
     pub fn data_len(&self) -> ResultOf<u32> {
-        let Ok(n) = u32::try_from(self.data.len()) else { return Err("static length".into()); };
+        let total = self.data.len().checked_add(self.gap_len).ok_or("static length")?;
+        let Ok(n) = u32::try_from(total) else { return Err("static length".into()); };
         Ok(n)
     }
 
     #[never_panics]
-    pub fn finish(self) -> Result<Vec<u8>, String> {
+    pub fn finish(self, hosted: bool, private_instance: bool) -> Result<Vec<u8>, String> {
+        if private_instance {
+            if hosted { return Err("private instance profile is forbidden in hosted mode".into()); }
+            if self.shared || self.scoped {
+                return Err("private instance profile forbids shared or scoped memory".into());
+            }
+            if self.imported != 0 { return Err("private instance profile forbids imports".into()); }
+            if !self.table.is_empty() { return Err("private instance profile forbids indirect tables".into()); }
+            if self.memory_exported || self.non_func_exported {
+                return Err("private instance profile requires function-only exports with no memory export".into());
+            }
+            if self.exported == 0 {
+                return Err("private instance profile requires at least one exported function".into());
+            }
+        }
         let mut out = Code::new();
         out.raw(b"\0asm\x01\0\0\0");
         out.list(1, self.type_ids.len(), &self.types)?;
+        if self.scoped {
+            if hosted || self.shared || private_instance || self.growable || self.imported != 1
+                || !self.table.is_empty() || self.exported != 2 || self.non_func_exported
+                || self.gap_len != 0 || self.zero != 0
+            {
+                return Err("unexpected scoped module resources".into());
+            }
+            let mut imports = Code::new();
+            imports.name("rattle")?; imports.name("memory")?;
+            imports.raw(&[2, 3]); imports.u(super::scoped::PAGES); imports.u(super::scoped::PAGES);
+            imports.name("rattle")?; imports.name("lane")?; imports.raw(&[3, I32, 0]);
+            imports.raw(&self.imports.0);
+            out.list(2, 3, &imports)?;
+        } else if self.shared {
+            if hosted || private_instance || self.imported != 0 || !self.imports.0.is_empty()
+                || self.growable || !self.data.is_empty() || self.zero != 0 || !self.table.is_empty()
+                || self.exported != 1 || self.non_func_exported
+            {
+                return Err("unexpected shared slice module resources".into());
+            }
+            // Neither import occupies a function index.
+            let mut imports = Code::new();
+            imports.name("rattle")?; imports.name("memory")?;
+            imports.raw(&[2, 3, 11, 11]); // shared, fixed at eight lanes plus three payload pages
+            imports.name("rattle")?; imports.name("lane")?;
+            imports.raw(&[3, I32, 0]); // immutable global 0
+            out.list(2, 2, &imports)?;
+        } else if self.imported > 0 {
+            out.list(2, self.imported as usize, &self.imports)?;
+        }
         out.list(3, self.count as usize, &self.funcs)?;
         if !self.table.is_empty() {
             let mut t = Code::new();
@@ -228,13 +294,26 @@ impl Module {
             out.section(4, &t)?;
         }
         let mut mem = Code::new();
-        let end = self.start.checked_add(self.data_len()?).ok_or("Wasm memory")?;
+        let end = self.start
+            .checked_add(self.data_len()?).ok_or("Wasm memory")?
+            .checked_add(self.zero).ok_or("Wasm memory")?;
         let pages = end.div_ceil(65536);
-        let pages = pages.max(1);
+        let pages = if hosted {
+            pages.checked_add(31).ok_or("Wasm memory")? & !31
+        } else {
+            pages.max(1)
+        };
         mem.raw(&[1, 1]);
         mem.u(pages);
-        mem.u(pages);
-        out.section(5, &mem)?;
+        mem.u(if hosted || self.growable { 65535 } else { pages });
+        if !self.shared && !self.scoped { out.section(5, &mem)?; }
+        if hosted {
+            let mut floor = Code::new();
+            floor.raw(&[1, I32, 0]);
+            floor.word(pages);
+            floor.end();
+            out.section(6, &floor)?;
+        }
         out.list(7, self.exported, &self.exports)?;
         if !self.table.is_empty() {
             let mut elems = Code::new();
@@ -243,15 +322,42 @@ impl Module {
             for &i in &self.table { elems.u(i); }
             out.section(9, &elems)?;
         }
+        if self.scoped && !self.data.is_empty() { out.raw(&[12, 1, 1]); }
         out.list(10, self.count as usize, &self.code)?;
-        if !self.data.is_empty() {
+        if self.scoped && !self.data.is_empty() {
             let mut data = Code::new();
-            data.op(1);
-            data.op(0);
-            data.word(self.start);
-            data.end();
+            data.raw(&[1, 1]); // one passive segment, untouched on child instantiation
             data.sized(&self.data)?;
             out.section(11, &data)?;
+        } else if !self.data.is_empty() {
+            let mut data = Code::new();
+            let cut = self.gap_at;
+            if cut > self.data.len() { return Err("static gap offset".into()); }
+            data.count((cut != 0) as usize + (cut < self.data.len()) as usize)?;
+            if cut != 0 {
+                data.op(0);
+                data.word(self.start);
+                data.end();
+                let prefix = self.data.get(..cut).ok_or("static prefix")?;
+                data.sized(prefix)?;
+            }
+            if cut < self.data.len() {
+                let tail_delta = cut.checked_add(self.gap_len).ok_or("static tail offset")?;
+                let Ok(tail_u32) = u32::try_from(tail_delta) else { return Err("static tail offset".into()); };
+                let tail_start = self.start.checked_add(tail_u32).ok_or("static tail offset")?;
+                data.op(0);
+                data.word(tail_start);
+                data.end();
+                let suffix = self.data.get(cut..).ok_or("static suffix")?;
+                data.sized(suffix)?;
+            }
+            out.section(11, &data)?;
+        }
+        if hosted {
+            let mut names = Code::new();
+            names.name("name")?;
+            names.list(1, self.count as usize, &self.names)?;
+            out.section(0, &names)?;
         }
         Ok(out.0)
     }
