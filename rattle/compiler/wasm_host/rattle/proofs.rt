@@ -534,9 +534,6 @@ fn emit_verdict(
             )
             .map_err(without_sources)?;
         note_limits(arguments.limits)?;
-        if arguments.writes_wasm_input {
-            return Err("this command emits a complete module".into());
-        }
         if arguments.writes_wasm {
             ids.with_own()?;
             if target == wasm::Target::Hosted { return Err("expected a browser target".into()); }

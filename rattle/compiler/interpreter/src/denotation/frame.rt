@@ -37,7 +37,7 @@ use std::{mem, vec};
 pub(crate) struct Invocation {
     pub(crate) callee: Callee,
     pub(crate) arguments: Vec<Value>,
-    pub(crate) scalars: Vec<Option<Ty>>,
+    pub(crate) physical_args: Vec<Concrete>,
     pub(crate) result: Concrete,
 }
 
@@ -79,7 +79,7 @@ pub(crate) struct Frame<'a> {
     /// A coroutine's first step is to find its label, and after that this is `Start`.
     entry: Entry<'a>,
     context: Context,
-    scalars: Vec<Option<Ty>>,
+    physical_terms: Option<Environment>,
     result: Concrete,
     /// The innermost comes last.
     scopes: Vec<Scope<'a>>,
@@ -87,40 +87,59 @@ pub(crate) struct Frame<'a> {
     destination: Local,
 }
 
-/// The interpreter's native handles deliberately identify a word with a 64-bit integer.
-/// Retain written scalar arguments for narrow size and alignment queries through direct calls.
-fn scalar(ty: Ty, arguments: &[Option<Ty>]) -> Option<Ty> {
-    match ty {
-        Ty::Term(index) => arguments.get(index as usize).copied().flatten(),
-        other => Some(other),
-    }
-}
-
-fn scalar_terms(is_wasm32: bool, generics: &Generics<'_>, mut parameters: Vec<Option<Ty>>) -> Vec<Option<Ty>> {
-    if !is_wasm32 || parameters.len() != generics.parameter_count as usize {
-        return Vec::new();
-    }
-    for term in generics.terms.clone() {
-        let ty = match term {
-            Term::Type(it) => scalar(it, &parameters),
-            _ => None,
-        };
-        parameters.push(ty);
-    }
-    parameters
-}
-
-fn scalar_arguments(call: &FunctionRef<'_>, terms: &[Option<Ty>]) -> Vec<Option<Ty>> {
+/// Only direct calls carry the caller's target handles. A missing argument
+/// leaves the callee without a target environment, never a native substitute.
+fn physical_arguments(call: &FunctionRef<'_>, terms: &Option<Environment>) -> Vec<Concrete> {
     let mut result = Vec::new();
-    if let FunctionRef::Function(_, arguments) = call {
+    if let Some(environment) = terms && let FunctionRef::Function(_, arguments) = call {
         for it in arguments.clone() {
-            result.push(match it {
-                GenericArg::Known(index) => scalar(Ty::Term(index), terms),
-                _ => None,
-            });
+            let GenericArg::Known(index) = it else { return Vec::new() };
+            let Ok(value) = environment.lookup(index) else { return Vec::new() };
+            result.push(value);
         }
     }
     result
+}
+
+/// Instantiate physical wasm32 handles only when every argument belongs to `physical`.
+fn instantiate_physical(
+    physical: &mut Option<layout::Types<'_>>,
+    generics: &Generics<'_>,
+    physical_args: &[Concrete],
+) -> Result<Option<Environment>, Outcome> {
+    let Some(types) = physical else {
+        return Ok(None);
+    };
+    if physical_args.len() != generics.parameter_count as usize || !types.owns_all(physical_args) {
+        return Ok(None);
+    }
+    Ok(Some(or_abort(types.instantiate(generics, physical_args))?))
+}
+
+/// Resolve a wasm32 `size_of` or `align_of` on a term before word erasure.
+/// Only alignment may inspect a named aggregate.
+fn wasm32_term_extent(
+    physical: &mut Option<layout::Types<'_>>,
+    physical_terms: &Option<Environment>,
+    index: u32,
+    alignment: bool,
+) -> Result<u64, Outcome> {
+    let terms = physical_terms.as_ref().ok_or(Fault::UnsupportedWasm32Constant)?;
+    let ty = or_fault(terms.lookup(index), Fault::UnsupportedWasm32Constant)?;
+    let types = physical.as_mut().ok_or(Fault::UnsupportedWasm32Constant)?;
+    if !types.owns(ty) {
+        return Err(Outcome::Faulted(Fault::UnsupportedWasm32Constant));
+    }
+    match types.view(ty) {
+        layout::View::Scalar(_) => {}
+        layout::View::Instance(_) if alignment => {}
+        _ => return Err(Outcome::Faulted(Fault::UnsupportedWasm32Constant)),
+    }
+    let extent = or_abort(types.layout(ty))?;
+    if extent.size() > limits::WASM32_MAX_TYPE_BYTES || extent.align() > limits::WASM32_MAX_ALIGN {
+        return Err(TYPE_OVERFLOW);
+    }
+    Ok(if alignment { extent.align() } else { extent.size() })
 }
 
 fn resolve_all<level l>(
@@ -244,7 +263,7 @@ impl<'a> Frame<'a> {
         let Invocation {
             callee,
             arguments,
-            scalars,
+            physical_args,
             result: expected,
         } = invocation;
         let Callee { id, generic_args } = callee;
@@ -258,7 +277,7 @@ impl<'a> Frame<'a> {
             body,
         } = function;
 
-        let scalars = scalar_terms(evaluator.is_wasm32, &generics, scalars);
+        let physical_terms = instantiate_physical(&mut evaluator.physical, &generics, &physical_args)?;
         let environment = evaluator.instantiate(&generics, &generic_args)?;
 
         // An ill-typed call faults, even if one of the locals has no layout.
@@ -277,7 +296,7 @@ impl<'a> Frame<'a> {
         let context = Context::new(environment, &types, arguments);
         let mut frame = Frame {
             name,
-            scalars,
+            physical_terms,
             entry,
             context,
             result,
@@ -424,15 +443,17 @@ impl<'a> Frame<'a> {
               result
         }
     {
-        let rvalue = if evaluator.is_wasm32 {
-            match rvalue {
-                Rvalue::SizeOf(ty) => Rvalue::SizeOf(scalar(ty, &self.scalars).ok_or(Fault::UnsupportedWasm32Constant)?),
-                Rvalue::AlignOf(ty) => Rvalue::AlignOf(scalar(ty, &self.scalars).ok_or(Fault::UnsupportedWasm32Constant)?),
-                other => other,
-            }
-        } else {
-            rvalue
-        };
+        if evaluator.is_wasm32
+            && let Rvalue::SizeOf(Ty::Term(index)) | Rvalue::AlignOf(Ty::Term(index)) = &rvalue
+        {
+            let extent = wasm32_term_extent(
+                &mut evaluator.physical,
+                &self.physical_terms,
+                *index,
+                matches!(&rvalue, Rvalue::AlignOf(_)),
+            )?;
+            return self.finish_with(evaluator, target, Value::usize(extent));
+        }
         let value = evaluator.evaluate(&self.context, &rvalue)?;
         self.finish_with(evaluator, target, value)
     }
@@ -498,7 +519,7 @@ impl<'a> Frame<'a> {
         self.destination = target;
         Ok(Next::Call(Invocation {
             callee,
-            scalars: if evaluator.is_wasm32 { scalar_arguments(&name, &self.scalars) } else { Vec::new() },
+            physical_args: physical_arguments(&name, &self.physical_terms),
             arguments,
             result,
         }))

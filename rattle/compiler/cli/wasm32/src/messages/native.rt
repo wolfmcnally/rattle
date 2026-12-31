@@ -1,0 +1,4 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Native ELF diagnostic helpers are omitted on the wasm32 host.

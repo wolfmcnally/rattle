@@ -8,24 +8,6 @@ rattle_library(
     const_eval = True,
     needs_type_depth = 4,
     sliced = True,
-    # Rattle forbids target-gated #[cfg] on struct attributes; keep wasm32 #[repr(C)]
-    # declarations and Order.antt isolated as target overlays without touching x86_64-linux.
-    wasm32_exclude = [
-        "src/lent.rt",
-        "src/local.rt",
-        "src/recent.rt",
-        "src/run.rt",
-        "src/shared.rt",
-        "proofs/Laws/Order.antt",
-    ],
-    wasm32_overlays = [
-        "wasm32/src/lent.rt",
-        "wasm32/src/local.rt",
-        "wasm32/src/recent.rt",
-        "wasm32/src/run.rt",
-        "wasm32/src/shared.rt",
-        "wasm32/proofs/Laws/Order.antt",
-    ],
     deps = [
         "//library/access",
         "//library/os",

@@ -5,7 +5,7 @@
 
 use crate::intrinsics;
 use crate::intrinsics::truncating_cast;
-use crate::slice::loading::{join_u16, join_u32, join_u64, store_u16, store_u32, store_u64};
+use crate::slice::loading::{join_u16, join_u32, join_u64};
 
 macro_rules! bits {
     ($T:ident, $bits:literal bits, $bytes:literal bytes) => {
@@ -67,7 +67,7 @@ bits!(u64, 64 bits, 8 bytes);
 
 /// It takes a name for each byte, with the position of its lowest bit.
 macro_rules! in_one_step {
-    ($($T:ident $bytes:literal $join:ident $store:ident: $($byte:ident $position:literal),*;)*) => {$(
+    ($($T:ident $bytes:literal $join:ident: $($byte:ident $position:literal),*;)*) => {$(
         impl $T {
             #[inline]
             pub const fn from_le_bytes(bytes: [u8; $bytes]) -> $T
@@ -87,8 +87,8 @@ macro_rules! in_one_step {
             pub const fn to_le_bytes(self) -> [u8; $bytes]
                 ensures { result ≡ specs.bits.little_endian $bytes self }
             {
-                let mut bytes = [0; $bytes];
-                if $store(&mut bytes, self) == 1 { bytes } else { self.scatter() }
+                // Constant evaluation on wasm32 cannot expose a typed store as raw bytes.
+                self.scatter()
             }
 
             /// For a machine that has the highest byte first.
@@ -108,9 +108,9 @@ macro_rules! in_one_step {
 }
 
 in_one_step! {
-    u16 2 join_u16 store_u16: a 0, b 8;
-    u32 4 join_u32 store_u32: a 0, b 8, c 16, d 24;
-    u64 8 join_u64 store_u64: a 0, b 8, c 16, d 24, e 32, f 40, g 48, h 56;
+    u16 2 join_u16: a 0, b 8;
+    u32 4 join_u32: a 0, b 8, c 16, d 24;
+    u64 8 join_u64: a 0, b 8, c 16, d 24, e 32, f 40, g 48, h 56;
 }
 
 impl u8 {

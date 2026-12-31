@@ -67,6 +67,11 @@ impl<'a> Machine<'a> {
             program,
             evaluator: Evaluator {
                 is_wasm32: options.is_wasm32,
+                physical: if options.is_wasm32 {
+                    Some(layout::Types::new_wasm32(program.items()))
+                } else {
+                    None
+                },
                 types: Types::new(program.items(), options.limits.max_interpreted_elements),
                 program,
                 world: World::new(options),
@@ -216,7 +221,7 @@ impl<'a> Machine<'a> {
         };
         Ok(Invocation {
             callee,
-            scalars: Vec::new(),
+            physical_args: Vec::new(),
             arguments,
             result: context.concrete(function.result)?,
         })
@@ -328,7 +333,7 @@ impl<'a> Machine<'a> {
     {
         let invocation = Invocation {
             callee: spawned.callee,
-            scalars: Vec::new(),
+            physical_args: Vec::new(),
             arguments: vec![Value::Pointer(spawned.argument)],
             result: Concrete::scalar(Ty::Unit),
         };

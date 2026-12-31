@@ -37,8 +37,8 @@ steps:
 options:
   --target NAME             x86_64-linux (default) or wasm32 (closed MIR verdict)
                              use the same selection for each step and separate output paths
-  --emit-wasm               verdict --target wasm32 only, compare Browser direct-call queue
-                            bytes before writing. The MIR verdict excludes translation and IO
+  --emit-wasm               with verdict --target wasm32, write a closed wasm32 module.
+                            Only the closed MIR is verified
   --unproved                allow an executable with no verdict; build and link require this
   --incremental             make build run again for each line of its standard input, redoing only
                             what has changed; it prints `ok` or `failed` after each build

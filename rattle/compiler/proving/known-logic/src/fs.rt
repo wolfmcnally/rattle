@@ -1,0 +1,43 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Host filesystem operations for checking declared AnTT logic folders.
+
+use crate::Error;
+
+#[never_panics]
+#[unconfined]
+pub(crate) fn read_dir(folder: &str) -> Result<Vec<String>, Error> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Err(Error::LeftOut(String::from(folder)));
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let Ok(Ok(name)) = entry.map(|it| it.file_name().into_string()) else {
+            return Err(Error::LeftOut(String::from(folder)));
+        };
+        names.push(name);
+    }
+    Ok(names)
+}
+
+#[never_panics]
+#[unconfined]
+pub(crate) fn is_dir(path: &str) -> Result<bool, Error> {
+    let Ok(kind) = std::fs::metadata(path) else {
+        return Err(Error::LeftOut(String::from(path)));
+    };
+    Ok(kind.is_dir())
+}
+
+#[never_panics]
+#[unconfined]
+pub(crate) fn maybe_exists(path: &str) -> bool {
+    std::fs::metadata(path).is_ok()
+}
+
+#[never_panics]
+#[unconfined]
+pub(crate) fn read(path: &str) -> Option<Vec<u8>> {
+    std::fs::read(path).ok()
+}

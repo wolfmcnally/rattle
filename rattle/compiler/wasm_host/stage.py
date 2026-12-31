@@ -110,6 +110,7 @@ def assemble(fork: Path, rev: str | None = "HEAD") -> tuple[dict[str, bytes], st
     roots: dict[str, str] = manifest["roots"]
     omitted = set(manifest["omit"])
     overlays: list[str] = manifest["overlays"]
+    crate_overlays: dict[str, str] = manifest.get("crate_overlays", {})
 
     projection: dict[str, str] = {}
     for crate, directory in roots.items():
@@ -121,6 +122,10 @@ def assemble(fork: Path, rev: str | None = "HEAD") -> tuple[dict[str, bytes], st
                     projection[target] = name
 
     overlay_paths = {rel: HOST_PREFIX + rel for rel in overlays}
+    overlap = sorted(set(overlay_paths) & set(crate_overlays))
+    if overlap:
+        raise ValueError(f"conflicting overlay targets: {overlap[:5]}")
+    overlay_paths.update(crate_overlays)
     missing_overlays = [rel for rel, src in overlay_paths.items() if src not in names]
     if missing_overlays:
         raise ValueError(f"missing hosted overlay sources: {missing_overlays[:5]}")

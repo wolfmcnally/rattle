@@ -31,6 +31,8 @@ pub(crate) const TYPE_OVERFLOW: Outcome = Outcome::Aborted(AbortKind::TypeOverfl
 pub(crate) struct Evaluator<'a> {
     pub(crate) types: Types<'a>,
     pub(crate) is_wasm32: bool,
+    /// Target handles never enter the interpreter's logical, 64-bit value store.
+    pub(crate) physical: Option<layout::Types<'a>>,
     pub(crate) program: &'a Program,
     pub(crate) world: World,
     /// The values that the running `decode` has begun.

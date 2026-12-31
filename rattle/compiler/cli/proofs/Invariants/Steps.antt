@@ -14,11 +14,11 @@ steps-check_ids = record {
   loop-it-2 = λ now. loops.Counted now.it-iterator-initial now.it-iterator λ it-2-index. Unit;
 }
 
-abbrev pub steps-open_objects : goal.steps-open_objects-given {0}
-steps-open_objects = record { loop-outcome = λ now. Unit }
+abbrev pub steps-native-open_objects : goal.steps-native-open_objects-given {0}
+steps-native-open_objects = record { loop-outcome = λ now. Unit }
 
 abbrev pub steps-read_interfaces : goal.steps-read_interfaces-given {0}
 steps-read_interfaces = record { loop-outcome = λ now. Unit }
 
-abbrev pub steps-read_objects : goal.steps-read_objects-given {0}
-steps-read_objects = record { loop-outcome = λ now. Unit }
+abbrev pub steps-native-read_objects : goal.steps-native-read_objects-given {0}
+steps-native-read_objects = record { loop-outcome = λ now. Unit }

@@ -1,0 +1,31 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! WASI filesystem operations for checking declared AnTT logic folders.
+
+use crate::Error;
+
+#[never_panics]
+#[unconfined]
+pub(crate) fn read_dir(folder: &str) -> Result<Vec<String>, Error> {
+    let trimmed = folder.strip_suffix('/').unwrap_or(folder);
+    files::wasi::read_dir(trimmed).map_err(|_| Error::LeftOut(String::from(folder)))
+}
+
+#[never_panics]
+#[unconfined]
+pub(crate) fn is_dir(path: &str) -> Result<bool, Error> {
+    files::wasi::is_dir(path).map_err(|_| Error::LeftOut(String::from(path)))
+}
+
+#[never_panics]
+#[unconfined]
+pub(crate) fn maybe_exists(path: &str) -> bool {
+    !matches!(files::wasi::exists(path), Ok(false))
+}
+
+#[never_panics]
+#[unconfined]
+pub(crate) fn read(path: &str) -> Option<Vec<u8>> {
+    files::wasi::read(path).ok()
+}

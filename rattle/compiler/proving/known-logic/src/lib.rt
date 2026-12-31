@@ -16,6 +16,8 @@
 
 ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
 
+mod fs;
+
 /// A string names a library, or the file that `LeftOut` is about.
 #[derive(Drop)]
 pub enum Error {
@@ -167,18 +169,10 @@ fn check_all_listed(folder: &str, files: &[&str]) -> Result<(), Error> {
     let mut pending = vec![String::new()];
     while let Some(within) = pending.pop() {
         let inside = format!("{folder}/{within}");
-        let Ok(entries) = std::fs::read_dir(&inside) else {
-            return Err(Error::LeftOut(inside));
-        };
-        for entry in entries {
-            let Ok(Ok(name)) = entry.map(|it| it.file_name().into_string()) else {
-                return Err(Error::LeftOut(inside));
-            };
+        let entries = fs::read_dir(&inside)?;
+        for name in entries {
             let (path, whole) = (format!("{within}{name}"), format!("{inside}{name}"));
-            let Ok(kind) = std::fs::metadata(&whole) else {
-                return Err(Error::LeftOut(whole));
-            };
-            if kind.is_dir() {
+            if fs::is_dir(&whole)? {
                 pending.push(format!("{path}/"));
             } else if name == "antt-project.json"
                 || path.ends_with("antt")
@@ -212,12 +206,12 @@ fn read_line(name: &str, folder: &str, line: &str) -> Result<Files, Error>
     for file in &files {
         // antt could read an unlisted `X.antt` in place of `X/Lib.antt`.
         if let Some(parent) = file.strip_suffix("/Lib.antt")
-            && std::fs::metadata(&format!("{folder}/{parent}.antt")).is_ok()
+            && fs::maybe_exists(&format!("{folder}/{parent}.antt"))
         {
             return differs;
         }
 
-        let Ok(bytes) = std::fs::read(&format!("{folder}/{file}")) else {
+        let Some(bytes) = fs::read(&format!("{folder}/{file}")) else {
             return differs;
         };
 

@@ -99,3 +99,14 @@ pub fn plain_comparison_failed<L: Debug, R: Debug>(operator: &str, left: &L, rig
     crate::panic!("assertion `left {operator} right` failed\n  left: {left:?}\n right: {right:?}")
 }
 
+#[cold]
+#[inline(never)]
+#[partial]
+#[unconfined]
+#[track_caller]
+pub(crate) fn expect_failed<T: Debug>(message: &str, value: &T) -> !
+    ensures { ⊥ }
+{
+    crate::panic!("{message}: {value:?}")
+}
+

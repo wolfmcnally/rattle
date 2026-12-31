@@ -95,8 +95,8 @@ pub fn compiler() -> Result<(), String> {
             }
         }
         disk::diagnostic(&format!("preparing {name}\n"))?;
-        steps::interface_self_build(&args, &pool)?;
-        let mut session = steps::open_for_codegen_self_build(&args, &pool)?;
+        steps::interface(&args, &pool)?;
+        let mut session = steps::open_for_codegen(&args, &pool)?;
         let checked = session.prepare_code(&pool);
         steps::check_layouts(&args, &session)?;
         let batches = checked.map_err(|errors| render::errors(&session, &errors))?;

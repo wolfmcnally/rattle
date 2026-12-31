@@ -13,6 +13,7 @@ pub enum Kind {
     Interface(bool),
     CodegenInterface(bool),
     Mir,
+    WasiUnit,
     /// A crate's bodies, or those that it exports.
     Bodies,
     Object,
@@ -28,6 +29,7 @@ impl Kind {
             Kind::CodegenInterface(false) => "codegen-interface",
             Kind::CodegenInterface(true) => "wasm32-codegen-interface",
             Kind::Mir => "mir",
+            Kind::WasiUnit => "wasm32-wasi-unit",
             Kind::Bodies => "bodies",
             Kind::Object => "object",
             Kind::Proof(false) => "proof",

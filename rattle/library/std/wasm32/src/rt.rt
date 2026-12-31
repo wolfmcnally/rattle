@@ -94,3 +94,14 @@ pub fn plain_comparison_failed<L: Debug, R: Debug>(operator: &str, left: &L, rig
     abort()
 }
 
+#[cold]
+#[inline(never)]
+#[partial]
+#[unconfined]
+#[track_caller]
+pub(crate) fn expect_failed<T: Debug>(message: &str, value: &T) -> !
+    ensures { ⊥ }
+{
+    abort()
+}
+

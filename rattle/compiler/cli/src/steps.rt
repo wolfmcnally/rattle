@@ -3,21 +3,20 @@
 
 //! What each step reads and writes.
 
+mod native;
+
 use crate::arguments::{Arguments, has_name};
 use crate::disk::Summed;
 use crate::header::Kind;
-use crate::stored::{self, Input};
 use crate::{disk, messages, render};
 use base::{ItemId, Name};
-use codegen::{BuildError, Unit};
-use driver::{Diagnostic, Loaded, Session, Tests};
-use encoding::Encode;
+use codegen::Unit;
+use driver::{Loaded, Session, Tests};
 use engine::Mode;
 use files::Disk;
-use hosted::{Boundary, Image};
 use link_versions::Versions;
-use mir_library::{Foreign, Layouts};
-use object::Object;
+use mir_library::Layouts;
+pub use native::*;
 use pool::Pool;
 use resolve::Interface;
 use std::collections::HashMap;
@@ -40,8 +39,7 @@ pub fn interface(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
         write_layouts(arguments, &mut session, path, Some(&file), pool)?;
     }
 
-    // The process is about to exit, so freeing this would only waste time.
-    std::mem::forget(session);
+    native::finish_session(session);
     disk::write_interface(arguments.is_wasm32, arguments.output, &interface, file)
 }
 
@@ -49,9 +47,7 @@ pub fn interface(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
 pub fn codegen_interface(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
     let mut session = open_for_codegen(arguments, pool)?;
     write_layouts(arguments, &mut session, arguments.output, None, pool)?;
-
-    // As in `interface`.
-    std::mem::forget(session);
+    native::finish_session(session);
     Ok(())
 }
 
@@ -68,17 +64,48 @@ fn write_layouts(
     let outcome = both_interfaces(session, pool);
     check_layouts(arguments, session)?;
     let (interface, layouts) = outcome?;
+    store_layouts(arguments, session, path, written, &interface, &layouts)
+}
+
+/// Keep the interfaces and the unit's version set bound to one source session.
+#[unconfined]
+pub fn write_wasi_interfaces(
+    arguments: &Arguments<'_>,
+    session: &mut Session,
+    versions: &mut Versions,
+    pool: &Pool,
+) -> Result<(), String> {
+    let path = arguments.codegen_output.ok_or("missing WASI codegen output")?;
+    let outcome = both_interfaces(session, pool);
+    check_layouts(arguments, session)?;
+    let (interface, layouts) = outcome?;
+    versions.add_interface(&interface);
+    add_layouts(versions, &interface, &layouts);
+    let file = file_of_interface(&interface)?;
+    store_layouts(arguments, session, path, Some(&file), &interface, &layouts)?;
+    disk::write_interface(true, arguments.output, &interface, file)
+}
+
+#[unconfined]
+fn store_layouts(
+    arguments: &Arguments<'_>,
+    session: &Session,
+    path: &str,
+    written: Option<&[u8]>,
+    interface: &Interface,
+    layouts: &Arc<Unit>,
+) -> Result<(), String> {
     let mut versions = Versions::none();
-    add_layouts(&mut versions, &interface, &layouts);
+    add_layouts(&mut versions, interface, layouts);
     let checksum = match written {
         Some(file) => encoding::stored_checksum(file),
-        None => encoding::stored_checksum(&file_of_interface(&interface)?),
+        None => encoding::stored_checksum(&file_of_interface(interface)?),
     };
     versions.add_checksum(interface.krate(), checksum);
     for (krate, checksum) in session.library_checksums() {
         versions.add_checksum(krate, checksum);
     }
-    disk::write_layouts(arguments.is_wasm32, path, versions, file_of_layouts(arguments, &layouts))
+    disk::write_layouts(arguments.is_wasm32, path, versions, file_of_layouts(arguments, layouts))
 }
 
 pub fn file_of_interface(interface: &Interface) -> Result<Vec<u8>, String> {
@@ -112,178 +139,9 @@ pub fn both_interfaces(
     }
 }
 
-fn add_layouts(versions: &mut Versions, interface: &Interface, layouts: &Arc<Unit>) {
+pub(crate) fn add_layouts(versions: &mut Versions, interface: &Interface, layouts: &Arc<Unit>) {
     let part = driver::without_signatures(interface, layouts);
     versions.add_codegen_interface(interface.krate(), &part);
-}
-
-#[unconfined]
-pub fn mir(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
-    let mut session = open(arguments, pool)?;
-    let mir = match session.check(pool) {
-        Ok(batches) => Ok((
-            whole_crate(&batches),
-            Foreign::new(session.foreign_functions()),
-        )),
-        Err(errors) => Err(errors),
-    };
-    finish(arguments, session, mir)
-}
-
-#[unconfined]
-pub fn object(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
-    let (mut session, used) = open_for_linking(arguments, pool)?;
-    // The versions cover every impl.
-    session.omit_unused_impls();
-    let outcome = session.object(pool);
-    check_layouts(arguments, &session)?;
-    let object = outcome.map_err(|errors| render::errors(&session, &errors))?;
-    let outcome = with_own_versions(&mut session, used, pool);
-    check_layouts(arguments, &session)?;
-    let versions = outcome?;
-
-    // As in `interface`.
-    std::mem::forget(session);
-    let outcome = disk::write_object(arguments.output, versions, arguments.limits, &object, pool);
-    std::mem::forget(object);
-    outcome
-}
-
-/// Adds those that the crate's two interfaces record.
-#[unconfined]
-fn with_own_versions(
-    session: &mut Session,
-    mut versions: Versions,
-    pool: &Pool,
-) -> Result<Versions, String> {
-    let interface = session
-        .interface_items(pool)
-        .map_err(|errors| render::errors(session, &errors))?;
-    let layouts = session
-        .codegen_interface(pool)
-        .map_err(|errors| render::errors(session, &errors))?;
-    add_own_versions(&mut versions, &interface, &layouts);
-    Ok(versions)
-}
-
-pub fn add_own_versions(versions: &mut Versions, interface: &Interface, layouts: &Arc<Unit>) {
-    versions.add_interface(interface);
-    add_layouts(versions, interface, layouts);
-}
-
-#[unconfined]
-pub fn shims(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
-    let mut session = open(arguments, pool)?;
-    let source = session
-        .shims(pool)
-        .map_err(|errors| render::errors(&session, &errors))?;
-    disk::write(arguments.output, source.as_bytes())
-}
-
-#[unconfined]
-pub fn imports(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
-    let (_, objects) = read_objects(arguments, pool)?;
-    let boundary = boundary_of(arguments, &objects)?;
-    disk::write(arguments.output, &hosted::imports(&boundary))
-}
-
-#[unconfined]
-pub fn link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
-    let (versions, inputs) = open_objects(arguments, pool)?;
-    check_versions(&versions)?;
-    link_inputs(arguments, inputs, pool)
-}
-
-pub fn check_versions(objects: &[Versions]) -> Result<(), String> {
-    link_versions::check(objects).map_err(
-        |error| format!("error: {}", messages::version_error(&error)),
-    )
-}
-
-/// Loads only the code that stays, unless the program has an image.
-#[unconfined]
-pub fn link_inputs(
-    arguments: &Arguments<'_>,
-    inputs: Vec<Input>,
-    pool: &Pool,
-) -> Result<(), String> {
-    if let Some(path) = arguments.image {
-        return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, pool);
-    }
-    check_needs_no_image(&stored::load_crossings(&inputs, pool)?)?;
-
-    let main = ItemId::root(arguments.crate_name).child("main");
-    let needed = stored::load_reached(&inputs, main, pool)?;
-    parallel::leave(pool, inputs);
-
-    let (limits, config) = (arguments.limits, arguments.runtime());
-    let program = codegen::link_program(needed, arguments.crate_name, limits, config, pool).map_err(
-        |error| link_error(arguments, &error),
-    )?;
-
-    let outcome = disk::write_executable(arguments.output, &program);
-    parallel::leave(pool, program.into_runs());
-    outcome
-}
-
-pub fn check_needs_no_image(objects: &[Object]) -> Result<(), String> {
-    match adapters::needs_image(objects) {
-        Some(it) => Err(format!("error: {}", messages::needs_image(it.as_str()))),
-        None => Ok(()),
-    }
-}
-
-#[unconfined]
-fn link_hosted(
-    arguments: &Arguments<'_>,
-    path: &str,
-    objects: Vec<Object>,
-    pool: &Pool,
-) -> Result<(), String> {
-    let mut image = Image::new(disk::read(path)?).map_err(|error| image_error(path, &error))?;
-    let boundary = boundary_of(arguments, &objects)?;
-    let objects = adapters::add(objects, arguments.limits).map_err(
-        |error| format!("error: {}", messages::adapter_error(&error)),
-    )?;
-    let mut needed = pruned(objects, boundary.roots(), pool);
-    let stubs = image
-        .stubs(&boundary, &needed)
-        .map_err(|error| image_error(path, &error))?;
-    // The runtime calls some of the stubs, so all of them stay.
-    needed.push(stubs);
-
-    let main_crate = if boundary.is_library() {
-        None
-    } else {
-        Some(arguments.crate_name)
-    };
-    let (limits, config) = (arguments.limits, arguments.runtime());
-    let program = codegen::link_hosted(
-        needed,
-        main_crate,
-        limits,
-        config,
-        arguments.foreign_stack,
-        pool,
-    )
-    .map_err(|error| link_error(arguments, &error))?;
-    let executable = image
-        .join(program)
-        .map_err(|error| image_error(path, &error))?;
-    disk::write_executable(arguments.output, &executable)
-}
-
-fn boundary_of(arguments: &Arguments<'_>, objects: &[Object]) -> Result<Boundary, String> {
-    Boundary::of(objects, arguments.crate_name).map_err(
-        |error| format!("error: {}", messages::export_error(&error)),
-    )
-}
-
-fn pruned(objects: Vec<Object>, roots: Vec<ItemId>, pool: &Pool) -> Vec<Object> {
-    let needed = link_prune::without_pointees(&link_prune::prune(&objects, roots, pool), pool);
-    // As in `interface`.
-    std::mem::forget(objects);
-    needed
 }
 
 /// Refuses two paths with one id, for a step that joins crates' MIR. `main` counts even if it is missing.
@@ -314,48 +172,6 @@ fn check_name(earlier: Option<&Name>, name: &Name) -> Result<(), String> {
         Some(other) if other != name => Err(format!("error: {}", messages::collision(other, name))),
         _ => Ok(()),
     }
-}
-
-#[unconfined]
-fn read_objects(
-    arguments: &Arguments<'_>,
-    pool: &Pool,
-) -> Result<(Vec<Versions>, Vec<Object>), String> {
-    let (mut all, mut objects, limits) = (Vec::new(), Vec::new(), arguments.limits);
-    for outcome in pool.map(&arguments.inputs, |path| {
-        disk::read_object(path, limits, pool)
-    }) {
-        let (versions, object) = outcome?;
-        all.push(versions);
-        objects.push(object);
-    }
-    Ok((all, objects))
-}
-
-#[unconfined]
-fn open_objects(
-    arguments: &Arguments<'_>,
-    pool: &Pool,
-) -> Result<(Vec<Versions>, Vec<Input>), String> {
-    let (mut all, mut inputs, limits) = (Vec::new(), Vec::new(), arguments.limits);
-    for outcome in pool.map(&arguments.inputs, |path| Input::open(path, limits, pool)) {
-        let (versions, input) = outcome?;
-        all.push(versions);
-        inputs.push(input);
-    }
-    Ok((all, inputs))
-}
-
-pub fn link_error(arguments: &Arguments<'_>, error: &BuildError) -> String {
-    let main = format!("{}::main", arguments.crate_name);
-    match error {
-        BuildError::Link(error) => format!("error: {}", messages::link_error(error, &main)),
-        _ => format!("error: {}", messages::build_error(error, &main)),
-    }
-}
-
-pub fn image_error(path: &str, error: &hosted::Error) -> String {
-    format!("error: {}", messages::image_error(path, error))
 }
 
 #[unconfined]
@@ -584,27 +400,4 @@ pub fn whole_crate(batches: &[Arc<Unit>]) -> Unit {
         }
     }
     Unit::new(functions, declarations)
-}
-
-/// Writes the MIR, or else renders its errors.
-#[unconfined]
-fn finish<T: Encode>(
-    arguments: &Arguments<'_>,
-    session: Session,
-    output: Result<T, Vec<Diagnostic>>,
-) -> Result<(), String> {
-    let outcome = match &output {
-        Ok(output) => disk::write_with_limits(
-            arguments.output,
-            Kind::Mir,
-            Versions::none(),
-            arguments.limits,
-            output,
-        ),
-        Err(errors) => Err(render::errors(&session, errors)),
-    };
-
-    // As in `interface`.
-    std::mem::forget((session, output));
-    outcome
 }

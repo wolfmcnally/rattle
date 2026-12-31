@@ -21,13 +21,11 @@ _UNPROVED = [
 
 _WASM32_EXCLUDE = [
     "src/rt.rt",
-    "src/rt/expect.rt",
     "src/vec/reusing.rt",
 ]
 
 _WASM32_OVERLAYS = [
     "wasm32/src/rt.rt",
-    "wasm32/src/rt/expect.rt",
     "wasm32/src/vec/reusing.rt",
 ]
 

@@ -1,0 +1,11 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Session teardown for the single-instance wasm32 host.
+
+use driver::Session;
+
+pub(crate) fn finish_session(session: Session) {
+    // A self build reads the next crate in this same Wasm instance.
+    drop(session);
+}

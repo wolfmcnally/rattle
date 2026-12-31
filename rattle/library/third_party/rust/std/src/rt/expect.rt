@@ -50,7 +50,7 @@ impl<T, E: Debug> Expect for Result<T, E> {
     {
         match self {
             Ok(value) => value,
-            Err(error) => failed(message, &error),
+            Err(error) => super::expect_failed(message, &error),
         }
     }
 }
@@ -80,7 +80,7 @@ impl<T: Debug, E> ExpectErr for Result<T, E> {
         panics_only_if { (value : T) × (self ≡ Ok value) }
     {
         match self {
-            Ok(value) => failed(message, &value),
+            Ok(value) => super::expect_failed(message, &value),
             Err(error) => error,
         }
     }
@@ -112,7 +112,7 @@ impl<T, E: Debug> Unwrap for Result<T, E> {
     {
         match self {
             Ok(value) => value,
-            Err(error) => failed("called `Result::unwrap()` on an `Err` value", &error),
+            Err(error) => super::expect_failed("called `Result::unwrap()` on an `Err` value", &error),
         }
     }
 }
@@ -142,17 +142,8 @@ impl<T: Debug, E> UnwrapErr for Result<T, E> {
         panics_only_if { (value : T) × (self ≡ Ok value) }
     {
         match self {
-            Ok(value) => failed("called `Result::unwrap_err()` on an `Ok` value", &value),
+            Ok(value) => super::expect_failed("called `Result::unwrap_err()` on an `Ok` value", &value),
             Err(error) => error,
         }
     }
-}
-
-#[cold]
-#[inline(never)]
-#[partial]
-#[unconfined]
-#[track_caller]
-fn failed<T: Debug>(message: &str, value: &T) -> ! {
-    crate::panic!("{message}: {value:?}")
 }

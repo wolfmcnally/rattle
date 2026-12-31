@@ -1,0 +1,173 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Portable MIR interfaces and fail-closed native-object adapter for the wasm32 driver.
+
+#![targets("wasm32")]
+#![total(derives)]
+
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
+
+mod declarations;
+mod header;
+mod unit;
+
+use base::ItemId;
+pub use declarations::Declarations;
+pub use header::Header;
+use layout::{Item, Items, Missing};
+use limits::CompilationConfig;
+use mir::{PackedDeclaration, PackedFunction};
+use object::{Declaration, Definition, Symbol};
+use runtime::RuntimeConfig;
+pub use unit::{Named, Part, Unit, without_body};
+
+/// What a unit may know of its own crate and of the crate's dependencies.
+pub trait Neighbors {
+    /// Every declaration that the unit may lay out, its own included.
+    fn declarations(&self) -> &Declarations;
+
+    /// The generic functions that this unit calls directly.
+    fn callees(&self, unit: &Unit) -> &[ItemId];
+
+    fn header(&self, id: ItemId) -> Option<&Header>;
+}
+
+/// All that an item's code may depend on, outside its own MIR.
+pub trait Context<'a>: Items<'a> {
+    /// The header of a generic function.
+    fn header(&mut self, id: ItemId) -> Result<&'a Header, Missing>;
+
+    /// The header of one of the item's own functions. A closure's method has none, since no other item
+    /// can name it.
+    fn own_header(&self, id: ItemId) -> Option<&'a PackedFunction>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    IllTyped,
+    /// The caller didn't list the signature of a generic function that is called.
+    MissingSignature,
+    /// Only proved code is wanted, and the proof doesn't cover this part of MIR yet.
+    Unproved,
+    /// The backend has no code for this part of MIR yet.
+    Unsupported,
+    /// Over `MAX_OFFSET`.
+    LargeFrame,
+    /// A type is too large, or nests too deeply.
+    LargeType,
+    /// Over `MAX_OFFSET`.
+    LargeCode,
+    /// Over `MAX_IMAGE_BYTES`.
+    LargeStatic,
+    /// There are too many terms, generic arguments or methods.
+    LargeTable,
+    /// A type's `repr` has a tag, a range, an order or discriminants that no layout follows.
+    BadRepr,
+    /// A count or position in its recipe is over `MAX_RECIPE_UNIT`.
+    LargeRecipe,
+    /// A type has more than `MAX_VARIANTS` variants, or `MAX_FIELDS` fields.
+    TooManyMembers,
+}
+
+#[derive(Drop)]
+pub struct Scratch;
+
+impl Scratch {
+    #[never_panics]
+    pub fn new() -> Self {
+        Scratch
+    }
+}
+
+#[derive(Drop)]
+pub struct Definitions {
+    functions: Vec<Definition>,
+    declarations: Vec<Definition>,
+}
+
+impl Definitions {
+    #[never_panics]
+    pub fn new() -> Self {
+        Definitions {
+            functions: Vec::new(),
+            declarations: Vec::new(),
+        }
+    }
+
+    #[never_panics]
+    pub fn into_parts(self) -> (Vec<Definition>, Vec<Definition>) {
+        let Definitions {
+            functions,
+            declarations,
+        } = self;
+        (functions, declarations)
+    }
+}
+
+/// Native ELF object compilation is unavailable on the wasm32 host; refuse every item explicitly.
+#[never_panics]
+pub fn compile<'a, C: Context<'a>>(
+    items: &[Part<'_>],
+    _callees: &[ItemId],
+    _context: &mut C,
+    _scratch: &mut Scratch,
+    _out: &mut Definitions,
+) -> Result<Vec<(usize, Refusal)>, Missing>
+    ensures { IfOk result λ refused. All (λ it. it.0 < length items.now) refused }
+{
+    let mut refused = Vec::with_capacity(items.len());
+    for index in 0..items.len() {
+        refused.push((index, Refusal::Unsupported));
+    }
+    Ok(refused)
+}
+
+#[derive(Drop)]
+pub struct Series<'b> {
+    _own: &'b [(ItemId, Item)],
+}
+
+impl<'b> Series<'b> {
+    #[never_panics]
+    pub fn new(own: &'b [(ItemId, Item)], _limits: CompilationConfig) -> Self {
+        Series { _own: own }
+    }
+
+    /// Delegate to `compile` so callers observe explicit `Refusal::Unsupported` diagnostics.
+    #[never_panics]
+    pub fn compile<'a: 'b, C: Context<'a>>(
+        &mut self,
+        _items: &[Part<'_>],
+        _callees: &[ItemId],
+        _context: &mut C,
+        _scratch: &mut Scratch,
+    ) -> Option<Definitions> {
+        None
+    }
+}
+
+#[never_panics]
+pub fn own_declarations(_items: &[Part<'_>]) -> Vec<(ItemId, Item)> {
+    Vec::new()
+}
+
+#[never_panics]
+pub fn is_scope(_definition: &Definition) -> bool {
+    false
+}
+
+/// The linker compares a declaration's bytes, so an object that relied on an old layout doesn't link.
+#[never_panics]
+pub fn declare(symbol: Symbol, declaration: &Named<PackedDeclaration>) -> Declaration {
+    Declaration::new(
+        symbol,
+        declaration.name().clone(),
+        encoding::to_bytes(declaration.item()),
+    )
+}
+
+pub fn runtime_config() -> RuntimeConfig {
+    RuntimeConfig::new()
+}

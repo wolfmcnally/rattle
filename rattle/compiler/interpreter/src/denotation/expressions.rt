@@ -14,7 +14,7 @@ use crate::denotation::context::{Context, Evaluator, or_fault};
 use crate::denotation::operands::TypedPointer;
 use crate::language::floats::{Float, FloatTy};
 use crate::language::integer::Integer;
-use crate::language::value::{Symbol, Value};
+use crate::language::value::{Provenance, Symbol, Value};
 use crate::language::{casts, operators};
 use crate::outcome::{Fault, Outcome, require};
 use base::ItemId;
@@ -130,6 +130,21 @@ impl Evaluator<'_> {
             // Temporaries and statics can be copied by type. They cannot expose a byte
             // representation, address arithmetic, an erased layout or a host service.
             match *rvalue {
+                // A dangling pointer carries no allocation or symbol into frozen MIR.
+                Rvalue::Intrinsic(mir::Intrinsic::WithAddr, ref sources) => {
+                    let operands = self.read_all(context, sources)?;
+                    let [Value::Pointer(base), address] = operands.as_slice() else {
+                        return Err(Outcome::Faulted(Fault::InvalidOperands));
+                    };
+                    let address = address.as_usize()?;
+                    require(
+                        base.provenance == Provenance::None && base.address == 0
+                            && address >= 16 && address <= limits::WASM32_MAX_ALIGN
+                            && address.is_power_of_two(),
+                        Fault::UnsupportedWasm32Intrinsic,
+                    )?;
+                    return Ok(Value::Pointer(base.with_address(address)));
+                }
                 Rvalue::SizeOf(ty) | Rvalue::AlignOf(ty) => {
                     let layout = Layout::wasm32_scalar(ty).ok_or(Fault::UnsupportedWasm32Constant)?;
                     return Ok(Value::usize(if matches!(rvalue, Rvalue::SizeOf(_)) {

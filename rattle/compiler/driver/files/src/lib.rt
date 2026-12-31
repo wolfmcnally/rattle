@@ -13,6 +13,7 @@ ghost { from RattleLemmas.Results use IsOkAnd };
 
 mod disk;
 mod memory;
+pub mod wasi;
 
 pub use disk::Disk;
 pub use memory::Memory;
