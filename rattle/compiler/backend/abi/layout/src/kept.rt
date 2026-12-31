@@ -37,14 +37,6 @@ impl<'a> Model for Kept<'a> {
 }
 
 impl<'a> Kept<'a> {
-    pub(crate) fn with_capacity(capacity: usize) -> Self
-        ensures entries { result.memo.entries ≡ [] }
-        ensures shared { result.shared ≡ [] }
-        ensures mode { result.memo.logical_words ≡ true }
-    {
-        Self::with_capacity_for(capacity, true)
-    }
-
     pub(crate) fn with_capacity_for(capacity: usize, logical_words: bool) -> Self
         ensures entries { result.memo.entries ≡ [] }
         ensures shared { result.shared ≡ [] }

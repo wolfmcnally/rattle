@@ -125,6 +125,10 @@ impl<'a> Layouts<'a> {
     }
 
     /// Whether laying out a function's terms under `wasm32` exhausts the held-type budget.
+    ///
+    /// Proof boundary: proves item-source monotonicity and internal `wasm32` `Table` soundness
+    /// (`logical_words = false`), matching `Layouts::gave_up` where `Budget::has_run_out` is
+    /// operational and not modeled in AnTT.
     #[partial]
     pub fn wasm32_gave_up<S: Items<'a>>(
         generics: &Generics<'_>,
@@ -692,24 +696,6 @@ fn lay_out_once<'a, S: Lookup<'a>>(
     table.budget.refill();
     table.held.restart();
     unless_missing(table.lay_out_fully(items, value))?;
-    mark(seen, value.index);
+    crate::held::set(seen, value.index, true, false);
     Ok(())
-}
-
-fn mark(marks: &mut Vec<bool>, index: u32) {
-    let at = index as usize;
-    if marks.len() <= at {
-        let Some(next) = at.checked_add(1) else {
-            base::table_is_full();
-        };
-        let grown = match at.checked_mul(2) {
-            Some(doubled) => match doubled.checked_add(1) {
-                Some(size) => size,
-                None => next,
-            },
-            None => next,
-        };
-        marks.resize(grown, false);
-    }
-    marks[at] = true;
 }

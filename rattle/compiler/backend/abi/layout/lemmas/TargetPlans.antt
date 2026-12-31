@@ -7,8 +7,7 @@ from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌
 from Rattle.layout.specs.Internal.Variants use is_supported_repr_on
 from RattleIntegers.Integer use modulo, ℤ
 from RattleLanguage.Layout use
-    arrange, can_restrict, extent_of, is_order as is_order_of, is_supported, layout_within,
-    shape_from
+    arrange, can_restrict, extent_of, is_order as is_order_of, is_supported, shape_from
 from RattleLanguage.Layout.Rules use
     Case, Extent, arrangement_of, cases_from, discriminants, has_no_values, present, tag_size
 from RattleLanguage.Layout.Scalars use Layout
@@ -17,7 +16,6 @@ from RattleLanguage.Options use all, any, only_if, pair_up
 from RattleLanguage.Proofs.Usable.Arrangements use
     accepted_on, chosen_plan, chosen_plan_fits, of_chosen, shape_on
 from RattleLanguage.Proofs.Usable.Cases use AreCases, are_cases, has_discriminant
-from RattleLanguage.Proofs.Usable.Layouts use IsProperLayout, is_proper_within
 from RattleLanguage.Proofs.Usable.Lists use
     any_by_member, in_map, map_at, map_found, split_bool, split_option
 from RattleLanguage.Proofs.Usable.NoTag use no_tag_tells
@@ -162,11 +160,6 @@ is_supported_is_on target repr types shape = elim (split_bool (are_orders repr t
   | inl is ↦ grind_qf only is
   | inr is ↦ grind_qf only is
 ]
-
-pub layout_is_proper_on : (declarations : Declarations) (depth : ℕ) (ty : Concrete) (layout : Layout)
-    → layout_within declarations depth ty ≡ some layout
-    → IsProperLayout layout
-layout_is_proper_on = is_proper_within
 
 pub arrange_succeeds_on : (target : Target) (repr : Repr) (types : List (List Concrete))
     (variants : List (List Layout))

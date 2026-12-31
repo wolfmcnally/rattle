@@ -4,7 +4,7 @@
 //! Lays out the simple types that one type holds.
 
 use crate::Orders;
-use crate::sorting::{Field, looks_smaller};
+use crate::sorting::{Field, LIKELY_BYTES, looks_smaller};
 use crate::third_party::field_order::sorting::{Start, sort};
 use base::ItemId;
 use layout::{ItemMap, Layout, Types};
@@ -190,7 +190,7 @@ impl SimpleTypes {
             terms,
             variants,
             discriminants: discriminants_of(item.table(), definition)?,
-            tag: definition.tag().map(|it| as_wide_as(it)),
+            tag: definition.tag().map(|it| as_wide_as(it, self.is_wasm32)),
             align: definition.align() as u64,
             valid: None,
         };
@@ -232,7 +232,8 @@ impl SimpleTypes {
             number = number.saturating_add(1);
         }
         order.append(&mut sort(&visible(variant, &layouts), Start::AtZero));
-        if !looks_smaller(&layouts, &order) {
+        let word_bytes = if self.is_wasm32 { 4 } else { LIKELY_BYTES };
+        if !looks_smaller(&layouts, &order, word_bytes) {
             return None;
         }
 
@@ -303,7 +304,9 @@ impl SimpleTypes {
             Head::Scalar(Scalar::Char) => self.named(char_id(), terms)?,
             Head::Scalar(Scalar::Unit) => mir::Ty::Unit,
             Head::Scalar(Scalar::Bool) => mir::Ty::Bool,
-            Head::Scalar(Scalar::Int(int)) => mir::Ty::Int(as_wide_as(int)),
+            Head::Scalar(Scalar::Int(IntTy::Usize)) => mir::Ty::Usize,
+            Head::Scalar(Scalar::Int(IntTy::Isize)) => mir::Ty::Isize,
+            Head::Scalar(Scalar::Int(int)) => mir::Ty::Int(as_wide_as(int, self.is_wasm32)),
             Head::Scalar(Scalar::Float(format) | Scalar::MaybeNan(format)) => match format {
                 FloatTy::Binary32 => mir::Ty::Int(mir::IntTy::U32),
                 FloatTy::Binary64 => mir::Ty::Int(mir::IntTy::U64),
@@ -454,12 +457,19 @@ fn discriminants_of(table: &Table, definition: &Definition) -> Option<Vec<i64>> 
     Some(all)
 }
 
-fn as_wide_as(int: IntTy) -> mir::IntTy {
+fn as_wide_as(int: IntTy, is_wasm32: bool) -> mir::IntTy {
     match int {
         IntTy::U8 | IntTy::I8 => mir::IntTy::U8,
         IntTy::U16 | IntTy::I16 => mir::IntTy::U16,
         IntTy::U32 | IntTy::I32 => mir::IntTy::U32,
-        IntTy::U64 | IntTy::I64 | IntTy::Usize | IntTy::Isize => mir::IntTy::U64,
+        IntTy::Usize | IntTy::Isize => {
+            if is_wasm32 {
+                mir::IntTy::U32
+            } else {
+                mir::IntTy::U64
+            }
+        }
+        IntTy::U64 | IntTy::I64 => mir::IntTy::U64,
         IntTy::U128 | IntTy::I128 => mir::IntTy::U128,
     }
 }

@@ -121,7 +121,7 @@ fn add_parts(shape: &Shape, out: &mut Vec<Concrete>) {
 }
 
 #[inline]
-fn set<T: Copy>(all: &mut Vec<T>, index: u32, value: T, none: T) {
+pub(crate) fn set<T: Copy>(all: &mut Vec<T>, index: u32, value: T, none: T) {
     let at = index as usize;
     if all.len() <= at {
         let Some(next) = at.checked_add(1) else {
