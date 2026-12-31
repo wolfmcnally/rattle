@@ -36,6 +36,38 @@ pub enum Wasm32Profile {
     Threaded,
 }
 
+/// Closed wasm32 MIR checked by antt to meet `main`'s contract with these limits.
+#[derive(Drop)]
+pub struct WasmVerdict {
+    crates: Vec<Unit>,
+    main: ItemId,
+    limits: CompilationConfig,
+}
+
+impl WasmVerdict {
+    /// The crates' layers, in the order that the theorem lists them.
+    #[total]
+    pub fn crates(&self) -> &[Unit]
+        ensures { result.now ≡ self.now.crates }
+    {
+        self.crates.as_slice()
+    }
+
+    #[total]
+    pub fn main(&self) -> ItemId
+        ensures { result ≡ self.now.main }
+    {
+        self.main
+    }
+
+    #[total]
+    pub fn limits(&self) -> CompilationConfig
+        ensures { result ≡ self.now.limits }
+    {
+        self.limits
+    }
+}
+
 impl Prover {
     /// Always reconstruct typing and static initialization in the selected target.
     pub fn check_wasm32(
@@ -45,7 +77,7 @@ impl Prover {
         main_crate: &str,
         limits: CompilationConfig,
         profile: Wasm32Profile,
-    ) -> Result<(ItemId, Vec<Unit>), Vec<Error>>
+    ) -> Result<WasmVerdict, Vec<Error>>
         panics_only_if { AnttMayPanic }
     {
         owners::check_program(&theorems)?;
@@ -115,7 +147,11 @@ impl Prover {
             return Err(vec![Error::Wasm32(Name::new(main_crate), "the program requires axioms")]);
         }
         // Hand on exactly the layers used by quoting::code, in the same order.
-        Ok((main_of(main_crate), super::mir_of(layers)))
+        Ok(WasmVerdict {
+            crates: super::mir_of(layers),
+            main: main_of(main_crate),
+            limits,
+        })
     }
 }
 

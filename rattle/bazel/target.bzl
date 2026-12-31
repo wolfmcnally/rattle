@@ -34,11 +34,13 @@ def is_wasm(ctx):
 def is_wasi(ctx):
     return target_name(ctx) == "wasm32-wasi"
 
-def run_wasm_step(ctx, step, compiler_args, stage_inputs, collect_outputs, extra_inputs = [], transitive_inputs = [], overlays = {}, progress_message = None):
+def run_wasm_step(ctx, step, compiler_args, stage_inputs, collect_outputs, extra_inputs = [], transitive_inputs = [], overlays = {}, progress_message = None, verdict_mode = None):
     """Runs one isolated wasm32/wasm32-wasi compiler action via wasm_step.py."""
     wrapper = ctx.actions.args()
     wrapper.add("--compiler", ctx.executable._rattle)
     wrapper.add("--step", step)
+    if verdict_mode != None:
+        wrapper.add("--verdict-mode", verdict_mode)
 
     tools = [ctx.executable._rattle]
     validator = ctx.attr._wasm_tools[DefaultInfo].files_to_run.executable

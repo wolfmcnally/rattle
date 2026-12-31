@@ -33,8 +33,9 @@ ghost { from Rattle.wasm_binary.specs use instrs_of, module_of };
 ghost { from std.List use map };
 ghost { from std.Option use none, some };
 
+pub use wasm_binary::EncodeError;
 use wasm_binary::{
-    BlockType, EncodeError, ExportDesc, ExportKind, FuncBody, FuncType, Instr, Instrs, ValType,
+    BlockType, ExportDesc, ExportKind, FuncBody, FuncType, Instr, Instrs, ValType,
     WasmModule, validate_and_encode,
 };
 
@@ -49,6 +50,7 @@ pub enum LowerError {
     UnsupportedGenerics,
     UnsupportedSignature,
     UnsupportedLocalType,
+    UnsupportedCall,
     UnsupportedBody,
     TooManyLocals,
     NestingTooDeep,
@@ -166,6 +168,7 @@ fn check_stmt(n_locals: usize, depth: usize, s: Statement<'_>) -> Result<bool, L
         Statement::Exit(k) => Ok((k as usize) < depth),
         Statement::Return(arg) => Ok(check_operand(n_locals, arg)),
         Statement::Label(_) => Ok(true),
+        Statement::Call(..) => Err(LowerError::UnsupportedCall),
         Statement::Abort(AbortKind::UserAbort) => Ok(true),
         Statement::Unreachable => Ok(true),
         _ => Ok(false),

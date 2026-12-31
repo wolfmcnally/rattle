@@ -668,6 +668,8 @@ def wasm_prove_and_compile(ctx, proof, direct_crates, transitive_interfaces, lib
     v_args.add_all(flags)
     v_args.add_all(logic_words)
     v_args.add("--emit-wasm")
+    if not ctx.attr.proved:
+        v_args.add("--unproved")
     v_args.add("--output", "out/client.wasm")
     v_args.add_all(theorem_words)
 
@@ -675,6 +677,13 @@ def wasm_prove_and_compile(ctx, proof, direct_crates, transitive_interfaces, lib
     mod = _wasm_module_inputs(ctx)
     exports = getattr(ctx.attr, "wasm_exports", [])
     if exports:
+        if (
+            len(exports) != 2 or
+            exports[0] not in ("--export", "--library-exports", "--named-calls", "--shared-slices") or
+            not exports[1] or
+            exports[1].startswith("-")
+        ):
+            fail("wasm_exports must be a single [flag, names] pair using --export, --library-exports, --named-calls, or --shared-slices")
         iface_stage, iface_words = wasm_direct_interfaces(direct_crates)
         stage = stage | iface_stage
         v_args.add_all(exports)
@@ -701,5 +710,6 @@ def wasm_prove_and_compile(ctx, proof, direct_crates, transitive_interfaces, lib
         transitive_inputs = [logic.sources, proof.wasm_sources] + logic_extra_deps,
         overlays = verdict_overlays,
         progress_message = "Linking wasm32 verdict of %{label}",
+        verdict_mode = "proved" if ctx.attr.proved else "unproved",
     )
     return wasm

@@ -4,17 +4,22 @@
 
 load("//bazel:rules.bzl", "rattle_library")
 
-def wasm_library(name, deps, **kwargs):
+_WASM_DEPS = {
+    "//library/std": "//bazel:std",
+    "//compiler/backend/codegen": "//compiler/backend/codegen/wasm:codegen",
+}
+
+def wasm_library(name, deps, native_logic = "//compiler:wasm_native_logic", **kwargs):
     # Keep the native dependency lists explicit for bootstrap/steps.sh.
     rattle_library(
         name = name,
         deps = select({
-            "//compiler:wasm32": ["//bazel:std" if dep == "//library/std" else dep for dep in deps],
+            "//compiler:wasm32": [_WASM_DEPS.get(dep, dep) for dep in deps],
             "//conditions:default": deps,
         }),
         logic = select({
             "//compiler:wasm32": "//compiler:wasm_logic",
-            "//conditions:default": "//compiler:wasm_native_logic",
+            "//conditions:default": native_logic,
         }),
         **kwargs
     )

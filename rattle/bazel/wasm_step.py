@@ -16,6 +16,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+PROVED_NOTICE = b"note: proved closed wasm32 module (WasmIsBuiltFrom)"
 CLOSED_NOTICE = (
     b"checked closed wasm32 MIR. Layout, translation, "
     b"external calls and output bytes are unverified"
@@ -50,23 +51,46 @@ def copy_file(source: Path, target: Path) -> None:
     shutil.copyfile(resolved, target)
 
 
-def check_diagnostics(step: str, compiler_args: list[str], data: bytes) -> None:
+def check_diagnostics(
+    step: str,
+    compiler_args: list[str],
+    data: bytes,
+    *,
+    verdict_mode: str | None = None,
+) -> bytes | None:
     if step in WASI_NOTES:
         if data != WASI_NOTES[step]:
             raise ValueError(f"unexpected {step} diagnostics")
-        return
+        return None
     if step == "interface":
         if data:
             raise ValueError("unexpected interface diagnostics")
-        return
+        return None
     if not re.search(rb"(?m)^native antt accepted=true, interface=\d+, errors=0$", data):
         raise ValueError("missing successful AnTT receipt")
     if re.search(rb"(?i)warning|accepted=false|^error:", data, re.M):
         raise ValueError("compiler diagnostics need attention")
     if step == "verdict":
+        if verdict_mode not in ("proved", "unproved"):
+            raise ValueError("verdict step requires --verdict-mode proved|unproved")
+        has_unproved_flag = "--unproved" in compiler_args
+        if verdict_mode == "proved":
+            if has_unproved_flag:
+                raise ValueError("proved verdict unexpectedly received --unproved")
+            if PROVED_NOTICE not in data:
+                raise ValueError("missing proved wasm32 emission receipt")
+            if b"unverified" in data.lower():
+                raise ValueError("proved verdict emitted unverified disclaimer")
+            return PROVED_NOTICE
+        if not has_unproved_flag:
+            raise ValueError("unproved verdict missing --unproved")
+        if PROVED_NOTICE in data:
+            raise ValueError("unproved verdict unexpectedly emitted proved receipt")
         notice = SCOPED_NOTICE if "--scoped-join" in compiler_args else CLOSED_NOTICE
         if notice not in data:
-            raise ValueError("missing verdict scope notice")
+            raise ValueError("missing unverified verdict scope notice")
+        return b"note: " + notice
+    return None
 
 
 def parse_mapping(spec: str) -> tuple[str, Path]:
@@ -115,6 +139,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--validator", type=Path)
     parser.add_argument("--inputs-file", type=Path)
     parser.add_argument("--step", required=True)
+    parser.add_argument("--verdict-mode", choices=("proved", "unproved"))
     parser.add_argument("--stage", action="append", default=[])
     parser.add_argument("--overlay", action="append", default=[])
     parser.add_argument("--collect", action="append", default=[])
@@ -192,11 +217,15 @@ def main(argv: list[str]) -> int:
             sys.stderr.buffer.write(result.stdout)
             return result.returncode
         try:
-            check_diagnostics(args.step, compiler_args, result.stdout)
+            verdict_status = check_diagnostics(
+                args.step, compiler_args, result.stdout, verdict_mode=args.verdict_mode
+            )
         except ValueError as err:
             sys.stderr.buffer.write(result.stdout)
             sys.stderr.write(f"wasm_step: {err}\n")
             return 1
+        if verdict_status is not None:
+            sys.stderr.buffer.write(verdict_status + b"\n")
 
         for name, dst in collects:
             produced = out_dir / name

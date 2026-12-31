@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Wasm32 host root for `proved`: exposes the shared proved wasm32 emission module.
+
+pub mod wasm;
+pub use wasm::write_wasm;

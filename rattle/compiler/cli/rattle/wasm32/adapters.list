@@ -16,5 +16,6 @@ rattle/build.rt
 rattle/exports.rt
 rattle/main.rt
 rattle/proofs/host.rt
+rattle/proved.rt
 rattle/support.rt
 runtime/lib.rt

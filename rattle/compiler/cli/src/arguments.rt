@@ -37,9 +37,10 @@ steps:
 options:
   --target NAME             x86_64-linux (default) or wasm32 (closed MIR verdict)
                              use the same selection for each step and separate output paths
-  --emit-wasm               with verdict --target wasm32, write a closed wasm32 module.
-                            Only the closed MIR is verified
-  --unproved                allow an executable with no verdict; build and link require this
+  --emit-wasm               with verdict --target wasm32, write a closed wasm32 module; verified
+                            emission proves WasmIsBuiltFrom unless `--unproved` is given
+  --unproved                allow unverified output: required by build and link, and optional for
+                            verdict --target wasm32 --emit-wasm to permit unverified emission
   --incremental             make build run again for each line of its standard input, redoing only
                             what has changed; it prints `ok` or `failed` after each build
   --watch                   the same, but each time that one of its files changes
@@ -214,6 +215,7 @@ pub struct Arguments<'a> {
     pub skips_callees: bool,
     pub writes_mir: bool,
     pub writes_wasm: bool,
+    pub allows_unproved: bool,
     pub refuses_fallback: bool,
     asks_for_notes: bool,
     pub checked_logic: Option<&'a str>,
@@ -273,6 +275,7 @@ impl<'a> Arguments<'a> {
             skips_callees: false,
             writes_mir: false,
             writes_wasm: false,
+            allows_unproved: false,
             refuses_fallback: false,
             asks_for_notes: false,
             checked_logic: None,
@@ -299,7 +302,6 @@ impl<'a> Arguments<'a> {
             seed: None,
         };
 
-        let mut allows_unproved = false;
         let mut has_target = false;
         let mut native_option = None;
         while let Some(word) = words.next() {
@@ -310,7 +312,7 @@ impl<'a> Arguments<'a> {
             } else if word.as_str() == "--help" {
                 return Err(String::from(USAGE));
             } else if word.as_str() == "--unproved" {
-                allows_unproved = true;
+                arguments.allows_unproved = true;
             } else if word.as_str() == "--incremental" {
                 arguments.is_incremental = true;
             } else if word.as_str() == "--watch" {
@@ -374,7 +376,7 @@ impl<'a> Arguments<'a> {
             }
             arguments.check_wasm32()?;
         }
-        check_unproved(arguments.step, allows_unproved)?;
+        check_unproved(&arguments)?;
         arguments.check_incremental()?;
         arguments.check_level()?;
         if arguments.export_output.is_some() && !matches!(arguments.step, Step::Bodies) {
@@ -711,13 +713,19 @@ fn set_effort(it: &mut EffortConfig, option: &str, value: &str) -> Result<(), St
     Ok(())
 }
 
-fn check_unproved(step: Step, is_allowed: bool) -> Result<(), String> {
-    match (writes_unproved(step), is_allowed) {
-        (true, false) => Err(String::from(
+fn check_unproved(arguments: &Arguments<'_>) -> Result<(), String> {
+    let allows_wasm_unproved =
+        arguments.is_wasm32 && matches!(arguments.step, Step::Verdict) && arguments.writes_wasm;
+    match (
+        writes_unproved(arguments.step),
+        allows_wasm_unproved,
+        arguments.allows_unproved,
+    ) {
+        (true, _, false) => Err(String::from(
             "error: this step's executable has no verdict, so it needs `--unproved`",
         )),
-        (false, true) => Err(String::from(
-            "error: only a step that writes an unproved executable takes `--unproved`",
+        (false, false, true) => Err(String::from(
+            "error: only `build`, `link`, or `verdict --target wasm32 --emit-wasm` takes `--unproved`",
         )),
         _ => Ok(()),
     }

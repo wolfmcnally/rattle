@@ -347,8 +347,9 @@ def _wasm_binary_impl(ctx):
         launcher = _wasm_binary_launcher(ctx, wasm)
         return [crate, DefaultInfo(executable = launcher, files = depset([wasm])), OutputGroupInfo(wasm = depset([wasm]))]
 
-    if not ctx.attr.proved:
-        fail("wasm32 binaries require proofs; use --//bazel:target=wasm32-wasi for unverified WASI commands")
+    for dep in ctx.attr.deps:
+        if ProofInfo not in dep:
+            fail("wasm32 binaries require proved dependencies; use --//bazel:target=wasm32-wasi for unverified WASI commands")
     crate = _wasm_crate_info(ctx, None, None, None, library_crates)
     proof = wasm_prove_crate(ctx, direct_crates, crate.wasm_interfaces, library_crates_list, is_program = True)
     wasm = wasm_prove_and_compile(ctx, proof, direct_crates, crate.wasm_interfaces, library_crates_list)

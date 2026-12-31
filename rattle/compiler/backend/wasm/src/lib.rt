@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Unified wasm32 backend shared by native and self-hosted compiler builds.
+//! Unified unverified wasm32 linear-frame backend shared by native and self-hosted builds.
 //!
-//! LEB128 encoding delegates directly to the proved `wasm_binary` crate, and closed
-//! freestanding `Target::Browser` programs attempt the proved `wasm_lower::compile_function`
-//! path before falling through to the full linear-frame emitter.
+//! LEB128 encoding delegates directly to the proved `wasm_binary` crate. Verified freestanding
+//! `--target wasm32` builds go through `proved.rt` -> `wasm_build::build` (`WasmIsBuiltFrom`)
+//! rather than this unverified emitter.
 
 #![targets("x86_64-linux", "wasm32")]
 #![total(derives)]
@@ -224,44 +224,6 @@ impl<'a> Image<'a> {
         if own.generics.parameter_count != 0 || own.parameters.len() != 0 ||
             own.result != Ty::Int(IntTy::U8) {
             return Err("expected main() -> u8".into());
-        }
-        // Closed freestanding browser programs attempt the proved wasm_lower -> wasm_binary
-        // path first. Fall through to full linear-frame emission only for explicit
-        // unsupported-subset outcomes; propagate lowering limits and encoding failures.
-        if self.target == Target::Browser && exports.is_empty() && !library && !named
-            && !self.module.shared && !self.module.scoped
-        {
-            match wasm_lower::compile_function(own) {
-                Ok(bytes) => return Ok(bytes),
-                Err(
-                    wasm_lower::LowerError::MissingMain
-                    | wasm_lower::LowerError::UnsupportedStatic
-                    | wasm_lower::LowerError::UnsupportedGenerics
-                    | wasm_lower::LowerError::UnsupportedSignature
-                    | wasm_lower::LowerError::UnsupportedLocalType
-                    | wasm_lower::LowerError::UnsupportedBody,
-                ) => {}
-                Err(wasm_lower::LowerError::TooManyLocals) => {
-                    return Err("proved wasm lowering: too many locals".into());
-                }
-                Err(wasm_lower::LowerError::NestingTooDeep) => {
-                    return Err("proved wasm lowering: control-flow nesting too deep".into());
-                }
-                Err(wasm_lower::LowerError::Encode(err)) => {
-                    let why = match err {
-                        wasm_binary::EncodeError::FuncCodeCountMismatch => "function/code count mismatch",
-                        wasm_binary::EncodeError::InvalidImportType => "invalid import type",
-                        wasm_binary::EncodeError::InvalidFuncType => "invalid function type",
-                        wasm_binary::EncodeError::InvalidMemLimits => "invalid memory limits",
-                        wasm_binary::EncodeError::InvalidExport => "invalid export",
-                        wasm_binary::EncodeError::InvalidDataBounds => "invalid data bounds",
-                        wasm_binary::EncodeError::MissingMainExport => "missing main export",
-                        wasm_binary::EncodeError::InvalidCommand => "invalid command",
-                        wasm_binary::EncodeError::LengthOverflow => "length overflow",
-                    };
-                    return Err(format!("proved wasm encoding failed: {why}"));
-                }
-            }
         }
         if self.target == Target::Browser { self.module.browser_memory()?; }
         if self.module.scoped {

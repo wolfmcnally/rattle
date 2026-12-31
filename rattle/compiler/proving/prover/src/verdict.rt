@@ -39,7 +39,7 @@ use base::{ItemId, ItemPath, Name};
 use codegen::{Named, Unit};
 use goals::Library;
 pub use layer::Assembled;
-pub use wasm32::Wasm32Profile;
+pub use wasm32::{Wasm32Profile, WasmVerdict};
 use layer::{Layer, layers_of};
 use limits::CompilationConfig;
 use quote::{cite, quote_id};

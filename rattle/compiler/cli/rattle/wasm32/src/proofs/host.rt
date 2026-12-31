@@ -6,7 +6,7 @@
 ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
 
 use super::{
-    CHECKSUM_BYTES, finish_theorem, note_limits, open_for_proofs, read_theorems,
+    CHECKSUM_BYTES, finish_theorem, finish_wasm32_verdict, open_for_proofs, read_theorems,
     read_theorems_with_inputs, start, without_sources,
 };
 use crate::exports;
@@ -249,7 +249,7 @@ fn emit_verdict(
         if threaded && !arguments.writes_wasm {
             return Err("threaded profile requires wasm output".into());
         }
-        let (main, crates) = prover
+        let verdict = prover
             .check_wasm32(
                 theorems,
                 proved,
@@ -258,29 +258,7 @@ fn emit_verdict(
                 profile,
             )
             .map_err(without_sources)?;
-        note_limits(arguments.limits)?;
-        if arguments.writes_wasm {
-            ids.with_own()?;
-            if target == Target::Hosted { return Err("expected a browser target".into()); }
-            if matches!(&target, Target::NamedCalls { .. }) {
-                disk::note("the checked claim is for main only. Private call sequences are unverified")?;
-            }
-            if matches!(&target, Target::SharedSlices { .. }) {
-                disk::note("the checked claim is for main only. Shared calls and lane ownership are unverified")?;
-            }
-            let bytes = wasm_backend::emit(main, &crates, arguments.limits, target)?;
-            if threaded {
-                disk::note("the checked claim covers the sequential MIR only. Scoped threads, translation and output bytes are unverified")?;
-            } else {
-                disk::note("checked closed wasm32 MIR. Layout, translation, external calls and output bytes are unverified")?;
-            }
-            return disk::write(arguments.output, &bytes);
-        }
-        let report = format!(
-            "checked MIR: {}::main on wasm32\nstatement: RattleGuarantees.Verified.IsVerified\nclaim: claim_of main-claim on the empty model\nloader: no_loader, calls: bare_calls\npointer and word: 4 bytes, alignment 4, little endian\npage: 65536 bytes\naxioms: none\n",
-            arguments.crate_name
-        );
-        return disk::write(arguments.output, report.as_bytes());
+        return finish_wasm32_verdict(arguments, &verdict, ids, target);
     }
 
     Err("wasm32 only".into())

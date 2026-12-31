@@ -6,8 +6,8 @@
 ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
 
 use super::{
-    beside, finish_theorem, given_twice, known_logic_of, list_in, logic_of, note_limits,
-    open_for_proofs, read_theorem, read_theorems, read_whole, start, without_sources,
+    beside, finish_theorem, finish_wasm32_verdict, given_twice, known_logic_of, list_in, logic_of,
+    note_limits, open_for_proofs, read_theorem, read_theorems, read_whole, start, without_sources,
     write_theorem,
 };
 use crate::axioms;
@@ -182,7 +182,7 @@ pub fn verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
     let (theorems, proved, ids) = read_theorems(arguments, &known, pool)?;
 
     if arguments.is_wasm32 {
-        let (main, crates) = prover
+        let verdict = prover
             .check_wasm32(
                 theorems,
                 &proved,
@@ -191,24 +191,12 @@ pub fn verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
                 Wasm32Profile::Freestanding,
             )
             .map_err(without_sources)?;
-        if arguments.writes_wasm {
-            ids.with_own()?;
-            let bytes = wasm_backend::emit(
-                main,
-                &crates,
-                arguments.limits,
-                wasm_backend::Target::Browser,
-            )?;
-            note_limits(arguments.limits)?;
-            disk::note("checked closed wasm32 MIR. Layout, translation, external calls and output bytes are unverified")?;
-            return disk::write(arguments.output, &bytes);
-        }
-        note_limits(arguments.limits)?;
-        let report = format!(
-            "checked MIR: {}::main on wasm32\nstatement: RattleGuarantees.Verified.IsVerified\nclaim: claim_of main-claim on the empty model\nloader: no_loader, calls: bare_calls\npointer and word: 4 bytes, alignment 4, little endian\npage: 65536 bytes\naxioms: none\n",
-            arguments.crate_name
+        return finish_wasm32_verdict(
+            arguments,
+            &verdict,
+            ids,
+            wasm_backend::Target::Browser,
         );
-        return disk::write(arguments.output, report.as_bytes());
     }
 
     let verdict = prover

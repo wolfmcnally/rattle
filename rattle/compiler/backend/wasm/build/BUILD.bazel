@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
-load("//bazel:rules.bzl", "rattle_library")
+load("//compiler/backend/wasm:defs.bzl", "wasm_library")
 load("//tests:defs.bzl", "theorem_test")
 
-rattle_library(
+wasm_library(
     name = "wasm_build",
-    logic = "//compiler:wasm_logic",
+    native_logic = "//compiler:wasm_backend_logic",
     needs_type_depth = 10,
     proofs = glob(["proofs/**/*.antt"], allow_empty = False),
     specs = glob(["specs/**/*.antt"], allow_empty = False),
     visibility = ["//compiler:__subpackages__"],
     deps = [
-        "//bazel:std",
-        "//compiler/backend/codegen/wasm:codegen",
+        "//library/std",
+        "//compiler/backend/codegen",
         "//compiler/backend/wasm/lower:wasm_lower",
         "//compiler/base",
         "//compiler/limits",

@@ -471,6 +471,55 @@ fn read_theorems_with_inputs(
     Ok((all_layers(crates), proved, ids, made_from))
 }
 
+/// Shared wasm32 verdict emission for native and self-hosted `cli/rattle`.
+///
+/// Verified `--emit-wasm` builds require `WasmIsBuiltFrom` through `proved::write_wasm` with no
+/// silent fallback. Explicitly unverified `--emit-wasm --unproved` builds emit via
+/// `wasm_backend::emit` and print the unverified-bytes scope notice.
+#[never_panics]
+#[unconfined]
+fn finish_wasm32_verdict(
+    arguments: &Arguments<'_>,
+    verdict: &prover::WasmVerdict,
+    ids: Ids,
+    target: wasm_backend::Target,
+) -> Result<(), String> {
+    note_limits(verdict.limits())?;
+    if !arguments.writes_wasm {
+        let report = format!(
+            "checked MIR: {}::main on wasm32\nstatement: RattleGuarantees.Verified.IsVerified\nclaim: claim_of main-claim on the empty model\nloader: no_loader, calls: bare_calls\npointer and word: 4 bytes, alignment 4, little endian\npage: 65536 bytes\naxioms: none\n",
+            arguments.crate_name
+        );
+        return disk::write(arguments.output, report.as_bytes());
+    }
+    if target == wasm_backend::Target::Hosted {
+        return Err(String::from("error: expected a browser target"));
+    }
+    if !arguments.allows_unproved {
+        if target != wasm_backend::Target::Browser {
+            return Err(String::from(
+                "error: proved wasm32 emission supports only closed freestanding `main() -> u8` (pass `--unproved` or set `proved = False` for unverified wasm32 emission)",
+            ));
+        }
+        return crate::proved::write_wasm(arguments, verdict, ids);
+    }
+    ids.with_own()?;
+    let threaded = target == wasm_backend::Target::ScopedJoin;
+    if matches!(&target, wasm_backend::Target::NamedCalls { .. }) {
+        disk::note("the checked claim is for main only. Private call sequences are unverified")?;
+    }
+    if matches!(&target, wasm_backend::Target::SharedSlices { .. }) {
+        disk::note("the checked claim is for main only. Shared calls and lane ownership are unverified")?;
+    }
+    let bytes = wasm_backend::emit(verdict.main(), verdict.crates(), verdict.limits(), target)?;
+    if threaded {
+        disk::note("the checked claim covers the sequential MIR only. Scoped threads, translation and output bytes are unverified")?;
+    } else {
+        disk::note("checked closed wasm32 MIR. Layout, translation, external calls and output bytes are unverified")?;
+    }
+    disk::write(arguments.output, &bytes)
+}
+
 /// A contract allows a program to abort at its limits, so smaller ones make the verdict say less.
 #[never_panics]
 #[unconfined]

@@ -22,7 +22,7 @@ use base::ItemId;
 use codegen::{Named, Unit};
 use limits::CompilationConfig;
 use mir::{Declaration, PackedDeclaration, PackedFunction};
-pub use wasm_lower::LowerError;
+pub use wasm_lower::{EncodeError, LowerError};
 use wasm_lower::compile_function;
 
 #[derive(Clone, Copy)]
@@ -99,4 +99,48 @@ where
     let main = entry(program.crates, program.main)?;
     let bytes = compile_function(main.get())?;
     Ok(WasmBuilt { bytes })
+}
+
+/// Proof-checked pass-through boundary matching `proved::write_built`: requires
+/// `WasmIsBuiltFrom` on the exact byte slice handed to the I/O sink.
+pub fn check_built<'a, level l>(
+    bytes: &'a [u8],
+    crates: &[Unit],
+    main: ItemId,
+    limits: CompilationConfig,
+    stack_size: u64,
+) -> &'a [u8]
+where
+    l >= 1,
+    logic l
+    requires {
+        WasmIsBuiltFrom limits (wasm_runtime_config stack_size)
+            (map code_of crates.now) main bytes.now
+    }
+    ensures { result.now ≡ bytes.now }
+{
+    bytes
+}
+
+/// Whole-program build routed through the `check_built` proof boundary so `wasm_build_test`
+/// exercises the exact `build -> check_built` contract composition under AnTT.
+pub fn build_checked<level l>(program: Program<'_>) -> Result<Vec<u8>, LowerError>
+where
+    l >= 1,
+    logic l
+    ensures {
+        IfOk result λ bytes.
+            WasmIsBuiltFrom program.limits (wasm_runtime_config program.stack_size)
+                (map code_of program.crates.now) program.main bytes
+    }
+{
+    let built = build(program)?;
+    let _ = check_built(
+        built.bytes.as_slice(),
+        program.crates,
+        program.main,
+        program.limits,
+        program.stack_size,
+    );
+    Ok(built.bytes)
 }
