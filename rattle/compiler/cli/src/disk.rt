@@ -496,7 +496,11 @@ pub fn is_file(path: &str) -> bool {
 
 #[unconfined]
 pub fn try_is_file(path: &str) -> Result<bool, String> {
-    Ok(is_file(path))
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(cannot("inspect", path, &error)),
+    }
 }
 
 pub fn damaged(path: &str) -> String {

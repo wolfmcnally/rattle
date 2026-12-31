@@ -41,6 +41,7 @@ impl<'a> Image<'a> {
         let unit = Concrete::scalar(Ty::Unit);
         let pair = need(env.resolve_wasm32(f.result))?;
         if *a != unit || *b != unit || !f.parameters.eq([Ty::Term(2), Ty::Term(3)])
+            || !self.types.owns(pair)
             || self.view(pair)? != View::Instance(ItemId::root("{tuple}").child("_").child("_"))
             || !self.types.arguments_of(pair).into_iter().eq([unit, unit])
             || self.kind(pair)?.size != 0

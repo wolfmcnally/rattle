@@ -354,26 +354,16 @@ fn push_sleb_pos(out: &mut Vec<u8>, fuel: u8, n: u64)
     }
 }
 
-fn push_sleb_neg(out: &mut Vec<u8>, fuel: u8, rem_bits: u64, bits: u64)
-    requires { rem_bits ≤ 2 ^ 57 }
-    ensures { out.new ≡ out.old ++ encode_sleb_neg fuel rem_bits bits }
+fn push_sleb_neg(out: &mut Vec<u8>, fuel: u8, k: u64)
+    ensures { out.new ≡ out.old ++ encode_sleb_neg fuel k }
 {
     if fuel == 0 {
-        out.push((bits % 128) as u8);
+        out.push((127 - (k % 64)) as u8);
+    } else if k < 64 {
+        out.push((127 - k) as u8);
     } else {
-        let byte = (bits % 128) as u8;
-        let next = bits / 128;
-        if next + 1 == rem_bits {
-            if 63 < byte {
-                out.push(byte);
-            } else {
-                out.push(byte + 128);
-                out.push(0x7f);
-            }
-        } else {
-            out.push(byte + 128);
-            push_sleb_neg(out, fuel - 1, rem_bits / 128, next);
-        }
+        out.push((255 - (k % 128)) as u8);
+        push_sleb_neg(out, fuel - 1, k / 128);
     }
 }
 
@@ -384,7 +374,7 @@ pub fn push_s32(out: &mut Vec<u8>, bits: u32)
     if w < 2147483648 {
         push_sleb_pos(out, 5, w);
     } else {
-        push_sleb_neg(out, 5, 33554432, w);
+        push_sleb_neg(out, 5, 4294967295 - w);
     }
 }
 
@@ -394,7 +384,7 @@ pub fn push_s64(out: &mut Vec<u8>, bits: u64)
     if bits < 9223372036854775808 {
         push_sleb_pos(out, 10, bits);
     } else {
-        push_sleb_neg(out, 10, 144115188075855872, bits);
+        push_sleb_neg(out, 10, 18446744073709551615 - bits);
     }
 }
 

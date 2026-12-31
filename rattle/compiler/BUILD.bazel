@@ -89,8 +89,32 @@ rattle_logic(
         "//compiler/backend/refinement/model/execution": "RattleX86Execution",
         "//compiler/backend/refinement/model/instructions": "RattleX86Instructions",
         "//compiler/backend/refinement/model/process": "RattleX86Process",
+        "//compiler/backend/refinement/wasm/model": "RattleWasmModel",
+        "//compiler/backend/refinement/wasm/specs": "RattleWasmRefinement",
     },
     visibility = ["//visibility:public"],
+)
+
+rattle_logic(
+    name = "wasm_native_logic",
+    tags = ["manual"],
+    base = ":front_logic",
+    libraries = {
+        "//compiler/backend/refinement/wasm/model": "RattleWasmModel",
+        "//compiler/backend/refinement/wasm/specs": "RattleWasmRefinement",
+    },
+    visibility = ["//compiler:__subpackages__"],
+)
+
+rattle_logic(
+    name = "wasm_backend_logic",
+    tags = ["manual"],
+    base = ":backend_logic",
+    libraries = {
+        "//compiler/backend/refinement/wasm/model": "RattleWasmModel",
+        "//compiler/backend/refinement/wasm/specs": "RattleWasmRefinement",
+    },
+    visibility = ["//compiler:__subpackages__"],
 )
 
 # Shared MIR contracts use list membership through the table model. They do

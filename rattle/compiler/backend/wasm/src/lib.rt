@@ -226,12 +226,41 @@ impl<'a> Image<'a> {
             return Err("expected main() -> u8".into());
         }
         // Closed freestanding browser programs attempt the proved wasm_lower -> wasm_binary
-        // path first, falling through to full linear-frame emission outside the proved subset.
+        // path first. Fall through to full linear-frame emission only for explicit
+        // unsupported-subset outcomes; propagate lowering limits and encoding failures.
         if self.target == Target::Browser && exports.is_empty() && !library && !named
             && !self.module.shared && !self.module.scoped
         {
-            if let Ok(bytes) = wasm_lower::compile_function(own) {
-                return Ok(bytes);
+            match wasm_lower::compile_function(own) {
+                Ok(bytes) => return Ok(bytes),
+                Err(
+                    wasm_lower::LowerError::MissingMain
+                    | wasm_lower::LowerError::UnsupportedStatic
+                    | wasm_lower::LowerError::UnsupportedGenerics
+                    | wasm_lower::LowerError::UnsupportedSignature
+                    | wasm_lower::LowerError::UnsupportedLocalType
+                    | wasm_lower::LowerError::UnsupportedBody,
+                ) => {}
+                Err(wasm_lower::LowerError::TooManyLocals) => {
+                    return Err("proved wasm lowering: too many locals".into());
+                }
+                Err(wasm_lower::LowerError::NestingTooDeep) => {
+                    return Err("proved wasm lowering: control-flow nesting too deep".into());
+                }
+                Err(wasm_lower::LowerError::Encode(err)) => {
+                    let why = match err {
+                        wasm_binary::EncodeError::FuncCodeCountMismatch => "function/code count mismatch",
+                        wasm_binary::EncodeError::InvalidImportType => "invalid import type",
+                        wasm_binary::EncodeError::InvalidFuncType => "invalid function type",
+                        wasm_binary::EncodeError::InvalidMemLimits => "invalid memory limits",
+                        wasm_binary::EncodeError::InvalidExport => "invalid export",
+                        wasm_binary::EncodeError::InvalidDataBounds => "invalid data bounds",
+                        wasm_binary::EncodeError::MissingMainExport => "missing main export",
+                        wasm_binary::EncodeError::InvalidCommand => "invalid command",
+                        wasm_binary::EncodeError::LengthOverflow => "length overflow",
+                    };
+                    return Err(format!("proved wasm encoding failed: {why}"));
+                }
             }
         }
         if self.target == Target::Browser { self.module.browser_memory()?; }
@@ -375,11 +404,25 @@ pub fn emit(entry: ItemId, units: &[Unit], config: CompilationConfig, target: Ta
         }
         other => (other, Vec::new(), false, None),
     };
+    // Named calls and staged slice libraries construct large aggregates before boxing them;
+    // pure scalar libraries keep the single 64 KiB page frame layout.
+    let large_stack = named
+        || (!shared
+            && library
+            && slices.is_some()
+            && exports.iter().any(|id| {
+                panics_only_if { ⊥ } {
+                    definitions.get(id).is_some_and(|def| {
+                        panics_only_if { ⊥ } {
+                            def.item().get().parameters.next() != Some(bytes::DOUBLE)
+                        }
+                    })
+                }
+            }));
     let start = match target {
         Target::Hosted | Target::Wasi => 32 << 20,
-        // Private exports construct large aggregates before boxing them.
-        // Keep their checked stack below statics, descriptors and staging.
-        Target::Browser if private_instance => 2 << 20,
+        // Keep large checked stacks below statics, descriptors and staging.
+        Target::Browser if large_stack => 2 << 20,
         Target::Browser => 65536,
         Target::ScopedJoin => scoped::LANES * bytes::PAGE,
         Target::Bytes { .. } => 0,

@@ -88,12 +88,12 @@ impl<'a> Image<'a> {
 impl Code {
     // Check the offset first so PAGE - offset cannot wrap.
     #[never_panics]
-    fn check_bounds(&mut self, offset: u32) {
+    fn check_bounds(&mut self, offset: u32, len: u32) {
         self.get(offset);
         self.word(PAGE);
         self.op(0x4b);
         self.trap_if();
-        self.get(offset + 1);
+        self.get(len);
         self.word(PAGE);
         self.get(offset);
         self.op(0x6b);
@@ -104,18 +104,18 @@ impl Code {
     // Check the offset first so cap - offset cannot wrap. Enforce Rattle's
     // per-slice IsSize (2 * len < 2^32) bound alongside dynamic slot capacity.
     #[never_panics]
-    fn check_dynamic_bounds(&mut self, offset: u32, cap_local: u32) {
+    fn check_dynamic_bounds(&mut self, offset: u32, len: u32, cap_local: u32) {
         self.get(offset);
         self.get(cap_local);
         self.op(0x4b); // i32.gt_u
         self.trap_if();
-        self.get(offset + 1);
+        self.get(len);
         self.get(cap_local);
         self.get(offset);
         self.op(0x6b); // cap - offset
         self.op(0x4b); // i32.gt_u
         self.trap_if();
-        self.get(offset + 1);
+        self.get(len);
         self.word(MAX_SLICE_LEN);
         self.op(0x4b); // i32.gt_u
         self.trap_if();
@@ -131,18 +131,18 @@ impl Code {
     // Both transform wrappers keep payload capacity in local 5.
     #[never_panics]
     fn check_pair(&mut self) {
-        for p in [0, 2] {
-            self.check_dynamic_bounds(p, 5);
+        for (p, l) in [(0, 1), (2, 3)] {
+            self.check_dynamic_bounds(p, l, 5);
         }
         // Once the spans fit, neither end can wrap. An empty slice aliases no bytes.
         self.get(1);
         self.op(0x04); self.op(super::VOID);
         self.get(3);
         self.op(0x04); self.op(super::VOID);
-        for (p, other) in [(0, 2), (2, 0)] {
+        for (p, other, other_len) in [(0, 2, 3), (2, 0, 1)] {
             self.get(p);
             self.get(other);
-            self.get(other + 1);
+            self.get(other_len);
             self.op(0x6a);
             self.op(0x49); // i32.lt_u
         }
@@ -166,7 +166,8 @@ impl<'a> Image<'a> {
     #[never_panics]
     pub(super) fn byte_slice(&self, ty: Concrete) -> bool {
         let Target::Bytes { slice, .. } = self.target else { return false; };
-        self.types.try_view(ty) == Some(View::Instance(slice))
+        self.types.owns(ty)
+            && self.types.try_view(ty) == Some(View::Instance(slice))
             && self.types.arguments_of(ty).into_iter().eq([Concrete::scalar(BYTE)])
     }
 
@@ -318,7 +319,7 @@ impl<'a> Image<'a> {
             {
                 return Err("expected f64 or &[u8]".into());
             }
-            code.check_bounds(0);
+            code.check_bounds(0, 1);
         }
         code.word(self.target.base());
         if let Some(address) = output { code.word(address); }
@@ -354,7 +355,8 @@ impl<'a> Image<'a> {
 
     #[never_panics]
     fn check_span(&mut self, ty: Concrete, expected: ItemId) -> ResultOf<()> {
-        if self.view(ty)? != View::Instance(expected)
+        if !self.types.owns(ty)
+            || self.view(ty)? != View::Instance(expected)
             || !self.types.arguments_of(ty).into_iter().eq([Concrete::scalar(BYTE)])
             || self.kind(ty)?.size != 8 || self.shape(ty)?.field_count(0) != Some(2)
         {
@@ -481,7 +483,7 @@ impl<'a> Image<'a> {
         c.raw(&[1, 2, I32]); // local 2 = base, local 3 = cap
         c.word(entry); c.mem(0x28, 0); c.set(2);
         c.word(entry); c.mem(0x28, 4); c.set(3);
-        c.check_dynamic_bounds(0, 3);
+        c.check_dynamic_bounds(0, 1, 3);
         c.word(self.target.base());
         if let Some(address) = output { c.word(address); }
         c.word(descriptor);

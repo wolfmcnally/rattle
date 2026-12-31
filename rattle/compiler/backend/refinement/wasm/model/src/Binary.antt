@@ -2,7 +2,7 @@
 
 -- Canonical WebAssembly 32-bit binary encoding and structural decoding.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 use RattleWasmModel.Syntax as S
 from RattleWasmModel.Syntax use
     BlockType, DataSeg, ExportDesc, FuncBody, FuncType, ImportDesc, Instr, Instrs, MemLimits,
@@ -46,25 +46,23 @@ encode_sleb_pos zero n = [ n % 64 ]
 encode_sleb_pos (suc fuel) n =
     cond (ltb n 64) [ n ] ((n % 128 + 128) ∷ encode_sleb_pos fuel (n / 128))
 
-abbrev pub encode_sleb_neg : ℕ → ℕ → ℕ → Bytes
-encode_sleb_neg zero _ bits = [ bits % 128 ]
-encode_sleb_neg (suc fuel) rem_bits bits =
-    let byte = bits % 128 in
-    let next = bits / 128 in
-    let sign_set = ltb 63 byte in
-    -- All remaining upper bits are 1 when next + 1 == rem_bits.
-    cond (eqb (next + 1) rem_bits) (cond sign_set [ byte ] [ byte + 128, 0x7f ])
-      ((byte + 128) ∷ encode_sleb_neg fuel (rem_bits / 128) next)
+-- Signed LEB128 for a negative integer v = -(k + 1), where k = (2^W - 1) - w.
+-- Infinitely sign-extended bits of v are the exact bitwise complement of k, so
+-- arithmetic right shift by 7 corresponds to k / 128 and termination holds once k < 64.
+abbrev pub encode_sleb_neg : ℕ → ℕ → Bytes
+encode_sleb_neg zero k = [ 127 - (k % 64) ]
+encode_sleb_neg (suc fuel) k =
+    cond (ltb k 64) [ 127 - k ] ((255 - (k % 128)) ∷ encode_sleb_neg fuel (k / 128))
 
 abbrev pub encode_s32 : ℕ → Bytes
 encode_s32 bits =
     let w = bits % (2 ^ 32) in
-    cond (ltb w (2 ^ 31)) (encode_sleb_pos 5 w) (encode_sleb_neg 5 (2 ^ 25) w)
+    cond (ltb w (2 ^ 31)) (encode_sleb_pos 5 w) (encode_sleb_neg 5 (0xffffffff - w))
 
 abbrev pub encode_s64 : ℕ → Bytes
 encode_s64 bits =
     let w = bits % (2 ^ 64) in
-    cond (ltb w (2 ^ 63)) (encode_sleb_pos 10 w) (encode_sleb_neg 10 (2 ^ 57) w)
+    cond (ltb w (2 ^ 63)) (encode_sleb_pos 10 w) (encode_sleb_neg 10 (0xffffffffffffffff - w))
 
 abbrev pub encode_valtype : ValType → ℕ
 encode_valtype vt_i32 = 0x7f
@@ -365,3 +363,28 @@ pub half_step_bytes :
           (icons (S.w_numeric S.n_f32_add) (icons (S.w_numeric S.n_i32_reinterpret_f32) inil))))
     ≡ [ 0x43, 0, 0, 0xc0, 0x46, 0x43, 0, 0, 0x40, 0x3b, 0x92, 0xbc ]
 half_step_bytes = refl
+
+-- Signed LEB128 boundary checks, including the final partial group of 32-bit
+-- and 64-bit negative two's-complement immediates and compiler constants.
+pub encode_s32_min_bytes : encode_s32 0x80000000 ≡ [ 0x80, 0x80, 0x80, 0x80, 0x78 ]
+encode_s32_min_bytes = refl
+
+pub encode_s32_interner_mix_bytes : encode_s32 0x9e3779b1 ≡ [ 0xb1, 0xf3, 0xdd, 0xf1, 0x79 ]
+encode_s32_interner_mix_bytes = refl
+
+pub encode_s32_efffffff_bytes : encode_s32 0xefffffff ≡ [ 0xff, 0xff, 0xff, 0xff, 0x7e ]
+encode_s32_efffffff_bytes = refl
+
+pub encode_s32_f0000000_bytes : encode_s32 0xf0000000 ≡ [ 0x80, 0x80, 0x80, 0x80, 0x7f ]
+encode_s32_f0000000_bytes = refl
+
+pub encode_s32_neg_one_bytes : encode_s32 0xffffffff ≡ [ 0x7f ]
+encode_s32_neg_one_bytes = refl
+
+pub encode_s64_min_bytes :
+    encode_s64 0x8000000000000000
+    ≡ [ 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f ]
+encode_s64_min_bytes = refl
+
+pub encode_s64_neg_one_bytes : encode_s64 0xffffffffffffffff ≡ [ 0x7f ]
+encode_s64_neg_one_bytes = refl

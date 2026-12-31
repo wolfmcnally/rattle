@@ -4,6 +4,7 @@ load("//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
     name = "wasm_backend",
+    logic = "//compiler:wasm_backend_logic",
     proves_on_build = False,
     visibility = ["//compiler:__subpackages__"],
     deps = [
