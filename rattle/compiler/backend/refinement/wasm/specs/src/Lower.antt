@@ -1,0 +1,11 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Modular proved Wasm32 lowering specification and per-function `Implements` proofs.
+
+pub mod Types
+pub mod Codegen
+pub mod Values
+pub mod Eval
+pub mod Control
+pub mod Statements
+pub mod Function

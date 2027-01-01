@@ -22,7 +22,7 @@ from RattleLanguage.MemoryOp use
 from RattleLanguage.Options use any, is_some, repeat
 from RattleLanguage.Syntax use
     IntTy, Ordering, StaticId, Ty, acquire_release, i64, u32, u64, user_abort
-from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Target use Target, address_space, little_endian, x86_64
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use
     BlockId, Callee, Pointer, Value, bool, int, ptr, to_function, uninit, unit
@@ -101,12 +101,17 @@ mod _ (setting : Setting) (memory : Memory) where
   IsLocal _ _ = ⊥
 
 -- A new block's id comes after those of the blocks that other threads have made meanwhile.
+abbrev pub perform_local_for :
+    Target → Memory → (o : MemoryOp) → MemoryChoice o → (skipped : ℕ)
+    → Result (MemoryAnswer o × Memory)
+perform_local_for target memory (allocate_stack size align) address skipped =
+    let unknown = record (new_block pages (range 0 0) λ _. uninit) { live = false } in
+    perform_memory target (allocate_stack size align) address (memory ++ repeat skipped unknown)
+perform_local_for target memory o choice _ = perform_memory target o choice memory
+
 abbrev pub perform_local :
     Memory → (o : MemoryOp) → MemoryChoice o → (skipped : ℕ) → Result (MemoryAnswer o × Memory)
-perform_local memory (allocate_stack size align) address skipped =
-    let unknown = record (new_block pages (range 0 0) λ _. uninit) { live = false } in
-    perform_memory x86_64 (allocate_stack size align) address (memory ++ repeat skipped unknown)
-perform_local memory o choice _ = perform_memory x86_64 o choice memory
+perform_local = perform_local_for x86_64
 
 abbrev pub touched_after : Option History.Access → List History.Access → List History.Access
 touched_after (some new) touched = new ∷ touched
@@ -116,9 +121,10 @@ touched_after none touched = touched
 
 mod _ (setting : Setting) where
   -- MIR asks for a pointer, and the code already knows its address.
-  pub data Finds : Thread → (address : ℕ) (next : Pointer → Thread) → Type 0 where
+  pub data FindsFor (target : Target) : Thread → (address : ℕ) (next : Pointer → Thread) → Type 0
+      where
     finds_exposed : {address : ℕ} {next : Pointer → Computation} {callers : List Caller}
-        → Finds
+        → FindsFor target
             (at_builtin (on_memory (find_exposed address)) next callers)
             address
             λ it. resumed (next it) callers
@@ -126,10 +132,13 @@ mod _ (setting : Setting) where
         {id : StaticId} {size align offset : ℕ} {next : Pointer → Computation}
         {callers : List Caller}
         → setting.image.thread_local_offset id size align ≡ some offset
-        → Finds
+        → FindsFor target
             (at_builtin (on_world (find_thread_local id size align)) next callers)
-            ((setting.thread_pointer + offset) % 2 ^ 64)
+            ((setting.thread_pointer + offset) % address_space target)
             λ it. resumed (next it) callers
+
+  abbrev pub Finds : Thread → (address : ℕ) (next : Pointer → Thread) → Type 0
+  Finds = FindsFor x86_64
 
   -- A release store needn't be locked.
   abbrev pub atomic_access : Ordering → AtomicOp → (is_locked : Bool) → Range → Access

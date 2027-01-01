@@ -6,14 +6,16 @@
 from Prim.Native.Nat use ℕ
 from RattleDenotation.Operations use Request, RequestAnswer, on_world
 from RattleDenotation.Platform use Event, calls_in, replied, requested
-from RattleFunction.Agreement use IsWellFormed, MayBecome, block_is, has_byte, is_private, is_real
+from RattleFunction.Agreement use
+    IsWellFormedFor, MayBecome, block_is, has_byte, is_private, is_real
 from RattleFunction.Operations use at_builtin, resumed
 from RattleFunction.Processor use Processor, Setting
 from RattleFunction.Proofs.Blocks use any_at
-from RattleFunction.Proofs.Frame use own_found, private_unless_owned, same_place
+from RattleFunction.Proofs.Frame use own_found, private_unless_owned_for, same_place
 from RattleFunction.Simulation use State, Synchronizes, after_step, synchronizes
 from RattleIntegers.Integer use pos, ℤ
 from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Target use Target
 from RattleLanguage.Value use BlockId
 from RattleMachine.Thread use Caller, Computation, Thread
 from RattleMachine.World use World
@@ -50,13 +52,15 @@ tags_stay (keeps_tags _) = refl
 tags_stay (adds_tag longer _ _) = absurd (omega longer)
 tags_stay (drops_tag shorter _ _ _ _) = absurd (omega shorter)
 
-pub stays_private : {setting : Setting} {before after : Memory} {old new some_bytes : ℕ → ℕ}
+pub stays_private : {target : Target} {setting : Setting} {before after : Memory}
+    {old new some_bytes : ℕ → ℕ}
     → MayBecome setting (λ _. true) before old after new
-    → IsWellFormed setting after some_bytes
+    → IsWellFormedFor setting target after some_bytes
     → (address : ℕ) → is_private setting before address ≡ true
     → is_private setting after address ≡ true
-stays_private {setting} {before} {after} {some_bytes} change well_formed address private =
-    private_unless_owned setting after some_bytes address well_formed (grind_qf only private)
+stays_private {target} {setting} {before} {after} {some_bytes} change well_formed address private =
+    private_unless_owned_for setting target after some_bytes address well_formed
+      (grind_qf only private)
       λ id part is_part has_it.
         let old = own_found setting before id part (sym (change.same_stack_blocks id) ∙ is_part) in
         let place = (same_place setting (is_real old.0) old.0 part old.3).1 address in

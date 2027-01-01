@@ -5,7 +5,8 @@
 
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌≤◌
 from Prim.Native.String use String
-from RattleBehavior.Budget use Resource, RuntimeConfig, Usage, asks_by, bytes_for, thread_size_by, usage_by
+from RattleBehavior.Budget use
+    Resource, RuntimeConfig, Usage, asks_by, bytes_for, bytes_for_target, thread_size_by, usage_by
 from RattleDenotation.Operations use Builtin, Invocation
 from RattleDenotation.Platform use
     Event, SystemRequest, calls_in, map_refused, requested, spawn_refused
@@ -13,6 +14,7 @@ from RattleDenotation.Program use Program
 from RattleIntegers.Integer use pos
 from RattleLanguage.Options use bind
 from RattleLanguage.Syntax use AbortKind, Static, u8, user_abort
+from RattleLanguage.Target use Target
 from RattleLanguage.Value use int
 from RattleLinuxInputs.Inputs use Inputs, input_statics
 from RattleMachine.Fairness use IsFair, Run, in_calls
@@ -82,6 +84,18 @@ MayAskBy charge config (running threads world) earlier asked =
     → asked resource ≤ earlier resource + all_asks_by charge config (is_asleep world) threads resource
 MayAskBy _ _ (halted _ _) _ _ = Unit
 
+
+abbrev pub refusals_in_for : Target → (has_size counts_spawn : ℕ → Bool) → List Event → ℕ
+refusals_in_for target = refusals_in_by (bytes_for_target target)
+
+abbrev pub takes_at_most_for : Target → RuntimeConfig → (most asked : ℕ) → Bool
+takes_at_most_for target = takes_at_most_by (bytes_for_target target)
+
+abbrev pub all_asks_for : Target → RuntimeConfig → (sleeps : ThreadId → Bool) → List Thread → Resource → ℕ
+all_asks_for target = all_asks_by (bytes_for_target target)
+
+abbrev pub MayAskFor : Target → RuntimeConfig → State → (earlier asked : Usage) → Type 0
+MayAskFor target = MayAskBy (bytes_for_target target)
 
 abbrev pub refusals_in : (has_size counts_spawn : ℕ → Bool) → List Event → ℕ
 refusals_in = refusals_in_by bytes_for
@@ -167,6 +181,15 @@ mod _ (source : Source) where
 
   abbrev pub AllowsBy : (ℕ → ℕ) → HangingCalls → Behavior → Type 0
   AllowsBy charge may_hang behavior = ∥ ExplanationBy charge may_hang behavior ∥₁
+
+  abbrev pub ExplainsFor : Target → Run source.program → (time : ℕ) → Snapshot → Type 0
+  ExplainsFor target = ExplainsBy (bytes_for_target target)
+
+  abbrev pub ExplanationFor : Target → HangingCalls → Behavior → Type 0
+  ExplanationFor target = ExplanationBy (bytes_for_target target)
+
+  abbrev pub AllowsFor : Target → HangingCalls → Behavior → Type 0
+  AllowsFor target = AllowsBy (bytes_for_target target)
 
   abbrev pub Explains : Run source.program → (time : ℕ) → Snapshot → Type 0
   Explains = ExplainsBy bytes_for

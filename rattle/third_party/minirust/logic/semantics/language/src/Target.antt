@@ -65,6 +65,10 @@ mod _ (target : Target) where
   abbrev pub address_space : ℕ
   address_space = 256 ^ word_bytes
 
+  -- The usable lower address space (47-bit canonical user half on 64-bit, full linear memory on 32-bit).
+  abbrev pub user_space : ℕ
+  user_space = elim target.pointer_size [ bits32 ↦ address_space | bits64 ↦ 2 ^ 47 ]
+
   -- The largest `isize`.
   abbrev pub max_type_size : ℕ
   max_type_size = address_space / 2 - 1

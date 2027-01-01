@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Precondition checking for supported freestanding Wasm32 MIR specializations.
+
+ghost { from RattleLanguage.Options use all };
+ghost { use RattleLanguage.Syntax as Syntax };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { use RattleWasmRefinement.Lower.Codegen as LowerCodegen };
+ghost {
+    from RattleWasmRefinement.Lower.Codegen use
+        is_supported_body, is_supported_cast, is_supported_const, is_supported_operand,
+        is_supported_rvalue, is_supported_spec, is_supported_stmt, is_supported_trunc_cast
+};
+ghost { use Rattle.wasm_binary.specs as WasmBinSpecs };
+ghost {
+    from Rattle.wasm_lower.specs use
+        binary_op_of, body_of, generic_arg_of, operand_of, rvalue_of, statement_of
+};
+ghost { from native.Bool use eqb };
+ghost { from native.List use length };
+ghost { from std.Bool use true };
+ghost { from std.List use map };
+ghost { from std.Option use none, some };
+
+use base::ItemId;
+use mir::{
+    AbortKind, BinaryOp, Body, Entry, FunctionRef, GenericArg, IntTy, Mode, Operand, Rvalue,
+    Statement, Ty, UnaryOp,
+};
+use wasm_binary::Instr;
+
+use crate::types::{
+    LowerError, NormTy, SpecEntry, check_resolvable_tys, check_result_ty, check_result_tys,
+    check_value_tys, lookup_spec_rt, resolve_generic_args_rt, resolve_generics_rt, resolve_ty_rt,
+};
+
+fn check_const(ty: NormTy, bits: u128) -> bool
+    ensures { result ≡ is_supported_const ty bits }
+{
+    match ty {
+        NormTy::Unit => bits == 0,
+        NormTy::Bool => bits < 2,
+        NormTy::U8 => bits < 256,
+        NormTy::U32 => bits < 0x1_0000_0000,
+        _ => false,
+    }
+}
+
+fn check_operand(env: &[NormTy], n_locals: usize, arg: Operand) -> bool
+    ensures { result ≡ is_supported_operand env.now n_locals (operand_of arg) }
+{
+    match arg {
+        Operand::Copy(l) => (l as usize) < n_locals,
+        Operand::Constant(ty, bits) => match resolve_ty_rt(env, ty) {
+            Some(rty) => check_const(rty, bits as u128),
+            None => false,
+        },
+        Operand::WideConstant(ty, bits) => match resolve_ty_rt(env, ty) {
+            Some(rty) => check_const(rty, bits),
+            None => false,
+        },
+    }
+}
+
+fn check_operands(env: &[NormTy], n_locals: usize, args: mir::List<'_, Operand>) -> bool
+    ensures {
+        result ≡ all (is_supported_operand env.now n_locals) (map operand_of args)
+    }
+{
+    for arg in args {
+        if !check_operand(env, n_locals, arg) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_cast(from_ty: NormTy, to_ty: NormTy) -> bool
+    ensures { result ≡ is_supported_cast from_ty to_ty }
+{
+    match (from_ty, to_ty) {
+        (NormTy::U8, NormTy::U32)
+        | (NormTy::U32, NormTy::U8)
+        | (NormTy::U8, NormTy::U8)
+        | (NormTy::U32, NormTy::U32)
+        | (NormTy::Bool, NormTy::U8)
+        | (NormTy::Bool, NormTy::U32) => true,
+        _ => false,
+    }
+}
+
+fn check_trunc_cast(from_ty: NormTy, to_ty: NormTy) -> bool
+    ensures { result ≡ is_supported_trunc_cast from_ty to_ty }
+{
+    match (from_ty, to_ty) {
+        (NormTy::U32, NormTy::U8) => true,
+        _ => check_cast(from_ty, to_ty),
+    }
+}
+
+pub(crate) fn lower_u32_binop_instr(bop: BinaryOp) -> Option<Instr>
+    ensures {
+        elim result [
+          None ↦ LowerCodegen.u32_binop_instr (binary_op_of bop) ≡ none
+        | Some ins ↦ LowerCodegen.u32_binop_instr (binary_op_of bop) ≡ some (WasmBinSpecs.instr_of ins)
+        ]
+    }
+{
+    match bop {
+        BinaryOp::Add(Mode::Wrapping) => Some(Instr::I32Add),
+        BinaryOp::Sub(Mode::Wrapping) => Some(Instr::I32Sub),
+        BinaryOp::Mul(Mode::Wrapping) => Some(Instr::I32Mul),
+        BinaryOp::BitAnd => Some(Instr::I32And),
+        BinaryOp::BitOr => Some(Instr::I32Or),
+        BinaryOp::BitXor => Some(Instr::I32Xor),
+        BinaryOp::Shl(Mode::Wrapping) => Some(Instr::I32Shl),
+        BinaryOp::Shr(Mode::Wrapping) => Some(Instr::I32ShrU),
+        BinaryOp::Eq => Some(Instr::I32Eq),
+        BinaryOp::Ne => Some(Instr::I32Ne),
+        BinaryOp::Lt => Some(Instr::I32LtU),
+        BinaryOp::Le => Some(Instr::I32LeU),
+        BinaryOp::Gt => Some(Instr::I32GtU),
+        BinaryOp::Ge => Some(Instr::I32GeU),
+        _ => None,
+    }
+}
+
+pub(crate) fn lower_u8_binop_instr(bop: BinaryOp) -> Option<(Instr, bool)>
+    ensures {
+        elim result [
+          None ↦ LowerCodegen.u8_binop_instr (binary_op_of bop) ≡ none
+        | Some pair ↦ LowerCodegen.u8_binop_instr (binary_op_of bop) ≡ some (WasmBinSpecs.instr_of pair.0, pair.1)
+        ]
+    }
+{
+    match bop {
+        BinaryOp::Add(Mode::Wrapping) => Some((Instr::I32Add, true)),
+        BinaryOp::Sub(Mode::Wrapping) => Some((Instr::I32Sub, true)),
+        BinaryOp::Mul(Mode::Wrapping) => Some((Instr::I32Mul, true)),
+        BinaryOp::BitAnd => Some((Instr::I32And, false)),
+        BinaryOp::BitOr => Some((Instr::I32Or, false)),
+        BinaryOp::BitXor => Some((Instr::I32Xor, false)),
+        BinaryOp::Eq => Some((Instr::I32Eq, false)),
+        BinaryOp::Ne => Some((Instr::I32Ne, false)),
+        BinaryOp::Lt => Some((Instr::I32LtU, false)),
+        BinaryOp::Le => Some((Instr::I32LeU, false)),
+        BinaryOp::Gt => Some((Instr::I32GtU, false)),
+        BinaryOp::Ge => Some((Instr::I32GeU, false)),
+        _ => None,
+    }
+}
+
+pub(crate) fn lower_bool_binop_instr(bop: BinaryOp) -> Option<Instr>
+    ensures {
+        elim result [
+          None ↦ LowerCodegen.bool_binop_instr (binary_op_of bop) ≡ none
+        | Some ins ↦ LowerCodegen.bool_binop_instr (binary_op_of bop) ≡ some (WasmBinSpecs.instr_of ins)
+        ]
+    }
+{
+    match bop {
+        BinaryOp::BitAnd => Some(Instr::I32And),
+        BinaryOp::BitOr => Some(Instr::I32Or),
+        BinaryOp::BitXor => Some(Instr::I32Xor),
+        BinaryOp::Eq => Some(Instr::I32Eq),
+        BinaryOp::Ne => Some(Instr::I32Ne),
+        _ => None,
+    }
+}
+
+fn check_rvalue(env: &[NormTy], n_locals: usize, rv: Rvalue<'_>) -> bool
+    ensures { result ≡ is_supported_rvalue env.now n_locals (rvalue_of rv) }
+{
+    match rv {
+        Rvalue::Operand(arg) => check_operand(env, n_locals, arg),
+        Rvalue::Unary(UnaryOp::Not, ty, arg) => match resolve_ty_rt(env, ty) {
+            Some(NormTy::Bool) => check_operand(env, n_locals, arg),
+            _ => false,
+        },
+        Rvalue::Binary(bop, ty, a, b) => match resolve_ty_rt(env, ty) {
+            Some(NormTy::U32) => {
+                lower_u32_binop_instr(bop).is_some()
+                    && check_operand(env, n_locals, a)
+                    && check_operand(env, n_locals, b)
+            }
+            Some(NormTy::U8) => {
+                lower_u8_binop_instr(bop).is_some()
+                    && check_operand(env, n_locals, a)
+                    && check_operand(env, n_locals, b)
+            }
+            Some(NormTy::Bool) => {
+                lower_bool_binop_instr(bop).is_some()
+                    && check_operand(env, n_locals, a)
+                    && check_operand(env, n_locals, b)
+            }
+            _ => false,
+        },
+        Rvalue::Cast(from_ty, to_ty, arg) => match (resolve_ty_rt(env, from_ty), resolve_ty_rt(env, to_ty)) {
+            (Some(rfrom), Some(rto)) => check_cast(rfrom, rto) && check_operand(env, n_locals, arg),
+            _ => false,
+        },
+        Rvalue::TruncatingCast(from_ty, to_ty, arg) => {
+            match (resolve_ty_rt(env, from_ty), resolve_ty_rt(env, to_ty)) {
+                (Some(rfrom), Some(rto)) => {
+                    check_trunc_cast(rfrom, rto) && check_operand(env, n_locals, arg)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn check_callee_arity(entry: &SpecEntry<'_>, arg_count: usize) -> Result<bool, LowerError>
+    ensures { IfOk result λ ok. ok ≡ eqb arg_count (length entry.now.func.parameters) }
+{
+    let f = entry.func().get();
+    if !matches!(&f.entry, Entry::Start) {
+        return Err(LowerError::UnsupportedSignature);
+    }
+    Ok(arg_count == f.parameters.len())
+}
+
+fn check_call_stmt(
+    specs: &[SpecEntry<'_>],
+    env: &[NormTy],
+    n_locals: usize,
+    dst: u32,
+    callee_id: ItemId,
+    gargs: mir::List<'_, GenericArg>,
+    args: mir::List<'_, Operand>,
+) -> Result<bool, LowerError>
+    ensures {
+        IfOk result λ ok.
+            ok ≡ is_supported_stmt specs.now env.now n_locals 0
+                (Syntax.Statement.call dst (Syntax.FunctionRef.function callee_id (map generic_arg_of gargs)) (map operand_of args))
+    }
+{
+    if (dst as usize) >= n_locals || !check_operands(env, n_locals, args.clone()) {
+        return Ok(false);
+    }
+    let Some(rgargs) = resolve_generic_args_rt(env, gargs) else {
+        return Err(LowerError::UnsupportedGenerics);
+    };
+    let Some(cidx) = lookup_spec_rt(specs, callee_id, rgargs.as_slice()) else {
+        return Err(LowerError::MissingFunction);
+    };
+    let Some(entry) = specs.get(cidx) else {
+        return Err(LowerError::MissingFunction);
+    };
+    let arity_ok = check_callee_arity(entry, args.len())?;
+    if !arity_ok {
+        return Err(LowerError::UnsupportedCall);
+    }
+    Ok(true)
+}
+
+fn check_stmt(
+    specs: &[SpecEntry<'_>],
+    env: &[NormTy],
+    n_locals: usize,
+    depth: usize,
+    s: Statement<'_>,
+) -> Result<bool, LowerError>
+    ensures {
+        IfOk result λ ok.
+            ok ≡ is_supported_stmt specs.now env.now n_locals depth (statement_of s)
+    }
+{
+    match s {
+        Statement::Assign(dst, rv) => Ok((dst as usize) < n_locals && check_rvalue(env, n_locals, rv)),
+        Statement::Call(dst, callee, args) => match callee {
+            FunctionRef::Function(callee_id, gargs) => {
+                check_call_stmt(specs, env, n_locals, dst, callee_id, gargs, args)
+            }
+            _ => Err(LowerError::UnsupportedCall),
+        },
+        Statement::Cond(c, thn, els) => {
+            if !check_operand(env, n_locals, c) {
+                return Ok(false);
+            }
+            if !check_body(specs, env, n_locals, depth, thn)? {
+                return Ok(false);
+            }
+            check_body(specs, env, n_locals, depth, els)
+        }
+        Statement::Block(body) => {
+            let Some(next_d) = depth.checked_add(1) else {
+                return Err(LowerError::NestingTooDeep);
+            };
+            check_body(specs, env, n_locals, next_d, body)
+        }
+        Statement::Loop(body) => {
+            let Some(next_d) = depth.checked_add(1) else {
+                return Err(LowerError::NestingTooDeep);
+            };
+            check_body(specs, env, n_locals, next_d, body)
+        }
+        Statement::Exit(k) => Ok((k as usize) < depth),
+        Statement::Return(arg) => Ok(check_operand(env, n_locals, arg)),
+        Statement::Label(_) => Ok(true),
+        Statement::Abort(AbortKind::UserAbort) => Ok(true),
+        Statement::Unreachable => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+fn check_body(
+    specs: &[SpecEntry<'_>],
+    env: &[NormTy],
+    n_locals: usize,
+    depth: usize,
+    mut body: Body<'_>,
+) -> Result<bool, LowerError>
+    ensures {
+        IfOk result λ ok.
+            ok ≡ is_supported_body specs.now env.now n_locals depth (body_of body)
+    }
+{
+    match body.next() {
+        None => Ok(true),
+        Some(first) => {
+            if !check_stmt(specs, env, n_locals, depth, first)? {
+                return Ok(false);
+            }
+            check_body(specs, env, n_locals, depth, body)
+        }
+    }
+}
+
+fn check_spec(empty_types: &[ItemId], specs: &[SpecEntry<'_>], entry: &SpecEntry<'_>) -> Result<(), LowerError>
+    ensures { IfOk result λ _. is_supported_spec empty_types.now specs.now entry.now ≡ true }
+{
+    if !check_result_tys(empty_types, entry.generic_args()) {
+        return Err(LowerError::UnsupportedGenerics);
+    }
+    let f = entry.func().get();
+    if !matches!(&f.entry, Entry::Start) {
+        return Err(LowerError::UnsupportedSignature);
+    }
+    let Some(env) = resolve_generics_rt(&f.generics, entry.generic_args()) else {
+        return Err(LowerError::UnsupportedGenerics);
+    };
+    if !check_value_tys(env.as_slice(), f.parameters.clone()) {
+        return Err(LowerError::UnsupportedSignature);
+    }
+    let Some(rres) = resolve_ty_rt(env.as_slice(), f.result) else {
+        return Err(LowerError::UnsupportedSignature);
+    };
+    if !check_result_ty(empty_types, rres) {
+        return Err(LowerError::UnsupportedSignature);
+    }
+    if !check_resolvable_tys(empty_types, env.as_slice(), f.parameters.clone())
+        || !check_resolvable_tys(empty_types, env.as_slice(), f.variables.clone())
+    {
+        return Err(LowerError::UnsupportedLocalType);
+    }
+    let Some(n_locals) = f.parameters.len().checked_add(f.variables.len()) else {
+        return Err(LowerError::TooManyLocals);
+    };
+    if n_locals > 0xffff_ffff {
+        return Err(LowerError::TooManyLocals);
+    }
+    if !check_body(specs, env.as_slice(), n_locals, 0, f.body)? {
+        return Err(LowerError::UnsupportedBody);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_specs(empty_types: &[ItemId], specs: &[SpecEntry<'_>]) -> Result<(), LowerError>
+    ensures { IfOk result λ _. all (is_supported_spec empty_types.now specs.now) specs.now ≡ true }
+{
+    for entry in specs {
+        check_spec(empty_types, specs, entry)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_main_signature(entry: &SpecEntry<'_>) -> Result<(), LowerError>
+    ensures {
+        IfOk result λ _.
+            (entry.now.func.generics.parameter_count ≡ 0)
+            × (entry.now.func.parameters ≡ [])
+            × (entry.now.func.result ≡ Syntax.Ty.int Syntax.u8)
+    }
+{
+    let f = entry.func().get();
+    if f.generics.parameter_count != 0 {
+        return Err(LowerError::UnsupportedGenerics);
+    }
+    if !matches!(&f.entry, Entry::Start)
+        || f.parameters.len() != 0
+        || !matches!(f.result, Ty::Int(IntTy::U8))
+    {
+        return Err(LowerError::UnsupportedSignature);
+    }
+    Ok(())
+}

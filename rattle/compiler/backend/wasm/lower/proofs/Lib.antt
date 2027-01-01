@@ -7,15 +7,15 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.wasm_binary.specs use valtype_of
 from Rattle.wasm_lower.crate.needs {𝓁} use
-    compile_program-returns-goal, make_i32_params-loop-i-preserved-goal
-from Rattle.wasm_lower.specs use ty_of
+    compile_program-returns-goal, emit-make_i32_params-loop-i-preserved-goal
 from RattleLanguage.Options use all, bind
 from RattleWasmModel.Syntax use vt_i32
-from RattleWasmRefinement.Lowering use
-    SpecEntry, SupportedProgram, all_append, get_elem?_map, lower_program_module, map_append
-from RattleWasmRefinement.LoweringProof use lowered_program_is_compiled
+from RattleWasmRefinement.Lower.Codegen use SupportedProgram, is_supported_spec, lower_program_module
+from RattleWasmRefinement.Lower.Function use lowered_program_is_compiled
+from RattleWasmRefinement.Lower.Types use
+    SpecEntry, all_append, eqb_tys, get_elem?_map, in_ids, is_empty_type_def, map_append
 from native.List use drop, get_elem?, length, length-map, replicate
-from std.Bool use Bool, true
+from std.Bool use false, true
 from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, some
@@ -57,7 +57,7 @@ replicate_step _ _ = refl
 
 pub eqb_tys_diff_len : (xs ys : List RattleLanguage.Syntax.Ty)
     → ¬ (length xs ≡ length ys)
-    → RattleWasmRefinement.Lowering.eqb_tys xs ys ≡ std.Bool.false
+    → eqb_tys xs ys ≡ false
 eqb_tys_diff_len [] [] bad = absurd (bad refl)
 eqb_tys_diff_len [] (_ ∷ _) _ = refl
 eqb_tys_diff_len (_ ∷ _) [] _ = refl
@@ -70,8 +70,8 @@ pub ruleset default_tactic =
      get_elem?_none, get_elem?_map, bind_some_id, drop_step, drop_all, replicate_step,
      eqb_tys_diff_len)
 
-pub make_i32_params-loop-i-preserved : make_i32_params-loop-i-preserved-goal
-make_i32_params-loop-i-preserved known =
+pub emit-make_i32_params-loop-i-preserved : emit-make_i32_params-loop-i-preserved-goal
+emit-make_i32_params-loop-i-preserved known =
     let le_next : known.i.result ≤ known.args.count =
       omega only (known.loop-i-test.is, known.i.is) in
     let rem_eq : known.args.count - known.loop-i.i ≡ suc (known.args.count - known.i.result) =
@@ -108,10 +108,10 @@ compile_program-returns known =
                   → ((e0 : SpecEntry) → get_elem? known.args.specs.now 0 ≡ some e0
                       → (e0.id ≡ main) × (e0.generic_args ≡ []))
                   → ((id : RattleLanguage.Syntax.TypeId)
-                      → RattleWasmRefinement.Lowering.in_ids known.args.empty_types.now id ≡ true
+                      → in_ids known.args.empty_types.now id ≡ true
                       → (td : RattleLanguage.Syntax.TypeDefinition)
                         × (program.declarations.types id ≡ some td)
-                        × (RattleWasmRefinement.Lowering.is_empty_type_def td ≡ true))
+                        × (is_empty_type_def td ≡ true))
                   → ((i : ℕ) (e : SpecEntry) → get_elem? known.args.specs.now i ≡ some e
                       → program.functions e.id ≡ some e.func)
                   → RattleWasmRefinement.Executable.WasmIsCompiledFrom config program main bs in
@@ -123,7 +123,7 @@ compile_program-returns known =
               let (m_id, m_ga) = main_props main_e has_m0 in
               let (gp0, no_p, res_u8) =
                 rw known.in_ok-check_main_signature.is at known.check_main_signature.ensures.value in
-              let all_sup : all (RattleWasmRefinement.Lowering.is_supported_spec known.args.empty_types.now known.args.specs.now) known.args.specs.now ≡ true =
+              let all_sup : all (is_supported_spec known.args.empty_types.now known.args.specs.now) known.args.specs.now ≡ true =
                 rw known.in_ok-check_specs.is at known.check_specs.ensures.value in
               let sup : SupportedProgram config program main known.args.specs.now = record {
                 target_is_wasm32 = tgt_w;

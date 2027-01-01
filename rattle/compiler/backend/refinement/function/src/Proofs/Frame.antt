@@ -3,10 +3,10 @@
 
 -- What a function has done to memory since it started, and how each of its moves keeps that.
 
-from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleFunction.Agreement use
-    Agree, Encodes, IsPublic, IsWellFormed, MayBecome, block_is, has_byte, is_own, is_private,
-    is_real, is_visible, lies_on, own_part, shadow
+    Agree, Encodes, IsPublic, IsWellFormed, IsWellFormedFor, MayBecome, block_is, has_byte, is_own,
+    is_private, is_real, is_visible, lies_on, own_part, shadow
 from RattleFunction.Processor use Setting
 from RattleFunction.Proofs.Blocks use
     Changes, any_at, any_found, by_equality, by_test, unknown_block
@@ -14,6 +14,7 @@ from RattleIeee.Compare use below
 from RattleLanguage.Bytes use Range, end_of, in_range, range
 from RattleLanguage.Options use any, bind, only_if
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Target use Target, bits32, bits64, user_space, x86_64
 from RattleLanguage.Value use BlockId, Byte, Provenance, byte, to_block, uninit
 from RattleMemory.Memory use Block, Memory
 from native.Bool use eqb, leb
@@ -178,14 +179,18 @@ mod _ (setting : Setting) where
         (same_place (is_real block) block part refl).0,
         (same_place (is_real block) block part refl).1)
 
-  pub private_unless_owned : (memory : Memory) (bytes : ℕ → ℕ) (address : ℕ)
-      → IsWellFormed setting memory bytes
+  pub user_space_le_x86 : (target : Target) → user_space target ≤ 2 ^ 47
+  user_space_le_x86 record { pointer_size = bits32; .. } = omega
+  user_space_le_x86 record { pointer_size = bits64; .. } = omega
+
+  pub private_unless_owned_for : (target : Target) (memory : Memory) (bytes : ℕ → ℕ) (address : ℕ)
+      → IsWellFormedFor setting target memory bytes
       → in_range setting.stack address ≡ true
       → ((id : BlockId) (part : Block)
           → own_part setting memory id ≡ some part
           → ¬ (has_byte address part ≡ true))
       → is_private setting memory address ≡ true
-  private_unless_owned memory _ address well_formed on_stack unowned =
+  private_unless_owned_for _ memory _ address well_formed on_stack unowned =
       by_test (any (has_byte address) memory)
         (λ taken.
           let it = any_found (has_byte address) memory taken in
@@ -196,13 +201,31 @@ mod _ (setting : Setting) where
           absurd (unowned it.0 part.0 part.1 (sym (part.3 address) ∙ it.3)))
         λ free. ap₂ (λ a b. a && not b) on_stack free
 
+  pub private_unless_owned : (memory : Memory) (bytes : ℕ → ℕ) (address : ℕ)
+      → IsWellFormed setting memory bytes
+      → in_range setting.stack address ≡ true
+      → ((id : BlockId) (part : Block)
+          → own_part setting memory id ≡ some part
+          → ¬ (has_byte address part ≡ true))
+      → is_private setting memory address ≡ true
+  private_unless_owned = private_unless_owned_for x86_64
+
+  pub stack_is_low_for : (target : Target) (memory : Memory) (bytes : ℕ → ℕ) (address : ℕ)
+      → 0 < target.page_size
+      → IsWellFormedFor setting target memory bytes
+      → in_range setting.stack address ≡ true
+      → 0 < address × address + target.page_size < user_space target
+  stack_is_low_for target memory _ address has_page well_formed on_stack =
+      let mapped = well_formed.is_mapped address (grind_qf only on_stack) in
+      (omega (has_page, mapped.0), mapped.1)
+
   pub stack_is_low : (memory : Memory) (bytes : ℕ → ℕ) (address : ℕ)
       → IsWellFormed setting memory bytes
       → in_range setting.stack address ≡ true
       → 0 < address × address < 2 ^ 47
-  stack_is_low memory _ address well_formed on_stack =
-      let mapped = well_formed.is_mapped address (grind_qf only on_stack) in
-      (omega mapped.0, omega mapped.1)
+  stack_is_low memory bytes address well_formed on_stack =
+      let low = stack_is_low_for x86_64 memory bytes address omega well_formed on_stack in
+      (low.0, omega low.1)
 
 -- ## Frames
 
@@ -307,24 +330,55 @@ mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Ty
     slot_found id _ is_slot =
         frame.blocks id ∙ ap (λ it. or_else it (own_part setting start.memory id)) is_slot
 
-    mod _ {some_bytes : ℕ → ℕ} (well_formed : IsWellFormed setting memory some_bytes) where
-      pub callers_stay_private : (address : ℕ)
+    mod _ {target : Target} {some_bytes : ℕ → ℕ}
+        (well_formed : IsWellFormedFor setting target memory some_bytes) where
+      pub callers_stay_private_for : (address : ℕ)
+          → 0 < target.page_size
           → start.top ≤ address
           → is_callers start address ≡ true
           → is_private setting memory address ≡ true
-      callers_stay_private address above was_private =
+      callers_stay_private_for address has_page above was_private =
           let on_stack : in_range setting.stack address ≡ true = grind_qf only was_private in
-          let low = stack_is_low setting memory some_bytes address well_formed on_stack in
-          private_unless_owned setting memory some_bytes address well_formed on_stack
+          let low = stack_is_low_for setting target memory some_bytes address has_page well_formed on_stack in
+          let bound : address < 2 ^ 47 = omega (low.1, user_space_le_x86 setting target) in
+          private_unless_owned_for setting target memory some_bytes address well_formed on_stack
             λ id part found has. elim (whose_block id part found) [
               | inl is_slot ↦ grind_qf only ((frame.are_new id part is_slot).1,
-                  byte_is_in_range part address has, above, low.1, on_stack)
+                  byte_is_in_range part address has, above, bound, on_stack)
               | inr is_old ↦
                   let old = own_found setting start.memory id part is_old in
                   let same = (same_place setting (is_real old.0) old.0 part old.3).1 address in
                   grind_qf only (any_at (has_byte address) start.memory id old.0 old.1 (same ∙ has),
                     was_private)
             ]
+
+      -- The frame's bytes that none of its slots has.
+      pub is_spill_for : (address : ℕ)
+          → 0 < target.page_size
+          → address < start.top
+          → in_range setting.stack address ≡ true
+          → ((id : BlockId) (part : Block)
+              → slots id ≡ some part
+              → ¬ (in_range part.addresses address ≡ true))
+          → is_private setting memory address ≡ true
+      is_spill_for address has_page below on_stack unowned =
+          let low = stack_is_low_for setting target memory some_bytes address has_page well_formed on_stack in
+          let bound : address < 2 ^ 47 = omega (low.1, user_space_le_x86 setting target) in
+          private_unless_owned_for setting target memory some_bytes address well_formed on_stack
+            λ id part found has.
+              let inside = byte_is_in_range part address has in
+              elim (whose_block id part found) [
+                | inl is_slot ↦ unowned id part is_slot inside
+                | inr is_old ↦
+                    grind_qf only (start.stack_is_free id part is_old, inside, below, bound)
+              ]
+
+    mod _ {some_bytes : ℕ → ℕ} (well_formed : IsWellFormed setting memory some_bytes) where
+      pub callers_stay_private : (address : ℕ)
+          → start.top ≤ address
+          → is_callers start address ≡ true
+          → is_private setting memory address ≡ true
+      callers_stay_private address = callers_stay_private_for {target = x86_64} well_formed address omega
 
       -- The frame's bytes that none of its slots has.
       pub is_spill : (address : ℕ)
@@ -334,16 +388,7 @@ mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Ty
               → slots id ≡ some part
               → ¬ (in_range part.addresses address ≡ true))
           → is_private setting memory address ≡ true
-      is_spill address below on_stack unowned =
-          let low = stack_is_low setting memory some_bytes address well_formed on_stack in
-          private_unless_owned setting memory some_bytes address well_formed on_stack
-            λ id part found has.
-              let inside = byte_is_in_range part address has in
-              elim (whose_block id part found) [
-                | inl is_slot ↦ unowned id part is_slot inside
-                | inr is_old ↦
-                    grind_qf only (start.stack_is_free id part is_old, inside, below, low.1)
-              ]
+      is_spill address = is_spill_for {target = x86_64} well_formed address omega
 
     -- The thread synchronizes, or a callee returns.
     pub frame_after_others :

@@ -1,0 +1,2008 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whole-program refinement bridge for WebAssembly 32-bit.
+--
+-- Composes per-function `RattleFunction.Function.Implements` proofs over `wasm_processor`
+-- through upstream `RattleFunction.Proofs.Compose.functions_compose` (`WholeSimulation`)
+-- and `RattleInstances.Proofs.ToMir` directly into `WasmRunsAs`, `WasmIsCompiledFrom`,
+-- and `WasmIsBuiltFrom` — axiom-free, hole-free, and structurally terminating on the
+-- finite inductive `Reaches` tree (no manual instruction-weight measure required).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use
+    ExplainsFor, HangingCalls, IsSafe, Shows, Source, StartsIn, Status, as_loaded, has_aborted,
+    has_returned, is_running, refusals_in_for
+from RattleBehavior.Budget use RuntimeConfig, Usage, usage_for
+from RattleDenotation.Operations use
+    Invocation, abort, atomic, call, on_memory, on_world, plain
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use
+    IsWellFormedFor, MayBecome, has_byte, is_outside_mir
+from RattleFunction.Cache use no_updates
+from RattleFunction.Frames use call_frame
+from RattleFunction.Function use
+    BothMoved, CallSite, Implements, IsEntry, IsExit, routine_of
+from RattleFunction.Operations use
+    FindsFor, HasFaulted, IsAtomic, IsLocal, IsOverflowing, IsPanicking, at_builtin,
+    finds_exposed, finds_thread_local, is_atomic, is_fence, perform_local_for, resumed
+from RattleFunction.Processor use
+    Cpu, Processor, Setting, program_in
+from RattleFunction.Proofs.Compose use WholeSimulation, functions_compose
+from RattleFunction.Simulation use
+    IsValid, Reaches, State, aborts, after_instruction, after_step, arrives,
+    assumes, by_atomic, by_cache, by_finding, by_instruction, by_memory, by_routine, by_step,
+    faults, panics, plain_rights, synchronizes
+from RattleGuarantees.Crates use CrateCode
+from RattleInstances.Proofs.ToMir use thread_step as to_mir_thread_step
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.MemoryOp use
+    MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack, load, store
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use
+    AbortKind, FunctionId, Ty, acquire_release, seq_cst, stack_overflow, table_overflow,
+    u8, user_abort
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use BlockId, Value, int
+from RattleLanguage.Wasm32 use wasm32
+from RattleMachine.Fairness use Run
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use
+    Outcome, State as MirState, Step, Steps, aborted, exhausts, faulted, first_step, halted, halts,
+    moves, no_steps, performs, returned, running, runs_out, schedules, start, trace_of,
+    violates
+from RattleMachine.Statics use Placement
+from RattleMachine.Thread use Caller, Thread, at_node, calls, new_thread, returns
+from RattleMachine.World use World, perform
+from RattleMemory.Memory use
+    Block, Memory, access, find_block, holds_static, load_bytes, mark_exposed,
+    perform_memory
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleTrees.Node use fault, op, ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure
+from RattleWasmModel.Binary use Bytes, EncodesAs
+from RattleWasmModel.Semantics use
+    IsStart, Loadable, WMemInBounds, WReachable, WRun, WState, WStep, closed_host,
+    expand_locals, func_body_of, func_type_of, init_frame, vi32, w_exited, w_overflowed, w_running,
+    w_trapped, wreach_refl, wreach_step, wstep_preserves_mem
+from RattleWasmModel.Syntax use ExportDesc, WasmModule
+from RattleWasmModel.Validate use HasNoWritableCode, MAX_WASM_PAGES
+from RattleWasmRefinement.Abi use
+    WasmCallReturn, baseline_abi, callee_spec_index, wasm_setting
+from RattleWasmRefinement.Executable use
+    WasmIsCompiledFrom, WasmRunsAs, closed_observe, wasm_snapshot, wasm_status
+from RattleWasmRefinement.Lower.Codegen use
+    SupportedProgram, func_body_of_lower, func_type_of_lower, lower_program_has_main,
+    lower_program_module, lower_program_valid, lower_spec_body, spec_func_type
+from RattleWasmRefinement.Lower.Types use SpecEntry, eqb_tys
+from RattleWasmRefinement.Lower.Values use ValRel
+from RattleWasmRefinement.Processor use
+    WasmAbi, WasmMayRun, WasmRegisters, WasmStep, cpu_of_wstate, lift_wstep, to_wstate,
+    to_wstate_of_cpu, wasm_processor
+from RattleWasmRefinement.Program use WasmIsBuiltFrom, mk_wasm_is_built_from, wasm_program_of
+from RattleWasmRefinement.Simulation use
+    CleanPlus, CleanStep, CleanSteps, CleanStream, clean_halted_pause,
+    clean_plus_to_steps, clean_steps_append, clean_steps_len, clean_steps_to_mir, clean_thread0,
+    cp_cons, cp_one, cs_cons, cs_nil, explains_zero_trace, finite_run, state_at_end, state_at_zero,
+    stream_run, stream_run_fair, stream_state_at_seg, stream_tick, stream_tick_mono
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use cond, false, true, ◌&&◌
+from std.HLevel use ⊥_prop
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- 1. Zero-trace resource accounting equivalence and world/memory invariants
+-- =============================================================================
+
+-- On zero-trace freestanding runs with `wasm_ledger`, `ExplainsFor wasm32` holds identically
+-- alongside `Explains` (connecting `bytes_for_target wasm32` to the executable interface).
+pub explains_zero_trace_wasm32 : (source : Source) (run : Run source.program) (time : ℕ)
+    (w : WState closed_host)
+    → Shows (run.state time) (wasm_status w.status) []
+    → trace_of (run.state time) ≡ []
+    → ExplainsFor source wasm32 run time (wasm_snapshot closed_observe w)
+explains_zero_trace_wasm32 source run time w shows tr_nil =
+    (shows,
+     may_ask_zero (run.state time) (usage_for wasm32 source.config run time),
+     λ has_size. subst (λ tr. refusals_in_for wasm32 has_size (λ _. false) tr ≤ 0) (sym tr_nil) omega,
+     λ most. subst (λ tr. refusals_in_for wasm32 (RattleBehavior.Behavior.at_most most)
+       (RattleBehavior.Behavior.takes_at_most_for wasm32 source.config most) tr ≤ 0 + 0) (sym tr_nil) omega)
+  where
+    may_ask_zero : (s : MirState) (u : Usage)
+        → RattleBehavior.Behavior.MayAskFor wasm32 source.config s u (λ _. 0)
+    may_ask_zero (running _ _) _ = λ _. omega
+    may_ask_zero (halted _ _) _ = tt
+
+abbrev pub empty_world : World
+empty_world = record { memory = []; history = empty_history; sleepers = []; trace = [] }
+
+abbrev pub main_invocation : FunctionId → Invocation
+main_invocation main = call (record { id = main; generic_args = [] }) [] (scalar (Ty.int u8))
+
+abbrev pub default_placement : Placement wasm32
+default_placement = record {
+  of_static = λ _. 0;
+  of_nans = λ _. 0;
+  of_function = λ _ _. (0, omega);
+  of_table = λ _ _. (0, omega);
+}
+
+pub init_starts : (config : RuntimeConfig) (program : Program) (main : FunctionId)
+    → program.declarations.target ≡ wasm32
+    → config.inputs ≡ none
+    → program.statics ≡ []
+    → StartsIn (record { program = program; main = main_invocation main; config = config })
+        (running [ new_thread (main_invocation main) ] empty_world)
+init_starts config program main tgt no_in no_stat =
+    let p_loaded = as_loaded config program in
+    let plc : Placement p_loaded.declarations.target =
+      subst Placement (sym tgt) default_placement in
+    let no_st : p_loaded.statics ≡ [] =
+      subst (λ inp. RattleBehavior.Behavior.all_statics inp program.statics ≡ []) (sym no_in) no_stat in
+    (plc, subst (λ sts. start (main_invocation main)
+        (RattleMachine.Statics.initial_memory (record p_loaded { statics = sts }) plc)
+        ≡ some (running [ new_thread (main_invocation main) ] empty_world)) (sym no_st) refl)
+
+steps_append : {program : Program} {a b c : MirState}
+    → Steps program a b → Steps program b c → Steps program a c
+steps_append (no_steps _) ys = ys
+steps_append (first_step s xs) ys = first_step s (steps_append xs ys)
+
+clean_plus_snoc : {program : Program} {a b c : MirState}
+    → CleanPlus program a b → CleanStep program b c → CleanPlus program a c
+clean_plus_snoc (cp_one s) last = cp_cons s (cp_one last)
+clean_plus_snoc (cp_cons s rest) last = cp_cons s (clean_plus_snoc rest last)
+
+clean_plus_append : {program : Program} {a b c : MirState}
+    → CleanPlus program a b → CleanSteps program b c → CleanPlus program a c
+clean_plus_append p (cs_nil _) = p
+clean_plus_append p (cs_cons s rest) = clean_plus_append (clean_plus_snoc p s) rest
+
+clean_steps_snoc : {program : Program} {a b c : MirState}
+    → CleanSteps program a b → CleanStep program b c → CleanPlus program a c
+clean_steps_snoc (cs_nil _) last = cp_one last
+clean_steps_snoc (cs_cons s rest) last = cp_cons s (clean_steps_snoc rest last)
+
+no_fault_shows : {trace : List Event} {status : Status} {shown : List Event}
+    → Shows (halted faulted trace) status shown → ⊥
+no_fault_shows (RattleBehavior.Behavior.is_deadlocked dead) = dead
+
+shows_returned_is_u8 : {v : Value} {tr : List Event} {st : Status} {sh : List Event}
+    → Shows (halted (returned v) tr) st sh
+    → (k : ℕ) × (v ≡ int u8 (pos k))
+shows_returned_is_u8 (has_returned {code}) = (code, refl)
+shows_returned_is_u8 (RattleBehavior.Behavior.is_deadlocked dead) = absurd dead
+
+-- Zero-byte memory invariant for closed freestanding scalar modules (`memory = none`,
+-- `statics = []`, `stack = range 65536 0`): every block in MIR memory has zero size and
+-- holds no static.
+abbrev ZeroMem : Memory → Type 0
+ZeroMem mem =
+    ((id : BlockId) (b : Block) → get_elem? mem id ≡ some b → b.addresses.size ≡ 0)
+    × ((id : BlockId) (b : Block) (s : RattleLanguage.Syntax.StaticId)
+        → get_elem? mem id ≡ some b → holds_static s b ≡ false)
+
+zero_mem_no_addr : {mem : Memory} → ZeroMem mem
+    → (id : BlockId) (b : Block) (a : ℕ)
+    → get_elem? mem id ≡ some b → RattleMemory.Memory.has_address b a ≡ false
+zero_mem_no_addr zm id b a hit =
+    let sz0 = zm.0 id b hit in
+    grind_qf only sz0
+
+zero_mem_no_byte : {mem : Memory} → ZeroMem mem
+    → (id : BlockId) (b : Block) (a : ℕ)
+    → get_elem? mem id ≡ some b → has_byte a b ≡ false
+zero_mem_no_byte zm id b a hit =
+    let na = zero_mem_no_addr zm id b a hit in
+    grind_qf only na
+
+zero_mem_any_false : (mem : Memory)
+    → ((id : BlockId) (b : Block) → get_elem? mem id ≡ some b → b.addresses.size ≡ 0)
+    → (a : ℕ) → any (has_byte a) mem ≡ false
+zero_mem_any_false [] _ _ = refl
+zero_mem_any_false (b ∷ rest) zm a =
+    let sz0 = zm 0 b refl in
+    let hb : has_byte a b ≡ false = grind_qf only sz0 in
+    let ih = zero_mem_any_false rest (λ k blk h. zm (suc k) blk h) a in
+    grind_qf only (hb, ih)
+
+zero_mem_access_pos : {mem : Memory} → ZeroMem mem
+    → (p : RattleLanguage.Value.Pointer) (size : ℕ) → 0 < size
+    → access mem p size ≡ undefined
+zero_mem_access_pos {mem} zm p size pos_sz =
+    elim (RattleMemory.Memory.block_id p)
+      as (λ mb. RattleMemory.Memory.block_id p ≡ mb → access mem p size ≡ undefined) [
+      none ↦ λ eq_b. rw eq_b refl
+    | some id ↦ λ eq_b. go id eq_b (get_elem? mem id) refl
+    ] refl
+  where
+    go : (id : BlockId) → RattleMemory.Memory.block_id p ≡ some id
+        → (mb : Option Block) → get_elem? mem id ≡ mb
+        → access mem p size ≡ undefined
+    go _ eq_b none eq_g = rw (eq_b, eq_g) refl
+    go id eq_b (some b) hit =
+        let sz0 = zm.0 id b hit in
+        let not_in : b.live && RattleLanguage.Bytes.is_inside (RattleLanguage.Bytes.range p.address size) b.addresses ≡ false =
+          grind_qf only (pos_sz, sz0) in
+        rw (eq_b, hit, not_in) refl
+
+zero_mem_find_static : (mem : Memory) (first : BlockId) (sid : RattleLanguage.Syntax.StaticId)
+    → ((id : BlockId) (b : Block) → get_elem? mem id ≡ some b → holds_static sid b ≡ false)
+    → find_block (holds_static sid) first mem ≡ none
+zero_mem_find_static [] _ _ _ = refl
+zero_mem_find_static (b ∷ rest) first sid nost =
+    let h0 = nost 0 b refl in
+    let ih = zero_mem_find_static rest (first + 1) sid (λ k blk h. nost (suc k) blk h) in
+    rw (h0, ih) refl
+
+zero_mem_set : {mem : Memory} → ZeroMem mem
+    → (id : BlockId) (b : Block)
+    → b.addresses.size ≡ 0
+    → ((s : RattleLanguage.Syntax.StaticId) → holds_static s b ≡ false)
+    → ZeroMem (set mem id b)
+zero_mem_set {mem} zm id b sz0 nost = (go_sz mem id zm.0, go_st mem id zm.1)
+  where
+    go_sz : (xs : Memory) (k : ℕ)
+        → ((i : BlockId) (x : Block) → get_elem? xs i ≡ some x → x.addresses.size ≡ 0)
+        → (i : BlockId) (x : Block) → get_elem? (set xs k b) i ≡ some x → x.addresses.size ≡ 0
+    go_sz [] _ _ _ _ bad = absurd (cc only bad)
+    go_sz (_ ∷ _) zero _ zero x hit = grind_qf only (hit, sz0)
+    go_sz (_ ∷ rest) zero h (suc i) x hit = h (suc i) x hit
+    go_sz (y ∷ _) (suc _) h zero x hit =
+        let eq : y ≡ x = grind_qf only hit in
+        subst (λ blk. blk.addresses.size ≡ 0) eq (h 0 y refl)
+    go_sz (_ ∷ rest) (suc k) h (suc i) x hit = go_sz rest k (λ j blk eq. h (suc j) blk eq) i x hit
+
+    go_st : (xs : Memory) (k : ℕ)
+        → ((i : BlockId) (x : Block) (s : RattleLanguage.Syntax.StaticId) → get_elem? xs i ≡ some x → holds_static s x ≡ false)
+        → (i : BlockId) (x : Block) (s : RattleLanguage.Syntax.StaticId) → get_elem? (set xs k b) i ≡ some x → holds_static s x ≡ false
+    go_st [] _ _ _ _ _ bad = absurd (cc only bad)
+    go_st (_ ∷ _) zero _ zero x s hit =
+        let eq : b ≡ x = grind_qf only hit in
+        subst (λ blk. holds_static s blk ≡ false) eq (nost s)
+    go_st (_ ∷ rest) zero h (suc i) x s hit = h (suc i) x s hit
+    go_st (y ∷ _) (suc _) h zero x s hit =
+        let eq : y ≡ x = grind_qf only hit in
+        subst (λ blk. holds_static s blk ≡ false) eq (h 0 y s refl)
+    go_st (_ ∷ rest) (suc k) h (suc i) x s hit = go_st rest k (λ j blk s' eq. h (suc j) blk s' eq) i x s hit
+
+zero_mem_append : {mem : Memory} → ZeroMem mem
+    → (b : Block) → b.addresses.size ≡ 0
+    → ((s : RattleLanguage.Syntax.StaticId) → holds_static s b ≡ false)
+    → ZeroMem (mem ++ [ b ])
+zero_mem_append {mem} zm b sz0 nost = (go_sz mem zm.0, go_st mem zm.1)
+  where
+    go_sz : (xs : Memory)
+        → ((i : BlockId) (x : Block) → get_elem? xs i ≡ some x → x.addresses.size ≡ 0)
+        → (i : BlockId) (x : Block) → get_elem? (xs ++ [ b ]) i ≡ some x → x.addresses.size ≡ 0
+    go_sz [] _ zero x hit = grind_qf only (hit, sz0)
+    go_sz [] _ (suc zero) _ bad = absurd (cc only bad)
+    go_sz [] _ (suc (suc _)) _ bad = absurd (cc only bad)
+    go_sz (y ∷ _) h zero x hit =
+        let eq : y ≡ x = grind_qf only hit in
+        subst (λ blk. blk.addresses.size ≡ 0) eq (h 0 y refl)
+    go_sz (_ ∷ rest) h (suc i) x hit = go_sz rest (λ j blk eq. h (suc j) blk eq) i x hit
+
+    go_st : (xs : Memory)
+        → ((i : BlockId) (x : Block) (s : RattleLanguage.Syntax.StaticId) → get_elem? xs i ≡ some x → holds_static s x ≡ false)
+        → (i : BlockId) (x : Block) (s : RattleLanguage.Syntax.StaticId) → get_elem? (xs ++ [ b ]) i ≡ some x → holds_static s x ≡ false
+    go_st [] _ zero x s hit =
+        let eq : b ≡ x = grind_qf only hit in
+        subst (λ blk. holds_static s blk ≡ false) eq (nost s)
+    go_st [] _ (suc zero) _ _ bad = absurd (cc only bad)
+    go_st [] _ (suc (suc _)) _ _ bad = absurd (cc only bad)
+    go_st (y ∷ _) h zero x s hit =
+        let eq : y ≡ x = grind_qf only hit in
+        subst (λ blk. holds_static s blk ≡ false) eq (h 0 y s refl)
+    go_st (_ ∷ rest) h (suc i) x s hit = go_st rest (λ j blk s' eq. h (suc j) blk s' eq) i x s hit
+
+write_byte_lt_256 : (mem : RattleWasmModel.Semantics.WMem) (addr val : ℕ)
+    → ((a : ℕ) → mem.bytes a < 256)
+    → (a : ℕ) → (RattleWasmModel.Semantics.write_byte mem addr val).bytes a < 256
+write_byte_lt_256 mem addr val prev a =
+    elim (eqb a addr) as (λ b. cond b (val % 256) (mem.bytes a) < 256) [
+      true ↦ omega
+    | false ↦ prev a
+    ]
+
+write_le_lt_256 : (mem : RattleWasmModel.Semantics.WMem) (addr val k : ℕ)
+    → ((a : ℕ) → mem.bytes a < 256)
+    → (a : ℕ) → (RattleWasmModel.Semantics.write_le mem addr val k).bytes a < 256
+write_le_lt_256 _ _ _ zero prev a = prev a
+write_le_lt_256 mem addr val (suc k) prev a =
+    write_le_lt_256 (RattleWasmModel.Semantics.write_byte mem addr (val % 256)) (addr + 1) (val / 256) k
+      (write_byte_lt_256 mem addr (val % 256) prev) a
+
+pub wstep_preserves_bytes_lt_256 : {m : WasmModule} {st st' : WState closed_host}
+    → ((a : ℕ) → st.mem.bytes a < 256)
+    → WStep m closed_host st st'
+    → (a : ℕ) → st'.mem.bytes a < 256
+wstep_preserves_bytes_lt_256 prev (RattleWasmModel.Semantics.step_store_i32 {st} {off} {base} {val} _ _ _ _ _) =
+    write_le_lt_256 st.mem (base % RattleWasmModel.Semantics.W32 + off) (val % RattleWasmModel.Semantics.W32) 4 prev
+wstep_preserves_bytes_lt_256 prev (RattleWasmModel.Semantics.step_store8 {st} {off} {base} {val} _ _ _ _ _) =
+    write_byte_lt_256 st.mem (base % RattleWasmModel.Semantics.W32 + off) (val % 256) prev
+wstep_preserves_bytes_lt_256 prev (RattleWasmModel.Semantics.step_store_i64 {st} {off} {base} {val} _ _ _ _ _) =
+    write_le_lt_256 st.mem (base % RattleWasmModel.Semantics.W32 + off) (val % RattleWasmModel.Semantics.W64) 8 prev
+wstep_preserves_bytes_lt_256 prev (RattleWasmModel.Semantics.step_call_import _ _ _ _ _ _ imp) = absurd imp
+wstep_preserves_bytes_lt_256 prev _ = prev
+
+-- =============================================================================
+-- 2. Bridge from `Implements` (via `functions_compose`) to `WasmRunsAs`
+-- =============================================================================
+
+mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : List SpecEntry}
+    (sup : SupportedProgram config program main specs)
+    (each : (id : FunctionId)
+        → Implements (wasm_processor (lower_program_module specs) (baseline_abi specs))
+            (wasm_setting program specs) id)
+    (safe : IsSafe (record { program = program; main = main_invocation main; config = config })) where
+
+  abbrev m_wasm : WasmModule
+  m_wasm = lower_program_module specs
+
+  abbrev abi : WasmAbi
+  abi = baseline_abi specs
+
+  abbrev proc : Processor
+  proc = wasm_processor m_wasm abi
+
+  abbrev setting : Setting
+  setting = wasm_setting program specs
+
+  abbrev src : Source
+  src = record { program = program; main = main_invocation main; config = config }
+
+  abbrev first_mir : MirState
+  first_mir = running [ new_thread (main_invocation main) ] empty_world
+
+  starts_first : StartsIn src first_mir
+  starts_first = init_starts config program main sup.target_is_wasm32 sup.no_inputs sup.no_statics
+
+  abbrev main_site : CallSite
+  main_site = record {
+    callee = record { id = main; generic_args = [] };
+    arguments = [];
+    result_type = scalar (Ty.int u8);
+    way = 0;
+    callers = [ pure ];
+  }
+
+  mk_well_formed : (mem : Memory) (bytes : ℕ → ℕ)
+      → ZeroMem mem
+      → ((a : ℕ) → bytes a < 256)
+      → IsWellFormedFor setting wasm32 mem bytes
+  mk_well_formed mem bytes zm blt = record {
+    has_bytes = blt;
+    has_image = λ _ _ bad. absurd (cc only bad);
+    is_mapped = λ a h.
+        let any_f = zero_mem_any_false mem zm.0 a in
+        let stk_f : in_range setting.stack a ≡ false = grind_qf in
+        let out_f : is_outside_mir setting a ≡ false = grind_qf in
+        absurd (grind_qf only (h, any_f, stk_f, out_f));
+    image_is_apart = λ _ h. absurd (grind_qf only h);
+    cache_is_apart = λ _ h. absurd (grind_qf only h);
+    has_statics = λ id b s hit hs. absurd (grind_qf only (zm.1 id b s hit, hs));
+    are_disjoint = λ id other a h.
+        elim (get_elem? mem id) as (λ mb. get_elem? mem id ≡ mb → id ≡ other) [
+          none ↦ λ eq. absurd (grind_qf only (h, eq))
+        | some b ↦ λ eq. absurd (grind_qf only (h, eq, zero_mem_no_byte zm id b a eq))
+        ] refl;
+    owns_stack = λ id b a hit ha _. absurd (grind_qf only (ha, zero_mem_no_addr zm id b a hit));
+  }
+
+  mk_valid : (now : State proc)
+      → ZeroMem now.memory
+      → ((a : ℕ) → now.cpu.bytes a < 256)
+      → IsValid proc setting now
+  mk_valid now zm blt =
+      (mk_well_formed now.memory now.cpu.bytes zm blt,
+       no_updates,
+       λ _ h. absurd (grind_qf only h))
+
+  mk_may_become_refl : (mem : Memory) (bytes : ℕ → ℕ)
+      → MayBecome setting (λ _. true) mem bytes mem bytes
+  mk_may_become_refl _ _ = record {
+    same_addresses = λ _ b hit _. (b, hit, refl, refl);
+    same_stack_blocks = λ _. refl;
+    same_private_bytes = λ _ _ _. refl;
+  }
+
+  -- Single-thread world invariant maintained at every point in the bridge.
+  record BridgeWorld (now : State proc) (world : World) : Type 0 where
+    mem_eq : world.memory ≡ now.memory
+    trace_nil : world.trace ≡ []
+    sleepers_nil : world.sleepers ≡ []
+    zero_mem : ZeroMem now.memory
+    bytes_lt : (a : ℕ) → now.cpu.bytes a < 256
+    mem_bounds : WMemInBounds m_wasm (to_wstate now.cpu)
+    reached : Steps program first_mir (running [ now.thread ] world)
+
+  contradict_halted_fault : {w : World} {th : Thread}
+      → w.trace ≡ []
+      → Steps program first_mir (running [ th ] w)
+      → Step program (running [ th ] w) (halted faulted [])
+      → ⊥
+  contradict_halted_fault _ reached step_f =
+      let all_s = steps_append reached (first_step step_f (no_steps _)) in
+      ∥∥₁_elim (safe faulted [] (first_mir, starts_first, all_s)) ⊥_prop (λ it. no_fault_shows it.2)
+
+  awake_of : (world : World) → world.sleepers ≡ [] → RattleMachine.Machine.is_asleep world 0 ≡ false
+  awake_of world sl_nil =
+      subst (λ sl. any (λ (it : RattleMachine.World.Sleeper). eqb it.thread 0) sl ≡ false)
+        (sym sl_nil) refl
+
+  clean_by_thread_step : {world : World} {th th' : Thread}
+      → world.sleepers ≡ []
+      → RattleInstances.Thread.ThreadStep (program_in setting) th th'
+      → CleanStep program (running [ th ] world) (running [ th' ] world)
+  clean_by_thread_step {world} {th} sl_nil mv =
+      let mstep : RattleMachine.Thread.ThreadStep program th _ = to_mir_thread_step mv in
+      clean_thread0 (schedules [ th ] world 0 th refl (awake_of world sl_nil) (moves mstep)) refl refl
+
+  -- Record a plain access in `world.history` for a zero-size load/store that already
+  -- succeeded on `now.memory` (`perform_memory = done (ans, now.memory)`): either the
+  -- history check succeeds (`world' = record world { history = h' }`), or it faults (ruled out by `IsSafe`).
+  record_history_step : {now : State proc} {world : World} {o : MemoryOp}
+      {next : RattleLanguage.MemoryOp.MemoryAnswer o → RattleMachine.Thread.Computation}
+      {callers : List Caller}
+      (bw : BridgeWorld now world)
+      (is_at : now.thread ≡ at_builtin (on_memory o) next callers)
+      (choice : RattleMemory.Memory.MemoryChoice o)
+      (ans : RattleLanguage.MemoryOp.MemoryAnswer o)
+      (mem' : Memory)
+      → perform_memory program.declarations.target o choice world.memory ≡ done (ans, mem')
+      → RattleMachine.World.refusals o ans [] ≡ []
+      → (world' : World) × (world'.memory ≡ mem') × (world'.trace ≡ []) × (world'.sleepers ≡ [])
+        × CleanStep program (running [ now.thread ] world) (running [ resumed (next ans) callers ] world')
+  record_history_step {now} {world} {o} {next} {callers} bw is_at choice ans mem' perf_m no_ref =
+      elim (RattleMachine.World.plain_access o ans)
+        as (λ ma. RattleMachine.World.plain_access o ans ≡ ma
+            → (world' : World) × (world'.memory ≡ mem') × (world'.trace ≡ []) × (world'.sleepers ≡ [])
+              × CleanStep program (running [ now.thread ] world) (running [ resumed (next ans) callers ] world')) [
+        none ↦ λ eq_ma.
+          let world' = record world { memory = mem' } in
+          let ref_eq : RattleMachine.World.refusals o ans world.trace ≡ world.trace =
+            subst (λ tr. RattleMachine.World.refusals o ans tr ≡ tr) (sym bw.trace_nil) no_ref in
+          let perf_w : perform program.declarations.target 0 (plain o) choice world ≡ done (ans, world') =
+            rw (perf_m, eq_ma, ref_eq) refl in
+          let stp = schedules [ at_builtin (on_memory o) next callers ] world 0
+              (at_builtin (on_memory o) next callers) refl (awake_of world bw.sleepers_nil)
+              (performs (plain o) next callers choice ans world' perf_w) in
+          let cs = subst (λ th. CleanStep program (running [ th ] world) (running [ resumed (next ans) callers ] world'))
+            (sym is_at) (clean_thread0 stp refl refl) in
+          (world', refl, bw.trace_nil, bw.sleepers_nil, cs)
+      | some acc_new ↦ λ eq_ma.
+          let ok_b = RattleMachine.History.sees_conflicts (world.history.views 0) acc_new 0 world.history.accesses in
+          elim ok_b as (λ b. ok_b ≡ b
+              → (world' : World) × (world'.memory ≡ mem') × (world'.trace ≡ []) × (world'.sleepers ≡ [])
+                × CleanStep program (running [ now.thread ] world) (running [ resumed (next ans) callers ] world')) [
+            true ↦ λ eq_ok.
+              let h' = RattleMachine.History.learn 0 (eqb (length world.history.accesses)) (record world.history {
+                accesses = world.history.accesses ++ [ acc_new ];
+                messages = λ other. cond (acc_new.writes && RattleMachine.History.collide other acc_new.location)
+                  [] (world.history.messages other);
+              }) in
+              let world' = record world { memory = mem'; history = h' } in
+              let ref_eq : RattleMachine.World.refusals o ans world.trace ≡ world.trace =
+                subst (λ tr. RattleMachine.World.refusals o ans tr ≡ tr) (sym bw.trace_nil) no_ref in
+              let perf_w : perform program.declarations.target 0 (plain o) choice world ≡ done (ans, world') =
+                rw (perf_m, eq_ma, eq_ok, ref_eq) refl in
+              let stp = schedules [ at_builtin (on_memory o) next callers ] world 0
+                  (at_builtin (on_memory o) next callers) refl (awake_of world bw.sleepers_nil)
+                  (performs (plain o) next callers choice ans world' perf_w) in
+              let cs = subst (λ th. CleanStep program (running [ th ] world) (running [ resumed (next ans) callers ] world'))
+                (sym is_at) (clean_thread0 stp refl refl) in
+              (world', refl, bw.trace_nil, bw.sleepers_nil, cs)
+          | false ↦ λ eq_bad.
+              let perf_u : perform program.declarations.target 0 (plain o) choice world ≡ undefined =
+                rw (perf_m, eq_ma, eq_bad) refl in
+              let stp : Step program (running [ now.thread ] world) (halted faulted []) =
+                subst (λ tr. Step program (running [ now.thread ] world) (halted faulted tr)) bw.trace_nil
+                  (subst (λ th. Step program (running [ th ] world) (halted faulted world.trace)) (sym is_at)
+                    (schedules [ at_builtin (on_memory o) next callers ] world 0
+                      (at_builtin (on_memory o) next callers) refl (awake_of world bw.sleepers_nil)
+                      (violates (plain o) next callers choice perf_u))) in
+              absurd (contradict_halted_fault bw.trace_nil bw.reached stp)
+          ] refl
+      ] refl
+
+  -- Discharge `by_memory` under `ZeroMem` + `IsSafe`.
+  step_local_memory : {now : State proc} {world : World} {o : MemoryOp}
+      {next : RattleLanguage.MemoryOp.MemoryAnswer o → RattleMachine.Thread.Computation}
+      {callers : List Caller}
+      (bw : BridgeWorld now world)
+      (is_at : now.thread ≡ at_builtin (on_memory o) next callers)
+      (choice : RattleMemory.Memory.MemoryChoice o)
+      (is_local : IsLocal setting now.memory o choice)
+      (possible : (skipped : ℕ) → ¬ (perform_local_for wasm32 now.memory o choice skipped ≡ impossible))
+      → (ans : RattleLanguage.MemoryOp.MemoryAnswer o) × (mem' : Memory) × (world' : World)
+        × (perform_local_for wasm32 now.memory o choice 0 ≡ done (ans, mem'))
+        × (world'.memory ≡ mem')
+        × (world'.trace ≡ [])
+        × (world'.sleepers ≡ [])
+        × ZeroMem mem'
+        × CleanStep program (running [ now.thread ] world)
+            (running [ resumed (next ans) callers ] world')
+  step_local_memory {now} {world} {o = load ptr size align} {next} {callers} bw is_at choice _ _ =
+      elim size as (λ sz. (is_at' : now.thread ≡ at_builtin (on_memory (load ptr sz align)) next callers)
+          → (ans : RattleLanguage.MemoryOp.MemoryAnswer (load ptr sz align)) × (mem' : Memory) × (world' : World)
+            × (perform_local_for wasm32 now.memory (load ptr sz align) choice 0 ≡ done (ans, mem'))
+            × (world'.memory ≡ mem') × (world'.trace ≡ []) × (world'.sleepers ≡ []) × ZeroMem mem'
+            × CleanStep program (running [ now.thread ] world) (running [ resumed (next ans) callers ] world')) [
+        zero ↦ λ is_at'.
+          elim (eqb (ptr.address % align) 0)
+            as (λ al. eqb (ptr.address % align) 0 ≡ al
+                → (ans : RattleLanguage.MemoryOp.MemoryAnswer (load ptr 0 align)) × (mem' : Memory) × (world' : World)
+                  × (perform_local_for wasm32 now.memory (load ptr 0 align) choice 0 ≡ done (ans, mem'))
+                  × (world'.memory ≡ mem') × (world'.trace ≡ []) × (world'.sleepers ≡ []) × ZeroMem mem'
+                  × CleanStep program (running [ now.thread ] world) (running [ resumed (next ans) callers ] world')) [
+            true ↦ λ al_ok.
+              let perf_m : perform_memory wasm32 (load ptr 0 align) tt now.memory ≡ done (λ _. RattleLanguage.Value.uninit, now.memory) =
+                rw al_ok refl in
+              let perf_mw : perform_memory program.declarations.target (load ptr 0 align) tt world.memory ≡ done (λ _. RattleLanguage.Value.uninit, now.memory) =
+                subst (λ m. perform_memory program.declarations.target (load ptr 0 align) tt m ≡ done (λ _. RattleLanguage.Value.uninit, now.memory))
+                  (sym bw.mem_eq) (rw al_ok refl) in
+              let (world', meq', tr', sl', cs) =
+                record_history_step bw is_at' tt (λ _. RattleLanguage.Value.uninit) now.memory perf_mw refl in
+              (λ _. RattleLanguage.Value.uninit, now.memory, world', perf_m, meq', tr', sl', bw.zero_mem, cs)
+          | false ↦ λ al_bad.
+              let perf_u : perform program.declarations.target 0 (plain (load ptr 0 align)) tt world ≡ undefined =
+                rw al_bad refl in
+              let stp : Step program (running [ now.thread ] world) (halted faulted []) =
+                subst (λ tr. Step program (running [ now.thread ] world) (halted faulted tr)) bw.trace_nil
+                  (subst (λ th. Step program (running [ th ] world) (halted faulted world.trace)) (sym is_at')
+                    (schedules [ at_builtin (on_memory (load ptr 0 align)) next callers ] world 0
+                      (at_builtin (on_memory (load ptr 0 align)) next callers) refl (awake_of world bw.sleepers_nil)
+                      (violates (plain (load ptr 0 align)) next callers tt perf_u))) in
+              absurd (contradict_halted_fault bw.trace_nil bw.reached stp)
+          ] refl
+      | suc sz' ↦ λ is_at'.
+          let acc_u : access world.memory ptr (suc sz') ≡ undefined =
+            subst (λ m. access m ptr (suc sz') ≡ undefined) (sym bw.mem_eq)
+              (zero_mem_access_pos bw.zero_mem ptr (suc sz') omega) in
+          let perf_u : perform program.declarations.target 0 (plain (load ptr (suc sz') align)) tt world ≡ undefined =
+            elim (eqb (ptr.address % align) 0) as (λ b. eqb (ptr.address % align) 0 ≡ b → perform program.declarations.target 0 (plain (load ptr (suc sz') align)) tt world ≡ undefined) [
+              true ↦ λ eq_b. let nz : eqb (suc sz') 0 ≡ false = grind_qf in rw (eq_b, nz, acc_u) refl
+            | false ↦ λ eq_b. rw eq_b refl
+            ] refl in
+          let stp : Step program (running [ now.thread ] world) (halted faulted []) =
+            subst (λ tr. Step program (running [ now.thread ] world) (halted faulted tr)) bw.trace_nil
+              (subst (λ th. Step program (running [ th ] world) (halted faulted world.trace)) (sym is_at')
+                (schedules [ at_builtin (on_memory (load ptr (suc sz') align)) next callers ] world 0
+                  (at_builtin (on_memory (load ptr (suc sz') align)) next callers) refl (awake_of world bw.sleepers_nil)
+                  (violates (plain (load ptr (suc sz') align)) next callers tt perf_u))) in
+          absurd (contradict_halted_fault bw.trace_nil bw.reached stp)
+      ] is_at
+  step_local_memory {now} {world} {o = store ptr size align bs} {next} {callers} bw is_at choice _ _ =
+      elim size as (λ sz. (is_at' : now.thread ≡ at_builtin (on_memory (store ptr sz align bs)) next callers)
+          → (ans : RattleLanguage.MemoryOp.MemoryAnswer (store ptr sz align bs)) × (mem' : Memory) × (world' : World)
+            × (perform_local_for wasm32 now.memory (store ptr sz align bs) choice 0 ≡ done (ans, mem'))
+            × (world'.memory ≡ mem') × (world'.trace ≡ []) × (world'.sleepers ≡ []) × ZeroMem mem'
+            × CleanStep program (running [ now.thread ] world) (running [ resumed (next ans) callers ] world')) [
+        zero ↦ λ is_at'.
+          elim (eqb (ptr.address % align) 0)
+            as (λ al. eqb (ptr.address % align) 0 ≡ al
+                → (ans : RattleLanguage.MemoryOp.MemoryAnswer (store ptr 0 align bs)) × (mem' : Memory) × (world' : World)
+                  × (perform_local_for wasm32 now.memory (store ptr 0 align bs) choice 0 ≡ done (ans, mem'))
+                  × (world'.memory ≡ mem') × (world'.trace ≡ []) × (world'.sleepers ≡ []) × ZeroMem mem'
+                  × CleanStep program (running [ now.thread ] world) (running [ resumed (next ans) callers ] world')) [
+            true ↦ λ al_ok.
+              let perf_m : perform_memory wasm32 (store ptr 0 align bs) tt now.memory ≡ done (tt, now.memory) =
+                rw al_ok refl in
+              let perf_mw : perform_memory program.declarations.target (store ptr 0 align bs) tt world.memory ≡ done (tt, now.memory) =
+                subst (λ m. perform_memory program.declarations.target (store ptr 0 align bs) tt m ≡ done (tt, now.memory))
+                  (sym bw.mem_eq) (rw al_ok refl) in
+              let (world', meq', tr', sl', cs) =
+                record_history_step bw is_at' tt tt now.memory perf_mw refl in
+              (tt, now.memory, world', perf_m, meq', tr', sl', bw.zero_mem, cs)
+          | false ↦ λ al_bad.
+              let perf_u : perform program.declarations.target 0 (plain (store ptr 0 align bs)) tt world ≡ undefined =
+                rw al_bad refl in
+              let stp : Step program (running [ now.thread ] world) (halted faulted []) =
+                subst (λ tr. Step program (running [ now.thread ] world) (halted faulted tr)) bw.trace_nil
+                  (subst (λ th. Step program (running [ th ] world) (halted faulted world.trace)) (sym is_at')
+                    (schedules [ at_builtin (on_memory (store ptr 0 align bs)) next callers ] world 0
+                      (at_builtin (on_memory (store ptr 0 align bs)) next callers) refl (awake_of world bw.sleepers_nil)
+                      (violates (plain (store ptr 0 align bs)) next callers tt perf_u))) in
+              absurd (contradict_halted_fault bw.trace_nil bw.reached stp)
+          ] refl
+      | suc sz' ↦ λ is_at'.
+          let acc_u : access world.memory ptr (suc sz') ≡ undefined =
+            subst (λ m. access m ptr (suc sz') ≡ undefined) (sym bw.mem_eq)
+              (zero_mem_access_pos bw.zero_mem ptr (suc sz') omega) in
+          let perf_u : perform program.declarations.target 0 (plain (store ptr (suc sz') align bs)) tt world ≡ undefined =
+            elim (eqb (ptr.address % align) 0) as (λ b. eqb (ptr.address % align) 0 ≡ b → perform program.declarations.target 0 (plain (store ptr (suc sz') align bs)) tt world ≡ undefined) [
+              true ↦ λ eq_b. let nz : eqb (suc sz') 0 ≡ false = grind_qf in rw (eq_b, nz, acc_u) refl
+            | false ↦ λ eq_b. rw eq_b refl
+            ] refl in
+          let stp : Step program (running [ now.thread ] world) (halted faulted []) =
+            subst (λ tr. Step program (running [ now.thread ] world) (halted faulted tr)) bw.trace_nil
+              (subst (λ th. Step program (running [ th ] world) (halted faulted world.trace)) (sym is_at')
+                (schedules [ at_builtin (on_memory (store ptr (suc sz') align bs)) next callers ] world 0
+                  (at_builtin (on_memory (store ptr (suc sz') align bs)) next callers) refl (awake_of world bw.sleepers_nil)
+                  (violates (plain (store ptr (suc sz') align bs)) next callers tt perf_u))) in
+          absurd (contradict_halted_fault bw.trace_nil bw.reached stp)
+      ] is_at
+  step_local_memory {now} {world} {o = allocate_stack size align} {next} {callers} bw is_at addr is_local possible =
+      let sz0 : size ≡ 0 = grind_qf only is_local in
+      go (perform_local_for wasm32 now.memory (allocate_stack size align) addr 0) refl (possible 0) sz0
+    where
+      go : (r : Result (RattleLanguage.Value.Pointer × Memory))
+          → perform_local_for wasm32 now.memory (allocate_stack size align) addr 0 ≡ r
+          → ¬ (r ≡ impossible)
+          → size ≡ 0
+          → (ans : RattleLanguage.Value.Pointer) × (mem' : Memory) × (world' : World)
+            × (perform_local_for wasm32 now.memory (allocate_stack size align) addr 0 ≡ done (ans, mem'))
+            × (world'.memory ≡ mem') × (world'.trace ≡ []) × (world'.sleepers ≡ []) × ZeroMem mem'
+            × CleanStep program (running [ now.thread ] world) (running [ resumed (next ans) callers ] world')
+      go impossible _ bad _ = absurd (bad refl)
+      go undefined eq_u _ _ =
+          let eq_u' : perform_memory wasm32 (allocate_stack size align) addr now.memory ≡ undefined =
+            sym (ap (perform_memory wasm32 (allocate_stack size align) addr) (append-nil now.memory)) ∙ eq_u in
+          let perf_u : perform program.declarations.target 0 (plain (allocate_stack size align)) addr world ≡ undefined =
+            subst (λ t. perform t 0 (plain (allocate_stack size align)) addr world ≡ undefined) (sym sup.target_is_wasm32)
+              (subst (λ m. perform wasm32 0 (plain (allocate_stack size align)) addr (record world { memory = m }) ≡ undefined)
+                (sym bw.mem_eq) (rw eq_u' refl)) in
+          let stp : Step program (running [ now.thread ] world) (halted faulted []) =
+            subst (λ tr. Step program (running [ now.thread ] world) (halted faulted tr)) bw.trace_nil
+              (subst (λ th. Step program (running [ th ] world) (halted faulted world.trace)) (sym is_at)
+                (schedules [ at_builtin (on_memory (allocate_stack size align)) next callers ] world 0
+                  (at_builtin (on_memory (allocate_stack size align)) next callers) refl (awake_of world bw.sleepers_nil)
+                  (violates (plain (allocate_stack size align)) next callers addr perf_u))) in
+          absurd (contradict_halted_fault bw.trace_nil bw.reached stp)
+      go (done (ans, mem')) eq_d _ sz0 =
+          let eq_d' : perform_memory wasm32 (allocate_stack size align) addr now.memory ≡ done (ans, mem') =
+            sym (ap (perform_memory wasm32 (allocate_stack size align) addr) (append-nil now.memory)) ∙ eq_d in
+          let new_b = RattleMemory.Memory.new_block RattleMemory.Memory.stack (RattleLanguage.Bytes.range addr size) (λ _. RattleLanguage.Value.uninit) in
+          let eq_mem' : mem' ≡ now.memory ++ [ new_b ] =
+            RattleFunction.Proofs.Blocks.when_done (λ p. p.1 ≡ now.memory ++ [ new_b ])
+              (perform_memory wasm32 (allocate_stack size align) addr now.memory) eq_d'
+              (grind_qf) in
+          let zm' : ZeroMem mem' =
+            subst ZeroMem (sym eq_mem') (zero_mem_append bw.zero_mem new_b sz0 (λ _. refl)) in
+          let perf_mw : perform_memory program.declarations.target (allocate_stack size align) addr world.memory ≡ done (ans, mem') =
+            subst (λ t. perform_memory t (allocate_stack size align) addr world.memory ≡ done (ans, mem')) (sym sup.target_is_wasm32)
+              (subst (λ m. perform_memory wasm32 (allocate_stack size align) addr m ≡ done (ans, mem')) (sym bw.mem_eq) eq_d') in
+          let (world', meq', tr', sl', cs) = record_history_step bw is_at addr ans mem' perf_mw refl in
+          (ans, mem', world', eq_d, meq', tr', sl', zm', cs)
+  step_local_memory {now} {world} {o = free_stack ptr size} {next} {callers} bw is_at _ _ possible =
+      go (perform_memory wasm32 (free_stack ptr size) tt now.memory) refl (possible 0)
+    where
+      go : (r : Result (Unit {0} × Memory))
+          → perform_memory wasm32 (free_stack ptr size) tt now.memory ≡ r
+          → ¬ (r ≡ impossible)
+          → (ans : Unit {0}) × (mem' : Memory) × (world' : World)
+            × (perform_memory wasm32 (free_stack ptr size) tt now.memory ≡ done (ans, mem'))
+            × (world'.memory ≡ mem') × (world'.trace ≡ []) × (world'.sleepers ≡ []) × ZeroMem mem'
+            × CleanStep program (running [ now.thread ] world) (running [ resumed (next ans) callers ] world')
+      go impossible _ bad = absurd (bad refl)
+      go undefined eq_u _ =
+          let perf_u : perform program.declarations.target 0 (plain (free_stack ptr size)) tt world ≡ undefined =
+            subst (λ m. perform program.declarations.target 0 (plain (free_stack ptr size)) tt (record world { memory = m }) ≡ undefined)
+              (sym bw.mem_eq) (rw eq_u refl) in
+          let stp : Step program (running [ now.thread ] world) (halted faulted []) =
+            subst (λ tr. Step program (running [ now.thread ] world) (halted faulted tr)) bw.trace_nil
+              (subst (λ th. Step program (running [ th ] world) (halted faulted world.trace)) (sym is_at)
+                (schedules [ at_builtin (on_memory (free_stack ptr size)) next callers ] world 0
+                  (at_builtin (on_memory (free_stack ptr size)) next callers) refl (awake_of world bw.sleepers_nil)
+                  (violates (plain (free_stack ptr size)) next callers tt perf_u))) in
+          absurd (contradict_halted_fault bw.trace_nil bw.reached stp)
+      go (done (_, mem')) eq_d _ =
+          let (_, dealloc_eq, eq_m') = RattleFunction.Proofs.Moves.mapped_done
+            (RattleMemory.Memory.deallocate now.memory ptr size RattleMemory.Memory.is_stack)
+            (λ m. (tt, m)) (tt, mem') eq_d in
+          let eq_mem' : _ ≡ mem' = ap (λ p. p.1) eq_m' in
+          let (bid, blk, pts, set_eq) = RattleFunction.Proofs.Blocks.free_kills now.memory ptr size _ dealloc_eq in
+          let zm' : ZeroMem mem' =
+            subst ZeroMem (set_eq ∙ eq_mem')
+              (zero_mem_set bw.zero_mem bid (record blk { live = false })
+                (bw.zero_mem.0 bid blk pts.1) (λ s. bw.zero_mem.1 bid blk s pts.1)) in
+          let perf_mw : perform_memory program.declarations.target (free_stack ptr size) tt world.memory ≡ done (tt, mem') =
+            subst (λ m. perform_memory program.declarations.target (free_stack ptr size) tt m ≡ done (tt, mem')) (sym bw.mem_eq) eq_d in
+          let (world', meq', tr', sl', cs) = record_history_step bw is_at tt tt mem' perf_mw refl in
+          (tt, mem', world', eq_d, meq', tr', sl', zm', cs)
+  step_local_memory {now} {world} {o = expose ptr} {next} {callers} bw is_at _ _ _ =
+      let mem' = mark_exposed (RattleMemory.Memory.block_id ptr) now.memory in
+      let zm' : ZeroMem mem' =
+        elim (RattleMemory.Memory.block_id ptr) as (λ mb. ZeroMem (mark_exposed mb now.memory)) [
+          none ↦ bw.zero_mem
+        | some bid ↦ elim (get_elem? now.memory bid) as (λ ob. get_elem? now.memory bid ≡ ob → ZeroMem (elim ob [ some b ↦ set now.memory bid (record b { exposed = true }) | none ↦ now.memory ])) [
+            none ↦ λ _. bw.zero_mem
+          | some b ↦ λ hit. zero_mem_set bw.zero_mem bid (record b { exposed = true }) (bw.zero_mem.0 bid b hit) (λ s. bw.zero_mem.1 bid b s hit)
+          ] refl
+        ] in
+      let perf_mw : perform_memory program.declarations.target (expose ptr) tt world.memory ≡ done (tt, mem') =
+        subst (λ m. perform_memory program.declarations.target (expose ptr) tt m ≡ done (tt, mem')) (sym bw.mem_eq) refl in
+      let (world', meq', tr', sl', cs) = record_history_step bw is_at tt tt mem' perf_mw refl in
+      (tt, mem', world', refl, meq', tr', sl', zm', cs)
+  step_local_memory {now} {world} {o = find_static sid} {next} {callers} bw is_at _ _ _ =
+      let none_st : find_block (holds_static sid) 0 now.memory ≡ none =
+        zero_mem_find_static now.memory 0 sid (λ id b hit. bw.zero_mem.1 id b sid hit) in
+      let perf_u : perform program.declarations.target 0 (plain (find_static sid)) tt world ≡ undefined =
+        subst (λ m. perform program.declarations.target 0 (plain (find_static sid)) tt (record world { memory = m }) ≡ undefined)
+          (sym bw.mem_eq) (rw none_st refl) in
+      let stp : Step program (running [ now.thread ] world) (halted faulted []) =
+        subst (λ tr. Step program (running [ now.thread ] world) (halted faulted tr)) bw.trace_nil
+          (subst (λ th. Step program (running [ th ] world) (halted faulted world.trace)) (sym is_at)
+            (schedules [ at_builtin (on_memory (find_static sid)) next callers ] world 0
+              (at_builtin (on_memory (find_static sid)) next callers) refl (awake_of world bw.sleepers_nil)
+              (violates (plain (find_static sid)) next callers tt perf_u))) in
+      absurd (contradict_halted_fault bw.trace_nil bw.reached stp)
+  step_local_memory {o = find_exposed _} _ _ _ bad _ = absurd bad
+  step_local_memory {o = RattleLanguage.MemoryOp.map_pages _} _ _ _ bad _ = absurd bad
+  step_local_memory {o = RattleLanguage.MemoryOp.unmap_pages _ _} _ _ _ bad _ = absurd bad
+  step_local_memory {o = RattleLanguage.MemoryOp.free_thread_local _ _} _ _ _ bad _ = absurd bad
+
+  contradict_atomic : {now : State proc} {world : World} {acc : RattleFunction.Processor.Access}
+      → BridgeWorld now world
+      → IsAtomic setting now.memory now.thread acc
+      → ⊥
+  contradict_atomic _ (is_fence priv) = absurd (grind_qf only priv)
+  contradict_atomic {now} {world} bw (is_atomic {order} {o} {pointer} {size} {next} {callers} _ div8 _) =
+      let pos_sz : 0 < size =
+        elim size as (λ sz. 8 % sz ≡ 0 → 0 < sz) [
+          zero ↦ λ bad. absurd (omega bad)
+        | suc _ ↦ λ _. omega
+        ] div8 in
+      let acc_u : access world.memory pointer size ≡ undefined =
+        subst (λ m. access m pointer size ≡ undefined) (sym bw.mem_eq)
+          (zero_mem_access_pos bw.zero_mem pointer size pos_sz) in
+      let load_u : load_bytes world.memory pointer size size ≡ undefined =
+        elim (eqb (pointer.address % size) 0) as (λ b. eqb (pointer.address % size) 0 ≡ b → load_bytes world.memory pointer size size ≡ undefined) [
+          true ↦ λ eq_b. let nz : eqb size 0 ≡ false = grind_qf only pos_sz in rw (eq_b, nz, acc_u) refl
+        | false ↦ λ eq_b. rw eq_b refl
+        ] refl in
+      let perf_u : perform program.declarations.target 0 (atomic order o pointer size) 0 world ≡ undefined =
+        elim order as (λ ord. perform program.declarations.target 0 (atomic ord o pointer size) 0 world ≡ undefined) [
+          acquire_release ↦ rw load_u refl
+        | seq_cst ↦
+            let skips : RattleMachine.World.skips_nothing_fenced world pointer size 0 ≡ true =
+              elim (RattleMachine.World.access_at pointer size false true) as (λ ma. RattleMachine.World.access_at pointer size false true ≡ ma → RattleMachine.World.skips_nothing_fenced world pointer size 0 ≡ true) [
+                some _ ↦ λ eq_a. rw eq_a refl
+              | none ↦ λ eq_a. rw eq_a refl
+              ] refl in
+            rw (skips, load_u) refl
+        ] in
+      let stp : Step program (running [ now.thread ] world) (halted faulted []) =
+        subst (λ tr. Step program (running [ now.thread ] world) (halted faulted tr)) bw.trace_nil
+          (schedules [ at_builtin (on_world (atomic order o pointer size)) next callers ] world 0
+            (at_builtin (on_world (atomic order o pointer size)) next callers) refl (awake_of world bw.sleepers_nil)
+            (violates (atomic order o pointer size) next callers 0 perf_u)) in
+      contradict_halted_fault bw.trace_nil bw.reached stp
+
+  -- Discharge `by_finding` under `ZeroMem` (`finds_thread_local` impossible, `finds_exposed` steps cleanly).
+  step_finding : {now : State proc} {world : World} {addr : ℕ} {next_th : RattleLanguage.Value.Pointer → Thread}
+      (bw : BridgeWorld now world)
+      (finds : FindsFor setting wasm32 now.thread addr next_th)
+      → (prov : RattleLanguage.Value.Provenance)
+        × CleanStep program (running [ now.thread ] world)
+            (running [ next_th (record { address = addr; provenance = prov }) ] world)
+        × RattleFunction.Agreement.IsPublic (λ _. Unit {0}) now.memory prov
+  step_finding _ (finds_thread_local bad) = absurd (cc only bad)
+  step_finding {now} {world} {addr} bw (finds_exposed {next} {callers}) =
+      let none_exp : find_block (RattleMemory.Memory.exposes addr) 0 world.memory ≡ none =
+        go world.memory 0 (subst (λ m. ZeroMem m) (sym bw.mem_eq) bw.zero_mem) in
+      let perf_w : perform program.declarations.target 0 (plain (find_exposed addr)) tt world
+          ≡ done (record { address = addr; provenance = RattleLanguage.Value.no_provenance }, world) =
+        rw none_exp refl in
+      let stp = schedules [ at_builtin (on_memory (find_exposed addr)) next callers ] world 0
+        (at_builtin (on_memory (find_exposed addr)) next callers) refl (awake_of world bw.sleepers_nil)
+        (performs (plain (find_exposed addr)) next callers tt
+          (record { address = addr; provenance = RattleLanguage.Value.no_provenance }) world perf_w) in
+      (RattleLanguage.Value.no_provenance, clean_thread0 stp refl refl, tt)
+    where
+      go : (mem : Memory) (first : BlockId) → ZeroMem mem
+          → find_block (RattleMemory.Memory.exposes addr) first mem ≡ none
+      go [] _ _ = refl
+      go (b ∷ rest) first zm =
+          let na = zero_mem_no_addr {mem = b ∷ rest} zm 0 b addr refl in
+          let ne : RattleMemory.Memory.exposes addr b ≡ false = grind_qf only na in
+          let ih = go rest (first + 1) (λ k blk h. zm.0 (suc k) blk h, λ k blk s h. zm.1 (suc k) blk s h) in
+          rw (ne, ih) refl
+
+  -- Discharge `faults`, `panics`, `aborts` into `CleanStep` or `⊥`.
+  contradict_fault_thread : {th : Thread} {world : World}
+      → world.trace ≡ [] → world.sleepers ≡ []
+      → Steps program first_mir (running [ th ] world)
+      → HasFaulted th → ⊥
+  contradict_fault_thread {th = at_node fault callers} {world} tr_nil sl_nil reached _ =
+      let stp : Step program (running [ at_node fault callers ] world) (halted faulted []) =
+        subst (λ tr. Step program (running [ at_node fault callers ] world) (halted faulted tr)) tr_nil
+          (schedules [ at_node fault callers ] world 0 (at_node fault callers) refl (awake_of world sl_nil)
+            (halts (at_node fault callers) faulted refl)) in
+      contradict_halted_fault tr_nil reached stp
+  contradict_fault_thread {th = at_node (op _ _) _} _ _ _ bad = absurd bad
+  contradict_fault_thread {th = at_node (ret _) _} _ _ _ bad = absurd bad
+  contradict_fault_thread {th = at_node (RattleTrees.Node.choose _ _) _} _ _ _ bad = absurd bad
+
+  panic_to_halted : {th : Thread} {world : World}
+      → world.trace ≡ [] → world.sleepers ≡ []
+      → IsPanicking th
+      → CleanStep program (running [ th ] world) (halted (aborted user_abort) [])
+  panic_to_halted {th = at_builtin (abort user_abort) next callers} {world} tr_nil sl_nil _ =
+      let stp : Step program (running [ at_builtin (abort user_abort) next callers ] world) (halted (aborted user_abort) []) =
+        subst (λ tr. Step program (running [ at_builtin (abort user_abort) next callers ] world) (halted (aborted user_abort) tr)) tr_nil
+          (schedules [ at_builtin (abort user_abort) next callers ] world 0
+            (at_builtin (abort user_abort) next callers) refl (awake_of world sl_nil)
+            (halts (at_builtin (abort user_abort) next callers) (aborted user_abort) refl)) in
+      clean_thread0 stp refl refl
+  panic_to_halted {th = at_builtin (abort stack_overflow) _ _} _ _ bad = absurd bad
+  panic_to_halted {th = at_builtin (abort RattleLanguage.Syntax.heap_overflow) _ _} _ _ bad = absurd bad
+  panic_to_halted {th = at_builtin (abort RattleLanguage.Syntax.type_overflow) _ _} _ _ bad = absurd bad
+  panic_to_halted {th = at_builtin (abort table_overflow) _ _} _ _ bad = absurd bad
+  panic_to_halted {th = at_builtin (on_world _) _ _} _ _ bad = absurd bad
+  panic_to_halted {th = at_builtin (RattleDenotation.Operations.reserve _) _ _} _ _ bad = absurd bad
+  panic_to_halted {th = at_builtin (RattleDenotation.Operations.spawn _ _) _ _} _ _ bad = absurd bad
+  panic_to_halted {th = at_builtin (RattleDenotation.Operations.system_call _ _) _ _} _ _ bad = absurd bad
+  panic_to_halted {th = at_node (op (inr _) _) _} _ _ bad = absurd bad
+  panic_to_halted {th = at_node fault _} _ _ bad = absurd bad
+  panic_to_halted {th = at_node (ret _) _} _ _ bad = absurd bad
+  panic_to_halted {th = at_node (RattleTrees.Node.choose _ _) _} _ _ bad = absurd bad
+
+  overflow_to_halted : {th : Thread} {world : World}
+      → world.trace ≡ [] → world.sleepers ≡ []
+      → IsOverflowing th ⊎ (runs_out th ≡ some stack_overflow) ⊎ (runs_out th ≡ some table_overflow)
+      → (k : AbortKind) × (RattleBehavior.Behavior.status_for k ≡ RattleBehavior.Behavior.overflowed)
+        × CleanStep program (running [ th ] world) (halted (aborted k) [])
+  overflow_to_halted {th} {world} tr_nil sl_nil (inr (inl is_so)) =
+      let stp : Step program (running [ th ] world) (halted (aborted stack_overflow) []) =
+        subst (λ tr. Step program (running [ th ] world) (halted (aborted stack_overflow) tr)) tr_nil
+          (schedules [ th ] world 0 th refl (awake_of world sl_nil) (exhausts th is_so)) in
+      (stack_overflow, refl, clean_thread0 stp refl refl)
+  overflow_to_halted {th} {world} tr_nil sl_nil (inr (inr is_to)) =
+      let stp : Step program (running [ th ] world) (halted (aborted table_overflow) []) =
+        subst (λ tr. Step program (running [ th ] world) (halted (aborted table_overflow) tr)) tr_nil
+          (schedules [ th ] world 0 th refl (awake_of world sl_nil) (exhausts th is_to)) in
+      (table_overflow, refl, clean_thread0 stp refl refl)
+  overflow_to_halted {th = at_builtin (abort stack_overflow) next callers} {world} tr_nil sl_nil (inl _) =
+      let stp : Step program (running [ at_builtin (abort stack_overflow) next callers ] world) (halted (aborted stack_overflow) []) =
+        subst (λ tr. Step program (running [ at_builtin (abort stack_overflow) next callers ] world) (halted (aborted stack_overflow) tr)) tr_nil
+          (schedules [ at_builtin (abort stack_overflow) next callers ] world 0
+            (at_builtin (abort stack_overflow) next callers) refl (awake_of world sl_nil)
+            (halts (at_builtin (abort stack_overflow) next callers) (aborted stack_overflow) refl)) in
+      (stack_overflow, refl, clean_thread0 stp refl refl)
+  overflow_to_halted {th = at_builtin (abort RattleLanguage.Syntax.heap_overflow) next callers} {world} tr_nil sl_nil (inl _) =
+      let stp : Step program (running [ at_builtin (abort RattleLanguage.Syntax.heap_overflow) next callers ] world) (halted (aborted RattleLanguage.Syntax.heap_overflow) []) =
+        subst (λ tr. Step program (running [ at_builtin (abort RattleLanguage.Syntax.heap_overflow) next callers ] world) (halted (aborted RattleLanguage.Syntax.heap_overflow) tr)) tr_nil
+          (schedules [ at_builtin (abort RattleLanguage.Syntax.heap_overflow) next callers ] world 0
+            (at_builtin (abort RattleLanguage.Syntax.heap_overflow) next callers) refl (awake_of world sl_nil)
+            (halts (at_builtin (abort RattleLanguage.Syntax.heap_overflow) next callers) (aborted RattleLanguage.Syntax.heap_overflow) refl)) in
+      (RattleLanguage.Syntax.heap_overflow, refl, clean_thread0 stp refl refl)
+  overflow_to_halted {th = at_builtin (abort RattleLanguage.Syntax.type_overflow) next callers} {world} tr_nil sl_nil (inl _) =
+      let stp : Step program (running [ at_builtin (abort RattleLanguage.Syntax.type_overflow) next callers ] world) (halted (aborted RattleLanguage.Syntax.type_overflow) []) =
+        subst (λ tr. Step program (running [ at_builtin (abort RattleLanguage.Syntax.type_overflow) next callers ] world) (halted (aborted RattleLanguage.Syntax.type_overflow) tr)) tr_nil
+          (schedules [ at_builtin (abort RattleLanguage.Syntax.type_overflow) next callers ] world 0
+            (at_builtin (abort RattleLanguage.Syntax.type_overflow) next callers) refl (awake_of world sl_nil)
+            (halts (at_builtin (abort RattleLanguage.Syntax.type_overflow) next callers) (aborted RattleLanguage.Syntax.type_overflow) refl)) in
+      (RattleLanguage.Syntax.type_overflow, refl, clean_thread0 stp refl refl)
+  overflow_to_halted {th = at_builtin (abort table_overflow) next callers} {world} tr_nil sl_nil (inl _) =
+      let stp : Step program (running [ at_builtin (abort table_overflow) next callers ] world) (halted (aborted table_overflow) []) =
+        subst (λ tr. Step program (running [ at_builtin (abort table_overflow) next callers ] world) (halted (aborted table_overflow) tr)) tr_nil
+          (schedules [ at_builtin (abort table_overflow) next callers ] world 0
+            (at_builtin (abort table_overflow) next callers) refl (awake_of world sl_nil)
+            (halts (at_builtin (abort table_overflow) next callers) (aborted table_overflow) refl)) in
+      (table_overflow, refl, clean_thread0 stp refl refl)
+  overflow_to_halted {th = at_builtin (abort user_abort) _ _} _ _ (inl bad) = absurd bad
+  overflow_to_halted {th = at_builtin (on_world _) _ _} _ _ (inl bad) = absurd bad
+  overflow_to_halted {th = at_builtin (RattleDenotation.Operations.reserve _) _ _} _ _ (inl bad) = absurd bad
+  overflow_to_halted {th = at_builtin (RattleDenotation.Operations.spawn _ _) _ _} _ _ (inl bad) = absurd bad
+  overflow_to_halted {th = at_builtin (RattleDenotation.Operations.system_call _ _) _ _} _ _ (inl bad) = absurd bad
+  overflow_to_halted {th = at_node (op (inr _) _) _} _ _ (inl bad) = absurd bad
+  overflow_to_halted {th = at_node fault _} _ _ (inl bad) = absurd bad
+  overflow_to_halted {th = at_node (ret _) _} _ _ (inl bad) = absurd bad
+  overflow_to_halted {th = at_node (RattleTrees.Node.choose _ _) _} _ _ (inl bad) = absurd bad
+
+  -- PC helpers: `wasm_pc regs = 1` ⇒ `w_trapped`; `wasm_pc regs = 2` ⇒ `w_overflowed`.
+  pc_panic_status : (r : WasmRegisters) → proc.program_counter r ≡ 1 → r.status ≡ w_trapped
+  pc_panic_status record { status = w_trapped; .. } _ = refl
+  pc_panic_status record { status = w_overflowed; .. } bad = absurd (omega bad)
+  pc_panic_status record { status = w_running; frames = []; .. } bad = absurd (omega bad)
+  pc_panic_status record { status = w_running; frames = _ ∷ _; .. } bad = absurd (omega bad)
+  pc_panic_status record { status = w_exited _; .. } bad = absurd (omega bad)
+  pc_panic_status record { status = RattleWasmModel.Semantics.w_stuck; .. } bad = absurd (omega bad)
+
+  pc_overflow_status : (r : WasmRegisters) → proc.program_counter r ≡ 2 → r.status ≡ w_overflowed
+  pc_overflow_status record { status = w_overflowed; .. } _ = refl
+  pc_overflow_status record { status = w_trapped; .. } bad = absurd (omega bad)
+  pc_overflow_status record { status = w_running; frames = []; .. } bad = absurd (omega bad)
+  pc_overflow_status record { status = w_running; frames = _ ∷ _; .. } bad = absurd (omega bad)
+  pc_overflow_status record { status = w_exited _; .. } bad = absurd (omega bad)
+  pc_overflow_status record { status = RattleWasmModel.Semantics.w_stuck; .. } bad = absurd (omega bad)
+
+  -- Unlinked routines in closed freestanding scalar mode have `Passes = ⊥`.
+  contradict_routine : {o : RattleDenotation.Operations.Builtin} {r : RattleFunction.Processor.Routine}
+      {args : List Value} {now : State proc}
+      → RattleFunction.Operations.IsRoutine o r args
+      → RattleFunction.Simulation.IsCall proc setting r args now
+      → ⊥
+  contradict_routine RattleFunction.Operations.maps ic = ic.passes
+  contradict_routine RattleFunction.Operations.unmaps ic = ic.passes
+  contradict_routine RattleFunction.Operations.remaps ic = ic.passes
+  contradict_routine RattleFunction.Operations.spawns ic = ic.passes
+  contradict_routine RattleFunction.Operations.waits ic = ic.passes
+  contradict_routine RattleFunction.Operations.wakes ic = ic.passes
+  contradict_routine RattleFunction.Operations.calls_system ic = ic.passes
+  contradict_routine RattleFunction.Operations.calls_system_with_six ic = ic.passes
+
+  -- ===========================================================================
+  -- 3. Execution of `WholeSimulation` (from `functions_compose`) against `WReachable` and `WRun`
+  -- ===========================================================================
+
+  mod _ (start0 : WState closed_host) (is_start : IsStart m_wasm closed_host start0) where
+
+    idx0_eq : is_start.main_idx ≡ 0
+    idx0_eq =
+        let (exp_e, k, at_k, _, _, is_idx) = is_start.main_export_idx in
+        elim k as (λ n. get_elem? m_wasm.exports n ≡ some exp_e → is_start.main_idx ≡ 0) [
+          zero ↦ λ h. sym is_idx ∙ grind_qf only h
+        | suc j ↦ λ bad. absurd (elim j as (λ x. get_elem? {A = ExportDesc} [] x ≡ some exp_e → ⊥) [
+            zero ↦ λ b. cc only b | suc _ ↦ λ b. cc only b ] bad)
+        ] at_k
+
+    ft0_eq : is_start.main_ft ≡ spec_func_type sup.main_entry
+    ft0_eq =
+        let mt = subst (λ idx. func_type_of m_wasm idx ≡ some is_start.main_ft) idx0_eq is_start.main_type in
+        sym (grind_qf only (func_type_of_lower specs 0 sup.main_entry sup.has_main_entry, mt))
+
+    fb0_eq : is_start.main_fb ≡ lower_spec_body specs sup.main_entry
+    fb0_eq =
+        let mb = subst (λ idx. func_body_of m_wasm idx ≡ some is_start.main_fb) idx0_eq is_start.main_body in
+        sym (grind_qf only (func_body_of_lower specs 0 sup.main_entry sup.has_main_entry, mb))
+
+    abbrev start_cpu : Cpu WasmRegisters
+    start_cpu = cpu_of_wstate 65536 start0
+
+    abbrev start_state : State proc
+    start_state = record {
+      thread = resumed (RattleInstances.Program.enter (program_in setting) (main_invocation main)) [ pure ];
+      memory = [];
+      frames = [ call_frame ];
+      touched = [];
+      steps = 1;
+      cpu = start_cpu;
+      tables = tt;
+      instructions = 0;
+    }
+
+    preamble_step : CleanStep program first_mir (running [ start_state.thread ] empty_world)
+    preamble_step =
+        clean_thread0
+          (schedules [ new_thread (main_invocation main) ] empty_world 0
+            (new_thread (main_invocation main)) refl refl
+            (moves (calls (main_invocation main) pure [])))
+          refl refl
+
+    preamble_cs : CleanSteps program first_mir (running [ start_state.thread ] empty_world)
+    preamble_cs = cs_cons preamble_step (cs_nil _)
+
+    start_mem_bounds : WMemInBounds m_wasm start0
+    start_mem_bounds =
+        subst (λ mem. (mem.pages ≤ mem.max_pages) × (mem.max_pages ≤ MAX_WASM_PAGES) × (mem.max_pages ≡ 0))
+          (sym is_start.initial_mem) (omega, omega, refl)
+
+    start_bytes_lt : (a : ℕ) → start_cpu.bytes a < 256
+    start_bytes_lt a = subst (λ mem. mem.bytes a < 256) (sym is_start.initial_mem) omega
+
+    start_to_wstate : to_wstate start_cpu ≡ start0
+    start_to_wstate = to_wstate_of_cpu 65536 start0 is_start.initial_trace
+
+    main_spec_idx : callee_spec_index specs (record { id = main; generic_args = [] }) ≡ some 0
+    main_spec_idx =
+        let h0 : get_elem? specs 0 ≡ some sup.main_entry = sup.has_main_entry in
+        elim specs as (λ ss. get_elem? ss 0 ≡ some sup.main_entry → callee_spec_index ss (record { id = main; generic_args = [] }) ≡ some 0) [
+          [] ↦ λ bad. absurd (cc only bad)
+        | e ∷ _ ↦ λ eq0.
+            let same : e ≡ sup.main_entry = grind_qf only eq0 in
+            let id_eq : eqb e.id main ≡ true = grind_qf only (ap (λ x. x.id) same, sup.main_id_eq) in
+            let ga_eq : eqb_tys e.generic_args [] ≡ true =
+              grind_qf only (ap (λ x. x.generic_args) same, sup.main_args_nil) in
+            grind_qf only (id_eq, ga_eq)
+        ] h0
+
+    main_is_entry : IsEntry proc setting main_site start_state
+    main_is_entry =
+        let fr0 = init_frame is_start.main_idx is_start.main_ft is_start.main_fb [] in
+        let frs0 : start_cpu.registers.frames ≡ [ fr0 ] = is_start.initial_frames in
+        let pc_eq : proc.program_counter start_cpu.registers ≡ 4 =
+          rw (is_start.status_running, frs0, idx0_eq) refl in
+        let entry_eq : setting.image.entry (routine_of main_site) ≡ some 4 =
+          rw main_spec_idx refl in
+        let locs0 : fr0.locals ≡ [] ++ native.List.replicate (length sup.main_entry.func.variables) (vi32 0) =
+          ap (λ fb. expand_locals fb.locals) fb0_eq
+          ∙ append-nil (native.List.replicate (length sup.main_entry.func.variables) (vi32 0)) in
+        record {
+          has_entered = refl;
+          is_call = record {
+            is_at = entry_eq ∙ ap some (sym pc_eq);
+            in_sync = λ _ _ _ bad _. absurd (cc only bad);
+            passes = record {
+              idx = 0;
+              entry = sup.main_entry;
+              fr = fr0;
+              rest = [];
+              arg_wvals = [];
+              status_running = is_start.status_running;
+              sp_bounds = (omega, omega);
+              sp_at_top = refl;
+              spec_idx = main_spec_idx;
+              spec_hit = sup.has_main_entry;
+              frames_eq = frs0;
+              fn_idx_eq = idx0_eq;
+              ret_arity_eq = ap (λ t. length t.results) ft0_eq;
+              stack_empty = refl;
+              labels_empty = refl;
+              code_eq = ap (λ fb. fb.body) fb0_eq;
+              args_len = sym (ap length sup.main_no_params);
+              vals_rel = tt;
+              locals_eq = locs0;
+            };
+            stack_is_free = λ _ _ bad. absurd (cc only bad);
+          };
+          has_frame = refl;
+        }
+
+    whole : WholeSimulation proc setting start_state (IsExit proc setting main_site start_state)
+    whole = functions_compose each main_site start_state main_is_entry
+
+    abbrev RoundGoal : State proc → State proc → Type 0
+    RoundGoal origin next =
+        IsExit proc setting main_site start_state next
+        ⊎ (BothMoved proc setting origin next × whole.Invariant next)
+
+    -- Discharge `IsExit` of outermost `main` into 2 clean MIR steps (`returns` + `halts`).
+    main_exit_to_halted : {now : State proc} {world : World}
+        → BridgeWorld now world
+        → IsExit proc setting main_site start_state now
+        → (code : ℕ)
+          × (now.cpu.registers.status ≡ w_exited (code % 256))
+          × CleanPlus program (running [ now.thread ] world)
+              (halted (returned (int u8 (pos (code % 256)))) [])
+    main_exit_to_halted {now} {world} bw ex =
+        let ret_r : WasmCallReturn start_cpu ex.result now.cpu = ex.is_return.returns in
+        let frs0 : start_cpu.registers.frames ≡ [ init_frame is_start.main_idx is_start.main_ft is_start.main_fb [] ] =
+          is_start.initial_frames in
+        let (st_ex, _) = subst (λ fs. elim fs [ [] ↦ ⊥ | _ ∷ [] ↦ (now.cpu.registers.status ≡ w_exited (ret_r.ret_word % 256)) × (now.cpu.registers.frames ≡ []) | _ ∷ c ∷ o ↦ (now.cpu.registers.status ≡ w_running) × (now.cpu.registers.frames ≡ record c { stack = vi32 ret_r.ret_word ∷ c.stack } ∷ o) ])
+          frs0 ret_r.frame_restored in
+        let s1 : CleanStep program (running [ now.thread ] world) (running [ at_node (ret ex.result) [] ] world) =
+          subst (λ th. CleanStep program (running [ th ] world) (running [ at_node (ret ex.result) [] ] world))
+            (sym ex.is_returning)
+            (subst (λ nd. CleanStep program (running [ at_node (ret ex.result) [ pure ] ] world) (running [ at_node nd [] ] world))
+              (root-node (ret ex.result))
+              (clean_thread0 (schedules [ at_node (ret ex.result) [ pure ] ] world 0 (at_node (ret ex.result) [ pure ]) refl (awake_of world bw.sleepers_nil) (moves (returns ex.result pure []))) refl refl)) in
+        let s2 : CleanStep program (running [ at_node (ret ex.result) [] ] world) (halted (returned ex.result) []) =
+          subst (λ tr. CleanStep program (running [ at_node (ret ex.result) [] ] world) (halted (returned ex.result) tr))
+            bw.trace_nil
+            (clean_thread0 (schedules [ at_node (ret ex.result) [] ] world 0 (at_node (ret ex.result) []) refl (awake_of world bw.sleepers_nil) (halts (at_node (ret ex.result) []) (returned ex.result) refl)) refl refl) in
+        let reached_h : Steps program first_mir (halted (returned ex.result) []) =
+          steps_append bw.reached (clean_steps_to_mir (clean_plus_to_steps (cp_cons s1 (cp_one s2)))) in
+        let eq_u8 : ex.result ≡ int u8 (pos (ret_r.ret_word % 256)) =
+          elim ex.result as (λ v. ValRel v (vi32 ret_r.ret_word)
+              → Steps program first_mir (halted (returned v) [])
+              → v ≡ int u8 (pos (ret_r.ret_word % 256))) [
+            int ty z ↦ λ vr rh. elim ty as (λ t. ValRel (int t z) (vi32 ret_r.ret_word)
+                → Steps program first_mir (halted (returned (int t z)) [])
+                → int t z ≡ int u8 (pos (ret_r.ret_word % 256))) [
+              u8 ↦ λ vr' _. elim z as (λ zz. ValRel (int u8 zz) (vi32 ret_r.ret_word)
+                  → int u8 zz ≡ int u8 (pos (ret_r.ret_word % 256))) [
+                pos n ↦ λ (lt256, eq_w). ap (λ k. int u8 (pos k)) (omega (lt256, eq_w))
+              | RattleIntegers.Integer.negsuc _ ↦ λ bad. absurd bad
+              ] vr'
+            | _ ↦ λ _ rh'. absurd (∥∥₁_elim (safe (returned _) [] (first_mir, starts_first, rh')) ⊥_prop (λ it.
+                let (_, eqv) = shows_returned_is_u8 it.2 in cc only eqv))
+            ] vr rh
+          | _ ↦ λ _ rh. absurd (∥∥₁_elim (safe (returned _) [] (first_mir, starts_first, rh)) ⊥_prop (λ it.
+              let (_, eqv) = shows_returned_is_u8 it.2 in cc only eqv))
+          ] ret_r.val_rel reached_h in
+        (ret_r.ret_word, st_ex,
+         subst (λ v. CleanPlus program (running [ now.thread ] world) (halted (returned v) []))
+           eq_u8 (cp_cons s1 (cp_one s2)))
+
+    -- MIR step accumulator inside one round of `WholeSimulation`.
+    data MirAcc (origin : State proc) (start_mir : MirState) (now : State proc) (world : World) : Type 0 where
+      acc_zero : now.steps ≡ origin.steps → start_mir ≡ running [ now.thread ] world
+          → MirAcc origin start_mir now world
+      acc_plus : CleanPlus program start_mir (running [ now.thread ] world)
+          → MirAcc origin start_mir now world
+
+    acc_after_instr : {origin now : State proc} {start_mir : MirState} {world : World} {cpu' : Cpu WasmRegisters}
+        → MirAcc origin start_mir now world
+        → MirAcc origin start_mir (after_instruction proc setting now cpu') world
+    acc_after_instr (acc_zero eq_s eq_m) = acc_zero eq_s eq_m
+    acc_after_instr (acc_plus p) = acc_plus p
+
+    acc_snoc : {origin now now' : State proc} {start_mir : MirState} {world world' : World}
+        → MirAcc origin start_mir now world
+        → CleanStep program (running [ now.thread ] world) (running [ now'.thread ] world')
+        → MirAcc origin start_mir now' world'
+    acc_snoc (acc_zero _ eq_m) s = acc_plus (subst (λ a. CleanPlus program a _) (sym eq_m) (cp_one s))
+    acc_snoc (acc_plus p) s = acc_plus (clean_plus_snoc p s)
+
+    acc_to_steps : {origin now : State proc} {start_mir : MirState} {world : World}
+        → MirAcc origin start_mir now world
+        → CleanSteps program start_mir (running [ now.thread ] world)
+    acc_to_steps (acc_zero _ eq_m) = subst (λ a. CleanSteps program a _) (sym eq_m) (cs_nil _)
+    acc_to_steps (acc_plus p) = clean_plus_to_steps p
+
+    acc_snoc_plus : {origin now : State proc} {start_mir end_mir : MirState} {world : World}
+        → MirAcc origin start_mir now world
+        → CleanPlus program (running [ now.thread ] world) end_mir
+        → CleanPlus program start_mir end_mir
+    acc_snoc_plus {end_mir} (acc_zero _ eq_m) p = subst (λ a. CleanPlus program a end_mir) (sym eq_m) p
+    acc_snoc_plus (acc_plus p1) p2 = clean_plus_append p1 (clean_plus_to_steps p2)
+
+    -- Parked result of draining all leading MIR/assumption steps of a `Reaches` tree until
+    -- either `by_instruction` (ready for a `WStep`), `arrives (inr ...)` (next round), or halt.
+    data Drained (origin : State proc) (start_mir : MirState) (w : WState closed_host) : Type 0 where
+      dr_instr : (now' : State proc) (world' : World)
+          → MirAcc origin start_mir now' world'
+          → to_wstate now'.cpu ≡ w
+          → BridgeWorld now' world'
+          → (may_run : WasmMayRun m_wasm setting.image (plain_rights proc setting now') now'.cpu)
+          → (cont : (cpu' : Cpu WasmRegisters)
+              → WasmStep m_wasm setting.image (plain_rights proc setting now') now'.cpu cpu'
+              → Reaches proc setting (RoundGoal origin) (after_instruction proc setting now' cpu'))
+          → Drained origin start_mir w
+      dr_halted : (o : Outcome) (mir_h : MirState)
+          → mir_h ≡ halted o []
+          → Shows mir_h (wasm_status w.status) []
+          → ¬ (w.status ≡ w_running)
+          → CleanPlus program start_mir mir_h
+          → Drained origin start_mir w
+      dr_round : (now' : State proc) (world' : World)
+          → CleanPlus program start_mir (running [ now'.thread ] world')
+          → to_wstate now'.cpu ≡ w
+          → BridgeWorld now' world'
+          → whole.Invariant now'
+          → Drained origin start_mir w
+
+    -- Structural drain of any `Reaches proc setting (RoundGoal origin) now` tree.
+    drain : {origin now : State proc} {start_mir : MirState} {world : World} {w : WState closed_host}
+        → (r : Reaches proc setting (RoundGoal origin) now)
+        → BridgeWorld now world
+        → MirAcc origin start_mir now world
+        → to_wstate now.cpu ≡ w
+        → Drained origin start_mir w
+    drain {origin} {now} {world} {w} (arrives (inl ex)) bw acc eq_w =
+        let (code, st_ex, plus_h) = main_exit_to_halted bw ex in
+        let st_ex_w : w.status ≡ w_exited (code % 256) = sym (ap (λ s. s.status) eq_w) ∙ st_ex in
+        let shows_h : Shows (halted (returned (int u8 (pos (code % 256)))) []) (wasm_status w.status) [] =
+          subst (λ ws. Shows (halted (returned (int u8 (pos (code % 256)))) []) (wasm_status ws) [])
+            (sym st_ex_w) has_returned in
+        dr_halted (returned (int u8 (pos (code % 256)))) _ refl shows_h (λ run_eq. cc only (st_ex_w, run_eq))
+          (acc_snoc_plus acc plus_h)
+    drain {now} {world} {w} (arrives (inr (both_moved, inv))) bw (acc_zero eq_s _) _ =
+        absurd (omega (eq_s, both_moved.0))
+    drain {now} {world} {w} (arrives (inr (_, inv))) bw (acc_plus plus) eq_w =
+        dr_round now world plus eq_w bw inv
+    drain (faults hf) bw _ _ = absurd (contradict_fault_thread bw.trace_nil bw.sleepers_nil bw.reached hf)
+    drain {now} {world} {w} (panics is_at is_p) bw acc eq_w =
+        let pc1 : proc.program_counter now.cpu.registers ≡ 1 = sym (grind_qf only is_at) in
+        let st_tr : now.cpu.registers.status ≡ w_trapped = pc_panic_status now.cpu.registers pc1 in
+        let st_tr_w : w.status ≡ w_trapped = sym (ap (λ s. s.status) eq_w) ∙ st_tr in
+        let s_p = panic_to_halted bw.trace_nil bw.sleepers_nil is_p in
+        let shows_p : Shows (halted (aborted user_abort) []) (wasm_status w.status) [] =
+          subst (λ ws. Shows (halted (aborted user_abort) []) (wasm_status ws) []) (sym st_tr_w) has_aborted in
+        dr_halted (aborted user_abort) _ refl shows_p (λ run_eq. cc only (st_tr_w, run_eq))
+          (acc_snoc_plus acc (cp_one s_p))
+    drain {now} {world} {w} (aborts is_at why) bw acc eq_w =
+        let pc2 : proc.program_counter now.cpu.registers ≡ 2 = sym (grind_qf only is_at) in
+        let st_ov : now.cpu.registers.status ≡ w_overflowed = pc_overflow_status now.cpu.registers pc2 in
+        let st_ov_w : w.status ≡ w_overflowed = sym (ap (λ s. s.status) eq_w) ∙ st_ov in
+        let (k, sf, s_o) = overflow_to_halted bw.trace_nil bw.sleepers_nil why in
+        let shows_o : Shows (halted (aborted k) []) (wasm_status w.status) [] =
+          subst (λ ws. Shows (halted (aborted k) []) (wasm_status ws) []) (sym st_ov_w)
+            (subst (λ st. Shows (halted (aborted k) []) st []) sf has_aborted) in
+        dr_halted (aborted k) _ refl shows_o (λ run_eq. cc only (st_ov_w, run_eq))
+          (acc_snoc_plus acc (cp_one s_o))
+    drain {now} (assumes next) bw acc eq_w =
+        drain (next (mk_valid now bw.zero_mem bw.bytes_lt)) bw acc eq_w
+    drain {now} {world} (by_instruction may_run next) bw acc eq_w =
+        dr_instr now world acc eq_w bw may_run next
+    drain (by_cache _ is_word _ _ _ _) _ _ _ = absurd (grind_qf only is_word)
+    drain {now} {world} (by_step {thread = th'} mv next) bw acc eq_w =
+        let cs = clean_by_thread_step bw.sleepers_nil mv in
+        let bw' : BridgeWorld (after_step proc setting now th' now.memory) world = record {
+          mem_eq = bw.mem_eq;
+          trace_nil = bw.trace_nil;
+          sleepers_nil = bw.sleepers_nil;
+          zero_mem = bw.zero_mem;
+          bytes_lt = bw.bytes_lt;
+          mem_bounds = bw.mem_bounds;
+          reached = steps_append bw.reached (first_step cs.step (no_steps _));
+        } in
+        drain next bw' (acc_snoc acc cs) eq_w
+    drain {now} {world} (by_memory {o} {next = onward} {callers} is_at choice is_local possible next) bw acc eq_w =
+        let (ans, mem', world', eq_perf, meq', tr', sl', zm', cs) =
+          step_local_memory bw is_at choice is_local possible in
+        let now' = record (after_step proc setting now (resumed (onward ans) callers) mem') {
+          touched = RattleFunction.Operations.touched_after (RattleMachine.World.plain_access o ans) now.touched;
+        } in
+        let bw' : BridgeWorld now' world' = record {
+          mem_eq = meq';
+          trace_nil = tr';
+          sleepers_nil = sl';
+          zero_mem = zm';
+          bytes_lt = bw.bytes_lt;
+          mem_bounds = bw.mem_bounds;
+          reached = steps_append bw.reached (first_step cs.step (no_steps _));
+        } in
+        drain (next 0 ans mem' eq_perf) bw' (acc_snoc acc cs) eq_w
+    drain {now} {world} (by_finding {address} {next = onward} finds in_sync next) bw acc eq_w =
+        let (prov, cs, is_pub) = step_finding bw finds in
+        let synced : RattleFunction.Simulation.Synchronizes proc setting now (record now { touched = [] }) =
+          synchronizes (mk_may_become_refl now.memory now.cpu.bytes) no_updates in_sync
+            (mk_valid now bw.zero_mem bw.bytes_lt) in
+        let later = record now { touched = [] } in
+        let now' = after_step proc setting later
+          (onward (record { address = address; provenance = prov })) later.memory in
+        let bw' : BridgeWorld now' world = record {
+          mem_eq = bw.mem_eq;
+          trace_nil = bw.trace_nil;
+          sleepers_nil = bw.sleepers_nil;
+          zero_mem = bw.zero_mem;
+          bytes_lt = bw.bytes_lt;
+          mem_bounds = bw.mem_bounds;
+          reached = steps_append bw.reached (first_step cs.step (no_steps _));
+        } in
+        drain (next later prov synced is_pub) bw' (acc_snoc acc cs) eq_w
+    drain (by_atomic is_at _ _ _) bw _ _ = absurd (contradict_atomic bw is_at)
+    drain (by_routine _ is_r is_c _) _ _ _ = absurd (contradict_routine is_r is_c)
+
+    -- Wait: check `drain_fresh` starting from `whole.is_kept origin inv` (where `now.instructions = origin.instructions`!).
+    -- Inside a fresh round (0 Wasm instructions taken yet), `dr_round` is IMPOSSIBLE (`both_moved.1`!).
+    -- Let's carry `no_instr : origin.instructions ≡ now.instructions` directly in `drain_fresh`!
+    data FreshParked (origin : State proc) (start_mir : MirState) (w : WState closed_host) : Type 0 where
+      fp_instr : (now' : State proc) (world' : World)
+          → MirAcc origin start_mir now' world'
+          → to_wstate now'.cpu ≡ w
+          → BridgeWorld now' world'
+          → (may_run : WasmMayRun m_wasm setting.image (plain_rights proc setting now') now'.cpu)
+          → (cont : (cpu' : Cpu WasmRegisters)
+              → WasmStep m_wasm setting.image (plain_rights proc setting now') now'.cpu cpu'
+              → Reaches proc setting (RoundGoal origin) (after_instruction proc setting now' cpu'))
+          → FreshParked origin start_mir w
+      fp_halted : (o : Outcome) (mir_h : MirState)
+          → mir_h ≡ halted o []
+          → Shows mir_h (wasm_status w.status) []
+          → ¬ (w.status ≡ w_running)
+          → CleanPlus program start_mir mir_h
+          → FreshParked origin start_mir w
+
+    -- Notice: if `drain` starts at `now` with `now.instructions ≡ origin.instructions`, every non-`by_instruction`
+    -- step preserves `now.instructions`, so `arrives (inr (both_moved, _))` is impossible!
+    drain_fresh : {origin now : State proc} {start_mir : MirState} {world : World} {w : WState closed_host}
+        → (r : Reaches proc setting (RoundGoal origin) now)
+        → now.instructions ≡ origin.instructions
+        → BridgeWorld now world
+        → MirAcc origin start_mir now world
+        → to_wstate now.cpu ≡ w
+        → FreshParked origin start_mir w
+    drain_fresh {origin} {now} {world} {w} (arrives (inl ex)) _ bw acc eq_w =
+        let (code, st_ex, plus_h) = main_exit_to_halted bw ex in
+        let st_ex_w : w.status ≡ w_exited (code % 256) = sym (ap (λ s. s.status) eq_w) ∙ st_ex in
+        let shows_h : Shows (halted (returned (int u8 (pos (code % 256)))) []) (wasm_status w.status) [] =
+          subst (λ ws. Shows (halted (returned (int u8 (pos (code % 256)))) []) (wasm_status ws) [])
+            (sym st_ex_w) has_returned in
+        fp_halted (returned (int u8 (pos (code % 256)))) _ refl shows_h (λ run_eq. cc only (st_ex_w, run_eq))
+          (acc_snoc_plus acc plus_h)
+    drain_fresh (arrives (inr (both_moved, _))) eq_i _ _ _ = absurd (omega (eq_i, both_moved.1))
+    drain_fresh (faults hf) _ bw _ _ = absurd (contradict_fault_thread bw.trace_nil bw.sleepers_nil bw.reached hf)
+    drain_fresh {now} {world} {w} (panics is_at is_p) _ bw acc eq_w =
+        let pc1 : proc.program_counter now.cpu.registers ≡ 1 = sym (grind_qf only is_at) in
+        let st_tr : now.cpu.registers.status ≡ w_trapped = pc_panic_status now.cpu.registers pc1 in
+        let st_tr_w : w.status ≡ w_trapped = sym (ap (λ s. s.status) eq_w) ∙ st_tr in
+        let s_p = panic_to_halted bw.trace_nil bw.sleepers_nil is_p in
+        let shows_p : Shows (halted (aborted user_abort) []) (wasm_status w.status) [] =
+          subst (λ ws. Shows (halted (aborted user_abort) []) (wasm_status ws) []) (sym st_tr_w) has_aborted in
+        fp_halted (aborted user_abort) _ refl shows_p (λ run_eq. cc only (st_tr_w, run_eq))
+          (acc_snoc_plus acc (cp_one s_p))
+    drain_fresh {now} {world} {w} (aborts is_at why) _ bw acc eq_w =
+        let pc2 : proc.program_counter now.cpu.registers ≡ 2 = sym (grind_qf only is_at) in
+        let st_ov : now.cpu.registers.status ≡ w_overflowed = pc_overflow_status now.cpu.registers pc2 in
+        let st_ov_w : w.status ≡ w_overflowed = sym (ap (λ s. s.status) eq_w) ∙ st_ov in
+        let (k, sf, s_o) = overflow_to_halted bw.trace_nil bw.sleepers_nil why in
+        let shows_o : Shows (halted (aborted k) []) (wasm_status w.status) [] =
+          subst (λ ws. Shows (halted (aborted k) []) (wasm_status ws) []) (sym st_ov_w)
+            (subst (λ st. Shows (halted (aborted k) []) st []) sf has_aborted) in
+        fp_halted (aborted k) _ refl shows_o (λ run_eq. cc only (st_ov_w, run_eq))
+          (acc_snoc_plus acc (cp_one s_o))
+    drain_fresh {now} (assumes next) eq_i bw acc eq_w =
+        drain_fresh (next (mk_valid now bw.zero_mem bw.bytes_lt)) eq_i bw acc eq_w
+    drain_fresh {now} {world} (by_instruction may_run next) _ bw acc eq_w =
+        fp_instr now world acc eq_w bw may_run next
+    drain_fresh (by_cache _ is_word _ _ _ _) _ _ _ _ = absurd (grind_qf only is_word)
+    drain_fresh {now} {world} (by_step {thread = th'} mv next) eq_i bw acc eq_w =
+        let cs = clean_by_thread_step bw.sleepers_nil mv in
+        let bw' : BridgeWorld (after_step proc setting now th' now.memory) world = record {
+          mem_eq = bw.mem_eq; trace_nil = bw.trace_nil; sleepers_nil = bw.sleepers_nil;
+          zero_mem = bw.zero_mem; bytes_lt = bw.bytes_lt; mem_bounds = bw.mem_bounds;
+          reached = steps_append bw.reached (first_step cs.step (no_steps _));
+        } in
+        drain_fresh next eq_i bw' (acc_snoc acc cs) eq_w
+    drain_fresh {now} {world} (by_memory {o} {next = onward} {callers} is_at choice is_local possible next) eq_i bw acc eq_w =
+        let (ans, mem', world', eq_perf, meq', tr', sl', zm', cs) =
+          step_local_memory bw is_at choice is_local possible in
+        let now' = record (after_step proc setting now (resumed (onward ans) callers) mem') {
+          touched = RattleFunction.Operations.touched_after (RattleMachine.World.plain_access o ans) now.touched;
+        } in
+        let bw' : BridgeWorld now' world' = record {
+          mem_eq = meq'; trace_nil = tr'; sleepers_nil = sl';
+          zero_mem = zm'; bytes_lt = bw.bytes_lt; mem_bounds = bw.mem_bounds;
+          reached = steps_append bw.reached (first_step cs.step (no_steps _));
+        } in
+        drain_fresh (next 0 ans mem' eq_perf) eq_i bw' (acc_snoc acc cs) eq_w
+    drain_fresh {now} {world} (by_finding {address} {next = onward} finds in_sync next) eq_i bw acc eq_w =
+        let (prov, cs, is_pub) = step_finding bw finds in
+        let synced = synchronizes (mk_may_become_refl now.memory now.cpu.bytes) no_updates in_sync
+          (mk_valid now bw.zero_mem bw.bytes_lt) in
+        let later = record now { touched = [] } in
+        let now' = after_step proc setting later
+          (onward (record { address = address; provenance = prov })) later.memory in
+        let bw' : BridgeWorld now' world = record {
+          mem_eq = bw.mem_eq; trace_nil = bw.trace_nil; sleepers_nil = bw.sleepers_nil;
+          zero_mem = bw.zero_mem; bytes_lt = bw.bytes_lt; mem_bounds = bw.mem_bounds;
+          reached = steps_append bw.reached (first_step cs.step (no_steps _));
+        } in
+        drain_fresh (next later prov synced is_pub) eq_i bw' (acc_snoc acc cs) eq_w
+    drain_fresh (by_atomic is_at _ _ _) _ bw _ _ = absurd (contradict_atomic bw is_at)
+    drain_fresh (by_routine _ is_r is_c _) _ _ _ _ = absurd (contradict_routine is_r is_c)
+
+    -- =========================================================================
+    -- 4. `is_defined`, `preserves_mem`, `is_explained` (arbitrary `WReachable`)
+    -- =========================================================================
+
+    wstep_status_running : {a b : WState closed_host} → WStep m_wasm closed_host a b → a.status ≡ w_running
+    wstep_status_running (RattleWasmModel.Semantics.step_unreachable sr _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_nop sr _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_i32_const sr _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_i64_const sr _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_drop sr _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_select sr _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_local_get sr _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_local_set sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_local_tee sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_i32_eqz sr _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_i32_binop sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_i32_div_trap sr _ _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_numeric sr _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_numeric_trap sr _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_i64_binop sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_wrap sr _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_extend_u sr _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_extend_s sr _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_load_i32 sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_load_i32_trap sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_load8_u sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_load_i64 sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_store_i32 sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_store_i32_trap sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_store8 sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_store_i64 sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_memory_size sr _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_memory_grow_ok sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_memory_grow_fail sr _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_block sr _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_loop sr _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_if sr _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_end_label sr _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_br_block sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_br_loop sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_br_if_false sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_br_if_true_block sr _ _ _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_br_if_true_loop sr _ _ _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_call_defined sr _ _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_call_import sr _ _ _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_stack_overflow sr _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_return_inner sr _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_return_main sr _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_end_frame_inner sr _ _ _ _) = sr
+    wstep_status_running (RattleWasmModel.Semantics.step_end_frame_main sr _ _ _ _) = sr
+
+    data ParkedState (w : WState closed_host) : Type 0 where
+      ps_instr : (origin now : State proc) (world : World) (anchor : MirState)
+          → CleanSteps program first_mir anchor
+          → MirAcc origin anchor now world
+          → to_wstate now.cpu ≡ w
+          → BridgeWorld now world
+          → (may_run : WasmMayRun m_wasm setting.image (plain_rights proc setting now) now.cpu)
+          → (cont : (cpu' : Cpu WasmRegisters)
+              → WasmStep m_wasm setting.image (plain_rights proc setting now) now.cpu cpu'
+              → Reaches proc setting (RoundGoal origin) (after_instruction proc setting now cpu'))
+          → ParkedState w
+      ps_halted : (o : Outcome) (mir_h : MirState)
+          → CleanSteps program first_mir mir_h
+          → mir_h ≡ halted o []
+          → Shows mir_h (wasm_status w.status) []
+          → ¬ (w.status ≡ w_running)
+          → ParkedState w
+
+    fresh_to_parked : {origin : State proc} {anchor : MirState} {w : WState closed_host}
+        → CleanSteps program first_mir anchor
+        → FreshParked origin anchor w
+        → ParkedState w
+    fresh_to_parked {origin} {anchor} cs_a (fp_instr now' world' acc eq_w bw may_run cont) =
+        ps_instr origin now' world' anchor cs_a acc eq_w bw may_run cont
+    fresh_to_parked cs_a (fp_halted o mir_h eq_h sh nr plus_h) =
+        ps_halted o mir_h (clean_steps_append cs_a (clean_plus_to_steps plus_h)) eq_h sh nr
+
+    init_bw : BridgeWorld start_state empty_world
+    init_bw = record {
+      mem_eq = refl;
+      trace_nil = refl;
+      sleepers_nil = refl;
+      zero_mem = (λ _ _ bad. absurd (cc only bad), λ _ _ _ bad. absurd (cc only bad));
+      bytes_lt = start_bytes_lt;
+      mem_bounds = subst (WMemInBounds m_wasm) (sym start_to_wstate) start_mem_bounds;
+      reached = clean_steps_to_mir preamble_cs;
+    }
+
+    init_parked : ParkedState start0
+    init_parked =
+        fresh_to_parked {origin = start_state} preamble_cs
+          (drain_fresh {origin = start_state} (whole.is_kept start_state whole.at_start) refl init_bw (acc_zero refl refl) start_to_wstate)
+
+    step_parked : {w w' : WState closed_host}
+        → ParkedState w
+        → WStep m_wasm closed_host w w'
+        → ParkedState w'
+    step_parked (ps_halted _ _ _ _ _ not_run) wstep =
+        absurd (not_run (wstep_status_running wstep))
+    step_parked {w'} (ps_instr origin now world anchor cs_a acc eq_w bw may_run cont) wstep =
+        let wstep_c : WStep m_wasm closed_host (to_wstate now.cpu) w' =
+          subst (λ s. WStep m_wasm closed_host s w') (sym eq_w) wstep in
+        let (step_p, eq_w', _) = lift_wstep {image = setting.image} {rights = plain_rights proc setting now} may_run wstep_c in
+        let cpu' = cpu_of_wstate now.cpu.registers.sp w' in
+        let now' = after_instruction proc setting now cpu' in
+        let bw' : BridgeWorld now' world = record {
+          mem_eq = bw.mem_eq;
+          trace_nil = bw.trace_nil;
+          sleepers_nil = bw.sleepers_nil;
+          zero_mem = bw.zero_mem;
+          bytes_lt = wstep_preserves_bytes_lt_256 bw.bytes_lt wstep_c;
+          mem_bounds = subst (WMemInBounds m_wasm) (sym eq_w') (wstep_preserves_mem m_wasm closed_host _ _ bw.mem_bounds wstep_c);
+          reached = bw.reached;
+        } in
+        elim (drain (cont cpu' step_p) bw' (acc_after_instr acc) eq_w') [
+          dr_instr now2 world2 acc2 eq_w2 bw2 mr2 cont2 ↦
+            ps_instr origin now2 world2 anchor cs_a acc2 eq_w2 bw2 mr2 cont2
+        | dr_halted o mir_h eq_h sh nr plus_h ↦
+            ps_halted o mir_h (clean_steps_append cs_a (clean_plus_to_steps plus_h)) eq_h sh nr
+        | dr_round now2 world2 plus2 eq_w2 bw2 inv2 ↦
+            let cs_next = clean_steps_append cs_a (clean_plus_to_steps plus2) in
+            fresh_to_parked {origin = now2} cs_next
+              (drain_fresh {origin = now2} (whole.is_kept now2 inv2) refl bw2 (acc_zero refl refl) eq_w2)
+        ]
+
+    reach_parked : (now : WState closed_host) → WReachable m_wasm closed_host start0 now → ParkedState now
+    reach_parked _ wreach_refl = init_parked
+    reach_parked _ (wreach_step prev wstep) = step_parked (reach_parked _ prev) wstep
+
+    reach_mem : (now : WState closed_host) → WReachable m_wasm closed_host start0 now → WMemInBounds m_wasm now
+    reach_mem _ wreach_refl = start_mem_bounds
+    reach_mem _ (wreach_step prev wstep) = wstep_preserves_mem m_wasm closed_host _ _ (reach_mem _ prev) wstep
+
+    parked_no_stuck : {w : WState closed_host} → ParkedState w → ¬ (w.status ≡ RattleWasmModel.Semantics.w_stuck)
+    parked_no_stuck {w} (ps_instr _ _ _ _ _ _ eq_w _ may_run _) is_st =
+        let sr : w.status ≡ w_running = sym (ap (λ s. s.status) eq_w) ∙ may_run.0 in
+        cc only (sr, is_st)
+    parked_no_stuck {w} (ps_halted o mir_h _ eq_h sh _) is_st =
+        no_crash_shows sh (ap wasm_status is_st)
+      where
+        no_crash_shows : {s : MirState} {st : Status} {sh : List Event} → Shows s st sh → st ≡ RattleBehavior.Behavior.crashed → ⊥
+        no_crash_shows is_running eq = cc only eq
+        no_crash_shows has_returned eq = cc only eq
+        no_crash_shows (has_aborted {kind}) eq = elim kind as (λ k. RattleBehavior.Behavior.status_for k ≡ RattleBehavior.Behavior.crashed → ⊥) [
+            user_abort ↦ λ b. cc only b
+          | stack_overflow ↦ λ b. cc only b
+          | RattleLanguage.Syntax.heap_overflow ↦ λ b. cc only b
+          | RattleLanguage.Syntax.type_overflow ↦ λ b. cc only b
+          | table_overflow ↦ λ b. cc only b
+          ] eq
+        no_crash_shows (RattleBehavior.Behavior.is_deadlocked _) eq = cc only eq
+        no_crash_shows (RattleBehavior.Behavior.has_exited _ _ _ _) eq = cc only eq
+
+    parked_explains : {w : WState closed_host} → ParkedState w
+        → (mir : MirState) × CleanSteps program first_mir mir
+          × Shows mir (wasm_status w.status) [] × (trace_of mir ≡ [])
+    parked_explains {w} (ps_instr _ now world anchor cs_a acc eq_w bw may_run _) =
+        let sr : w.status ≡ w_running = sym (ap (λ s. s.status) eq_w) ∙ may_run.0 in
+        let sh : Shows (running [ now.thread ] world) (wasm_status w.status) [] =
+          subst (λ ws. Shows (running [ now.thread ] world) (wasm_status ws) []) (sym sr)
+            (subst (λ tr. Shows (running [ now.thread ] world) RattleBehavior.Behavior.running (RattleDenotation.Platform.calls_in tr))
+              bw.trace_nil is_running) in
+        (running [ now.thread ] world, clean_steps_append cs_a (acc_to_steps acc), sh, bw.trace_nil)
+    parked_explains (ps_halted _ mir_h cs_h eq_h sh _) =
+        (mir_h, cs_h, sh, ap trace_of eq_h)
+
+    -- =========================================================================
+    -- 5. `is_allowed`: structurally terminating `WRun` → fair MIR `CleanStream`
+    -- =========================================================================
+
+    mod _ (wrun : WRun m_wasm closed_host start0) where
+
+      -- Each milestone sits at a concrete Wasm tick `t` and MIR state `mir`, already
+      -- pre-drained via `drain_fresh` so `rm_instr` guarantees `(wrun.state t).status ≡ w_running`.
+      data RoundMilestone (t : ℕ) (mir : MirState) : Type 0 where
+        rm_instr : (origin now : State proc) (world : World)
+            → Shows mir RattleBehavior.Behavior.running []
+            → trace_of mir ≡ []
+            → MirAcc origin mir now world
+            → to_wstate now.cpu ≡ wrun.state t
+            → BridgeWorld now world
+            → (may_run : WasmMayRun m_wasm setting.image (plain_rights proc setting now) now.cpu)
+            → (cont : (cpu' : Cpu WasmRegisters)
+                → WasmStep m_wasm setting.image (plain_rights proc setting now) now.cpu cpu'
+                → Reaches proc setting (RoundGoal origin) (after_instruction proc setting now cpu'))
+            → RoundMilestone t mir
+        rm_halted : (o : Outcome)
+            → mir ≡ halted o []
+            → Shows mir (wasm_status (wrun.state t).status) []
+            → ¬ ((wrun.state t).status ≡ w_running)
+            → RoundMilestone t mir
+
+      -- Result of completing one full `Reaches` round (or one halted stutter) from `t0` to `t_next`:
+      -- strictly advances Wasm time (`t0 < t_next`), emits ≥1 clean MIR step (`CleanPlus`),
+      -- and explains every Wasm tick `k` in `[t0, t_next)` using `mir0`.
+      record RoundStep (t0 : ℕ) (mir0 : MirState) : Type 0 where
+        t_next : ℕ
+        mir_next : MirState
+        tick_lt : t0 < t_next
+        plus : CleanPlus program mir0 mir_next
+        next_ms : RoundMilestone t_next mir_next
+        explains_between : (k : ℕ) → t0 ≤ k → k < t_next
+            → Shows mir0 (wasm_status (wrun.state k).status) [] × (trace_of mir0 ≡ [])
+
+      -- Structural walk of a `Reaches` tree AFTER at least one Wasm instruction has been taken (`t0 < t`).
+      walk_after : {origin now : State proc} {mir0 : MirState} {world : World}
+          (t0 t : ℕ)
+          → t0 < t
+          → ((k : ℕ) → t0 ≤ k → k < t → Shows mir0 (wasm_status (wrun.state k).status) [] × (trace_of mir0 ≡ []))
+          → Shows mir0 RattleBehavior.Behavior.running []
+          → trace_of mir0 ≡ []
+          → BridgeWorld now world
+          → MirAcc origin mir0 now world
+          → to_wstate now.cpu ≡ wrun.state t
+          → (r : Reaches proc setting (RoundGoal origin) now)
+          → RoundStep t0 mir0
+      walk_after {origin} {now} {mir0} {world} t0 t lt_t exp_so_far _ _ bw acc eq_w (arrives (inr (both_moved, inv))) =
+          elim acc [
+            acc_zero eq_s _ ↦ absurd (omega (eq_s, both_moved.0))
+          | acc_plus plus ↦
+              let sh_next : Shows (running [ now.thread ] world) RattleBehavior.Behavior.running [] =
+                subst (λ tr. Shows (running [ now.thread ] world) RattleBehavior.Behavior.running (RattleDenotation.Platform.calls_in tr))
+                  bw.trace_nil is_running in
+              elim (drain_fresh {origin = now} (whole.is_kept now inv) refl bw (acc_zero refl refl) eq_w) [
+                fp_instr now' world' acc' eq_w' bw' mr' cont' ↦ record {
+                  t_next = t;
+                  mir_next = running [ now.thread ] world;
+                  tick_lt = lt_t;
+                  plus = plus;
+                  next_ms = rm_instr now now' world' sh_next bw.trace_nil acc' eq_w' bw' mr' cont';
+                  explains_between = exp_so_far;
+                }
+              | fp_halted o mir_h eq_h sh_h not_run plus_h ↦ record {
+                  t_next = t;
+                  mir_next = mir_h;
+                  tick_lt = lt_t;
+                  plus = clean_plus_append plus (clean_plus_to_steps plus_h);
+                  next_ms = rm_halted o eq_h sh_h not_run;
+                  explains_between = exp_so_far;
+                }
+              ]
+          ]
+      walk_after {now} {mir0} {world} t0 t lt_t exp_so_far _ _ bw acc eq_w (arrives (inl ex)) =
+          let (code, st_ex, plus_h) = main_exit_to_halted bw ex in
+          let st_ex_w : (wrun.state t).status ≡ w_exited (code % 256) = sym (ap (λ s. s.status) eq_w) ∙ st_ex in
+          let not_run : ¬ ((wrun.state t).status ≡ w_running) = λ r. cc only (st_ex_w, r) in
+          let shows_h : Shows (halted (returned (int u8 (pos (code % 256)))) []) (wasm_status (wrun.state t).status) [] =
+            subst (λ ws. Shows (halted (returned (int u8 (pos (code % 256)))) []) (wasm_status ws) []) (sym st_ex_w) has_returned in
+          record {
+            t_next = t;
+            mir_next = halted (returned (int u8 (pos (code % 256)))) [];
+            tick_lt = lt_t;
+            plus = acc_snoc_plus acc plus_h;
+            next_ms = rm_halted (returned (int u8 (pos (code % 256)))) refl shows_h not_run;
+            explains_between = exp_so_far;
+          }
+      walk_after _ _ _ _ _ _ bw _ _ (faults hf) =
+          absurd (contradict_fault_thread bw.trace_nil bw.sleepers_nil bw.reached hf)
+      walk_after {now} {mir0} {world} t0 t lt_t exp_so_far _ _ bw acc eq_w (panics is_at is_p) =
+          let pc1 : proc.program_counter now.cpu.registers ≡ 1 = sym (grind_qf only is_at) in
+          let st_tr : now.cpu.registers.status ≡ w_trapped = pc_panic_status now.cpu.registers pc1 in
+          let st_tr_w : (wrun.state t).status ≡ w_trapped = sym (ap (λ s. s.status) eq_w) ∙ st_tr in
+          let not_run : ¬ ((wrun.state t).status ≡ w_running) = λ r. cc only (st_tr_w, r) in
+          let s_p = panic_to_halted bw.trace_nil bw.sleepers_nil is_p in
+          let shows_p : Shows (halted (aborted user_abort) []) (wasm_status (wrun.state t).status) [] =
+            subst (λ ws. Shows (halted (aborted user_abort) []) (wasm_status ws) []) (sym st_tr_w) has_aborted in
+          record {
+            t_next = t;
+            mir_next = halted (aborted user_abort) [];
+            tick_lt = lt_t;
+            plus = acc_snoc_plus acc (cp_one s_p);
+            next_ms = rm_halted (aborted user_abort) refl shows_p not_run;
+            explains_between = exp_so_far;
+          }
+      walk_after {now} {mir0} {world} t0 t lt_t exp_so_far _ _ bw acc eq_w (aborts is_at why) =
+          let pc2 : proc.program_counter now.cpu.registers ≡ 2 = sym (grind_qf only is_at) in
+          let st_ov : now.cpu.registers.status ≡ w_overflowed = pc_overflow_status now.cpu.registers pc2 in
+          let st_ov_w : (wrun.state t).status ≡ w_overflowed = sym (ap (λ s. s.status) eq_w) ∙ st_ov in
+          let not_run : ¬ ((wrun.state t).status ≡ w_running) = λ r. cc only (st_ov_w, r) in
+          let (k, sf, s_o) = overflow_to_halted bw.trace_nil bw.sleepers_nil why in
+          let shows_o : Shows (halted (aborted k) []) (wasm_status (wrun.state t).status) [] =
+            subst (λ ws. Shows (halted (aborted k) []) (wasm_status ws) []) (sym st_ov_w)
+              (subst (λ st. Shows (halted (aborted k) []) st []) sf has_aborted) in
+          record {
+            t_next = t;
+            mir_next = halted (aborted k) [];
+            tick_lt = lt_t;
+            plus = acc_snoc_plus acc (cp_one s_o);
+            next_ms = rm_halted (aborted k) refl shows_o not_run;
+            explains_between = exp_so_far;
+          }
+      walk_after {now} t0 t lt_t exp_so_far sh_run tr0 bw acc eq_w (assumes next) =
+          walk_after t0 t lt_t exp_so_far sh_run tr0 bw acc eq_w
+            (next (mk_valid now bw.zero_mem bw.bytes_lt))
+      walk_after {now} {mir0} {world} t0 t lt_t exp_so_far sh_run tr0 bw acc eq_w (by_instruction may_run next) =
+          let sr_w : (wrun.state t).status ≡ w_running = sym (ap (λ s. s.status) eq_w) ∙ may_run.0 in
+          elim (wrun.steps t) [
+            inr (not_run, _) ↦ absurd (not_run sr_w)
+          | inl wstep ↦
+              let wstep_c : WStep m_wasm closed_host (to_wstate now.cpu) (wrun.state (suc t)) =
+                subst (λ s. WStep m_wasm closed_host s (wrun.state (suc t))) (sym eq_w) wstep in
+              let (step_p, eq_w', _) = lift_wstep {image = setting.image} {rights = plain_rights proc setting now} may_run wstep_c in
+              let cpu' = cpu_of_wstate now.cpu.registers.sp (wrun.state (suc t)) in
+              let now' = after_instruction proc setting now cpu' in
+              let bw' : BridgeWorld now' world = record {
+                mem_eq = bw.mem_eq; trace_nil = bw.trace_nil; sleepers_nil = bw.sleepers_nil;
+                zero_mem = bw.zero_mem;
+                bytes_lt = wstep_preserves_bytes_lt_256 bw.bytes_lt wstep_c;
+                mem_bounds = subst (WMemInBounds m_wasm) (sym eq_w') (wstep_preserves_mem m_wasm closed_host _ _ bw.mem_bounds wstep_c);
+                reached = bw.reached;
+              } in
+              let exp' : (k : ℕ) → t0 ≤ k → k < suc t → Shows mir0 (wasm_status (wrun.state k).status) [] × (trace_of mir0 ≡ []) =
+                λ k lo hi.
+                  let cs : (k ≡ t) ⊎ (k < t) = omega in
+                  elim cs [
+                    inl eq_k ↦
+                      let sr_k : (wrun.state k).status ≡ w_running = ap (λ n. (wrun.state n).status) eq_k ∙ sr_w in
+                      (subst (λ ws. Shows mir0 (wasm_status ws) []) (sym sr_k) sh_run, tr0)
+                  | inr lt_k ↦ exp_so_far k lo lt_k
+                  ] in
+              walk_after t0 (suc t) (omega lt_t) exp' sh_run tr0 bw' (acc_after_instr acc) eq_w' (next cpu' step_p)
+          ]
+      walk_after _ _ _ _ _ _ _ _ _ (by_cache _ is_word _ _ _ _) = absurd (grind_qf only is_word)
+      walk_after {now} {world} t0 t lt_t exp_so_far sh_run tr0 bw acc eq_w (by_step {thread = th'} mv next) =
+          let cs = clean_by_thread_step bw.sleepers_nil mv in
+          let bw' : BridgeWorld (after_step proc setting now th' now.memory) world = record {
+            mem_eq = bw.mem_eq; trace_nil = bw.trace_nil; sleepers_nil = bw.sleepers_nil;
+            zero_mem = bw.zero_mem; bytes_lt = bw.bytes_lt; mem_bounds = bw.mem_bounds;
+            reached = steps_append bw.reached (first_step cs.step (no_steps _));
+          } in
+          walk_after t0 t lt_t exp_so_far sh_run tr0 bw' (acc_snoc acc cs) eq_w next
+      walk_after {now} {world} t0 t lt_t exp_so_far sh_run tr0 bw acc eq_w
+          (by_memory {o} {next = onward} {callers} is_at choice is_local possible next) =
+          let (ans, mem', world', eq_perf, meq', tr', sl', zm', cs) =
+            step_local_memory bw is_at choice is_local possible in
+          let now' = record (after_step proc setting now (resumed (onward ans) callers) mem') {
+            touched = RattleFunction.Operations.touched_after (RattleMachine.World.plain_access o ans) now.touched;
+          } in
+          let bw' : BridgeWorld now' world' = record {
+            mem_eq = meq'; trace_nil = tr'; sleepers_nil = sl';
+            zero_mem = zm'; bytes_lt = bw.bytes_lt; mem_bounds = bw.mem_bounds;
+            reached = steps_append bw.reached (first_step cs.step (no_steps _));
+          } in
+          walk_after t0 t lt_t exp_so_far sh_run tr0 bw' (acc_snoc acc cs) eq_w (next 0 ans mem' eq_perf)
+      walk_after {now} {world} t0 t lt_t exp_so_far sh_run tr0 bw acc eq_w
+          (by_finding {address} {next = onward} finds in_sync next) =
+          let (prov, cs, is_pub) = step_finding bw finds in
+          let synced = synchronizes (mk_may_become_refl now.memory now.cpu.bytes) no_updates in_sync
+            (mk_valid now bw.zero_mem bw.bytes_lt) in
+          let later = record now { touched = [] } in
+          let now' = after_step proc setting later
+            (onward (record { address = address; provenance = prov })) later.memory in
+          let bw' : BridgeWorld now' world = record {
+            mem_eq = bw.mem_eq; trace_nil = bw.trace_nil; sleepers_nil = bw.sleepers_nil;
+            zero_mem = bw.zero_mem; bytes_lt = bw.bytes_lt; mem_bounds = bw.mem_bounds;
+            reached = steps_append bw.reached (first_step cs.step (no_steps _));
+          } in
+          walk_after t0 t lt_t exp_so_far sh_run tr0 bw' (acc_snoc acc cs) eq_w (next later prov synced is_pub)
+      walk_after _ _ _ _ _ _ bw _ _ (by_atomic is_at _ _ _) = absurd (contradict_atomic bw is_at)
+      walk_after _ _ _ _ _ _ _ _ _ (by_routine _ is_r is_c _) = absurd (contradict_routine is_r is_c)
+
+      advance_milestone : {t0 : ℕ} {mir0 : MirState} → RoundMilestone t0 mir0 → RoundStep t0 mir0
+      advance_milestone {t0} {mir0} (rm_instr _ now world sh_run tr0 acc eq_w bw may_run cont) =
+          let sr_w : (wrun.state t0).status ≡ w_running = sym (ap (λ s. s.status) eq_w) ∙ may_run.0 in
+          elim (wrun.steps t0) [
+            inr (not_run, _) ↦ absurd (not_run sr_w)
+          | inl wstep ↦
+              let wstep_c : WStep m_wasm closed_host (to_wstate now.cpu) (wrun.state (suc t0)) =
+                subst (λ s. WStep m_wasm closed_host s (wrun.state (suc t0))) (sym eq_w) wstep in
+              let (step_p, eq_w', _) = lift_wstep {image = setting.image} {rights = plain_rights proc setting now} may_run wstep_c in
+              let cpu' = cpu_of_wstate now.cpu.registers.sp (wrun.state (suc t0)) in
+              let now' = after_instruction proc setting now cpu' in
+              let bw' : BridgeWorld now' world = record {
+                mem_eq = bw.mem_eq; trace_nil = bw.trace_nil; sleepers_nil = bw.sleepers_nil;
+                zero_mem = bw.zero_mem;
+                bytes_lt = wstep_preserves_bytes_lt_256 bw.bytes_lt wstep_c;
+                mem_bounds = subst (WMemInBounds m_wasm) (sym eq_w') (wstep_preserves_mem m_wasm closed_host _ _ bw.mem_bounds wstep_c);
+                reached = bw.reached;
+              } in
+              let exp0 : (k : ℕ) → t0 ≤ k → k < suc t0 → Shows mir0 (wasm_status (wrun.state k).status) [] × (trace_of mir0 ≡ []) =
+                λ k lo hi.
+                  let eq_k : k ≡ t0 = omega in
+                  let sr_k : (wrun.state k).status ≡ w_running = ap (λ n. (wrun.state n).status) eq_k ∙ sr_w in
+                  (subst (λ ws. Shows mir0 (wasm_status ws) []) (sym sr_k) sh_run, tr0) in
+              walk_after t0 (suc t0) omega exp0 sh_run tr0 bw' (acc_after_instr acc) eq_w' (cont cpu' step_p)
+          ]
+      advance_milestone {t0} {mir0} (rm_halted o eq_m sh_h not_run) =
+          elim (wrun.steps t0) [
+            inl wstep ↦ absurd (not_run (wstep_status_running wstep))
+          | inr (_, same_w) ↦
+              let sh_next : Shows mir0 (wasm_status (wrun.state (suc t0)).status) [] =
+                subst (λ s. Shows mir0 (wasm_status s.status) []) (sym same_w) sh_h in
+              let nr_next : ¬ ((wrun.state (suc t0)).status ≡ w_running) =
+                λ r. not_run (ap (λ s. s.status) (sym same_w) ∙ r) in
+              let pause_s : CleanStep program mir0 mir0 =
+                subst (λ s. CleanStep program s s) (sym eq_m) (clean_halted_pause o) in
+              record {
+                t_next = suc t0;
+                mir_next = mir0;
+                tick_lt = omega;
+                plus = cp_one pause_s;
+                next_ms = rm_halted o eq_m sh_next nr_next;
+                explains_between = λ k lo hi.
+                    let eq_k : k ≡ t0 = omega in
+                    (subst (λ n. Shows mir0 (wasm_status (wrun.state n).status) []) (sym eq_k) sh_h,
+                     ap trace_of eq_m);
+              }
+          ]
+
+      record MilestoneNode : Type 0 where
+        tick : ℕ
+        mir : MirState
+        ms : RoundMilestone tick mir
+
+      init_node_of : FreshParked start_state (running [ start_state.thread ] empty_world) (wrun.state 0)
+          → MilestoneNode
+      init_node_of (fp_instr now' world' acc' eq_w' bw' mr' cont') =
+          let sh0 : Shows (running [ start_state.thread ] empty_world) RattleBehavior.Behavior.running [] = is_running in
+          record {
+            tick = 0;
+            mir = running [ start_state.thread ] empty_world;
+            ms = rm_instr start_state now' world' sh0 refl acc' eq_w' bw' mr' cont';
+          }
+      init_node_of (fp_halted _ _ _ _ not_run _) =
+          absurd (not_run (ap (λ s. s.status) wrun.starts ∙ is_start.status_running))
+
+      init_fp : FreshParked start_state (running [ start_state.thread ] empty_world) (wrun.state 0)
+      init_fp =
+          let eq_w0 : to_wstate start_state.cpu ≡ wrun.state 0 = start_to_wstate ∙ sym wrun.starts in
+          drain_fresh {origin = start_state} (whole.is_kept start_state whole.at_start) refl init_bw (acc_zero refl refl) eq_w0
+
+      init_milestone : MilestoneNode
+      init_milestone = init_node_of init_fp
+
+      ms_at : ℕ → MilestoneNode
+      ms_at zero = init_milestone
+      ms_at (suc n) =
+          let cur = ms_at n in
+          let step = advance_milestone cur.ms in
+          record { tick = step.t_next; mir = step.mir_next; ms = step.next_ms }
+
+      ms_tick : ℕ → ℕ
+      ms_tick n = (ms_at n).tick
+
+      ms_tick_zero : ms_tick 0 ≡ 0
+      unfolding ms_tick ms_at init_milestone init_node_of
+      ms_tick_zero =
+          elim init_fp as (λ fp. (init_node_of fp).tick ≡ 0) [
+            fp_instr _ _ _ _ _ _ _ ↦ refl
+          | fp_halted _ _ _ _ not_run _ ↦ absurd (not_run (ap (λ s. s.status) wrun.starts ∙ is_start.status_running))
+          ]
+
+      ms_tick_strict : (n : ℕ) → ms_tick n < ms_tick (suc n)
+      unfolding ms_tick ms_at
+      ms_tick_strict n = (advance_milestone (ms_at n).ms).tick_lt
+
+      ms_tick_ge : (n : ℕ) → n ≤ ms_tick n
+      ms_tick_ge zero = omega
+      ms_tick_ge (suc n) = omega (ms_tick_ge n, ms_tick_strict n)
+
+      ms_tick_mono : (a b : ℕ) → a ≤ b → ms_tick a ≤ ms_tick b
+      ms_tick_mono a zero le = let e : a ≡ 0 = omega in omega (ap ms_tick e)
+      ms_tick_mono a (suc b) le =
+          let cs : (a ≡ suc b) ⊎ (a ≤ b) = omega in
+          elim cs [
+            inl e ↦ omega (ap ms_tick e)
+          | inr l ↦ omega (ms_tick_mono a b l, ms_tick_strict b)
+          ]
+
+      find_seg : (k n : ℕ) → k < ms_tick (suc n)
+          → (idx : ℕ) × (ms_tick idx ≤ k) × (k < ms_tick (suc idx))
+      find_seg k zero lt = (0, omega ms_tick_zero, lt)
+      find_seg k (suc n) lt =
+          let cs : (ms_tick (suc n) ≤ k) ⊎ (k < ms_tick (suc n)) = omega in
+          elim cs [
+            inl ge ↦ (suc n, ge, lt)
+          | inr lt' ↦ find_seg k n lt'
+          ]
+
+      seg_of : ℕ → ℕ
+      seg_of k = (find_seg k k (omega (ms_tick_ge k, ms_tick_strict k))).0
+
+      seg_of_bounds : (k : ℕ) → (ms_tick (seg_of k) ≤ k) × (k < ms_tick (suc (seg_of k)))
+      unfolding seg_of
+      seg_of_bounds k =
+          let r = find_seg k k (omega (ms_tick_ge k, ms_tick_strict k)) in (r.1, r.2)
+
+      seg_of_mono : (k : ℕ) → seg_of k ≤ seg_of (suc k)
+      seg_of_mono k =
+          let (lo1, _) = seg_of_bounds k in
+          let (_, hi2) = seg_of_bounds (suc k) in
+          let cs : (seg_of k ≤ seg_of (suc k)) ⊎ (suc (seg_of (suc k)) ≤ seg_of k) = omega in
+          elim cs [
+            inl ok ↦ ok
+          | inr bad ↦ absurd (omega (lo1, hi2, ms_tick_mono (suc (seg_of (suc k))) (seg_of k) bad))
+          ]
+
+      seg_of_unbounded : (target : ℕ) → (k : ℕ) × (target ≤ seg_of k)
+      seg_of_unbounded target =
+          let k = ms_tick target in
+          let (_, hi) = seg_of_bounds k in
+          let cs : (target ≤ seg_of k) ⊎ (suc (seg_of k) ≤ target) = omega in
+          elim cs [
+            inl ok ↦ (k, ok)
+          | inr bad ↦ absurd (omega (hi, ms_tick_mono (suc (seg_of k)) target bad))
+          ]
+
+      init_mir_eq : init_milestone.mir ≡ running [ start_state.thread ] empty_world
+      unfolding init_milestone init_node_of
+      init_mir_eq =
+          elim init_fp as (λ fp. (init_node_of fp).mir ≡ running [ start_state.thread ] empty_world) [
+            fp_instr _ _ _ _ _ _ _ ↦ refl
+          | fp_halted _ _ _ _ not_run _ ↦ absurd (not_run (ap (λ s. s.status) wrun.starts ∙ is_start.status_running))
+          ]
+
+      full_stream : CleanStream program first_mir
+      unfolding ms_at
+      full_stream = record {
+        st = elim [ zero ↦ first_mir | suc n ↦ (ms_at n).mir ];
+        starts = refl;
+        seg = elim [
+          zero ↦ subst (CleanPlus program first_mir) (sym init_mir_eq) (cp_one preamble_step)
+        | suc n ↦ (advance_milestone (ms_at n).ms).plus
+        ];
+      }
+
+      clock_of : ℕ → ℕ
+      clock_of k = stream_tick full_stream (suc (seg_of k))
+
+      tick_mono : (a b : ℕ) → a ≤ b → stream_tick full_stream a ≤ stream_tick full_stream b
+      tick_mono a zero le = let e : a ≡ 0 = omega in omega (ap (stream_tick full_stream) e)
+      tick_mono a (suc b) le =
+          let cs : (a ≡ suc b) ⊎ (a ≤ b) = omega in
+          elim cs [
+            inl e ↦ omega (ap (stream_tick full_stream) e)
+          | inr l ↦ omega (tick_mono a b l, stream_tick_mono full_stream b)
+          ]
+
+      tick_ge : (n : ℕ) → n ≤ stream_tick full_stream n
+      tick_ge zero = omega
+      tick_ge (suc n) = omega (tick_ge n, stream_tick_mono full_stream n)
+
+      clock_mono : (k : ℕ) → clock_of k ≤ clock_of (suc k)
+      unfolding clock_of
+      clock_mono k = tick_mono (suc (seg_of k)) (suc (seg_of (suc k))) (omega (seg_of_mono k))
+
+      clock_unbounded : (target : ℕ) → (k : ℕ) × (target ≤ clock_of k)
+      unfolding clock_of
+      clock_unbounded target =
+          let (k, ge) = seg_of_unbounded target in
+          (k, omega (ge, tick_ge (suc (seg_of k))))
+
+      build_explanation : (may_hang : HangingCalls)
+          → RattleBehavior.Behavior.Explanation src may_hang
+              (λ t. wasm_snapshot closed_observe (wrun.state t))
+      unfolding full_stream seg_of ms_tick clock_of
+      build_explanation may_hang = record {
+        run = stream_run full_stream;
+        starts = starts_first;
+        is_fair = stream_run_fair may_hang full_stream;
+        clock = clock_of;
+        never_goes_back = clock_mono;
+        never_stops = clock_unbounded;
+        explains = λ k.
+            let n = seg_of k in
+            let (lo, hi) = seg_of_bounds k in
+            let (sh, tr_nil) = (advance_milestone (ms_at n).ms).explains_between k lo hi in
+            let eq_st : (stream_run full_stream).state (clock_of k) ≡ (ms_at n).mir =
+              stream_state_at_seg full_stream (suc n) in
+            explains_zero_trace src (stream_run full_stream) (clock_of k) (wrun.state k)
+              (subst (λ s. Shows s (wasm_status (wrun.state k).status) []) (sym eq_st) sh)
+              (ap trace_of eq_st ∙ tr_nil);
+      }
+
+    pub bridge_runs_as : (may_hang : HangingCalls)
+        → WasmRunsAs src m_wasm closed_host closed_observe may_hang start0
+    bridge_runs_as may_hang = record {
+      is_defined = λ now reached. parked_no_stuck (reach_parked now reached);
+      preserves_mem = reach_mem;
+      is_explained = λ now reached.
+          let (mir, cs, sh, tr_nil) = parked_explains (reach_parked now reached) in
+          let r = finite_run cs in
+          let t = clean_steps_len cs in
+          let at_0 = state_at_zero cs in
+          let at_t = state_at_end cs in
+          ∣ (r, t,
+             subst (StartsIn src) (sym at_0) starts_first,
+             explains_zero_trace src r t now
+               (subst (λ s. Shows s (wasm_status now.status) []) (sym at_t) sh)
+               (ap trace_of at_t ∙ tr_nil)) ∣₁;
+      is_allowed = λ wrun. ∣ build_explanation wrun may_hang ∣₁;
+    }
+
+-- =============================================================================
+-- 6. Whole-program theorems: `WasmIsCompiledFrom` and `WasmIsBuiltFrom`
+-- =============================================================================
+
+specs_pos_len : (specs : List SpecEntry) (e : SpecEntry)
+    → get_elem? specs 0 ≡ some e → 0 < length specs
+specs_pos_len [] _ bad = absurd (cc only bad)
+specs_pos_len (_ ∷ _) _ _ = omega
+
+pub program_implements_is_compiled : {config : RuntimeConfig} {program : Program} {main : FunctionId}
+    {specs : List SpecEntry} {bytes : Bytes}
+    (sup : SupportedProgram config program main specs)
+    (each : (id : FunctionId)
+        → Implements (wasm_processor (lower_program_module specs) (baseline_abi specs))
+            (wasm_setting program specs) id)
+    (enc : EncodesAs (lower_program_module specs) bytes)
+    → WasmIsCompiledFrom config program main bytes
+program_implements_is_compiled {config} {program} {main} {specs} {bytes} sup each enc =
+    let m = lower_program_module specs in
+    let pos_len = specs_pos_len specs sup.main_entry sup.has_main_entry in
+    let ld : Loadable bytes = record {
+      wasm_mod = m;
+      encoded = enc;
+      valid = lower_program_valid specs pos_len;
+      has_main = lower_program_has_main specs pos_len;
+    } in
+    let nwc : HasNoWritableCode bytes = record {
+      wasm_mod = m;
+      encoded = enc;
+      valid = lower_program_valid specs pos_len;
+    } in
+    let has_main : program.functions main ≡ some sup.main_entry.func =
+      subst (λ id. program.functions id ≡ some sup.main_entry.func) sup.main_id_eq
+        (sup.all_in_program 0 sup.main_entry sup.has_main_entry) in
+    record {
+      is_for_wasm32 = (sup.target_is_wasm32, sup.calls_are_bare, sup.no_inputs);
+      has_signature = λ f' eq_f.
+          let same : sup.main_entry.func ≡ f' = grind_qf only (has_main, eq_f) in
+          subst (λ fn. (fn.generics.parameter_count ≡ 0) × (fn.parameters ≡ []) × (fn.result ≡ Ty.int u8))
+            same (sup.main_no_generic_params, sup.main_no_params, sup.main_result_u8);
+      is_executable = record {
+        loads = ld;
+        no_writable_code = nwc;
+        runs = λ may_hang start0 safe is_start.
+            bridge_runs_as sup each safe start0 is_start may_hang;
+      };
+    }
+
+pub program_implements_is_built : {limits : CompilationConfig} {config : RuntimeConfig}
+    {crates : List CrateCode} {main : FunctionId} {specs : List SpecEntry} {bytes : Bytes}
+    (sup : SupportedProgram config (wasm_program_of limits crates) main specs)
+    (each : (id : FunctionId)
+        → Implements (wasm_processor (lower_program_module specs) (baseline_abi specs))
+            (wasm_setting (wasm_program_of limits crates) specs) id)
+    (enc : EncodesAs (lower_program_module specs) bytes)
+    → WasmIsBuiltFrom limits config crates main bytes
+program_implements_is_built sup each enc =
+    mk_wasm_is_built_from (program_implements_is_compiled sup each enc)

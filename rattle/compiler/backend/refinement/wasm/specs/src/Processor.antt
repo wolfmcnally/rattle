@@ -1,0 +1,174 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- WebAssembly 32-bit as a `RattleFunction.Processor.Processor` (mirroring
+-- `Rattle.x86_processor.specs.Processor`). The ABI supplies calling conventions,
+-- frame top (`$sp`), lent argument/result slots, and witness-table cache.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleDenotation.Program use Program
+from RattleFunction.Cache use Cache
+from RattleFunction.Processor use
+    Cpu, Encoding, Image, Processor, Rights, Routine, Setting, atomic, plain, reads,
+    updates, writes
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Value use Value
+from RattleLanguage.Wasm32 use wasm32
+from RattleWasmModel.Semantics use
+    WFrame, WState, WStatus, WStep, closed_host, w_overflowed, w_running, w_trapped
+from RattleWasmModel.Syntax use WasmModule
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+-- Synthetic entry PCs distinguishing trap/overflow/routine/function entry points.
+abbrev pub PC_PANIC : ℕ
+PC_PANIC = 1
+
+abbrev pub PC_OVERFLOW : ℕ
+PC_OVERFLOW = 2
+
+abbrev pub PC_MAP_PAGES : ℕ
+PC_MAP_PAGES = 3
+
+abbrev pub PC_FUNC_BASE : ℕ
+PC_FUNC_BASE = 4
+
+-- Unaddressable per-thread WebAssembly execution state: Wasm call stack (locals,
+-- operand stack, structured labels, remaining instructions), shadow-stack pointer `$sp`,
+-- status, and linear-memory page bounds.
+pub record WasmRegisters : Type 0 where
+  pub status : WStatus
+  pub frames : List WFrame
+  pub sp : ℕ
+  pub mem_pages : ℕ
+  pub mem_max_pages : ℕ
+
+abbrev pub wasm_pc : WasmRegisters → ℕ
+wasm_pc record { status = w_trapped; .. } = PC_PANIC
+wasm_pc record { status = w_overflowed; .. } = PC_OVERFLOW
+wasm_pc record { status = w_running; frames = fr ∷ _; .. } = PC_FUNC_BASE + fr.fn_idx
+wasm_pc _ = 0
+
+-- Translate between `Cpu WasmRegisters` and a closed-host `WState closed_host`.
+abbrev pub to_wstate : Cpu WasmRegisters → WState closed_host
+to_wstate cpu = record {
+  status = cpu.registers.status;
+  frames = cpu.registers.frames;
+  mem = record {
+    pages = cpu.registers.mem_pages;
+    max_pages = cpu.registers.mem_max_pages;
+    bytes = cpu.bytes;
+  };
+  host_state = tt;
+  trace = [];
+}
+
+abbrev pub cpu_of_wstate : (sp : ℕ) → WState closed_host → Cpu WasmRegisters
+cpu_of_wstate sp st = record {
+  registers = record {
+    status = st.status;
+    frames = st.frames;
+    sp = sp;
+    mem_pages = st.mem.pages;
+    mem_max_pages = st.mem.max_pages;
+  };
+  bytes = st.mem.bytes;
+}
+
+-- Explicit representation relation tying `Cpu WasmRegisters` to `WState closed_host`
+-- (including empty closed-host trace and the shadow-stack pointer `sp`).
+pub record WasmCpuRel (sp : ℕ) (cpu : Cpu WasmRegisters) (w : WState closed_host) : Type 0 where
+  pub has_sp : cpu.registers.sp ≡ sp
+  pub trace_nil : w.trace ≡ []
+  pub state_eq : to_wstate cpu ≡ w
+
+pub to_wstate_of_cpu : (sp : ℕ) (w : WState closed_host)
+    → w.trace ≡ []
+    → to_wstate (cpu_of_wstate sp w) ≡ w
+to_wstate_of_cpu _ record { status = s; frames = fs; mem = m; host_state = _; trace = tr } tr_nil =
+    let f : List RattleWasmModel.Semantics.HostEvent → WState closed_host =
+      λ t. record { status = s; frames = fs; mem = m; host_state = tt; trace = t } in
+    ap f (sym tr_nil)
+
+pub cpu_of_to_wstate : (cpu : Cpu WasmRegisters)
+    → cpu_of_wstate cpu.registers.sp (to_wstate cpu) ≡ cpu
+cpu_of_to_wstate _ = refl
+
+abbrev pub is_readable_in : Rights → (address : ℕ) → Bool
+is_readable_in (plain readable _) addr = readable addr
+is_readable_in (atomic (reads part)) addr = in_range part addr
+is_readable_in (atomic (writes _)) _ = false
+is_readable_in (atomic (updates part)) addr = in_range part addr
+
+abbrev pub is_writable_in : Rights → (address : ℕ) → Bool
+is_writable_in (plain _ writable) addr = writable addr
+is_writable_in (atomic (reads _)) _ = false
+is_writable_in (atomic (writes part)) addr = in_range part addr
+is_writable_in (atomic (updates part)) addr = in_range part addr
+
+-- Every applicable `WStep` from `cpu` stays within the memory-write rights and preserves
+-- an empty closed-host trace. Quantifying over all `w'` guarantees no legal Wasm transition
+-- is dropped or filtered out.
+abbrev pub WasmMayRun : WasmModule → Image → Rights → Cpu WasmRegisters → Type 0
+WasmMayRun m _ rights cpu =
+    (cpu.registers.status ≡ w_running)
+    × ((w' : WState closed_host)
+        → WStep m closed_host (to_wstate cpu) w'
+        → (w'.trace ≡ [])
+          × ((a : ℕ) → ¬ (w'.mem.bytes a ≡ cpu.bytes a) → is_writable_in rights a ≡ true))
+
+-- One concrete WebAssembly step under `RattleFunction.Processor.Step`.
+abbrev pub WasmStep : WasmModule → Image → Rights → (before after : Cpu WasmRegisters) → Type 0
+WasmStep m _ rights before after =
+    WStep m closed_host (to_wstate before) (to_wstate after)
+    × ((a : ℕ) → ¬ (after.bytes a ≡ before.bytes a) → is_writable_in rights a ≡ true)
+    × (after.registers.sp ≡ before.registers.sp)
+
+-- Any observed `WStep` from a `WasmMayRun`-satisfying state lifts directly to `WasmStep`.
+pub lift_wstep : {m : WasmModule} {image : Image} {rights : Rights} {before : Cpu WasmRegisters}
+    {w' : WState closed_host}
+    → WasmMayRun m image rights before
+    → WStep m closed_host (to_wstate before) w'
+    → let after = cpu_of_wstate before.registers.sp w' in
+      WasmStep m image rights before after × (to_wstate after ≡ w') × (w'.trace ≡ [])
+lift_wstep {m} {before} {w'} may_run wstep =
+    let (tr_nil, wr_ok) = may_run.1 w' wstep in
+    let after = cpu_of_wstate before.registers.sp w' in
+    let eq_w : to_wstate after ≡ w' = to_wstate_of_cpu before.registers.sp w' tr_nil in
+    let step_lifted : WStep m closed_host (to_wstate before) (to_wstate after) =
+      subst (WStep m closed_host (to_wstate before)) (sym eq_w) wstep in
+    ((step_lifted, wr_ok, refl), eq_w, tr_nil)
+
+-- `WasmAbi` mirrors `Rattle.x86_processor.specs.Processor.Abi`.
+pub record WasmAbi : Type 1 where
+  pub Tables : Type 0
+  pub Passes :
+      Setting
+      → Tables
+      → Encoding
+      → (is_private : ℕ → Bool) → Routine
+      → List Value
+      → Cpu WasmRegisters
+      → Type 0
+  pub Returns :
+      Setting → Encoding → Routine → List Value → Cpu WasmRegisters → Value → Cpu WasmRegisters
+      → Type 0
+  pub frame_top : Setting → Routine → List Value → Cpu WasmRegisters → ℕ
+  pub is_lent : Setting → Routine → List Value → Cpu WasmRegisters → ℕ → Bool
+  pub cache : Program → Image → Cache Tables
+
+-- The uniform `wasm32` `Processor` instance over `RattleWasmModel`.
+abbrev pub wasm_processor : WasmModule → WasmAbi → Processor
+wasm_processor m abi = record {
+  target = wasm32;
+  Registers = WasmRegisters;
+  program_counter = wasm_pc;
+  MayRun = WasmMayRun m;
+  Step = WasmStep m;
+  Passes = abi.Passes;
+  Returns = abi.Returns;
+  frame_top = abi.frame_top;
+  is_lent = abi.is_lent;
+  Tables = abi.Tables;
+  cache = abi.cache;
+}

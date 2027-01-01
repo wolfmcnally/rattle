@@ -1,0 +1,579 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Instruction append helpers, scalar normalization, generic specialization, and specialization table.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleDenotation.Denotation use Flow, after_block, after_iteration, and_then, or_fault, returned_value, run_body
+from RattleDenotation.Expressions use Locals, evaluate, holds_of, read, read_known, update
+from RattleDenotation.Operations use Call, Op
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Operators use binary_value, truncated_value, unary_value
+from RattleLanguage.Options use all, bind, is_some, traverse
+from RattleLanguage.Syntax use BinaryOp, Body, Function, FunctionId, GenericArg, Generics, Mode, Operand, Rvalue, Statement, Term, Ty, TypeDefinition, TypeId, UnaryOp, add, assign, block, cast, constant, copy, eq, exit, function, ge, gt, known, label, le, local_types, loop, lt, mul, named_term, ne, operand, return, shl, shr, skip, sub, truncating_cast, type_term, u32, u8, unary, unreachable, user_abort, wrapping, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations, Environment, add_terms, concrete_type, instance_of, instantiate, no_args, scalar
+from RattleLanguage.Value use Value
+from RattleLanguage.Wasm32 use wasm32
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use ret, ◌⊕◌
+from RattleTrees.Tree use Tree, iterate, pure, step, ◌>>=◌
+from RattleTrees.Proofs.Tree use again, bind_assoc, iterate_unfold, pure-bind, step-bind
+from RattleWasmModel.Semantics use WFrame, WLabel, WState, WStep, WVal, closed_host, eval_i32_binop, func_body_of, func_type_of, i32_sub_u, replace_frame, step_block, step_br_block, step_br_if_false, step_br_if_true_block, step_br_if_true_loop, step_br_loop, step_call_defined, step_call_import, step_drop, step_end_frame_inner, step_end_frame_main, step_end_label, step_extend_s, step_extend_u, step_i32_binop, step_i32_const, step_i32_div_trap, step_i32_eqz, step_i64_binop, step_i64_const, step_if, step_load8_u, step_load_i32, step_load_i32_trap, step_load_i64, step_local_get, step_local_set, step_local_tee, step_loop, step_memory_grow_fail, step_memory_grow_ok, step_memory_size, step_nop, step_numeric, step_numeric_trap, step_return_inner, step_return_main, step_select, step_stack_overflow, step_store8, step_store_i32, step_store_i32_trap, step_store_i64, step_unreachable, step_wrap, vi32, W32
+from RattleWasmModel.Syntax use ExportDesc, FuncBody, FuncType, Instr, Instrs, WasmModule, bt_empty, exp_func, icons, inil, vt_i32, w_block, w_br, w_br_if, w_call, w_drop, w_i32_add, w_i32_and, w_i32_const, w_i32_div_s, w_i32_div_u, w_i32_eq, w_i32_eqz, w_i32_ge_s, w_i32_ge_u, w_i32_gt_s, w_i32_gt_u, w_i32_le_s, w_i32_le_u, w_i32_load, w_i32_load16_s, w_i32_load16_u, w_i32_load8_s, w_i32_load8_u, w_i32_lt_s, w_i32_lt_u, w_i32_mul, w_i32_ne, w_i32_or, w_i32_rem_s, w_i32_rem_u, w_i32_shl, w_i32_rotl, w_i32_rotr, w_i32_shr_s, w_i32_shr_u, w_i32_store, w_i32_store16, w_i32_store8, w_i32_sub, w_i32_wrap_i64, w_i32_xor, w_i64_add, w_i64_eq, w_i64_ne, w_i64_lt_s, w_i64_lt_u, w_i64_gt_s,
+    w_i64_gt_u, w_i64_le_s, w_i64_le_u, w_i64_ge_s, w_i64_ge_u, w_i64_and, w_i64_const, w_i64_extend_i32_s, w_i64_extend_i32_u, w_i64_load, w_i64_mul, w_i64_or, w_i64_shl, w_i64_rotl, w_i64_rotr, w_i64_shr_s, w_i64_shr_u, w_i64_store, w_i64_sub, w_i64_xor, w_if, w_local_get, w_local_set, w_local_tee, w_loop, w_memory_grow, w_memory_size, w_nop, w_numeric, w_return, w_select, w_unreachable
+from RattleWasmModel.Validate use AllFuncTypesValid, HasMainExport, ValidModule, name_main
+from RattleWasmRefinement.Platform use bare_wasm_calls
+from native.Bits use eq_of_test_bit-eq
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, length-append, length-map, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, map, reverse, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+
+-- =============================================================================
+-- 1. Instruction sequence concatenation and stuttering weights
+-- =============================================================================
+
+abbrev pub iappend : Instrs → Instrs → Instrs
+iappend inil ys = ys
+iappend (icons x xs) ys = icons x (iappend xs ys)
+
+pub iappend_nil : (xs : Instrs) → iappend xs inil ≡ xs
+iappend_nil inil = refl
+iappend_nil (icons x xs) = ap (icons x) (iappend_nil xs)
+
+pub iappend_assoc : (xs ys zs : Instrs) → iappend (iappend xs ys) zs ≡ iappend xs (iappend ys zs)
+iappend_assoc inil _ _ = refl
+iappend_assoc (icons x xs) ys zs = ap (icons x) (iappend_assoc xs ys zs)
+
+abbrev mutual
+  pub instr_weight : Instr → ℕ
+  instr_weight (w_block _ body) = 2 + instrs_weight body
+  instr_weight (w_loop _ body) = 2 + instrs_weight body
+  instr_weight (w_if _ thn els) = 2 + instrs_weight thn + instrs_weight els
+  instr_weight _ = 1
+
+  pub instrs_weight : Instrs → ℕ
+  instrs_weight inil = 0
+  instrs_weight (icons ins rest) = instr_weight ins + instrs_weight rest
+
+pub instrs_weight_append : (xs ys : Instrs)
+    → instrs_weight (iappend xs ys) ≡ instrs_weight xs + instrs_weight ys
+instrs_weight_append inil _ = omega
+instrs_weight_append (icons ins xs) ys = omega (instrs_weight_append xs ys)
+
+abbrev pub label_weight : WLabel → ℕ
+label_weight lbl = 1 + instrs_weight lbl.cont
+
+abbrev pub labels_weight : List WLabel → ℕ
+labels_weight [] = 0
+labels_weight (lbl ∷ rest) = label_weight lbl + labels_weight rest
+
+abbrev pub frame_weight : WFrame → ℕ
+frame_weight fr = instrs_weight fr.code + labels_weight fr.labels
+
+abbrev pub state_measure : WState closed_host → ℕ
+state_measure st = elim st.frames [ [] ↦ 0 | fr ∷ _ ↦ frame_weight fr ]
+
+pub labels_weight_drop : (lbls : List WLabel) (d : ℕ) (lbl : WLabel)
+    → get_elem? lbls d ≡ some lbl
+    → label_weight lbl + labels_weight (drop (suc d) lbls) ≤ labels_weight lbls
+labels_weight_drop [] zero _ bad = absurd (cc only bad)
+labels_weight_drop [] (suc _) _ bad = absurd (cc only bad)
+labels_weight_drop (x ∷ xs) zero lbl h =
+    let same : x ≡ lbl = grind_qf only h in
+    omega (ap label_weight same)
+labels_weight_drop (x ∷ xs) (suc d) lbl h =
+    omega (labels_weight_drop xs d lbl h)
+
+-- =============================================================================
+-- 2. Scalar normalization, generic specialization, and specialization table
+-- =============================================================================
+
+-- Normalized types on wasm32 (`usize` normalizes to `u32`; includes zero-arg named types like `!`).
+abbrev pub is_norm_ty : Ty → Bool
+is_norm_ty Ty.unit = true
+is_norm_ty Ty.bool = true
+is_norm_ty (Ty.int u8) = true
+is_norm_ty (Ty.int u32) = true
+is_norm_ty Ty.raw_pointer = true
+is_norm_ty Ty.non_null = true
+is_norm_ty (Ty.named _) = true
+is_norm_ty _ = false
+
+-- Value-carrying scalar types that fit in the uniform internal Wasm32 `i32` ABI.
+abbrev pub is_value_ty : Ty → Bool
+is_value_ty Ty.unit = true
+is_value_ty Ty.bool = true
+is_value_ty (Ty.int u8) = true
+is_value_ty (Ty.int u32) = true
+is_value_ty _ = false
+
+abbrev pub to_concrete : Ty → Concrete
+to_concrete (Ty.named id) = instance_of id no_args
+to_concrete ty = scalar ty
+
+abbrev pub in_ids : List TypeId → TypeId → Bool
+in_ids [] _ = false
+in_ids (x ∷ rest) id = eqb x id || in_ids rest id
+
+abbrev pub is_empty_type_def : TypeDefinition → Bool
+is_empty_type_def td =
+    eqb td.generics.parameter_count 0
+    && eqb (length td.generics.terms) 0
+    && eqb (length td.variants) 0
+    && eqb (length td.repr.orders) 0
+    && eqb (length td.repr.discriminants) 0
+    && not (is_some td.repr.tag)
+    && eqb td.repr.align 1
+    && not (is_some td.repr.valid)
+
+abbrev pub is_norm_ty_declared : List TypeId → Ty → Bool
+is_norm_ty_declared empty_types (Ty.named id) = in_ids empty_types id
+is_norm_ty_declared _ _ = true
+
+-- Callee result and generic specialization key domain: scalar value types plus declared
+-- zero-variant empty types (e.g. `!` for `core::process::abort() -> !`). Excludes raw pointers,
+-- `NonNull`, and undeclared named types.
+abbrev pub is_result_ty : List TypeId → Ty → Bool
+is_result_ty _ Ty.unit = true
+is_result_ty _ Ty.bool = true
+is_result_ty _ (Ty.int u8) = true
+is_result_ty _ (Ty.int u32) = true
+is_result_ty empty_types (Ty.named id) = in_ids empty_types id
+is_result_ty _ _ = false
+
+pub is_result_ty_norm : (empty_types : List TypeId) (ty : Ty)
+    → is_result_ty empty_types ty ≡ true → is_norm_ty ty ≡ true
+is_result_ty_norm _ Ty.unit _ = refl
+is_result_ty_norm _ Ty.bool _ = refl
+is_result_ty_norm _ (Ty.int u8) _ = refl
+is_result_ty_norm _ (Ty.int u32) _ = refl
+is_result_ty_norm _ (Ty.named _) _ = refl
+is_result_ty_norm _ _ bad = absurd (cc only bad)
+
+pub is_result_ty_declared : (empty_types : List TypeId) (ty : Ty)
+    → is_result_ty empty_types ty ≡ true → is_norm_ty_declared empty_types ty ≡ true
+is_result_ty_declared _ Ty.unit _ = refl
+is_result_ty_declared _ Ty.bool _ = refl
+is_result_ty_declared _ (Ty.int u8) _ = refl
+is_result_ty_declared _ (Ty.int u32) _ = refl
+is_result_ty_declared _ (Ty.named _) h = h
+is_result_ty_declared _ _ bad = absurd (cc only bad)
+
+pub all_result_ty_norm : (empty_types : List TypeId) (tys : List Ty)
+    → all (is_result_ty empty_types) tys ≡ true → all is_norm_ty tys ≡ true
+all_result_ty_norm _ [] _ = refl
+all_result_ty_norm empty_types (t ∷ ts) h =
+    let ht = is_result_ty_norm empty_types t (grind_qf only h) in
+    let hts = all_result_ty_norm empty_types ts (grind_qf only h) in
+    grind_qf only (ht, hts)
+
+-- Resolve a MIR type against a normalized generic environment on wasm32.
+abbrev pub resolve_ty : List Ty → Ty → Option Ty
+resolve_ty _ Ty.unit = some Ty.unit
+resolve_ty _ Ty.bool = some Ty.bool
+resolve_ty _ (Ty.int u8) = some (Ty.int u8)
+resolve_ty _ (Ty.int u32) = some (Ty.int u32)
+resolve_ty _ Ty.usize = some (Ty.int u32)
+resolve_ty _ Ty.raw_pointer = some Ty.raw_pointer
+resolve_ty _ Ty.non_null = some Ty.non_null
+resolve_ty _ (Ty.named id) = some (Ty.named id)
+resolve_ty env (Ty.generic idx) = get_elem? env idx
+resolve_ty _ _ = none
+
+abbrev pub resolve_term : List Ty → Term → Option Ty
+resolve_term env (type_term ty) = resolve_ty env ty
+resolve_term _ (named_term id []) = some (Ty.named id)
+resolve_term _ _ = none
+
+abbrev pub add_scalar_terms : List Term → List Ty → Option (List Ty)
+add_scalar_terms [] env = some env
+add_scalar_terms (tm ∷ rest) env =
+    bind (resolve_term env tm) λ t. add_scalar_terms rest (env ++ [ t ])
+
+abbrev pub resolve_generics : Generics → List Ty → Option (List Ty)
+resolve_generics generics args =
+    cond (eqb (length args) generics.parameter_count)
+      (add_scalar_terms generics.terms args)
+      none
+
+abbrev pub resolve_generic_arg : List Ty → GenericArg → Option Ty
+resolve_generic_arg env (known idx) = get_elem? env idx
+resolve_generic_arg _ _ = none
+
+abbrev pub resolve_generic_args : List Ty → List GenericArg → Option (List Ty)
+resolve_generic_args env = traverse (resolve_generic_arg env)
+
+abbrev pub to_mir_env : List Ty → Environment
+to_mir_env = map (λ t. some (to_concrete t))
+
+abbrev pub eqb_ty : Ty → Ty → Bool
+eqb_ty Ty.unit Ty.unit = true
+eqb_ty Ty.bool Ty.bool = true
+eqb_ty (Ty.int u8) (Ty.int u8) = true
+eqb_ty (Ty.int u32) (Ty.int u32) = true
+eqb_ty Ty.raw_pointer Ty.raw_pointer = true
+eqb_ty Ty.non_null Ty.non_null = true
+eqb_ty (Ty.named a) (Ty.named b) = eqb a b
+eqb_ty _ _ = false
+
+abbrev pub eqb_tys : List Ty → List Ty → Bool
+eqb_tys [] [] = true
+eqb_tys (a ∷ xs) (b ∷ bs) = eqb_ty a b && eqb_tys xs bs
+eqb_tys _ _ = false
+
+pub record SpecEntry : Type 0 where
+  pub id : FunctionId
+  pub generic_args : List Ty
+  pub func : Function
+
+abbrev pub lookup_spec_from : ℕ → List SpecEntry → FunctionId → List Ty → Option ℕ
+lookup_spec_from _ [] _ _ = none
+lookup_spec_from idx (e ∷ rest) fid gargs =
+    cond (eqb e.id fid && eqb_tys e.generic_args gargs) (some idx)
+      (lookup_spec_from (suc idx) rest fid gargs)
+
+abbrev pub lookup_spec : List SpecEntry → FunctionId → List Ty → Option ℕ
+lookup_spec = lookup_spec_from 0
+
+-- List / option / specialization-table helper lemmas.
+pub all_append : {A : Type 0} (p : A → Bool) (xs ys : List A)
+    → all p xs ≡ true → all p ys ≡ true → all p (xs ++ ys) ≡ true
+all_append _ [] _ _ hy = hy
+all_append p (x ∷ xs) ys hx hy =
+    let px : p x ≡ true = grind_qf only hx in
+    let pxs : all p xs ≡ true = grind_qf only hx in
+    let ih = all_append p xs ys pxs hy in
+    grind_qf only (px, ih)
+
+pub all_get_elem? : {A : Type 0} (p : A → Bool) (xs : List A) (i : ℕ) (x : A)
+    → all p xs ≡ true → get_elem? xs i ≡ some x → p x ≡ true
+all_get_elem? _ [] zero _ _ bad = absurd (cc only bad)
+all_get_elem? _ [] (suc _) _ _ bad = absurd (cc only bad)
+all_get_elem? p (a ∷ _) zero x hall hit =
+    let same : a ≡ x = grind_qf only hit in
+    subst (λ y. p y ≡ true) same (grind_qf only hall)
+all_get_elem? p (_ ∷ xs) (suc i) x hall hit =
+    all_get_elem? p xs i x (grind_qf only hall) hit
+
+pub get_elem?_map : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ)
+    → get_elem? (map f xs) i ≡ bind (get_elem? xs i) (λ x. some (f x))
+get_elem?_map _ [] zero = refl
+get_elem?_map _ [] (suc _) = refl
+get_elem?_map _ (_ ∷ _) zero = refl
+get_elem?_map f (_ ∷ xs) (suc i) = get_elem?_map f xs i
+
+pub map_append : {A B : Type 0} (f : A → B) (xs ys : List A)
+    → map f (xs ++ ys) ≡ map f xs ++ map f ys
+map_append _ [] _ = refl
+map_append f (x ∷ xs) ys = ap (λ tl. f x ∷ tl) (map_append f xs ys)
+
+pub all_is_some_to_mir_env : (env : List Ty) → all is_some (to_mir_env env) ≡ true
+all_is_some_to_mir_env [] = refl
+all_is_some_to_mir_env (_ ∷ rest) = all_is_some_to_mir_env rest
+
+pub eqb_ty_eq : (a b : Ty) → eqb_ty a b ≡ true → a ≡ b
+eqb_ty_eq Ty.unit Ty.unit _ = refl
+eqb_ty_eq Ty.bool Ty.bool _ = refl
+eqb_ty_eq (Ty.int u8) (Ty.int u8) _ = refl
+eqb_ty_eq (Ty.int u32) (Ty.int u32) _ = refl
+eqb_ty_eq Ty.raw_pointer Ty.raw_pointer _ = refl
+eqb_ty_eq Ty.non_null Ty.non_null _ = refl
+eqb_ty_eq (Ty.named a) (Ty.named b) h = ap Ty.named (grind only h)
+eqb_ty_eq _ _ bad = absurd (cc only bad)
+
+pub eqb_tys_eq : (xs ys : List Ty) → eqb_tys xs ys ≡ true → xs ≡ ys
+eqb_tys_eq [] [] _ = refl
+eqb_tys_eq [] (_ ∷ _) bad = absurd (cc only bad)
+eqb_tys_eq (_ ∷ _) [] bad = absurd (cc only bad)
+eqb_tys_eq (x ∷ xs) (y ∷ ys) h =
+    let hx = eqb_ty_eq x y (grind_qf only h) in
+    let hxs = eqb_tys_eq xs ys (grind_qf only h) in
+    rw (hx, hxs) refl
+
+lookup_spec_from_some : (base : ℕ) (specs : List SpecEntry) (fid : FunctionId)
+    (gargs : List Ty) (idx : ℕ)
+    → lookup_spec_from base specs fid gargs ≡ some idx
+    → (off : ℕ) × (idx ≡ base + off)
+      × (e : SpecEntry) × (get_elem? specs off ≡ some e)
+      × (e.id ≡ fid) × (e.generic_args ≡ gargs)
+lookup_spec_from_some _ [] _ _ _ bad = absurd (cc only bad)
+lookup_spec_from_some base (e ∷ rest) fid gargs idx h =
+    elim (eqb e.id fid && eqb_tys e.generic_args gargs)
+      as (λ b. (eqb e.id fid && eqb_tys e.generic_args gargs) ≡ b
+          → cond b (some base) (lookup_spec_from (suc base) rest fid gargs) ≡ some idx
+          → (off : ℕ) × (idx ≡ base + off) × (e0 : SpecEntry) × (get_elem? (e ∷ rest) off ≡ some e0)
+            × (e0.id ≡ fid) × (e0.generic_args ≡ gargs)) [
+      true ↦ λ hit ok.
+        let ie : idx ≡ base = sym (grind_qf only ok) in
+        let id_eq : e.id ≡ fid = grind only hit in
+        let ga_eq : e.generic_args ≡ gargs = eqb_tys_eq e.generic_args gargs (grind_qf only hit) in
+        (0, omega ie, e, refl, id_eq, ga_eq)
+    | false ↦ λ _ next_h.
+        let (off, ie, e0, at_off, id_eq, ga_eq) = lookup_spec_from_some (suc base) rest fid gargs idx next_h in
+        (suc off, omega ie, e0, at_off, id_eq, ga_eq)
+    ] refl h
+
+pub lookup_spec_some : (specs : List SpecEntry) (fid : FunctionId) (gargs : List Ty) (idx : ℕ)
+    → lookup_spec specs fid gargs ≡ some idx
+    → (e : SpecEntry) × (get_elem? specs idx ≡ some e) × (e.id ≡ fid) × (e.generic_args ≡ gargs)
+lookup_spec_some specs fid gargs idx h =
+    let (off, ie, e, at_off, id_eq, ga_eq) = lookup_spec_from_some 0 specs fid gargs idx h in
+    let idx_eq : idx ≡ off = omega ie in
+    (e, subst (λ k. get_elem? specs k ≡ some e) (sym idx_eq) at_off, id_eq, ga_eq)
+
+pub resolve_ty_norm : (env : List Ty) (ty rty : Ty)
+    → all is_norm_ty env ≡ true
+    → resolve_ty env ty ≡ some rty
+    → is_norm_ty rty ≡ true
+resolve_ty_norm _ Ty.unit rty _ h =
+    let eq_r : Ty.unit ≡ rty = grind_qf only h in subst (λ t. is_norm_ty t ≡ true) eq_r refl
+resolve_ty_norm _ Ty.bool rty _ h =
+    let eq_r : Ty.bool ≡ rty = grind_qf only h in subst (λ t. is_norm_ty t ≡ true) eq_r refl
+resolve_ty_norm _ (Ty.int u8) rty _ h =
+    let eq_r : Ty.int u8 ≡ rty = grind_qf only h in subst (λ t. is_norm_ty t ≡ true) eq_r refl
+resolve_ty_norm _ (Ty.int u32) rty _ h =
+    let eq_r : Ty.int u32 ≡ rty = grind_qf only h in subst (λ t. is_norm_ty t ≡ true) eq_r refl
+resolve_ty_norm _ Ty.usize rty _ h =
+    let eq_r : Ty.int u32 ≡ rty = grind_qf only h in subst (λ t. is_norm_ty t ≡ true) eq_r refl
+resolve_ty_norm _ Ty.raw_pointer rty _ h =
+    let eq_r : Ty.raw_pointer ≡ rty = grind_qf only h in subst (λ t. is_norm_ty t ≡ true) eq_r refl
+resolve_ty_norm _ Ty.non_null rty _ h =
+    let eq_r : Ty.non_null ≡ rty = grind_qf only h in subst (λ t. is_norm_ty t ≡ true) eq_r refl
+resolve_ty_norm env (Ty.generic idx) rty henv h = all_get_elem? is_norm_ty env idx rty henv h
+resolve_ty_norm _ Ty.isize _ _ bad = absurd (cc only bad)
+resolve_ty_norm _ (Ty.int RattleLanguage.Syntax.u16) _ _ bad = absurd (cc only bad)
+resolve_ty_norm _ (Ty.int RattleLanguage.Syntax.u64) _ _ bad = absurd (cc only bad)
+resolve_ty_norm _ (Ty.int RattleLanguage.Syntax.u128) _ _ bad = absurd (cc only bad)
+resolve_ty_norm _ (Ty.int RattleLanguage.Syntax.i8) _ _ bad = absurd (cc only bad)
+resolve_ty_norm _ (Ty.int RattleLanguage.Syntax.i16) _ _ bad = absurd (cc only bad)
+resolve_ty_norm _ (Ty.int RattleLanguage.Syntax.i32) _ _ bad = absurd (cc only bad)
+resolve_ty_norm _ (Ty.int RattleLanguage.Syntax.i64) _ _ bad = absurd (cc only bad)
+resolve_ty_norm _ (Ty.int RattleLanguage.Syntax.i128) _ _ bad = absurd (cc only bad)
+resolve_ty_norm _ (Ty.float _) _ _ bad = absurd (cc only bad)
+resolve_ty_norm _ (Ty.maybe_nan _) _ _ bad = absurd (cc only bad)
+resolve_ty_norm _ (Ty.array _ _) _ _ bad = absurd (cc only bad)
+resolve_ty_norm _ (Ty.simd _ _) _ _ bad = absurd (cc only bad)
+resolve_ty_norm _ (Ty.named id) rty _ h =
+    let eq_r : Ty.named id ≡ rty = grind_qf only h in subst (λ t. is_norm_ty t ≡ true) eq_r refl
+resolve_ty_norm _ (Ty.maybe_uninit _) _ _ bad = absurd (cc only bad)
+
+add_scalar_terms_norm : (tms : List Term) (earlier final_env : List Ty)
+    → all is_norm_ty earlier ≡ true
+    → add_scalar_terms tms earlier ≡ some final_env
+    → all is_norm_ty final_env ≡ true
+add_scalar_terms_norm [] earlier final_env he h =
+    let eq_e : earlier ≡ final_env = grind_qf only h in
+    subst (λ e. all is_norm_ty e ≡ true) eq_e he
+add_scalar_terms_norm (tm ∷ rest) earlier final_env he h =
+    go (λ t he' h'. add_scalar_terms_norm rest (earlier ++ [ t ]) final_env he' h')
+      (resolve_term earlier tm) refl h
+  where
+    resolve_term_norm : (t : Ty) → resolve_term earlier tm ≡ some t → is_norm_ty t ≡ true
+    resolve_term_norm t rt = elim tm as (λ x. resolve_term earlier x ≡ some t → is_norm_ty t ≡ true) [
+        type_term ty ↦ λ r. resolve_ty_norm earlier ty t he r
+      | named_term id args ↦ λ r. elim args as (λ xs. resolve_term earlier (named_term id xs) ≡ some t → is_norm_ty t ≡ true) [
+            [] ↦ λ r0.
+              let eq_u : Ty.named id ≡ t = grind_qf only r0 in
+              subst (λ u. is_norm_ty u ≡ true) eq_u refl
+          | _ ∷ _ ↦ λ bad. absurd (cc only bad)
+          ] r
+      | _ ↦ λ bad. absurd (cc only bad)
+      ] rt
+
+    go : ((t : Ty) → all is_norm_ty (earlier ++ [ t ]) ≡ true → add_scalar_terms rest (earlier ++ [ t ]) ≡ some final_env → all is_norm_ty final_env ≡ true)
+        → (mt : Option Ty) → resolve_term earlier tm ≡ mt
+        → bind mt (λ t. add_scalar_terms rest (earlier ++ [ t ])) ≡ some final_env
+        → all is_norm_ty final_env ≡ true
+    go _ none _ bad = absurd (cc only bad)
+    go ih (some t) eq_mt h' =
+        let ht : is_norm_ty t ≡ true = resolve_term_norm t eq_mt in
+        ih t (all_append is_norm_ty earlier [ t ] he (grind_qf only ht)) h'
+
+pub resolve_generics_norm : (g : Generics) (args env : List Ty)
+    → all is_norm_ty args ≡ true
+    → resolve_generics g args ≡ some env
+    → all is_norm_ty env ≡ true
+resolve_generics_norm g args env ha h =
+    elim (eqb (length args) g.parameter_count)
+      as (λ b. cond b (add_scalar_terms g.terms args) none ≡ some env → all is_norm_ty env ≡ true) [
+      true ↦ λ ok. add_scalar_terms_norm g.terms args env ha ok
+    | false ↦ λ bad. absurd (cc only bad)
+    ] h
+
+pub concrete_norm_ty : (target : RattleLanguage.Target.Target) (mir_env : Environment) (rty : Ty)
+    → is_norm_ty rty ≡ true
+    → concrete_type target mir_env rty ≡ some (to_concrete rty)
+concrete_norm_ty _ _ Ty.unit _ = refl
+concrete_norm_ty _ _ Ty.bool _ = refl
+concrete_norm_ty _ _ (Ty.int u8) _ = refl
+concrete_norm_ty _ _ (Ty.int u32) _ = refl
+concrete_norm_ty _ _ Ty.raw_pointer _ = refl
+concrete_norm_ty _ _ Ty.non_null _ = refl
+concrete_norm_ty _ _ (Ty.named _) _ = refl
+concrete_norm_ty _ _ _ bad = absurd (cc only bad)
+
+pub concrete_resolve : (target : RattleLanguage.Target.Target) (env : List Ty) (ty rty : Ty)
+    → target ≡ wasm32
+    → resolve_ty env ty ≡ some rty
+    → concrete_type target (to_mir_env env) ty ≡ some (to_concrete rty)
+concrete_resolve _ _ Ty.unit rty _ h =
+    let eq_r : Ty.unit ≡ rty = grind_qf only h in ap (λ t. some (to_concrete t)) eq_r
+concrete_resolve _ _ Ty.bool rty _ h =
+    let eq_r : Ty.bool ≡ rty = grind_qf only h in ap (λ t. some (to_concrete t)) eq_r
+concrete_resolve _ _ (Ty.int u8) rty _ h =
+    let eq_r : Ty.int u8 ≡ rty = grind_qf only h in ap (λ t. some (to_concrete t)) eq_r
+concrete_resolve _ _ (Ty.int u32) rty _ h =
+    let eq_r : Ty.int u32 ≡ rty = grind_qf only h in ap (λ t. some (to_concrete t)) eq_r
+concrete_resolve target _ Ty.usize rty tgt h =
+    let eq_r : Ty.int u32 ≡ rty = grind_qf only h in
+    rw (tgt, sym eq_r) refl
+concrete_resolve _ _ Ty.raw_pointer rty _ h =
+    let eq_r : Ty.raw_pointer ≡ rty = grind_qf only h in ap (λ t. some (to_concrete t)) eq_r
+concrete_resolve _ _ Ty.non_null rty _ h =
+    let eq_r : Ty.non_null ≡ rty = grind_qf only h in ap (λ t. some (to_concrete t)) eq_r
+concrete_resolve _ _ (Ty.named id) rty _ h =
+    let eq_r : Ty.named id ≡ rty = grind_qf only h in ap (λ t. some (to_concrete t)) eq_r
+concrete_resolve _ env (Ty.generic idx) rty _ h =
+    let gm = get_elem?_map (λ t. some (to_concrete t)) env idx in
+    let step : get_elem? (to_mir_env env) idx ≡ some (some (to_concrete rty)) =
+      gm ∙ ap (λ mo. bind mo (λ x. some (some (to_concrete x)))) h in
+    ap (λ mo. bind mo (λ x. x)) step
+concrete_resolve _ _ Ty.isize _ _ bad = absurd (cc only bad)
+concrete_resolve _ _ (Ty.int RattleLanguage.Syntax.u16) _ _ bad = absurd (cc only bad)
+concrete_resolve _ _ (Ty.int RattleLanguage.Syntax.u64) _ _ bad = absurd (cc only bad)
+concrete_resolve _ _ (Ty.int RattleLanguage.Syntax.u128) _ _ bad = absurd (cc only bad)
+concrete_resolve _ _ (Ty.int RattleLanguage.Syntax.i8) _ _ bad = absurd (cc only bad)
+concrete_resolve _ _ (Ty.int RattleLanguage.Syntax.i16) _ _ bad = absurd (cc only bad)
+concrete_resolve _ _ (Ty.int RattleLanguage.Syntax.i32) _ _ bad = absurd (cc only bad)
+concrete_resolve _ _ (Ty.int RattleLanguage.Syntax.i64) _ _ bad = absurd (cc only bad)
+concrete_resolve _ _ (Ty.int RattleLanguage.Syntax.i128) _ _ bad = absurd (cc only bad)
+concrete_resolve _ _ (Ty.float _) _ _ bad = absurd (cc only bad)
+concrete_resolve _ _ (Ty.maybe_nan _) _ _ bad = absurd (cc only bad)
+concrete_resolve _ _ (Ty.array _ _) _ _ bad = absurd (cc only bad)
+concrete_resolve _ _ (Ty.simd _ _) _ _ bad = absurd (cc only bad)
+concrete_resolve _ _ (Ty.maybe_uninit _) _ _ bad = absurd (cc only bad)
+
+pub has_type_resolve : {ctx : Context} {env : List Ty} {v : Value} {ty rty : Ty}
+    → ctx.declarations.target ≡ wasm32
+    → ctx.environment ≡ to_mir_env env
+    → all is_norm_ty env ≡ true
+    → resolve_ty env ty ≡ some rty
+    → has_type ctx v ty ≡ has_type ctx v rty
+has_type_resolve {ctx} {env} {v} {ty} {rty} tgt henv hnorm hres =
+    let hr : is_norm_ty rty ≡ true = resolve_ty_norm env ty rty hnorm hres in
+    let c1 : concrete ctx ty ≡ some (to_concrete rty) =
+      ap (λ e. concrete_type ctx.declarations.target e ty) henv
+      ∙ concrete_resolve ctx.declarations.target env ty rty tgt hres in
+    let c2 : concrete ctx rty ≡ some (to_concrete rty) =
+      concrete_norm_ty ctx.declarations.target ctx.environment rty hr in
+    ap (λ mc. is_some (bind (bind mc (RattleLanguage.Layout.layout_of ctx.declarations)) (λ l. l.encode 0 v)))
+      (c1 ∙ sym c2)
+
+add_terms_resolve : (target : RattleLanguage.Target.Target)
+    (part : Concrete → ℕ → Option Concrete)
+    (tms : List Term) (earlier final_env : List Ty)
+    → target ≡ wasm32
+    → add_scalar_terms tms earlier ≡ some final_env
+    → add_terms target part tms (to_mir_env earlier) ≡ to_mir_env final_env
+add_terms_resolve _ _ [] earlier final_env _ h =
+    ap to_mir_env (grind_qf only h)
+add_terms_resolve target part (tm ∷ rest) earlier final_env tgt h =
+    go (λ t h'. add_terms_resolve target part rest (earlier ++ [ t ]) final_env tgt h')
+      (resolve_term earlier tm) refl h
+  where
+    term_eq : (t : Ty) → resolve_term earlier tm ≡ some t
+        → RattleLanguage.Types.concrete_term target part (to_mir_env earlier) tm ≡ some (to_concrete t)
+    term_eq t rt = elim tm as (λ x. resolve_term earlier x ≡ some t → RattleLanguage.Types.concrete_term target part (to_mir_env earlier) x ≡ some (to_concrete t)) [
+        type_term ty ↦ λ r. concrete_resolve target earlier ty t tgt r
+      | named_term id args ↦ λ r. elim args as (λ xs. resolve_term earlier (named_term id xs) ≡ some t → RattleLanguage.Types.concrete_term target part (to_mir_env earlier) (named_term id xs) ≡ some (to_concrete t)) [
+            [] ↦ λ r0.
+              let eq_u : Ty.named id ≡ t = grind_qf only r0 in
+              ap (λ u. some (to_concrete u)) eq_u
+          | _ ∷ _ ↦ λ bad. absurd (cc only bad)
+          ] r
+      | _ ↦ λ bad. absurd (cc only bad)
+      ] rt
+
+    go : ((t : Ty) → add_scalar_terms rest (earlier ++ [ t ]) ≡ some final_env → add_terms target part rest (to_mir_env (earlier ++ [ t ])) ≡ to_mir_env final_env)
+        → (mt : Option Ty) → resolve_term earlier tm ≡ mt
+        → bind mt (λ t. add_scalar_terms rest (earlier ++ [ t ])) ≡ some final_env
+        → add_terms target part rest
+            (to_mir_env earlier ++ [ RattleLanguage.Types.concrete_term target part (to_mir_env earlier) tm ])
+          ≡ to_mir_env final_env
+    go _ none _ bad = absurd (cc only bad)
+    go ih (some t) eq_mt h' =
+        let te = term_eq t eq_mt in
+        let app_eq : to_mir_env earlier ++ [ some (to_concrete t) ] ≡ to_mir_env (earlier ++ [ t ]) =
+          sym (map_append (λ x. some (to_concrete x)) earlier [ t ]) in
+        ap (λ x. add_terms target part rest (to_mir_env earlier ++ [ x ])) te
+        ∙ ap (add_terms target part rest) app_eq
+        ∙ ih t h'
+
+pub instantiate_resolve_generics : (decls : Declarations) (g : Generics) (args env : List Ty)
+    → decls.target ≡ wasm32
+    → resolve_generics g args ≡ some env
+    → instantiate decls g (map to_concrete args) ≡ some (to_mir_env env)
+instantiate_resolve_generics decls g args env tgt h =
+    let len_eq : length (map to_concrete args) ≡ length args = length-map args to_concrete in
+    let map_eq : map some (map to_concrete args) ≡ to_mir_env args = map_comp args in
+    elim (eqb (length args) g.parameter_count)
+      as (λ b. eqb (length args) g.parameter_count ≡ b
+          → cond b (add_scalar_terms g.terms args) none ≡ some env
+          → instantiate decls g (map to_concrete args) ≡ some (to_mir_env env)) [
+      true ↦ λ eq_len ok.
+        let at_eq = add_terms_resolve decls.target
+            (RattleLanguage.Types.part_of decls decls.limits.max_type_depth) g.terms args env tgt ok in
+        rw (len_eq, eq_len, map_eq, at_eq) refl
+    | false ↦ λ _ bad. absurd (cc only bad)
+    ] refl h
+  where
+    map_comp : (xs : List Ty) → map some (map to_concrete xs) ≡ to_mir_env xs
+    map_comp [] = refl
+    map_comp (x ∷ xs) = ap (λ tl. some (to_concrete x) ∷ tl) (map_comp xs)
+
+pub resolve_generic_args_ok : {ctx : Context} {ml : Locals} {env : List Ty} (gargs : List GenericArg) (rgargs : List Ty)
+    → ctx.environment ≡ to_mir_env env
+    → resolve_generic_args env gargs ≡ some rgargs
+    → traverse (read_known ctx ml) gargs ≡ some (map to_concrete rgargs)
+resolve_generic_args_ok [] rgargs _ h =
+    let eq_r : [] ≡ rgargs = grind_qf only h in
+    ap (λ xs. some (map to_concrete xs)) eq_r
+resolve_generic_args_ok {ctx} {ml} {env} (ga ∷ rest) rgargs henv h =
+    go_first (λ ts eq_mr. resolve_generic_args_ok {ctx = ctx} {ml = ml} {env = env} rest ts henv eq_mr)
+      (resolve_generic_arg env ga) refl h
+  where
+    first_ok : (t : Ty) → resolve_generic_arg env ga ≡ some t → read_known ctx ml ga ≡ some (to_concrete t)
+    first_ok t eq_g = elim ga as (λ g. resolve_generic_arg env g ≡ some t → read_known ctx ml g ≡ some (to_concrete t)) [
+        known idx ↦ λ hit.
+          let step : get_elem? (to_mir_env env) idx ≡ some (some (to_concrete t)) =
+            get_elem?_map (λ x. some (to_concrete x)) env idx ∙ ap (λ mo. bind mo (λ x. some (some (to_concrete x)))) hit in
+          ap (λ e. RattleLanguage.Types.lookup e idx) henv ∙ ap (λ mo. bind mo (λ x. x)) step
+      | _ ↦ λ bad. absurd (cc only bad)
+      ] eq_g
+
+    go_rest : ((ts : List Ty) → resolve_generic_args env rest ≡ some ts → traverse (read_known ctx ml) rest ≡ some (map to_concrete ts))
+        → (t : Ty) → read_known ctx ml ga ≡ some (to_concrete t)
+        → (mr : Option (List Ty)) → resolve_generic_args env rest ≡ mr
+        → bind mr (λ ts. some (t ∷ ts)) ≡ some rgargs
+        → traverse (read_known ctx ml) (ga ∷ rest) ≡ some (map to_concrete rgargs)
+    go_rest _ _ _ none _ bad = absurd (cc only bad)
+    go_rest ih t rk (some ts) eq_mr ok =
+        let eq_rg : t ∷ ts ≡ rgargs = grind_qf only ok in
+        let ih_eq = ih ts eq_mr in
+        rw (rk, ih_eq, sym eq_rg) refl
+
+    go_first : ((ts : List Ty) → resolve_generic_args env rest ≡ some ts → traverse (read_known ctx ml) rest ≡ some (map to_concrete ts))
+        → (mt : Option Ty) → resolve_generic_arg env ga ≡ mt
+        → bind mt (λ t. bind (resolve_generic_args env rest) (λ ts. some (t ∷ ts))) ≡ some rgargs
+        → traverse (read_known ctx ml) (ga ∷ rest) ≡ some (map to_concrete rgargs)
+    go_first _ none _ bad = absurd (cc only bad)
+    go_first ih (some t) eq_mt h' =
+        go_rest ih t (first_ok t eq_mt) (resolve_generic_args env rest) refl h'
+

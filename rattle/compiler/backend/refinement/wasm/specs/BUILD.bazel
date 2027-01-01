@@ -7,6 +7,7 @@ antt_library(
     deps = [
         "//compiler/backend/refinement/behavior",
         "//compiler/backend/refinement/function",
+        "//compiler/backend/refinement/instances",
         "//compiler/backend/refinement/threads",
         "//compiler/backend/refinement/wasm/model",
         "//logic/guarantees",

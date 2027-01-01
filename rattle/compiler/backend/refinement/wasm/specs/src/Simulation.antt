@@ -126,21 +126,21 @@ mod _ {program : Program} where
   state_at (cs_cons {a} _ _) zero = a
   state_at (cs_cons _ rest) (suc k) = state_at rest k
 
-  state_at_zero : {a b : State} (cs : CleanSteps program a b) → state_at cs 0 ≡ a
+  pub state_at_zero : {a b : State} (cs : CleanSteps program a b) → state_at cs 0 ≡ a
   state_at_zero (cs_nil _) = refl
   state_at_zero (cs_cons _ _) = refl
 
-  step_at : {a b : State} (cs : CleanSteps program a b) (k : ℕ)
+  pub step_at : {a b : State} (cs : CleanSteps program a b) (k : ℕ)
       → Step program (state_at cs k) (state_at cs (suc k))
   step_at (cs_nil a) _ = pauses a
   step_at (cs_cons {a} s rest) zero = subst (Step program a) (sym (state_at_zero rest)) s.step
   step_at (cs_cons _ rest) (suc k) = step_at rest k
 
-  state_at_end : {a b : State} (cs : CleanSteps program a b) → state_at cs (clean_steps_len cs) ≡ b
+  pub state_at_end : {a b : State} (cs : CleanSteps program a b) → state_at cs (clean_steps_len cs) ≡ b
   state_at_end (cs_nil _) = refl
   state_at_end (cs_cons _ rest) = state_at_end rest
 
-  pub finite_run : {a b : State} (cs : CleanSteps program a b) → Run program
+  abbrev pub finite_run : {a b : State} (cs : CleanSteps program a b) → Run program
   finite_run cs = record { state = state_at cs; step = step_at cs }
 
 -- ## Constructing an infinite fair MIR run from a `WRun` (for `is_allowed`)
@@ -229,7 +229,7 @@ mod _ {program : Program} where
         (advance_plus stream n' (suc t) idx rest (omega len_eq) eq1)
 
   -- Cumulative tick count at the start of segment `n`.
-  abbrev stream_tick : {init : State} (stream : CleanStream program init) → ℕ → ℕ
+  abbrev pub stream_tick : {init : State} (stream : CleanStream program init) → ℕ → ℕ
   stream_tick _ zero = 0
   stream_tick stream (suc n) = stream_tick stream n + clean_plus_len (stream.seg n)
 
@@ -581,7 +581,6 @@ mod _ {source : Source} {m : WasmModule} {start : WState closed_host}
 
   pub wasm_sim_to_runs_as : (may_hang : HangingCalls)
       → WasmRunsAs source m closed_host closed_observe may_hang start
-  unfolding finite_run
   wasm_sim_to_runs_as may_hang = record {
     is_defined = λ now reached.
         let (mir, _, rel) = reach_sim now reached in

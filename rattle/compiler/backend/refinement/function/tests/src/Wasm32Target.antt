@@ -1,0 +1,80 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Target-parameterized well-formedness & page-margin checks on `wasm32`, plus
+-- qualified `Reaches.*` elaboration checks guarding against `Processor.target` collisions.
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from RattleFunction.Agreement use IsWellFormedFor
+from RattleFunction.Processor use Cpu, Setting
+from RattleFunction.Proofs.Frame use stack_is_low_for
+from RattleFunction.Simulation use Reaches, State
+from RattleFunctionTests.Entry use alone, blank, the_call
+from RattleFunctionTests.Toy use Registers, toy
+from RattleLanguage.Bytes use range
+from RattleLanguage.Target use user_space
+from RattleLanguage.Value use Value
+from RattleLanguage.Wasm32 use wasm32
+from RattleMachine.Thread use at_node
+from RattleTrees.Node use fault
+from RattleTrees.Tree use pure
+from std.List use []
+from std.Path use refl
+
+-- A concrete 64 KiB wasm32 stack at `[65536, 131072)`.
+abbrev wasm_test_setting : Setting
+wasm_test_setting = record (alone (λ _. pure Value.unit)) {
+  stack = range 65536 65536;
+}
+
+pub wasm32_empty_memory_well_formed : IsWellFormedFor wasm_test_setting wasm32 [] blank
+wasm32_empty_memory_well_formed = record {
+  has_bytes = λ _. omega;
+  has_image = λ _ _ none_eq. absurd (cc only none_eq);
+  is_mapped = λ address on_stack. (grind only on_stack, grind only on_stack);
+  image_is_apart = λ _ bad. absurd (grind_qf only bad);
+  cache_is_apart = λ _ bad. absurd (grind_qf only bad);
+  has_statics = λ _ _ _ found _. absurd (cc only found);
+  are_disjoint = λ _ _ _ bad. absurd (grind_qf only bad);
+  owns_stack = λ _ _ _ found _ _. absurd (cc only found);
+}
+
+pub wasm32_stack_low_start :
+    (0 < 65536) × (65536 + wasm32.page_size < user_space wasm32)
+wasm32_stack_low_start =
+    stack_is_low_for wasm_test_setting wasm32 [] blank 65536 omega wasm32_empty_memory_well_formed refl
+
+pub wasm32_stack_low_last :
+    (0 < 131071) × (131071 + wasm32.page_size < user_space wasm32)
+wasm32_stack_low_last =
+    stack_is_low_for wasm_test_setting wasm32 [] blank 131071 omega wasm32_empty_memory_well_formed refl
+
+-- Strict page margin boundary on `wasm32` (`user_space = 2^32`, `page_size = 65536`):
+-- `2^32 - 65536 - 1` satisfies the margin while `2^32 - 65536` does not.
+pub wasm32_margin_accepts_last_valid :
+    (2 ^ 32 - 65536 - 1) + wasm32.page_size < user_space wasm32
+wasm32_margin_accepts_last_valid = omega
+
+pub wasm32_margin_rejects_boundary :
+    ¬ ((2 ^ 32 - 65536) + wasm32.page_size < user_space wasm32)
+wasm32_margin_rejects_boundary bad = omega bad
+
+-- Qualified `Reaches.*` elaboration guard on `x86_64` (`(toy []).target ≡ x86_64`).
+pub toy_reaches_arrives_qualified :
+    {setting : Setting} {Goal : State (toy []) → Type 0} {now : State (toy [])}
+    → Goal now → Reaches (toy []) setting Goal now
+toy_reaches_arrives_qualified reached = Reaches.arrives reached
+
+pub toy_reaches_faults_qualified :
+    {setting : Setting} {Goal : State (toy []) → Type 0}
+    (cpu : Cpu Registers)
+    → Reaches (toy []) setting Goal record {
+        thread = at_node fault the_call.callers;
+        memory = [];
+        frames = [];
+        touched = [];
+        steps = 0;
+        cpu = cpu;
+        tables = tt;
+        instructions = 0;
+      }
+toy_reaches_faults_qualified _ = Reaches.faults tt

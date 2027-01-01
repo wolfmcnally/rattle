@@ -10,12 +10,13 @@
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌-◌
 from RattleDenotation.Operations use Builtin, BuiltinAnswer, on_memory
 from RattleFunction.Agreement use
-    Agree, Encodes, IsPublic, IsWellFormed, MayBecome, is_private, lies_on, own_part
+    Agree, Encodes, IsPublic, IsWellFormedFor, MayBecome, is_private, lies_on, own_part
 from RattleFunction.Cache use Cache, Updates
 from RattleFunction.Frames use Frame, call_frame, frames_after
 from RattleFunction.Operations use
-    Finds, HasFaulted, IsAtomic, IsLocal, IsOverflowing, IsPanicking, IsRoutine, at_builtin,
-    is_readable, is_writable, perform_atomic, perform_local, resumed, routine_result, touched_after
+    FindsFor, HasFaulted, IsAtomic, IsLocal, IsOverflowing, IsPanicking, IsRoutine, at_builtin,
+    is_readable, is_writable, perform_atomic, perform_local_for, resumed, routine_result,
+    touched_after
 from RattleFunction.Processor use
     Access, Cpu, Encoding, Image, Processor, Rights, Routine, Setting, atomic, in_cache, overflow,
     panic, plain, program_in, reads, updates, writes
@@ -87,7 +88,7 @@ mod _ (processor : Processor) (setting : Setting) where
 
   abbrev pub IsValid : State processor → Type 0
   IsValid now =
-      IsWellFormed setting now.memory now.cpu.bytes
+      IsWellFormedFor setting processor.target now.memory now.cpu.bytes
       × Updates the_cache (λ _. true) the_cache.empty now.tables
       × HoldsTables now.tables now.cpu.bytes
 
@@ -210,15 +211,16 @@ mod _ (processor : Processor) (setting : Setting) where
         {callers : List Caller}
         → now.thread ≡ at_builtin (on_memory o) next callers
         → (choice : MemoryChoice o) → IsLocal setting now.memory o choice
-        → ((skipped : ℕ) → ¬ (perform_local now.memory o choice skipped ≡ impossible))
+        → ((skipped : ℕ)
+            → ¬ (perform_local_for processor.target now.memory o choice skipped ≡ impossible))
         → ((skipped : ℕ) (answer : MemoryAnswer o) (memory : Memory)
-            → perform_local now.memory o choice skipped ≡ done (answer, memory)
+            → perform_local_for processor.target now.memory o choice skipped ≡ done (answer, memory)
             → Reaches Goal (record (after_step now (resumed (next answer) callers) memory) {
               touched = touched_after (plain_access o answer) now.touched;
             }))
         → Reaches Goal now
     by_finding : {now : State processor} {address : ℕ} {next : Pointer → Thread}
-        → Finds setting now.thread address next
+        → FindsFor setting processor.target now.thread address next
         → InSync now
         → ((later : State processor) (provenance : Provenance)
             → Synchronizes now later

@@ -16,7 +16,7 @@ ghost { from Rattle.wasm_build.specs use AllInCrates, EmptyTypesValid };
 ghost { from RattleGuarantees.Crates use all_code, with_id };
 ghost { from RattleLanguage.Syntax use Function, TypeDefinition, TypeId };
 ghost { from RattleLemmas.Results use IfOk };
-ghost { from RattleWasmRefinement.Lowering use SpecEntry as MirSpecEntry, in_ids, is_empty_type_def };
+ghost { from RattleWasmRefinement.Lower.Types use SpecEntry as MirSpecEntry, in_ids, is_empty_type_def };
 ghost { from RattleWasmRefinement.Platform use wasm_runtime_config };
 ghost { from RattleWasmRefinement.Program use WasmIsBuiltFrom };
 ghost { from native.List use get_elem?, length };

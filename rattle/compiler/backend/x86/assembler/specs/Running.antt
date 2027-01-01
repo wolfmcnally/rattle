@@ -17,6 +17,7 @@ from RattleFunction.Operations use at_builtin, is_readable, is_writable, resumed
 from RattleFunction.Processor use
     Cpu, Encoding, Image, Processor, Rights, Routine, Setting, in_cache, plain
 from RattleFunction.Simulation use HoldsTables, Reaches, State, the_cache
+from RattleLanguage.Target use x86_64
 from RattleLanguage.Value use Value
 use RattleMachine.History
 from RattleMachine.Thread use Caller, Computation, Thread, at_node
@@ -45,6 +46,7 @@ pub record Abi (chip : Chip) : Type 1 where
 
 abbrev pub processor_of : (chip : Chip) → Abi chip → Processor
 processor_of chip abi = record {
+  target = x86_64;
   Registers = chip.Registers;
   program_counter = chip.program_counter;
   MayRun = chip.MayRun;

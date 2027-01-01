@@ -5,23 +5,24 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleFunction.Agreement use
-    Encodes, IsPublic, IsWellFormed, block_is, has_byte, is_own, is_private, is_real, is_visible,
-    lies_on, own_part, shadow
-from RattleFunction.Operations use IsShared, MayFollow, perform_local
+    Encodes, IsPublic, IsWellFormed, IsWellFormedFor, block_is, has_byte, is_own, is_private,
+    is_real, is_visible, lies_on, own_part, shadow
+from RattleFunction.Operations use IsShared, MayFollow, perform_local, perform_local_for
 from RattleFunction.Processor use Setting
 from RattleFunction.Proofs.Blocks use
     Changes, PointsInto, any_at, append_changes, by_test, free_kills, load_reads, set_changes,
     store_writes, unknown_block, when_done
 from RattleFunction.Proofs.Frame use
-    Grows, InFrame, Slots, Start, after_change, block_found, callers_stay_private, change_agrees,
-    change_grows, or_else, own_at, own_found, own_view, slot_found, stack_is_low, whose_block,
-    with_slot, with_slot_elsewhere, with_slot_here
+    Grows, InFrame, Slots, Start, after_change, block_found, callers_stay_private_for,
+    change_agrees, change_grows, or_else, own_at, own_found, own_view, slot_found,
+    stack_is_low_for, user_space_le_x86, whose_block, with_slot, with_slot_elsewhere,
+    with_slot_here
 from RattleIeee.Compare use below
 from RattleLanguage.Bytes use
     Bytes, Range, end_of, from_offset, in_range, is_inside, overlap, overwrite, range
 from RattleLanguage.MemoryOp use allocate_stack
 from RattleLanguage.Options use all, any, only_if, repeat
-from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Target use Target, address_space, bits32, bits64, user_space, x86_64
 from RattleLanguage.Value use BlockId, Pointer, Provenance, to_block, uninit
 from RattleMemory.Memory use
     Block, Memory, block_id, deallocate, has_address, is_clear_of, is_stack, load_bytes, new_block,
@@ -188,16 +189,48 @@ not_in_both : (a b : Range) (address : ℕ)
     → ¬ (in_range b address ≡ true)
 not_in_both a b address apart in_a in_b = grind_qf
 
+user_space_le_address : (target : Target) → user_space target ≤ address_space target
+user_space_le_address record { pointer_size = bits32; .. } = omega
+user_space_le_address record { pointer_size = bits64; .. } = omega
+
+stack_bounds_for : (target : Target) (setting : Setting) (memory : Memory) (bytes : ℕ → ℕ) (top : ℕ)
+    → 0 < target.page_size
+    → IsWellFormedFor setting target memory bytes
+    → setting.stack.start < top
+    → top ≤ end_of setting.stack
+    → 0 < setting.stack.start × (end_of setting.stack - 1) + target.page_size < user_space target
+stack_bounds_for target setting memory bytes top has_page well_formed has_room top_fits =
+    ((stack_is_low_for setting target memory bytes setting.stack.start has_page well_formed
+        (grind_qf only (has_room, top_fits))).0,
+      (stack_is_low_for setting target memory bytes (end_of setting.stack - 1) has_page well_formed
+        (grind_qf only (has_room, top_fits))).1)
+
 stack_bounds : (setting : Setting) (memory : Memory) (bytes : ℕ → ℕ) (top : ℕ)
     → IsWellFormed setting memory bytes
     → setting.stack.start < top
     → top ≤ end_of setting.stack
     → 0 < setting.stack.start × end_of setting.stack - 1 < 2 ^ 47
 stack_bounds setting memory bytes top well_formed has_room top_fits =
-    ((stack_is_low setting memory bytes setting.stack.start well_formed
-        (grind_qf only (has_room, top_fits))).0,
-      (stack_is_low setting memory bytes (end_of setting.stack - 1) well_formed
-        (grind_qf only (has_room, top_fits))).1)
+    let b = stack_bounds_for x86_64 setting memory bytes top omega well_formed has_room top_fits in
+    (b.0, omega b.1)
+
+is_in_frame_real : (target : Target) (whole : Range) (top address size align : ℕ)
+    → 0 < target.page_size
+    → whole.start < top
+    → top ≤ end_of whole
+    → 0 < whole.start
+    → (end_of whole - 1) + target.page_size < user_space target
+    → address % align ≡ 0
+    → is_inside (range address size) (range whole.start (top - whole.start)) ≡ true
+    → (lies_on whole (range address size) ≡ true)
+      × (ltb 0 address && eqb (address % align) 0 ≡ true)
+      × (ltb (address + size) (address_space target) ≡ true)
+is_in_frame_real target whole top address size align has_page has_room top_fits first last is_aligned inside =
+    let end_lt : end_of whole < address_space target =
+      omega (has_page, has_room, top_fits, last, user_space_le_address target) in
+    (grind_qf only (inside, top_fits),
+      grind_qf only (inside, first, is_aligned),
+      grind_qf only (inside, top_fits, end_lt))
 
 is_in_frame : (whole : Range) (top address size align : ℕ)
     → whole.start < top
@@ -244,8 +277,9 @@ all_padded test (first ∷ rest) skipped passes each =
 mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Type 0} {slots : Slots}
     {memory : Memory} {bytes : ℕ → ℕ} (frame : InFrame start Describes slots memory bytes) where
   -- MIR stores through a public pointer, and the code makes the same store, now or later.
-  pub frame_after_store : {some_bytes : ℕ → ℕ}
-      → IsWellFormed setting memory some_bytes
+  pub frame_after_store_for : {target : Target} {some_bytes : ℕ → ℕ}
+      → 0 < target.page_size
+      → IsWellFormedFor setting target memory some_bytes
       → (pointer : Pointer) (size align : ℕ) (new : Bytes) (after : Memory) (new_bytes : ℕ → ℕ)
       → IsShared memory pointer
       → 0 < size
@@ -259,8 +293,8 @@ mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Ty
       → InFrame start Describes slots after new_bytes
         × Grows setting memory after
         × ((i : ℕ) → i < size → any (has_byte (pointer.address + i)) after ≡ true)
-  frame_after_store well_formed pointer size align new after new_bytes is_shared is_positive went
-        inside outside =
+  frame_after_store_for {target} has_page well_formed pointer size align new after new_bytes is_shared
+        is_positive went inside outside =
       let (id, old, points, same) =
         store_writes memory pointer size align new after is_positive went in
       let part = range pointer.address size in
@@ -294,7 +328,9 @@ mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Ty
           ∙ ap (λ it. cond it erased old) (sym reached.0)) in
       (after_change frame slots new_bytes changes grows agree
           (λ address above was_private. untouched address λ has.
-            grind_qf only (callers_stay_private frame well_formed address above was_private,
+            grind_qf only (
+              callers_stay_private_for frame {target = target} well_formed address has_page above
+                was_private,
               any_at (has_byte address) memory id old points.1 has))
           (λ _ _. refl) (same_view ∙ ap (own_view setting) (sym points.1) ∙ frame.blocks id)
           (frame.are_new id),
@@ -302,6 +338,110 @@ mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Ty
         λ i less.
           any_at (has_byte (pointer.address + i)) after id block changes.here
             (reached.1 (pointer.address + i) (grind_qf only less)))
+
+  pub frame_after_store : {some_bytes : ℕ → ℕ}
+      → IsWellFormed setting memory some_bytes
+      → (pointer : Pointer) (size align : ℕ) (new : Bytes) (after : Memory) (new_bytes : ℕ → ℕ)
+      → IsShared memory pointer
+      → 0 < size
+      → store_bytes memory pointer size align new ≡ done after
+      → ((address : ℕ)
+          → in_range (range pointer.address size) address ≡ true
+          → Encodes Describes memory (new (address - pointer.address)) (new_bytes address))
+      → ((address : ℕ)
+          → in_range (range pointer.address size) address ≡ false
+          → new_bytes address ≡ bytes address)
+      → InFrame start Describes slots after new_bytes
+        × Grows setting memory after
+        × ((i : ℕ) → i < size → any (has_byte (pointer.address + i)) after ≡ true)
+  frame_after_store = frame_after_store_for {target = x86_64} omega
+
+  -- A real stack block goes in a part of the frame that no slot has (target-generic).
+  pub frame_after_allocation_real : {target : Target} {some_bytes : ℕ → ℕ}
+      → 0 < target.page_size
+      → IsWellFormedFor setting target memory some_bytes
+      → (address size align skipped : ℕ) → setting.stack.start < start.top
+      → address % align ≡ 0
+      → start.top ≤ end_of setting.stack
+      → is_inside (range address size)
+          (range setting.stack.start (start.top - setting.stack.start))
+        ≡ true
+      → ((id : BlockId) (part : Block)
+          → slots id ≡ some part
+          → overlap part.addresses (range address size) ≡ false)
+      → let new = new_block stack (range address size) λ _. uninit in
+        (id : BlockId) × (after : Memory) × (perform_local_for target memory
+            (allocate_stack size align)
+            address skipped
+          ≡ done (pointer_into id address, after))
+        × (get_elem? memory id ≡ none)
+        × Changes memory id new after
+        × Grows setting memory after
+        × InFrame start Describes (with_slot slots id (some new)) after bytes
+  frame_after_allocation_real {target} {some_bytes} has_page well_formed address size align skipped
+        has_room is_aligned top_fits in_real apart =
+      let new = new_block stack (range address size) λ _. uninit in
+      let padded = memory ++ repeat skipped unknown_block in
+      let id = length padded in
+      let (is_fresh, changes) = append_changes memory skipped new in
+      let (first, last) =
+        stack_bounds_for target setting memory some_bytes start.top has_page well_formed has_room
+          top_fits in
+      let last_x86 : end_of setting.stack - 1 < 2 ^ 47 =
+        omega (last, user_space_le_x86 setting target) in
+      let in_frame : lies_on (range setting.stack.start (start.top - setting.stack.start))
+          (range address size) ≡ true = grind_qf only in_real in
+      let is_clear = is_clear_of (range address size) in
+      let (on_stack, is_placed, fits_in) =
+        is_in_frame_real target setting.stack start.top address size align has_page has_room
+          top_fits first last is_aligned in_real in
+      let all_clear : all is_clear padded ≡ true = all_padded is_clear memory skipped refl (
+        all_unless_found is_clear memory λ other old found.
+          clear_unless_shared (range address size) old λ shared is_in has.
+            let own =
+              well_formed.owns_stack other old shared found has
+                (is_on_stack setting.stack (range address size) shared on_stack is_in) in
+            let part =
+              own_at setting memory other old found
+                (ap₂ ◌&&◌ {x = old.live} {y = true} (grind_qf only has) own) in
+            let disjoint : overlap part.0.addresses (range address size) ≡ false =
+              elim (whose_block frame other part.0 part.1) [
+                | inl is_slot ↦ apart other part.0 is_slot
+                | inr is_old ↦
+                    parts_are_apart setting.stack.start start.top (end_of setting.stack)
+                      part.0.addresses (range address size) has_room top_fits last_x86
+                      (start.stack_is_free other part.0 is_old) in_frame
+              ] in
+            not_in_both old.addresses (range address size) shared
+              (ap (λ it. overlap it (range address size)) part.2 ∙ disjoint) (grind_qf only has)
+              is_in) in
+      let grows : Grows setting memory (padded ++ [ new ]) =
+        change_grows changes λ old found. absurd (none-ne-some old (sym is_fresh ∙ found)) in
+      let was_none : (slot : Option Block)
+          → none ≡ or_else slot (own_part setting start.memory id)
+          → own_part setting start.memory id ≡ none =
+        elim [ none ↦ λ same. sym same | some it ↦ λ never. absurd (none-ne-some it never) ] in
+      (id, padded ++ [ new ],
+        λ i.
+          assume (is_placed i)
+          >> (assume (fits_in i)
+              >> (assume (all_clear i) >> done (pointer_into id address, padded ++ [ new ]))),
+        is_fresh, changes, grows,
+        after_change frame (with_slot slots id (some new)) bytes changes grows
+          (change_agrees changes Describes bytes bytes grows frame.agree (λ _ _. tt)
+            λ _ _ _ _ _ _. refl)
+          (λ _ _ _. refl) (with_slot_elsewhere slots id (some new))
+          (ap₂ only_if on_stack (same_either_way (is_real new) new)
+            ∙ ap (λ it. or_else it (own_part setting start.memory id))
+                (sym (with_slot_here slots id (some new))))
+          λ part is_slot.
+            (was_none (slots id) (ap (own_view setting) (sym is_fresh) ∙ frame.blocks id),
+              ap
+                  (λ (it : Block).
+                    lies_on (range setting.stack.start (start.top - setting.stack.start))
+                      it.addresses)
+                  (some-injective part new (sym is_slot ∙ with_slot_here slots id (some new)))
+                ∙ in_frame))
 
   -- A block goes in a part of the frame, or of its shadow, that no slot has.
   pub frame_after_allocation : {some_bytes : ℕ → ℕ}

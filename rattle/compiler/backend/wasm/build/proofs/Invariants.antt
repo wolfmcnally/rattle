@@ -10,7 +10,7 @@ use Rattle.wasm_build.crate.given {𝓁} as goal
 from Rattle.wasm_build.specs use AllInCrates, EmptyTypesValid
 from RattleGuarantees.Crates use all_code, with_id
 from RattleLanguage.Syntax use Function, TypeDefinition
-from RattleWasmRefinement.Lowering use SpecEntry
+from RattleWasmRefinement.Lower.Types use SpecEntry
 from native.List use get_elem?, length
 from std.List use List, [], map, ◌++◌
 from std.Option use some

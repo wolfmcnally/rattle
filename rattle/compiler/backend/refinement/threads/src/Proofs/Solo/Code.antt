@@ -12,7 +12,8 @@ from RattleFunction.Agreement use IsPublic, own_part
 from RattleFunction.Cache use no_updates
 from RattleFunction.Frames use Frame, call_frame, frames_after
 from RattleFunction.Function use IsExit
-from RattleFunction.Operations use perform_atomic, resumed, touched_after
+from RattleFunction.Operations use
+    FindsFor, perform_atomic, perform_local_for, resumed, touched_after
 from RattleFunction.Processor use Cpu, Processor, Setting, atomic, function
 from RattleFunction.Proofs.Compose use synchronizes_counts
 from RattleFunction.Simulation use
@@ -29,7 +30,7 @@ from RattleMachine.Proofs.Progress use by_option, finishes
 from RattleMachine.Thread use Thread, at_node
 from RattleMachine.World use plain_access
 from RattleMemory.Memory use ThreadId
-from RattleMemory.Result use done
+from RattleMemory.Result use done, impossible
 from RattleThreads.Build use Build, IsRegion, Region, kept_at, pages_under, setting_of, source_in
 from RattleThreads.Kernel use Service, ends_process, unmaps
 from RattleThreads.Proofs.Protocol use
@@ -152,9 +153,18 @@ mod _ {processor : Processor} {build : Build processor} (given : Given build) (i
                     touched = touched_after (plain_access o way.1) now.touched;
                   })
               (λ _ goes.
-                locally o onward callers choice is_at is_local possible
+                locally o onward callers choice is_at is_local
+                  (subst
+                    (λ target.
+                      (skipped : ℕ) → ¬ (perform_local_for target now.memory o choice skipped ≡ impossible))
+                    given.processor_is_x86 possible)
                   λ skipped answer memory went. goes (skipped, answer, memory, went))
-              λ way. code_plan (next way.0 way.1 way.2 way.3) true code (λ _. refl) b (suc m) n
+              λ way. code_plan
+                (next way.0 way.1 way.2
+                  (subst
+                    (λ target. perform_local_for target now.memory o choice way.0 ≡ done (way.1, way.2))
+                    (sym given.processor_is_x86) way.3))
+                true code (λ _. refl) b (suc m) n
       code_plan {now} (by_finding {address} {next = onward} finds in_sync next) = λ _ code _ b m n.
           let setting = setting_of build region in
           let after = λ (later : State processor) (provenance : Provenance).
@@ -162,7 +172,10 @@ mod _ {processor : Processor} {build : Build processor} (given : Given build) (i
               (onward (record { address = address; provenance = provenance })) later.memory in
           after_mir (if_found setting (recounted now m n)) (λ way. after way.0 way.1)
             (λ _ goes.
-              finding address onward finds in_sync
+              finding address onward
+                (subst (λ target. FindsFor setting target now.thread address onward)
+                  given.processor_is_x86 finds)
+                in_sync
                 λ later provenance synced is_public. goes (later, provenance, synced, is_public))
             λ way.
               uncounted setting now m n

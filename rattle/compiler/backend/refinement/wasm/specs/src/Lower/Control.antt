@@ -1,0 +1,749 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Structured control stack (`CtrlFrame`, `labels_of`, `eval_stack`),
+-- multi-frame `WStepView` classifier, and constructive frame-return helpers.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleDenotation.Denotation use Flow, after_block, after_iteration, and_then, or_fault, returned_value, run_body
+from RattleDenotation.Expressions use Locals, evaluate, holds_of, read, read_known, update
+from RattleDenotation.Operations use Call, Op
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Operators use binary_value, truncated_value, unary_value
+from RattleLanguage.Options use all, bind, is_some, traverse
+from RattleLanguage.Syntax use BinaryOp, Body, Function, FunctionId, GenericArg, Generics, Mode, Operand, Rvalue, Statement, Term, Ty, TypeDefinition, TypeId, UnaryOp, add, assign, block, cast, constant, copy, eq, exit, function, ge, gt, known, label, le, local_types, loop, lt, mul, named_term, ne, operand, return, shl, shr, skip, sub, truncating_cast, type_term, u32, u8, unary, unreachable, user_abort, wrapping, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations, Environment, add_terms, concrete_type, instance_of, instantiate, no_args, scalar
+from RattleLanguage.Value use Value
+from RattleLanguage.Wasm32 use wasm32
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use ret, ◌⊕◌
+from RattleTrees.Tree use Tree, iterate, pure, step, ◌>>=◌
+from RattleTrees.Proofs.Tree use again, bind_assoc, iterate_unfold, pure-bind, step-bind
+from RattleWasmModel.Semantics use WFrame, WLabel, WState, WStep, WVal, closed_host, eval_i32_binop, func_body_of, func_type_of, i32_sub_u, replace_frame, step_block, step_br_block, step_br_if_false, step_br_if_true_block, step_br_if_true_loop, step_br_loop, step_call_defined, step_call_import, step_drop, step_end_frame_inner, step_end_frame_main, step_end_label, step_extend_s, step_extend_u, step_i32_binop, step_i32_const, step_i32_div_trap, step_i32_eqz, step_i64_binop, step_i64_const, step_if, step_load8_u, step_load_i32, step_load_i32_trap, step_load_i64, step_local_get, step_local_set, step_local_tee, step_loop, step_memory_grow_fail, step_memory_grow_ok, step_memory_size, step_nop, step_numeric, step_numeric_trap, step_return_inner, step_return_main, step_select, step_stack_overflow, step_store8, step_store_i32, step_store_i32_trap, step_store_i64, step_unreachable, step_wrap, vi32, W32
+from RattleWasmModel.Syntax use ExportDesc, FuncBody, FuncType, Instr, Instrs, WasmModule, bt_empty, exp_func, icons, inil, vt_i32, w_block, w_br, w_br_if, w_call, w_drop, w_i32_add, w_i32_and, w_i32_const, w_i32_div_s, w_i32_div_u, w_i32_eq, w_i32_eqz, w_i32_ge_s, w_i32_ge_u, w_i32_gt_s, w_i32_gt_u, w_i32_le_s, w_i32_le_u, w_i32_load, w_i32_load16_s, w_i32_load16_u, w_i32_load8_s, w_i32_load8_u, w_i32_lt_s, w_i32_lt_u, w_i32_mul, w_i32_ne, w_i32_or, w_i32_rem_s, w_i32_rem_u, w_i32_shl, w_i32_rotl, w_i32_rotr, w_i32_shr_s, w_i32_shr_u, w_i32_store, w_i32_store16, w_i32_store8, w_i32_sub, w_i32_wrap_i64, w_i32_xor, w_i64_add, w_i64_eq, w_i64_ne, w_i64_lt_s, w_i64_lt_u, w_i64_gt_s,
+    w_i64_gt_u, w_i64_le_s, w_i64_le_u, w_i64_ge_s, w_i64_ge_u, w_i64_and, w_i64_const, w_i64_extend_i32_s, w_i64_extend_i32_u, w_i64_load, w_i64_mul, w_i64_or, w_i64_shl, w_i64_rotl, w_i64_rotr, w_i64_shr_s, w_i64_shr_u, w_i64_store, w_i64_sub, w_i64_xor, w_if, w_local_get, w_local_set, w_local_tee, w_loop, w_memory_grow, w_memory_size, w_nop, w_numeric, w_return, w_select, w_unreachable
+from RattleWasmModel.Validate use AllFuncTypesValid, HasMainExport, ValidModule, name_main
+from RattleWasmRefinement.Platform use bare_wasm_calls
+from native.Bits use eq_of_test_bit-eq
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, length-append, length-map, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, map, reverse, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from RattleWasmModel.Semantics use WHost, init_frame, w_exited, w_overflowed, w_running, w_trapped
+from RattleWasmModel.Syntax use BlockType
+from RattleWasmRefinement.Lower.Types use iappend, SpecEntry
+from RattleWasmRefinement.Lower.Codegen use is_supported_body, lower_body
+
+from native.List use take
+
+-- =============================================================================
+-- 6. Structured control stack (`CtrlFrame`, `labels_of`, `eval_stack`)
+-- =============================================================================
+
+pub data CtrlFrame : Type 0 where
+  cf_block : (rest : Body) → CtrlFrame
+  cf_loop : (lbody : Body) (rest : Body) → CtrlFrame
+  cf_if : (rest : Body) → CtrlFrame
+
+abbrev pub shift_of : List CtrlFrame → List ℕ
+shift_of [] = []
+shift_of (cf_block _ ∷ outer) = 0 ∷ map suc (shift_of outer)
+shift_of (cf_loop _ _ ∷ outer) = 0 ∷ map suc (shift_of outer)
+shift_of (cf_if _ ∷ outer) = map suc (shift_of outer)
+
+abbrev pub mir_depth : List CtrlFrame → ℕ
+mir_depth [] = 0
+mir_depth (cf_block _ ∷ outer) = suc (mir_depth outer)
+mir_depth (cf_loop _ _ ∷ outer) = suc (mir_depth outer)
+mir_depth (cf_if _ ∷ outer) = mir_depth outer
+
+abbrev pub stack_supported : List SpecEntry → List Ty → ℕ → List CtrlFrame → Bool
+stack_supported _ _ _ [] = true
+stack_supported specs env n (cf_block rest ∷ outer) =
+    is_supported_body specs env n (mir_depth outer) rest && stack_supported specs env n outer
+stack_supported specs env n (cf_loop lbody rest ∷ outer) =
+    is_supported_body specs env n (suc (mir_depth outer)) lbody
+    && is_supported_body specs env n (mir_depth outer) rest
+    && stack_supported specs env n outer
+stack_supported specs env n (cf_if rest ∷ outer) =
+    is_supported_body specs env n (mir_depth outer) rest && stack_supported specs env n outer
+
+-- Structural size for well-founded intra-round termination on `(body, stk)` (every
+-- intra-round transition — `assign`, `cond`, `block`, `loop` entry, `label`, `skip` pop,
+-- and `exit` to a `block` — strictly decreases `body_size body + stack_size stk`).
+abbrev mutual
+  pub stmt_size : Statement → ℕ
+  stmt_size (Statement.cond _ thn els) = 2 + body_size thn + body_size els
+  stmt_size (block body) = 2 + body_size body
+  stmt_size (loop body) = 2 + body_size body
+  stmt_size _ = 1
+
+  pub body_size : Body → ℕ
+  body_size skip = 0
+  body_size (first ⨾ rest) = stmt_size first + body_size rest
+
+pub stmt_size_pos : (s : Statement) → 1 ≤ stmt_size s
+stmt_size_pos (Statement.cond _ _ _) = omega
+stmt_size_pos (block _) = omega
+stmt_size_pos (loop _) = omega
+stmt_size_pos (assign _ _) = omega
+stmt_size_pos (Statement.call _ _ _) = omega
+stmt_size_pos (exit _) = omega
+stmt_size_pos (return _) = omega
+stmt_size_pos (label _) = omega
+stmt_size_pos (Statement.abort _) = omega
+stmt_size_pos unreachable = omega
+stmt_size_pos (Statement.store _ _) = omega
+stmt_size_pos (Statement.vector _ _) = omega
+stmt_size_pos (Statement.bulk _ _ _) = omega
+stmt_size_pos (Statement.read_constant _ _ _ _) = omega
+stmt_size_pos (Statement.with_storage _ _ _) = omega
+stmt_size_pos (Statement.with_witness _ _ _ _ _) = omega
+stmt_size_pos (Statement.switch _ _) = omega
+
+abbrev pub stack_size : List CtrlFrame → ℕ
+stack_size [] = 0
+stack_size (cf_block rest ∷ outer) = 1 + body_size rest + stack_size outer
+stack_size (cf_loop _ rest ∷ outer) = 1 + body_size rest + stack_size outer
+stack_size (cf_if rest ∷ outer) = 1 + body_size rest + stack_size outer
+
+abbrev pub stack_tail : List CtrlFrame → Instrs
+stack_tail [] = icons w_unreachable inil
+stack_tail (cf_loop _ _ ∷ _) = icons (w_br 0) inil
+stack_tail _ = inil
+
+abbrev pub label_of_frame : List SpecEntry → List Ty → CtrlFrame → List CtrlFrame → WLabel
+label_of_frame specs env (cf_block rest) outer = record {
+  arity = 0;
+  loop_body = none;
+  saved_stack = [];
+  cont = iappend (lower_body specs env (shift_of outer) rest) (stack_tail outer);
+}
+label_of_frame specs env (cf_loop lbody rest) outer = record {
+  arity = 0;
+  loop_body = some (iappend (lower_body specs env (0 ∷ map suc (shift_of outer)) lbody) (icons (w_br 0) inil));
+  saved_stack = [];
+  cont = iappend (lower_body specs env (shift_of outer) rest) (stack_tail outer);
+}
+label_of_frame specs env (cf_if rest) outer = record {
+  arity = 0;
+  loop_body = none;
+  saved_stack = [];
+  cont = iappend (lower_body specs env (shift_of outer) rest) (stack_tail outer);
+}
+
+abbrev pub labels_of : List SpecEntry → List Ty → List CtrlFrame → List WLabel
+labels_of _ _ [] = []
+labels_of specs env (cf ∷ outer) = label_of_frame specs env cf outer ∷ labels_of specs env outer
+
+abbrev pub loop_step_fn : Context → List Ty → Body → Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+loop_step_fn ctx types lbody cur =
+    run_body ctx types lbody cur >>= λ fl. pure (after_iteration fl)
+
+abbrev pub eval_stack : Context → List Ty → Ty → List CtrlFrame → Flow → Computation
+eval_stack ctx _ ret_ty [] flow = or_fault (returned_value ctx ret_ty flow)
+eval_stack ctx types ret_ty (cf_block rest ∷ outer) flow =
+    and_then (run_body ctx types rest) (after_block flow) >>= eval_stack ctx types ret_ty outer
+eval_stack ctx types ret_ty (cf_loop lbody rest ∷ outer) flow =
+    again (loop_step_fn ctx types lbody) (after_iteration flow)
+    >>= and_then (run_body ctx types rest)
+    >>= eval_stack ctx types ret_ty outer
+eval_stack ctx types ret_ty (cf_if rest ∷ outer) flow =
+    and_then (run_body ctx types rest) flow >>= eval_stack ctx types ret_ty outer
+
+pub eval_stack_return : (ctx : Context) (types : List Ty) (ret_ty : Ty)
+    (stk : List CtrlFrame) (v : Value)
+    → eval_stack ctx types ret_ty stk (RattleDenotation.Denotation.returning v)
+      ≡ or_fault (returned_value ctx ret_ty (RattleDenotation.Denotation.returning v))
+eval_stack_return _ _ _ [] _ = refl
+eval_stack_return ctx types ret_ty (cf_block rest ∷ outer) v =
+    pure-bind (RattleDenotation.Denotation.returning v) (eval_stack ctx types ret_ty outer)
+    ∙ eval_stack_return ctx types ret_ty outer v
+eval_stack_return ctx types ret_ty (cf_loop lbody rest ∷ outer) v =
+    ap (λ t. t >>= eval_stack ctx types ret_ty outer)
+      (pure-bind (RattleDenotation.Denotation.returning v) (and_then (run_body ctx types rest)))
+    ∙ pure-bind (RattleDenotation.Denotation.returning v) (eval_stack ctx types ret_ty outer)
+    ∙ eval_stack_return ctx types ret_ty outer v
+eval_stack_return ctx types ret_ty (cf_if rest ∷ outer) v =
+    pure-bind (RattleDenotation.Denotation.returning v) (eval_stack ctx types ret_ty outer)
+    ∙ eval_stack_return ctx types ret_ty outer v
+
+pub loop_unfold_stack : (ctx : Context) (types : List Ty) (ret_ty : Ty) (lbody rest : Body)
+    (outer : List CtrlFrame) (ml : Locals)
+    → (iterate (loop_step_fn ctx types lbody) ml
+        >>= and_then (run_body ctx types rest)
+        >>= eval_stack ctx types ret_ty outer)
+      ≡ (run_body ctx types lbody ml >>= eval_stack ctx types ret_ty (cf_loop lbody rest ∷ outer))
+loop_unfold_stack ctx types ret_ty lbody rest outer ml =
+    let u1 = ap (λ t. t >>= and_then (run_body ctx types rest) >>= eval_stack ctx types ret_ty outer)
+               (iterate_unfold (loop_step_fn ctx types lbody) ml) in
+    let u2 = bind_assoc (run_body ctx types lbody ml) (λ fl. pure (after_iteration fl))
+               (again (loop_step_fn ctx types lbody)) in
+    let u3 : (run_body ctx types lbody ml >>= λ fl. pure (after_iteration fl) >>= again (loop_step_fn ctx types lbody))
+             ≡ (run_body ctx types lbody ml >>= λ fl. again (loop_step_fn ctx types lbody) (after_iteration fl)) =
+      ap (λ f. run_body ctx types lbody ml >>= f)
+        (fun_ext λ fl. pure-bind (after_iteration fl) (again (loop_step_fn ctx types lbody))) in
+    u1
+    ∙ ap (λ t. t >>= eval_stack ctx types ret_ty outer)
+        (ap (λ t. t >>= and_then (run_body ctx types rest)) (u2 ∙ u3)
+         ∙ bind_assoc (run_body ctx types lbody ml)
+             (λ fl. again (loop_step_fn ctx types lbody) (after_iteration fl))
+             (and_then (run_body ctx types rest)))
+    ∙ bind_assoc (run_body ctx types lbody ml)
+        (λ fl. again (loop_step_fn ctx types lbody) (after_iteration fl) >>= and_then (run_body ctx types rest))
+        (eval_stack ctx types ret_ty outer)
+
+pub eval_stack_loop_end : (ctx : Context) (types : List Ty) (ret_ty : Ty) (lbody rest : Body)
+    (outer : List CtrlFrame) (ml : Locals)
+    → eval_stack ctx types ret_ty (cf_loop lbody rest ∷ outer) (RattleDenotation.Denotation.normally ml)
+      ≡ step (run_body ctx types lbody ml >>= eval_stack ctx types ret_ty (cf_loop lbody rest ∷ outer))
+eval_stack_loop_end ctx types ret_ty lbody rest outer ml =
+    ap (λ t. t >>= eval_stack ctx types ret_ty outer)
+      (step-bind (iterate (loop_step_fn ctx types lbody) ml) (and_then (run_body ctx types rest)))
+    ∙ step-bind
+        (iterate (loop_step_fn ctx types lbody) ml >>= and_then (run_body ctx types rest))
+        (eval_stack ctx types ret_ty outer)
+    ∙ ap step (loop_unfold_stack ctx types ret_ty lbody rest outer ml)
+
+pub eval_stack_loop_exit0 : (ctx : Context) (types : List Ty) (ret_ty : Ty) (lbody rest : Body)
+    (outer : List CtrlFrame) (ml : Locals)
+    → eval_stack ctx types ret_ty (cf_loop lbody rest ∷ outer) (RattleDenotation.Denotation.exiting 0 ml)
+      ≡ step (run_body ctx types lbody ml >>= eval_stack ctx types ret_ty (cf_loop lbody rest ∷ outer))
+eval_stack_loop_exit0 = eval_stack_loop_end
+
+-- Outcome of resolving `exit k` against a control stack `stk`: either breaks out of an
+-- enclosing `block` or jumps to the top of an enclosing `loop`.
+pub data ExitTarget (specs : List SpecEntry) (env : List Ty) (ctx : Context) (types : List Ty)
+    (ret_ty : Ty) (n : ℕ) (stk : List CtrlFrame) (k : ℕ) (ml : Locals) (widx : ℕ) : Type 0 where
+  exit_to_block : (rest : Body) (outer : List CtrlFrame) (lbl : WLabel)
+      → get_elem? (labels_of specs env stk) widx ≡ some lbl
+      → lbl.loop_body ≡ none
+      → lbl.arity ≡ 0
+      → lbl.saved_stack ≡ []
+      → lbl.cont ≡ iappend (lower_body specs env (shift_of outer) rest) (stack_tail outer)
+      → drop (suc widx) (labels_of specs env stk) ≡ labels_of specs env outer
+      → is_supported_body specs env n (mir_depth outer) rest ≡ true
+      → stack_supported specs env n outer ≡ true
+      → eval_stack ctx types ret_ty stk (RattleDenotation.Denotation.exiting k ml)
+        ≡ (run_body ctx types rest ml >>= eval_stack ctx types ret_ty outer)
+      → body_size rest + stack_size outer < stack_size stk
+      → ExitTarget specs env ctx types ret_ty n stk k ml widx
+  exit_to_loop : (lbody rest : Body) (outer : List CtrlFrame) (lbl : WLabel)
+      → get_elem? (labels_of specs env stk) widx ≡ some lbl
+      → lbl.loop_body ≡ some (iappend (lower_body specs env (0 ∷ map suc (shift_of outer)) lbody) (icons (w_br 0) inil))
+      → lbl.saved_stack ≡ []
+      → drop widx (labels_of specs env stk) ≡ labels_of specs env (cf_loop lbody rest ∷ outer)
+      → is_supported_body specs env n (suc (mir_depth outer)) lbody ≡ true
+      → stack_supported specs env n (cf_loop lbody rest ∷ outer) ≡ true
+      → eval_stack ctx types ret_ty stk (RattleDenotation.Denotation.exiting k ml)
+        ≡ step (run_body ctx types lbody ml >>= eval_stack ctx types ret_ty (cf_loop lbody rest ∷ outer))
+      → ExitTarget specs env ctx types ret_ty n stk k ml widx
+
+get_elem?_map_suc : (xs : List ℕ) (k v : ℕ)
+    → get_elem? xs k ≡ some v → get_elem? (map suc xs) k ≡ some (suc v)
+get_elem?_map_suc [] zero _ bad = absurd (cc only bad)
+get_elem?_map_suc [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_map_suc (x ∷ _) zero v h = grind_qf only h
+get_elem?_map_suc (_ ∷ xs) (suc k) v h = get_elem?_map_suc xs k v h
+
+pub eval_stack_exit : (specs : List SpecEntry) (env : List Ty) (ctx : Context) (types : List Ty)
+    (ret_ty : Ty) (n : ℕ) (stk : List CtrlFrame) (k : ℕ) (ml : Locals)
+    → k < mir_depth stk
+    → stack_supported specs env n stk ≡ true
+    → (widx : ℕ) × (get_elem? (shift_of stk) k ≡ some widx)
+      × ExitTarget specs env ctx types ret_ty n stk k ml widx
+eval_stack_exit _ _ _ _ _ _ [] _ _ bad _ = absurd (omega bad)
+eval_stack_exit specs env ctx types ret_ty n (cf_block rest ∷ outer) zero ml _ sup =
+    (0, refl,
+     exit_to_block rest outer (label_of_frame specs env (cf_block rest) outer)
+       refl refl refl refl refl refl
+       (grind_qf only sup) (grind_qf only sup) refl omega)
+eval_stack_exit specs env ctx types ret_ty n (cf_block rest ∷ outer) (suc k) ml h_lt sup =
+    let (widx, sh_eq, tgt) =
+      eval_stack_exit specs env ctx types ret_ty n outer k ml (omega h_lt) (grind_qf only sup) in
+    let pre = pure-bind (RattleDenotation.Denotation.exiting k ml) (eval_stack ctx types ret_ty outer) in
+    (suc widx, get_elem?_map_suc (shift_of outer) k widx sh_eq,
+     elim tgt [
+       exit_to_block r o lbl at_w lb ar ss ct dr sup_r sup_o ev sz ↦
+         exit_to_block r o lbl at_w lb ar ss ct dr sup_r sup_o (pre ∙ ev) (omega sz)
+     | exit_to_loop lbod r o lbl at_w lb ss dr sup_lb sup_st ev ↦
+         exit_to_loop lbod r o lbl at_w lb ss dr sup_lb sup_st (pre ∙ ev)
+     ])
+eval_stack_exit specs env ctx types ret_ty n (cf_loop lbody rest ∷ outer) zero ml _ sup =
+    (0, refl,
+     exit_to_loop lbody rest outer (label_of_frame specs env (cf_loop lbody rest) outer)
+       refl refl refl refl
+       (grind_qf only sup) sup
+       (eval_stack_loop_exit0 ctx types ret_ty lbody rest outer ml))
+eval_stack_exit specs env ctx types ret_ty n (cf_loop lbody rest ∷ outer) (suc k) ml h_lt sup =
+    let (widx, sh_eq, tgt) =
+      eval_stack_exit specs env ctx types ret_ty n outer k ml (omega h_lt) (grind_qf only sup) in
+    let pre =
+      ap (λ t. t >>= eval_stack ctx types ret_ty outer)
+        (pure-bind (RattleDenotation.Denotation.exiting k ml) (and_then (run_body ctx types rest)))
+      ∙ pure-bind (RattleDenotation.Denotation.exiting k ml) (eval_stack ctx types ret_ty outer) in
+    (suc widx, get_elem?_map_suc (shift_of outer) k widx sh_eq,
+     elim tgt [
+       exit_to_block r o lbl at_w lb ar ss ct dr sup_r sup_o ev sz ↦
+         exit_to_block r o lbl at_w lb ar ss ct dr sup_r sup_o (pre ∙ ev) (omega sz)
+     | exit_to_loop lbod r o lbl at_w lb ss dr sup_lb sup_st ev ↦
+         exit_to_loop lbod r o lbl at_w lb ss dr sup_lb sup_st (pre ∙ ev)
+     ])
+eval_stack_exit specs env ctx types ret_ty n (cf_if rest ∷ outer) k ml h_lt sup =
+    let (widx, sh_eq, tgt) =
+      eval_stack_exit specs env ctx types ret_ty n outer k ml h_lt (grind_qf only sup) in
+    let pre = pure-bind (RattleDenotation.Denotation.exiting k ml) (eval_stack ctx types ret_ty outer) in
+    (suc widx, get_elem?_map_suc (shift_of outer) k widx sh_eq,
+     elim tgt [
+       exit_to_block r o lbl at_w lb ar ss ct dr sup_r sup_o ev sz ↦
+         exit_to_block r o lbl at_w lb ar ss ct dr sup_r sup_o (pre ∙ ev) (omega sz)
+     | exit_to_loop lbod r o lbl at_w lb ss dr sup_lb sup_st ev ↦
+         exit_to_loop lbod r o lbl at_w lb ss dr sup_lb sup_st (pre ∙ ev)
+     ])
+
+-- =============================================================================
+-- 1. Multi-frame WStep classifier (handles all 37 WStep constructors once!)
+-- =============================================================================
+
+abbrev pub is_ctrl_instr : Instr → Bool
+is_ctrl_instr w_unreachable = true
+is_ctrl_instr w_nop = true
+is_ctrl_instr (w_block _ _) = true
+is_ctrl_instr (w_loop _ _) = true
+is_ctrl_instr (w_if _ _ _) = true
+is_ctrl_instr (w_br _) = true
+is_ctrl_instr w_return = true
+is_ctrl_instr (w_call _) = true
+is_ctrl_instr (w_local_set _) = true
+is_ctrl_instr _ = false
+
+pub data WStepView (m : WasmModule) (st : WState closed_host) (fr : WFrame) (rest : List WFrame)
+    (st' : WState closed_host) : Type 0 where
+  vw_unreachable : (code' : Instrs)
+      → fr.code ≡ icons w_unreachable code'
+      → st' ≡ record st { status = w_trapped }
+      → WStepView m st fr rest st'
+  vw_nop : (code' : Instrs)
+      → fr.code ≡ icons w_nop code'
+      → st' ≡ replace_frame st (record fr { code = code' }) rest
+      → WStepView m st fr rest st'
+  vw_local_set : (idx : ℕ) (v : WVal) (stk : List WVal) (code' : Instrs)
+      → fr.code ≡ icons (w_local_set idx) code'
+      → fr.stack ≡ v ∷ stk
+      → idx < length fr.locals
+      → st' ≡ replace_frame st (record fr { locals = set fr.locals idx v; stack = stk; code = code' }) rest
+      → WStepView m st fr rest st'
+  vw_block : (bt : BlockType) (body code' : Instrs)
+      → fr.code ≡ icons (w_block bt body) code'
+      → st' ≡ replace_frame st
+          (record fr {
+            labels = record { arity = RattleWasmModel.Semantics.block_arity bt; loop_body = none; saved_stack = fr.stack; cont = code' } ∷ fr.labels;
+            code = body;
+          }) rest
+      → WStepView m st fr rest st'
+  vw_loop : (bt : BlockType) (body code' : Instrs)
+      → fr.code ≡ icons (w_loop bt body) code'
+      → st' ≡ replace_frame st
+          (record fr {
+            labels = record { arity = 0; loop_body = some body; saved_stack = fr.stack; cont = code' } ∷ fr.labels;
+            code = body;
+          }) rest
+      → WStepView m st fr rest st'
+  vw_if : (bt : BlockType) (thn els code' : Instrs) (c : ℕ) (stk : List WVal)
+      → fr.code ≡ icons (w_if bt thn els) code'
+      → fr.stack ≡ vi32 c ∷ stk
+      → st' ≡ replace_frame st
+          (record fr {
+            stack = stk;
+            labels = record { arity = RattleWasmModel.Semantics.block_arity bt; loop_body = none; saved_stack = stk; cont = code' } ∷ fr.labels;
+            code = cond (eqb (c % W32) 0) els thn;
+          }) rest
+      → WStepView m st fr rest st'
+  vw_end_label : (lbl : WLabel) (lbls : List WLabel)
+      → fr.code ≡ inil
+      → fr.labels ≡ lbl ∷ lbls
+      → st' ≡ replace_frame st
+          (record fr {
+            stack = take lbl.arity fr.stack ++ lbl.saved_stack;
+            labels = lbls;
+            code = lbl.cont;
+          }) rest
+      → WStepView m st fr rest st'
+  vw_br_block : (depth : ℕ) (lbl : WLabel) (code' : Instrs)
+      → fr.code ≡ icons (w_br depth) code'
+      → get_elem? fr.labels depth ≡ some lbl
+      → lbl.loop_body ≡ none
+      → st' ≡ replace_frame st
+          (record fr {
+            stack = take lbl.arity fr.stack ++ lbl.saved_stack;
+            labels = drop (suc depth) fr.labels;
+            code = lbl.cont;
+          }) rest
+      → WStepView m st fr rest st'
+  vw_br_loop : (depth : ℕ) (lbl : WLabel) (body code' : Instrs)
+      → fr.code ≡ icons (w_br depth) code'
+      → get_elem? fr.labels depth ≡ some lbl
+      → lbl.loop_body ≡ some body
+      → st' ≡ replace_frame st
+          (record fr {
+            stack = lbl.saved_stack;
+            labels = drop depth fr.labels;
+            code = body;
+          }) rest
+      → WStepView m st fr rest st'
+  vw_call_defined : (callee : ℕ) (ft : FuncType) (fb : FuncBody) (code' : Instrs)
+      → fr.code ≡ icons (w_call callee) code'
+      → func_type_of m callee ≡ some ft
+      → func_body_of m callee ≡ some fb
+      → length ft.params ≤ length fr.stack
+      → st' ≡ record st {
+          frames =
+            init_frame callee ft fb (reverse (take (length ft.params) fr.stack))
+              ∷ record fr { stack = drop (length ft.params) fr.stack; code = code' }
+              ∷ rest;
+        }
+      → WStepView m st fr rest st'
+  vw_stack_overflow : (callee : ℕ) (code' : Instrs)
+      → fr.code ≡ icons (w_call callee) code'
+      → st' ≡ record st { status = w_overflowed }
+      → WStepView m st fr rest st'
+  vw_return_inner : (caller : WFrame) (outer : List WFrame) (code' : Instrs)
+      → rest ≡ caller ∷ outer
+      → fr.code ≡ icons w_return code'
+      → fr.ret_arity ≤ length fr.stack
+      → st' ≡ record st {
+          frames = record caller { stack = take fr.ret_arity fr.stack ++ caller.stack } ∷ outer;
+        }
+      → WStepView m st fr rest st'
+  vw_return_main : (v : ℕ) (stk : List WVal) (code' : Instrs)
+      → rest ≡ []
+      → fr.code ≡ icons w_return code'
+      → fr.stack ≡ vi32 v ∷ stk
+      → st' ≡ record st { status = w_exited (v % 256); frames = [] }
+      → WStepView m st fr rest st'
+  vw_end_frame_inner : (caller : WFrame) (outer : List WFrame)
+      → rest ≡ caller ∷ outer
+      → fr.code ≡ inil
+      → fr.labels ≡ []
+      → WStepView m st fr rest st'
+  vw_end_frame_main :
+      rest ≡ []
+      → fr.code ≡ inil
+      → fr.labels ≡ []
+      → WStepView m st fr rest st'
+  vw_other : (ins : Instr) (code' : Instrs)
+      → fr.code ≡ icons ins code'
+      → is_ctrl_instr ins ≡ false
+      → WStepView m st fr rest st'
+
+pub classify_wstep : {m : WasmModule} {st st' : WState closed_host} {fr : WFrame} {rest : List WFrame}
+    → st.frames ≡ fr ∷ rest
+    → WStep m closed_host st st'
+    → WStepView m st fr rest st'
+classify_wstep {st} {fr} {rest} frs (step_unreachable {fr = f0} {code'} _ f2 c2) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_unreachable code' (subst (λ x. x.code ≡ icons w_unreachable code') fe c2) refl
+classify_wstep {st} {fr} {rest} frs (step_nop {fr = f0} {rest = r0} {code'} _ f2 c2) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : r0 ≡ rest = grind_qf only (frs, f2) in
+    vw_nop code' (subst (λ x. x.code ≡ icons w_nop code') fe c2) (grind_qf only (fe, re))
+classify_wstep {st} {fr} {rest} frs (step_local_set {fr = f0} {rest = r0} {idx} {v} {stk} {code'} _ f2 c2 s2 lt_i) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : r0 ≡ rest = grind_qf only (frs, f2) in
+    vw_local_set idx v stk code'
+      (subst (λ x. x.code ≡ icons (w_local_set idx) code') fe c2)
+      (subst (λ x. x.stack ≡ v ∷ stk) fe s2)
+      (subst (λ x. idx < length x.locals) fe lt_i)
+      (grind_qf only (fe, re))
+classify_wstep {st} {fr} {rest} frs (step_block {fr = f0} {rest = r0} {bt} {body} {code'} _ f2 c2) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : r0 ≡ rest = grind_qf only (frs, f2) in
+    vw_block bt body code' (subst (λ x. x.code ≡ icons (w_block bt body) code') fe c2) (grind_qf only (fe, re))
+classify_wstep {st} {fr} {rest} frs (step_loop {fr = f0} {rest = r0} {bt} {body} {code'} _ f2 c2) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : r0 ≡ rest = grind_qf only (frs, f2) in
+    vw_loop bt body code' (subst (λ x. x.code ≡ icons (w_loop bt body) code') fe c2) (grind_qf only (fe, re))
+classify_wstep {st} {fr} {rest} frs (step_if {fr = f0} {rest = r0} {bt} {thn} {els} {code'} {c} {stk} _ f2 c2 s2) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : r0 ≡ rest = grind_qf only (frs, f2) in
+    vw_if bt thn els code' c stk
+      (subst (λ x. x.code ≡ icons (w_if bt thn els) code') fe c2)
+      (subst (λ x. x.stack ≡ vi32 c ∷ stk) fe s2)
+      (grind_qf only (fe, re))
+classify_wstep {st} {fr} {rest} frs (step_end_label {fr = f0} {rest = r0} {lbl} {lbls} _ f2 c2 l2) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : r0 ≡ rest = grind_qf only (frs, f2) in
+    vw_end_label lbl lbls
+      (subst (λ x. x.code ≡ inil) fe c2)
+      (subst (λ x. x.labels ≡ lbl ∷ lbls) fe l2)
+      (grind_qf only (fe, re))
+classify_wstep {st} {fr} {rest} frs (step_br_block {fr = f0} {rest = r0} {depth} {lbl} {code'} _ f2 c2 at_d is_none) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : r0 ≡ rest = grind_qf only (frs, f2) in
+    vw_br_block depth lbl code'
+      (subst (λ x. x.code ≡ icons (w_br depth) code') fe c2)
+      (subst (λ x. get_elem? x.labels depth ≡ some lbl) fe at_d)
+      is_none
+      (grind_qf only (fe, re))
+classify_wstep {st} {fr} {rest} frs (step_br_loop {fr = f0} {rest = r0} {depth} {lbl} {body} {code'} _ f2 c2 at_d is_sm) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : r0 ≡ rest = grind_qf only (frs, f2) in
+    vw_br_loop depth lbl body code'
+      (subst (λ x. x.code ≡ icons (w_br depth) code') fe c2)
+      (subst (λ x. get_elem? x.labels depth ≡ some lbl) fe at_d)
+      is_sm
+      (grind_qf only (fe, re))
+classify_wstep {st} {fr} {rest} frs (step_call_defined {fr = f0} {rest = r0} {callee} {ft} {fb} {code'} _ f2 c2 ft_at fb_at enough) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : r0 ≡ rest = grind_qf only (frs, f2) in
+    vw_call_defined callee ft fb code'
+      (subst (λ x. x.code ≡ icons (w_call callee) code') fe c2)
+      ft_at fb_at
+      (subst (λ x. length ft.params ≤ length x.stack) fe enough)
+      (grind_qf only (fe, re))
+classify_wstep _ (step_call_import _ _ _ _ _ _ hcall) = absurd hcall
+classify_wstep {st} {fr} {rest} frs (step_stack_overflow {fr = f0} {callee} {code'} _ f2 c2) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_stack_overflow callee code' (subst (λ x. x.code ≡ icons (w_call callee) code') fe c2) refl
+classify_wstep {st} {fr} {rest} frs (step_return_inner {fr = f0} {caller} {rest = r0} {code'} _ f2 c2 enough) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : rest ≡ caller ∷ r0 = grind_qf only (frs, f2) in
+    vw_return_inner caller r0 code' re
+      (subst (λ x. x.code ≡ icons w_return code') fe c2)
+      (subst (λ x. x.ret_arity ≤ length x.stack) fe enough)
+      (grind_qf only fe)
+classify_wstep {st} {fr} {rest} frs (step_return_main {fr = f0} {v} {stk} {code'} _ f2 c2 s2) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : rest ≡ [] = grind_qf only (frs, f2) in
+    vw_return_main v stk code' re
+      (subst (λ x. x.code ≡ icons w_return code') fe c2)
+      (subst (λ x. x.stack ≡ vi32 v ∷ stk) fe s2)
+      refl
+classify_wstep {fr} {rest} frs (step_end_frame_inner {fr = f0} {caller} {rest = r0} _ f2 c2 l2 _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : rest ≡ caller ∷ r0 = grind_qf only (frs, f2) in
+    vw_end_frame_inner caller r0 re
+      (subst (λ x. x.code ≡ inil) fe c2)
+      (subst (λ x. x.labels ≡ []) fe l2)
+classify_wstep {fr} {rest} frs (step_end_frame_main {fr = f0} _ f2 c2 l2 _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : rest ≡ [] = grind_qf only (frs, f2) in
+    vw_end_frame_main re (subst (λ x. x.code ≡ inil) fe c2) (subst (λ x. x.labels ≡ []) fe l2)
+classify_wstep {fr} frs (step_i32_const {fr = f0} {n} {code'} _ f2 c2) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_i64_const {fr = f0} {n} {code'} _ f2 c2) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_numeric {fr = f0} {code'} _ f2 c2 _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_numeric_trap {fr = f0} {code'} _ f2 c2 _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_drop {fr = f0} {code'} _ f2 c2 _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_select {fr = f0} {code'} _ f2 c2 _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_local_get {fr = f0} {code'} _ f2 c2 _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_local_tee {fr = f0} {code'} _ f2 c2 _ _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_i32_eqz {fr = f0} {code'} _ f2 c2 _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_i32_binop {fr = f0} {op = bop} {a} {b} {res} {code'} _ f2 c2 _ ev) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other bop code' (subst (λ (x : WFrame). x.code ≡ icons bop code') fe c2)
+      (binop_not_ctrl bop ev)
+  where
+    binop_not_ctrl : (i : Instr) → RattleWasmModel.Semantics.eval_i32_binop i a b ≡ some res → is_ctrl_instr i ≡ false
+    binop_not_ctrl w_unreachable h = absurd (cc only h)
+    binop_not_ctrl w_nop h = absurd (cc only h)
+    binop_not_ctrl (w_block _ _) h = absurd (cc only h)
+    binop_not_ctrl (w_loop _ _) h = absurd (cc only h)
+    binop_not_ctrl (w_if _ _ _) h = absurd (cc only h)
+    binop_not_ctrl (w_br _) h = absurd (cc only h)
+    binop_not_ctrl w_return h = absurd (cc only h)
+    binop_not_ctrl (w_call _) h = absurd (cc only h)
+    binop_not_ctrl (w_local_set _) h = absurd (cc only h)
+    binop_not_ctrl _ _ = refl
+classify_wstep {fr} frs (step_i32_div_trap {fr = f0} {op = bop} {code'} _ f2 c2 _ is_div _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other bop code' (subst (λ (x : WFrame). x.code ≡ icons bop code') fe c2)
+      (div_not_ctrl bop is_div)
+  where
+    div_not_ctrl : (i : Instr) → RattleWasmModel.Semantics.is_i32_div_op i ≡ true → is_ctrl_instr i ≡ false
+    div_not_ctrl w_unreachable h = absurd (cc only h)
+    div_not_ctrl w_nop h = absurd (cc only h)
+    div_not_ctrl (w_block _ _) h = absurd (cc only h)
+    div_not_ctrl (w_loop _ _) h = absurd (cc only h)
+    div_not_ctrl (w_if _ _ _) h = absurd (cc only h)
+    div_not_ctrl (w_br _) h = absurd (cc only h)
+    div_not_ctrl w_return h = absurd (cc only h)
+    div_not_ctrl (w_call _) h = absurd (cc only h)
+    div_not_ctrl (w_local_set _) h = absurd (cc only h)
+    div_not_ctrl _ _ = refl
+classify_wstep {fr} frs (step_i64_binop {fr = f0} {op = bop} {a} {b} {res} {code'} _ f2 c2 _ ev) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other bop code' (subst (λ (x : WFrame). x.code ≡ icons bop code') fe c2)
+      (i64_not_ctrl bop ev)
+  where
+    i64_not_ctrl : (i : Instr) → RattleWasmModel.Semantics.eval_i64_binop i a b ≡ some res → is_ctrl_instr i ≡ false
+    i64_not_ctrl w_unreachable h = absurd (cc only h)
+    i64_not_ctrl w_nop h = absurd (cc only h)
+    i64_not_ctrl (w_block _ _) h = absurd (cc only h)
+    i64_not_ctrl (w_loop _ _) h = absurd (cc only h)
+    i64_not_ctrl (w_if _ _ _) h = absurd (cc only h)
+    i64_not_ctrl (w_br _) h = absurd (cc only h)
+    i64_not_ctrl w_return h = absurd (cc only h)
+    i64_not_ctrl (w_call _) h = absurd (cc only h)
+    i64_not_ctrl (w_local_set _) h = absurd (cc only h)
+    i64_not_ctrl _ _ = refl
+classify_wstep {fr} frs (step_wrap {fr = f0} {code'} _ f2 c2 _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_extend_u {fr = f0} {code'} _ f2 c2 _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_extend_s {fr = f0} {code'} _ f2 c2 _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_load_i32 {fr = f0} {code'} _ f2 c2 _ _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_load_i32_trap {fr = f0} {code'} _ f2 c2 _ _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_load8_u {fr = f0} {code'} _ f2 c2 _ _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_load_i64 {fr = f0} {code'} _ f2 c2 _ _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_store_i32 {fr = f0} {code'} _ f2 c2 _ _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_store_i32_trap {fr = f0} {code'} _ f2 c2 _ _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_store8 {fr = f0} {code'} _ f2 c2 _ _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_store_i64 {fr = f0} {code'} _ f2 c2 _ _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_memory_size {fr = f0} {code'} _ f2 c2) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_memory_grow_ok {fr = f0} {code'} _ f2 c2 _ _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_memory_grow_fail {fr = f0} {code'} _ f2 c2 _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_br_if_false {fr = f0} {code'} _ f2 c2 _ _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_br_if_true_block {fr = f0} {code'} _ f2 c2 _ _ _ _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+classify_wstep {fr} frs (step_br_if_true_loop {fr = f0} {code'} _ f2 c2 _ _ _ _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    vw_other _ code' (subst (λ (x : WFrame). x.code ≡ icons _ code') fe c2) refl
+
+wstep_is_running : {m : WasmModule} {st st' : WState closed_host}
+    → WStep m closed_host st st' → st.status ≡ w_running
+wstep_is_running (step_unreachable r _ _) = r
+wstep_is_running (step_nop r _ _) = r
+wstep_is_running (step_i32_const r _ _) = r
+wstep_is_running (step_i64_const r _ _) = r
+wstep_is_running (step_numeric r _ _ _) = r
+wstep_is_running (step_numeric_trap r _ _ _) = r
+wstep_is_running (step_drop r _ _ _) = r
+wstep_is_running (step_select r _ _ _) = r
+wstep_is_running (step_local_get r _ _ _) = r
+wstep_is_running (step_local_set r _ _ _ _) = r
+wstep_is_running (step_local_tee r _ _ _ _) = r
+wstep_is_running (step_i32_eqz r _ _ _) = r
+wstep_is_running (step_i32_binop r _ _ _ _) = r
+wstep_is_running (step_i32_div_trap r _ _ _ _ _) = r
+wstep_is_running (step_i64_binop r _ _ _ _) = r
+wstep_is_running (step_wrap r _ _ _) = r
+wstep_is_running (step_extend_u r _ _ _) = r
+wstep_is_running (step_extend_s r _ _ _) = r
+wstep_is_running (step_load_i32 r _ _ _ _) = r
+wstep_is_running (step_load_i32_trap r _ _ _ _) = r
+wstep_is_running (step_load8_u r _ _ _ _) = r
+wstep_is_running (step_load_i64 r _ _ _ _) = r
+wstep_is_running (step_store_i32 r _ _ _ _) = r
+wstep_is_running (step_store_i32_trap r _ _ _ _) = r
+wstep_is_running (step_store8 r _ _ _ _) = r
+wstep_is_running (step_store_i64 r _ _ _ _) = r
+wstep_is_running (step_memory_size r _ _) = r
+wstep_is_running (step_memory_grow_ok r _ _ _ _) = r
+wstep_is_running (step_memory_grow_fail r _ _ _) = r
+wstep_is_running (step_block r _ _) = r
+wstep_is_running (step_loop r _ _) = r
+wstep_is_running (step_if r _ _ _) = r
+wstep_is_running (step_end_label r _ _ _) = r
+wstep_is_running (step_br_block r _ _ _ _) = r
+wstep_is_running (step_br_loop r _ _ _ _) = r
+wstep_is_running (step_br_if_false r _ _ _ _) = r
+wstep_is_running (step_br_if_true_block r _ _ _ _ _ _) = r
+wstep_is_running (step_br_if_true_loop r _ _ _ _ _ _) = r
+wstep_is_running (step_call_defined r _ _ _ _ _) = r
+wstep_is_running (step_call_import r _ _ _ _ _ _) = r
+wstep_is_running (step_stack_overflow r _ _) = r
+wstep_is_running (step_return_inner r _ _ _) = r
+wstep_is_running (step_return_main r _ _ _) = r
+wstep_is_running (step_end_frame_inner r _ _ _ _) = r
+wstep_is_running (step_end_frame_main r _ _ _ _) = r
+
+
+-- Constructive frame-pop helpers (absorbed from retired `Calls.antt`).
+-- return may discard labels, whereas fall-through must have closed them.
+abbrev pub leaving : WFrame → Type 0
+leaving fr =
+    ((tail : Instrs) × (fr.code ≡ icons w_return tail)) ⊎ ((fr.code ≡ inil) × (fr.labels ≡ []))
+
+abbrev pub resume : {host : WHost} → WState host → WFrame → List WFrame → WVal → WState host
+resume st saved rest w = record st { frames = record saved { stack = w ∷ saved.stack } ∷ rest }
+
+pub pop_frame :
+    {host : WHost} {m : WasmModule} (st : WState host) (fr saved : WFrame) (rest : List WFrame)
+    (w : WVal) (extra : List WVal)
+    → st.status ≡ w_running
+    → st.frames ≡ fr ∷ saved ∷ rest
+    → fr.ret_arity ≡ 1
+    → fr.stack ≡ w ∷ extra
+    → leaving fr
+    → WStep m host st (resume st saved rest w)
+pop_frame {host} {m} st fr saved rest w extra active stack arity top ends =
+    let enough : fr.ret_arity ≤ length fr.stack = rw (arity, top) omega in
+    let step : WStep m host st (record st {
+      frames = record saved { stack = take fr.ret_arity fr.stack ++ saved.stack } ∷ rest;
+    }) =
+      elim ends [
+        | inl (tail, explicit) ↦
+            step_return_inner {fr = fr} {caller = saved} {rest = rest} {code' = tail} active stack
+              explicit enough
+        | inr (end, closed) ↦
+            step_end_frame_inner {fr = fr} {caller = saved} {rest = rest} active stack end closed
+              enough
+      ] in
+    let eq : take fr.ret_arity fr.stack ≡ [ w ] = rw (arity, top) refl in
+    subst
+      (λ ws.
+        WStep m host st (record st { frames = record saved { stack = ws ++ saved.stack } ∷ rest }))
+      eq step

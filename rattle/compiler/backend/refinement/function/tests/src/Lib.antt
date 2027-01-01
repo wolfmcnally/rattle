@@ -17,3 +17,4 @@ pub mod Together
 pub mod Retry
 pub mod Entry
 pub mod Wrong
+pub mod Wasm32Target

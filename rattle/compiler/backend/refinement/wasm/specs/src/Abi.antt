@@ -1,0 +1,256 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Baseline frame-based WebAssembly 32-bit ABI (`WasmAbi`), image, and thread setting.
+--
+-- Defines the uniform calling convention once for all Track B phases:
+--   * scalar values pass in Wasm locals/operand stack (`i32`/`i64`/`f32`/`f64`, with scalar
+--     `unit` represented as one `i32` word in the current internal ABI);
+--   * aggregates and indirect values pass by address on the `$sp` shadow stack using
+--     `RattleLanguage.Layout.layout_of`, with `frame_top = sp` and `is_lent` marking
+--     by-address argument and return slots above `$sp`;
+--   * closed scalar modules with `memory = none` use a zero-footprint stack `range 65536 0`
+--     (`sp = 65536`) so every usable stack byte vacuously fits `mem_size st.mem = 0`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌%◌, ◌≤◌
+from RattleDenotation.Program use Program
+from RattleFunction.Cache use Cache
+from RattleFunction.Processor use
+    Cpu, Image, Routine, Setting, function, map_pages, overflow, panic
+from RattleInstances.Program use no_instances
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Syntax use Ty, i16, i32, i64, i8, u16, u32, u64, u8
+from RattleLanguage.Types use Concrete, Declarations, instance_of, no_args, scalar
+from RattleLanguage.Value use
+    Callee, Value, aggregate, any_bytes, bool, float, int, maybe_nan, ptr, unit
+from RattleWasmModel.Semantics use
+    WFrame, WVal, vi32, w_exited, w_overflowed, w_running, w_trapped
+from RattleWasmRefinement.Lower.Codegen use lower_spec_body
+from RattleWasmRefinement.Lower.Types use SpecEntry, is_norm_ty, lookup_spec, to_concrete
+from RattleWasmRefinement.Lower.Values use ValRel, ValsRel
+from RattleWasmRefinement.Processor use
+    PC_FUNC_BASE, PC_MAP_PAGES, PC_OVERFLOW, PC_PANIC, WasmAbi, WasmRegisters
+from native.Bool use eqb
+from native.List use get_elem?, length, replicate
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- =============================================================================
+-- 1. Layout-driven passing classification and lent-slot geometry
+-- =============================================================================
+
+pub data WasmPassKind : Type 0 where
+  wp_none wp_i32 wp_i64 wp_f32 wp_f64 wp_by_address : WasmPassKind
+
+abbrev pub value_concrete_type : Value → Concrete
+value_concrete_type unit = scalar Ty.unit
+value_concrete_type (bool _) = scalar Ty.bool
+value_concrete_type (int ty _) = scalar (Ty.int ty)
+value_concrete_type (float format _) = scalar (Ty.float format)
+value_concrete_type (maybe_nan format _) = scalar (Ty.maybe_nan format)
+value_concrete_type (ptr _) = scalar Ty.raw_pointer
+value_concrete_type (any_bytes ty _) = ty
+value_concrete_type (aggregate ty _ _) = ty
+
+abbrev pub wasm_type_size : Declarations → Concrete → ℕ
+wasm_type_size decls ty = elim (layout_of decls ty) [
+    some layout ↦ layout.size
+  | none ↦ 0
+  ]
+
+-- Uniform Wasm32 passing classification parameterized by `RattleLanguage.Layout.layout_of`.
+abbrev pub wasm_passing_of : Declarations → Concrete → WasmPassKind
+wasm_passing_of _ (scalar Ty.unit) = wp_i32
+wasm_passing_of _ (scalar Ty.bool) = wp_i32
+wasm_passing_of _ (scalar (Ty.int u8)) = wp_i32
+wasm_passing_of _ (scalar (Ty.int i8)) = wp_i32
+wasm_passing_of _ (scalar (Ty.int u16)) = wp_i32
+wasm_passing_of _ (scalar (Ty.int i16)) = wp_i32
+wasm_passing_of _ (scalar (Ty.int u32)) = wp_i32
+wasm_passing_of _ (scalar (Ty.int i32)) = wp_i32
+wasm_passing_of _ (scalar Ty.raw_pointer) = wp_i32
+wasm_passing_of _ (scalar Ty.non_null) = wp_i32
+wasm_passing_of _ (scalar (Ty.int u64)) = wp_i64
+wasm_passing_of _ (scalar (Ty.int i64)) = wp_i64
+wasm_passing_of decls (scalar (Ty.float fmt)) =
+    cond (eqb (wasm_type_size decls (scalar (Ty.float fmt))) 4) wp_f32 wp_f64
+wasm_passing_of decls (scalar (Ty.maybe_nan fmt)) =
+    cond (eqb (wasm_type_size decls (scalar (Ty.maybe_nan fmt))) 4) wp_f32 wp_f64
+wasm_passing_of decls ty = cond (eqb (wasm_type_size decls ty) 0) wp_none wp_by_address
+
+-- Lent range for a by-address argument or return slot above `$sp`.
+-- Scalar passing kinds lend no memory bytes.
+abbrev pub lent_slot_range : Declarations → Concrete → (base : ℕ) → Range
+lent_slot_range decls ty base = elim (wasm_passing_of decls ty) [
+    wp_by_address ↦ range base (wasm_type_size decls ty)
+  | _ ↦ range base 0
+  ]
+
+abbrev pub arg_lent_ranges : Declarations → List Value → (cursor : ℕ) → (address : ℕ) → Bool
+arg_lent_ranges _ [] _ _ = false
+arg_lent_ranges decls (v ∷ rest) cursor addr =
+    let r = lent_slot_range decls (value_concrete_type v) cursor in
+    in_range r addr || arg_lent_ranges decls rest (end_of r) addr
+
+abbrev pub wasm_is_lent :
+    Setting → Routine → (arguments : List Value) (start : Cpu WasmRegisters) (address : ℕ) → Bool
+wasm_is_lent setting (function _ res zero) args start addr =
+    let ret_r = lent_slot_range setting.program.declarations res start.registers.sp in
+    in_range ret_r addr || arg_lent_ranges setting.program.declarations args (end_of ret_r) addr
+wasm_is_lent _ _ _ _ _ = false
+
+-- =============================================================================
+-- 2. Empty witness-table cache and specialization lookup
+-- =============================================================================
+
+abbrev pub empty_cache : Program → Image → Cache (Unit {0})
+empty_cache _ _ = record {
+  empty = tt;
+  bytes = λ _ _. 0;
+  Update = λ _ _ _. ⊥;
+  is_fixed = λ _ _. false;
+  Describes = λ _ _. Unit {0};
+  stays_fixed = λ _ _ _ _ impossible _. absurd impossible;
+  stays_described = λ _ _ _ _ impossible _. absurd impossible;
+}
+
+-- Invert `to_concrete` on normalized Wasm32 generic arguments (`Concrete → Option Ty`).
+abbrev pub norm_of_concrete : Concrete → Option Ty
+norm_of_concrete (scalar Ty.unit) = some Ty.unit
+norm_of_concrete (scalar Ty.bool) = some Ty.bool
+norm_of_concrete (scalar (Ty.int u8)) = some (Ty.int u8)
+norm_of_concrete (scalar (Ty.int u32)) = some (Ty.int u32)
+norm_of_concrete (scalar Ty.raw_pointer) = some Ty.raw_pointer
+norm_of_concrete (scalar Ty.non_null) = some Ty.non_null
+norm_of_concrete (instance_of id no_args) = some (Ty.named id)
+norm_of_concrete _ = none
+
+abbrev pub norms_of_concretes : List Concrete → Option (List Ty)
+norms_of_concretes [] = some []
+norms_of_concretes (c ∷ rest) =
+    bind (norm_of_concrete c) λ t.
+    bind (norms_of_concretes rest) λ ts. some (t ∷ ts)
+
+pub norm_of_to_concrete : (ty : Ty) → is_norm_ty ty ≡ true → norm_of_concrete (to_concrete ty) ≡ some ty
+norm_of_to_concrete Ty.unit _ = refl
+norm_of_to_concrete Ty.bool _ = refl
+norm_of_to_concrete (Ty.int u8) _ = refl
+norm_of_to_concrete (Ty.int u32) _ = refl
+norm_of_to_concrete Ty.raw_pointer _ = refl
+norm_of_to_concrete Ty.non_null _ = refl
+norm_of_to_concrete (Ty.named _) _ = refl
+norm_of_to_concrete _ bad = absurd (cc only bad)
+
+pub norms_of_map_to_concrete : (ts : List Ty)
+    → all is_norm_ty ts ≡ true
+    → norms_of_concretes (map to_concrete ts) ≡ some ts
+norms_of_map_to_concrete [] _ = refl
+norms_of_map_to_concrete (t ∷ ts) h =
+    let ht = norm_of_to_concrete t (grind_qf only h) in
+    let hts = norms_of_map_to_concrete ts (grind_qf only h) in
+    rw (ht, hts) refl
+
+abbrev pub callee_spec_index : List SpecEntry → Callee → Option ℕ
+callee_spec_index specs callee =
+    bind (norms_of_concretes callee.generic_args) λ gargs.
+    lookup_spec specs callee.id gargs
+
+-- =============================================================================
+-- 3. Closed freestanding image, zero-footprint stack setting, and baseline ABI
+-- =============================================================================
+
+-- Maps linked functions, panic, overflow, and page-mapping routines to synthetic entry PCs.
+-- Deferred routines (`unmap_pages`, `remap_pages`, `spawn`, `wait`, `wake`, `system_call`,
+-- and indirect `way > 0`) are unlinked (`none`) in the closed freestanding scalar subset.
+abbrev pub wasm_image : List SpecEntry → Image
+wasm_image specs = record {
+  bytes = λ _. none;
+  code = range 0 0;
+  entry = elim [
+    | function callee _ zero ↦
+        bind (callee_spec_index specs callee) λ idx. some (PC_FUNC_BASE + idx)
+    | function _ _ (suc _) ↦ none
+    | panic ↦ some PC_PANIC
+    | overflow ↦ some PC_OVERFLOW
+    | map_pages ↦ some PC_MAP_PAGES
+    | _ ↦ none
+  ];
+  static_address = λ _. 0;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = no_instances;
+}
+
+-- Zero-footprint stack (`range 65536 0`, `sp = 65536`) for closed scalar modules with
+-- `memory = none`: every usable stack byte vacuously fits `mem_size st.mem = 0`, while
+-- `65536 = wasm32.page_size` aligns cleanly with the linear-memory page floor for `prove-frames-statics`.
+abbrev pub wasm_setting : Program → List SpecEntry → Setting
+wasm_setting program specs = record {
+  program = program;
+  image = wasm_image specs;
+  stack = range 65536 0;
+  thread_pointer = 0;
+}
+
+-- Entry condition for a direct call to a compiled specialization in `specs`.
+pub record WasmCallEntry (setting : Setting) (specs : List SpecEntry) (callee : Callee)
+    (args : List Value) (cpu : Cpu WasmRegisters) : Type 0 where
+  pub idx : ℕ
+  pub entry : SpecEntry
+  pub fr : WFrame
+  pub rest : List WFrame
+  pub arg_wvals : List WVal
+  pub status_running : cpu.registers.status ≡ w_running
+  pub sp_bounds : (setting.stack.start ≤ cpu.registers.sp) × (cpu.registers.sp ≤ end_of setting.stack)
+  pub sp_at_top : cpu.registers.sp ≡ end_of setting.stack
+  pub spec_idx : callee_spec_index specs callee ≡ some idx
+  pub spec_hit : get_elem? specs idx ≡ some entry
+  pub frames_eq : cpu.registers.frames ≡ fr ∷ rest
+  pub fn_idx_eq : fr.fn_idx ≡ idx
+  pub ret_arity_eq : fr.ret_arity ≡ 1
+  pub stack_empty : fr.stack ≡ []
+  pub labels_empty : fr.labels ≡ []
+  pub code_eq : fr.code ≡ (lower_spec_body specs entry).body
+  pub args_len : length args ≡ length entry.func.parameters
+  pub vals_rel : ValsRel args arg_wvals
+  pub locals_eq : fr.locals ≡ arg_wvals ++ replicate (length entry.func.variables) (vi32 0)
+
+-- Exit condition for a direct call returning `result`: preserves `$sp` and memory bounds,
+-- produces the `ValRel`-related `i32` word, and either pops back to the exact caller frame
+-- (pushing the result word onto `caller.stack`) or exits cleanly from outermost `main`.
+pub record WasmCallReturn (start : Cpu WasmRegisters) (result : Value) (now : Cpu WasmRegisters)
+    : Type 0 where
+  pub ret_word : ℕ
+  pub val_rel : ValRel result (vi32 ret_word)
+  pub sp_kept : now.registers.sp ≡ start.registers.sp
+  pub pages_kept : now.registers.mem_pages ≡ start.registers.mem_pages
+  pub max_pages_kept : now.registers.mem_max_pages ≡ start.registers.mem_max_pages
+  pub frame_restored : elim start.registers.frames [
+      [] ↦ ⊥
+    | _ ∷ [] ↦ (now.registers.status ≡ w_exited (ret_word % 256)) × (now.registers.frames ≡ [])
+    | _ ∷ caller ∷ outer ↦
+        (now.registers.status ≡ w_running)
+        × (now.registers.frames ≡ record caller { stack = vi32 ret_word ∷ caller.stack } ∷ outer)
+    ]
+
+abbrev pub baseline_abi : List SpecEntry → WasmAbi
+baseline_abi specs = record {
+  Tables = Unit {0};
+  Passes = λ setting _ _ _ routine args cpu. elim routine [
+    | function callee _ zero ↦ WasmCallEntry setting specs callee args cpu
+    | panic ↦ cpu.registers.status ≡ w_trapped
+    | overflow ↦ cpu.registers.status ≡ w_overflowed
+    | _ ↦ ⊥
+  ];
+  Returns = λ _ _ routine _ start result now. elim routine [
+    | function _ _ _ ↦ WasmCallReturn start result now
+    | _ ↦ ⊥
+  ];
+  frame_top = λ _ _ _ start. start.registers.sp;
+  is_lent = wasm_is_lent;
+  cache = empty_cache;
+}

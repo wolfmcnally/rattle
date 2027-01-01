@@ -1,0 +1,538 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Per-function `RattleFunction.Function.Implements` proof over `wasm_processor` and
+-- top-level whole-program theorems (`lowered_program_is_compiled`, `lowered_program_is_built`)
+-- routed directly through `RattleWasmRefinement.Bridge` (`functions_compose` + `ToMir`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Context use Context, have_types, type_layout
+from RattleDenotation.Denotation use
+    aborting, and_then, can_start, check_result, context_of, denotation, finish_with, goes_on,
+    or_fault, run_body, run_function, write
+from RattleDenotation.Expressions use Locals, holds_of, update
+from RattleDenotation.Operations use call, for_frame, for_tables, reserve
+from RattleDenotation.Program use Program
+from RattleDenotation.Tables use builds_tables
+from RattleFunction.Agreement use MayBecome, lies_on, own_part
+from RattleFunction.Function use CallSite, Implements, IsEntry, IsExit, Simulation, routine_of
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use Cpu, Processor, Setting, program_in
+from RattleFunction.Simulation use
+    InSync, Reaches, State, after_instruction, after_step, by_instruction, by_step, faults,
+    is_kept, plain_rights
+from RattleGuarantees.Crates use CrateCode
+from RattleInstances.Thread use ThreadStep, reserves, returns
+from RattleLanguage.Bytes use end_of, range
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Options use all, bind, is_some
+from RattleLanguage.Syntax use FunctionId, Ty, local_types
+from RattleLanguage.Types use Concrete, instance_of, no_args, scalar
+from RattleLanguage.Value use BlockId, Value
+from RattleMachine.Thread use Computation, at_node
+from RattleMemory.Memory use Block
+from RattleTrees.Node use fault, op
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from RattleWasmModel.Binary use Bytes, EncodesAs
+from RattleWasmModel.Semantics use WFrame, WState, closed_host, vi32, w_running
+from RattleWasmModel.Syntax use WasmModule, icons, inil, w_local_set
+from RattleWasmRefinement.Abi use
+    WasmCallEntry, baseline_abi, callee_spec_index, norm_of_concrete, norms_of_concretes,
+    wasm_setting
+from RattleWasmRefinement.Bridge use program_implements_is_built, program_implements_is_compiled
+from RattleWasmRefinement.Executable use WasmIsCompiledFrom
+from RattleWasmRefinement.Lower.Codegen use
+    SupportedProgram, is_supported_body, lower_body, lower_program_module, lower_spec_body
+from RattleWasmRefinement.Lower.Control use
+    body_size, classify_wstep, eval_stack, labels_of, shift_of, stack_size, stack_tail, vw_block,
+    vw_br_block, vw_br_loop, vw_call_defined, vw_end_frame_inner, vw_end_frame_main, vw_end_label,
+    vw_if, vw_local_set, vw_loop, vw_nop, vw_other, vw_return_inner, vw_return_main,
+    vw_stack_overflow, vw_unreachable
+from RattleWasmRefinement.Lower.Statements use
+    FnGoal, FnInv, all_resolvable_layouts, ctrl_may_run, fault_at_resumed, fn_spec_body_sup,
+    fn_spec_env, fn_spec_gen, fn_spec_norm, in_sync_same_bytes, inv_body, inv_entry, inv_post_call,
+    may_become_refl, may_become_same_bytes, resolvable_ty_layout, spec_info, step_body,
+    write_some_eq
+from RattleWasmRefinement.Lower.Types use
+    SpecEntry, all_is_some_to_mir_env, iappend, iappend_nil, instantiate_resolve_generics,
+    is_norm_ty, is_norm_ty_declared, lookup_spec, lookup_spec_some, resolve_ty, to_concrete,
+    to_mir_env
+from RattleWasmRefinement.Lower.Eval use locals_rel_call_init, locals_rel_update
+from RattleWasmRefinement.Lower.Values use LocalsRel
+from RattleWasmRefinement.Processor use WasmAbi, WasmRegisters, to_wstate, wasm_processor
+from RattleWasmRefinement.Program use WasmIsBuiltFrom, wasm_program_of
+from native.List use get_elem?, length, length-append, replicate, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- 1. Invert `norms_of_concretes` back to `map to_concrete`
+-- =============================================================================
+
+concrete_of_norm : (c : Concrete) (t : Ty) → norm_of_concrete c ≡ some t → c ≡ to_concrete t
+concrete_of_norm (scalar Ty.unit) t h = let e : Ty.unit ≡ t = grind_qf only h in ap to_concrete e
+concrete_of_norm (scalar Ty.bool) t h = let e : Ty.bool ≡ t = grind_qf only h in ap to_concrete e
+concrete_of_norm (scalar (Ty.int RattleLanguage.Syntax.u8)) t h = let e : Ty.int RattleLanguage.Syntax.u8 ≡ t = grind_qf only h in ap to_concrete e
+concrete_of_norm (scalar (Ty.int RattleLanguage.Syntax.u32)) t h = let e : Ty.int RattleLanguage.Syntax.u32 ≡ t = grind_qf only h in ap to_concrete e
+concrete_of_norm (scalar Ty.raw_pointer) t h = let e : Ty.raw_pointer ≡ t = grind_qf only h in ap to_concrete e
+concrete_of_norm (scalar Ty.non_null) t h = let e : Ty.non_null ≡ t = grind_qf only h in ap to_concrete e
+concrete_of_norm (instance_of id no_args) t h = let e : Ty.named id ≡ t = grind_qf only h in ap to_concrete e
+concrete_of_norm (scalar (Ty.int RattleLanguage.Syntax.i8)) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar (Ty.int RattleLanguage.Syntax.u16)) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar (Ty.int RattleLanguage.Syntax.i16)) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar (Ty.int RattleLanguage.Syntax.i32)) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar (Ty.int RattleLanguage.Syntax.u64)) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar (Ty.int RattleLanguage.Syntax.i64)) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar (Ty.int RattleLanguage.Syntax.u128)) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar (Ty.int RattleLanguage.Syntax.i128)) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar Ty.usize) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar Ty.isize) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar (Ty.float _)) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar (Ty.maybe_nan _)) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar (Ty.array _ _)) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar (Ty.simd _ _)) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar (Ty.named _)) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar (Ty.generic _)) _ bad = absurd (cc only bad)
+concrete_of_norm (scalar (Ty.maybe_uninit _)) _ bad = absurd (cc only bad)
+concrete_of_norm (instance_of _ (RattleLanguage.Types.next_arg _ _)) _ bad = absurd (cc only bad)
+concrete_of_norm (RattleLanguage.Types.array_of _ _) _ bad = absurd (cc only bad)
+concrete_of_norm (RattleLanguage.Types.simd_of _ _) _ bad = absurd (cc only bad)
+concrete_of_norm (RattleLanguage.Types.maybe_uninit_of _) _ bad = absurd (cc only bad)
+concrete_of_norm (RattleLanguage.Types.a_const _) _ bad = absurd (cc only bad)
+concrete_of_norm (RattleLanguage.Types.witness_of _ _) _ bad = absurd (cc only bad)
+
+concretes_of_norms : (cs : List Concrete) (ts : List Ty)
+    → norms_of_concretes cs ≡ some ts → cs ≡ map to_concrete ts
+concretes_of_norms [] ts h = let e : [] ≡ ts = grind_qf only h in ap (map to_concrete) e
+concretes_of_norms (c ∷ cs) ts h = go1 (concretes_of_norms cs) (norm_of_concrete c) refl h
+  where
+    go2 : ((rest : List Ty) → norms_of_concretes cs ≡ some rest → cs ≡ map to_concrete rest)
+        → (t : Ty) → norm_of_concrete c ≡ some t
+        → (mts : Option (List Ty)) → norms_of_concretes cs ≡ mts
+        → bind mts (λ rest. some (t ∷ rest)) ≡ some ts
+        → c ∷ cs ≡ map to_concrete ts
+    go2 _ _ _ none _ bad = absurd (cc only bad)
+    go2 ih t ht (some rest) hrest ok =
+        let eq_ts : t ∷ rest ≡ ts = grind_qf only ok in
+        subst (λ xs. c ∷ cs ≡ map to_concrete xs) eq_ts
+          (rw (concrete_of_norm c t ht, ih rest hrest) refl)
+
+    go1 : ((rest : List Ty) → norms_of_concretes cs ≡ some rest → cs ≡ map to_concrete rest)
+        → (mt : Option Ty) → norm_of_concrete c ≡ mt
+        → bind mt (λ t. bind (norms_of_concretes cs) (λ rest. some (t ∷ rest))) ≡ some ts
+        → c ∷ cs ≡ map to_concrete ts
+    go1 _ none _ bad = absurd (cc only bad)
+    go1 ih (some t) ht h' = go2 ih t ht (norms_of_concretes cs) refl h'
+
+callee_spec_matches : (specs : List SpecEntry) (callee : RattleLanguage.Value.Callee)
+    (idx : ℕ) (entry : SpecEntry)
+    → callee_spec_index specs callee ≡ some idx
+    → get_elem? specs idx ≡ some entry
+    → (entry.id ≡ callee.id) × (callee.generic_args ≡ map to_concrete entry.generic_args)
+callee_spec_matches specs callee idx entry eq_idx hit = go (norms_of_concretes callee.generic_args) refl eq_idx
+  where
+    go : (mg : Option (List Ty)) → norms_of_concretes callee.generic_args ≡ mg
+        → bind mg (lookup_spec specs callee.id) ≡ some idx
+        → (entry.id ≡ callee.id) × (callee.generic_args ≡ map to_concrete entry.generic_args)
+    go none _ bad = absurd (cc only bad)
+    go (some gargs) eq_g eq_lk =
+        let (e', hit', id', ga') = lookup_spec_some specs callee.id gargs idx eq_lk in
+        let same : e' ≡ entry = grind_qf only (hit', hit) in
+        (sym (ap (λ x. x.id) same) ∙ id',
+         concretes_of_norms callee.generic_args gargs eq_g
+         ∙ ap (map to_concrete) (sym ga' ∙ ap (λ x. x.generic_args) same))
+
+-- =============================================================================
+-- 2. Per-function `Implements` over `wasm_processor`
+-- =============================================================================
+
+mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : List SpecEntry}
+    (sup : SupportedProgram config program main specs) where
+
+  abbrev m_wasm : WasmModule
+  m_wasm = lower_program_module specs
+
+  abbrev abi : WasmAbi
+  abi = baseline_abi specs
+
+  abbrev proc : Processor
+  proc = wasm_processor m_wasm abi
+
+  abbrev setting : Setting
+  setting = wasm_setting program specs
+
+  abbrev ctx_of : List Ty → Context
+  ctx_of env = record { declarations = program.declarations; environment = to_mir_env env }
+
+  -- Helper: derive `stack_is_free` at `(mem, b)` from `start.is_call.stack_is_free` + `MayBecome`.
+  sfree_of_mb : {site : CallSite} {start : State proc} {mem : RattleMemory.Memory.Memory} {b : ℕ → ℕ}
+      (is_entry : IsEntry proc setting site start)
+      (start_entry : WasmCallEntry setting specs site.callee site.arguments start.cpu)
+      (mb : MayBecome setting (is_kept proc setting (routine_of site) site.arguments start.cpu)
+              start.memory start.cpu.bytes mem b)
+      → (id : BlockId) (block : Block)
+      → own_part setting mem id ≡ some block
+      → lies_on (range start.cpu.registers.sp (end_of setting.stack - start.cpu.registers.sp)) block.addresses ≡ true
+  sfree_of_mb {start} is_entry _ mb id block own_now =
+      let own_start : own_part setting start.memory id ≡ some block =
+        sym (mb.same_stack_blocks id) ∙ own_now in
+      is_entry.is_call.stack_is_free id block own_start
+
+  -- Discharge `inv_entry` (`start`): step `reserves for_frame` (+ optional `for_tables`),
+  -- validate `check_result` & `have_types`, and enter `step_body` on `entry.func.body`!
+  step_entry : {site : CallSite} {start : State proc}
+      (is_entry : IsEntry proc setting site start)
+      (start_entry : WasmCallEntry setting specs site.callee site.arguments start.cpu)
+      → Reaches proc setting (FnGoal sup site start start_entry start) start
+  step_entry {site} {start} is_entry start_entry =
+      let entry = start_entry.entry in
+      let idx = start_entry.idx in
+      let env = fn_spec_env sup site start start_entry in
+      let eq_gen = fn_spec_gen sup site start start_entry in
+      let h_norm = fn_spec_norm sup site start start_entry in
+      let h_body = fn_spec_body_sup sup site start start_entry in
+      let (env0, ret_ty, has_fn, _, eq_gen0, _, h_locs0, h_res0, h_rdecl0, _) =
+        spec_info sup idx entry start_entry.spec_hit in
+      let env_eq : env0 ≡ env = grind_qf only (eq_gen0, eq_gen) in
+      let h_locs : all (λ ty. holds_of (resolve_ty env ty) (is_norm_ty_declared sup.empty_types)) (local_types entry.func) ≡ true =
+        subst (λ x. all (λ ty. holds_of (resolve_ty x ty) (is_norm_ty_declared sup.empty_types)) (local_types entry.func) ≡ true) env_eq h_locs0 in
+      let h_res : resolve_ty env entry.func.result ≡ some ret_ty =
+        subst (λ x. resolve_ty x entry.func.result ≡ some ret_ty) env_eq h_res0 in
+      let (id_eq, gargs_eq) = callee_spec_matches specs site.callee idx entry start_entry.spec_idx start_entry.spec_hit in
+      let c = ctx_of env in
+      let types = local_types entry.func in
+      let inv = call site.callee site.arguments site.result_type in
+      let has_fn_c : program.functions site.callee.id ≡ some entry.func =
+        subst (λ i. program.functions i ≡ some entry.func) id_eq has_fn in
+      let ctx_ok : context_of program.declarations entry.func site.callee.generic_args ≡ some c =
+        subst (λ gs. context_of program.declarations entry.func gs ≡ some c) (sym gargs_eq)
+          (ap (λ mo. bind mo (λ ev. some (record { declarations = program.declarations; environment = ev })))
+            (instantiate_resolve_generics program.declarations entry.func.generics entry.generic_args env sup.target_is_wasm32 eq_gen)) in
+      let lay_res : is_some (type_layout c entry.func.result) ≡ true =
+        resolvable_ty_layout c sup.empty_types env entry.func.result sup.target_is_wasm32 sup.empty_types_valid refl h_norm (rw h_res h_rdecl0) in
+      let lay_locs : all (λ ty. is_some (type_layout c ty)) types ≡ true =
+        all_resolvable_layouts c sup.empty_types env types sup.target_is_wasm32 sup.empty_types_valid refl h_norm h_locs in
+      let all_env : all is_some c.environment ≡ true = all_is_some_to_mir_env env in
+      let cs_ok : can_start c entry.func ≡ true = grind_qf only (all_env, lay_res, lay_locs) in
+      let go_ok : goes_on c entry.func site.arguments site.result_type ≡ true = grind_qf only cs_ok in
+      let inner_t : Computation =
+        or_fault (context_of program.declarations entry.func site.callee.generic_args) >>= λ c0.
+          cond (goes_on c0 entry.func site.arguments site.result_type)
+            (or_fault (check_result c0 entry.func site.result_type) >>= λ _. run_function c0 entry.func site.arguments)
+            (aborting RattleLanguage.Syntax.type_overflow) in
+      let body_t : Computation =
+        or_fault (check_result c entry.func site.result_type) >>= λ _. run_function c entry.func site.arguments in
+      let inner_eq : inner_t ≡ body_t =
+        ap (λ mo. or_fault mo >>= λ c0.
+              cond (goes_on c0 entry.func site.arguments site.result_type)
+                (or_fault (check_result c0 entry.func site.result_type) >>= λ _. run_function c0 entry.func site.arguments)
+                (aborting RattleLanguage.Syntax.type_overflow)) ctx_ok
+        ∙ pure-bind c (λ c0.
+            cond (goes_on c0 entry.func site.arguments site.result_type)
+              (or_fault (check_result c0 entry.func site.result_type) >>= λ _. run_function c0 entry.func site.arguments)
+              (aborting RattleLanguage.Syntax.type_overflow))
+        ∙ ap (λ b. cond b body_t (aborting RattleLanguage.Syntax.type_overflow)) go_ok in
+      let ent_eq : RattleInstances.Program.enter (program_in setting) inv
+                   ≡ denotation program.declarations entry.func site.callee.generic_args site.arguments site.result_type =
+        ap (λ mf. RattleDenotation.Program.tree_for program mf inv) has_fn_c in
+      let eq_rf : start.thread ≡ at_node (op (inl (reserve for_frame))
+          (λ _. RattleDenotation.Denotation.reserving (builds_tables entry.func) for_tables inner_t)) site.callers =
+        is_entry.has_entered
+        ∙ ap (λ t. resumed t site.callers) ent_eq
+        ∙ ap (λ nd. at_node nd site.callers)
+            (root-node (op (inl (reserve for_frame))
+              (λ _. RattleDenotation.Denotation.reserving (builds_tables entry.func) for_tables inner_t))) in
+      let mv1 : ThreadStep (program_in setting) start.thread
+          (resumed (RattleDenotation.Denotation.reserving (builds_tables entry.func) for_tables inner_t) site.callers) =
+        subst (λ th. ThreadStep (program_in setting) th
+          (resumed (RattleDenotation.Denotation.reserving (builds_tables entry.func) for_tables inner_t) site.callers))
+          (sym eq_rf)
+          (reserves for_frame (λ _. RattleDenotation.Denotation.reserving (builds_tables entry.func) for_tables inner_t) site.callers) in
+      let fr_eq1 : (after_step proc setting start
+          (resumed (RattleDenotation.Denotation.reserving (builds_tables entry.func) for_tables inner_t) site.callers)
+          start.memory).frames ≡ start.frames =
+        ap (λ th. RattleFunction.Frames.frames_after th start.frames) eq_rf in
+      let after_reserves : (now1 : State proc)
+          → start.steps ≤ now1.steps
+          → start.instructions ≤ now1.instructions
+          → now1.thread ≡ resumed body_t site.callers
+          → now1.frames ≡ start.frames
+          → now1.memory ≡ start.memory
+          → now1.cpu ≡ start.cpu
+          → InSync proc setting now1
+          → Reaches proc setting (FnGoal sup site start start_entry start) now1 =
+        λ now1 le_s le_i th1 fr1 mem1 cpu1 in_s1.
+          go_chk h_body {now1 = now1} le_s le_i th1 fr1 mem1 cpu1 in_s1 (check_result c entry.func site.result_type) refl in
+      by_step mv1
+        (let now1 = after_step proc setting start
+           (resumed (RattleDenotation.Denotation.reserving (builds_tables entry.func) for_tables inner_t) site.callers)
+           start.memory in
+         elim (builds_tables entry.func)
+           as (λ bt. now1.thread ≡ resumed (RattleDenotation.Denotation.reserving bt for_tables inner_t) site.callers
+                 → Reaches proc setting (FnGoal sup site start start_entry start) now1) [
+           false ↦ λ eq_th1.
+             after_reserves now1 omega omega
+               (eq_th1 ∙ ap (λ t. resumed t site.callers) inner_eq) fr_eq1 refl refl is_entry.is_call.in_sync
+         | true ↦ λ eq_th1.
+             let eq_rt : now1.thread ≡ at_node (op (inl (reserve for_tables)) (λ _. inner_t)) site.callers =
+               eq_th1 ∙ ap (λ nd. at_node nd site.callers) (root-node (op (inl (reserve for_tables)) (λ _. inner_t))) in
+             let mv2 : ThreadStep (program_in setting) now1.thread (resumed inner_t site.callers) =
+               subst (λ th. ThreadStep (program_in setting) th (resumed inner_t site.callers)) (sym eq_rt)
+                 (reserves for_tables (λ _. inner_t) site.callers) in
+             let fr_eq2 : (after_step proc setting now1 (resumed inner_t site.callers) now1.memory).frames ≡ start.frames =
+               ap (λ th. RattleFunction.Frames.frames_after th now1.frames) eq_rt ∙ fr_eq1 in
+             by_step mv2
+               (after_reserves (after_step proc setting now1 (resumed inner_t site.callers) now1.memory)
+                 omega omega (ap (λ t. resumed t site.callers) inner_eq) fr_eq2 refl refl is_entry.is_call.in_sync)
+         ] refl)
+    where
+      go_ht : is_supported_body specs (fn_spec_env sup site start start_entry) (length (local_types start_entry.entry.func)) 0 start_entry.entry.func.body ≡ true
+          → {now1 : State proc}
+          → start.steps ≤ now1.steps → start.instructions ≤ now1.instructions
+          → now1.thread ≡ resumed (run_function (ctx_of (fn_spec_env sup site start start_entry)) start_entry.entry.func site.arguments) site.callers
+          → now1.frames ≡ start.frames → now1.memory ≡ start.memory → now1.cpu ≡ start.cpu
+          → InSync proc setting now1
+          → (hb : Bool) → have_types (ctx_of (fn_spec_env sup site start start_entry)) site.arguments start_entry.entry.func.parameters ≡ hb
+          → Reaches proc setting (FnGoal sup site start start_entry start) now1
+      go_ht _ {now1} _ _ th1 _ _ _ _ false eq_ht =
+          let c = ctx_of (fn_spec_env sup site start start_entry) in
+          let entry = start_entry.entry in
+          let is_f : run_function c entry.func site.arguments ≡ node fault =
+            ap (λ b. or_fault (RattleLanguage.Options.only_if b (get_elem? site.arguments)) >>= λ ls. run_body c (local_types entry.func) entry.func.body ls >>= eval_stack c (local_types entry.func) entry.func.result []) eq_ht
+            ∙ fault-bind _ in
+          fault_at_resumed sup site start start_entry {origin = start} th1 is_f
+      go_ht h_body {now1} le_s le_i th1 fr1 mem1 cpu1 in_s1 true eq_ht =
+          let c = ctx_of (fn_spec_env sup site start start_entry) in
+          let entry = start_entry.entry in
+          let types = local_types entry.func in
+          let body_eq : run_function c entry.func site.arguments
+                        ≡ (run_body c types entry.func.body (get_elem? site.arguments) >>= eval_stack c types entry.func.result []) =
+            ap (λ b. or_fault (RattleLanguage.Options.only_if b (get_elem? site.arguments)) >>= λ ls. run_body c types entry.func.body ls >>= eval_stack c types entry.func.result []) eq_ht
+            ∙ pure-bind (get_elem? site.arguments) _ in
+          let n_eq : length site.arguments + length entry.func.variables ≡ length types =
+            ap (λ x. x + length entry.func.variables) start_entry.args_len
+            ∙ sym (length-append entry.func.parameters entry.func.variables) in
+          let lrel : LocalsRel (length types) (get_elem? site.arguments) start_entry.fr.locals =
+            subst (λ n. LocalsRel n (get_elem? site.arguments) start_entry.fr.locals) n_eq
+              (subst (LocalsRel (length site.arguments + length entry.func.variables) (get_elem? site.arguments))
+                (sym start_entry.locals_eq)
+                (locals_rel_call_init {n_vars = length entry.func.variables} {vs = site.arguments} {wvs = start_entry.arg_wvals} start_entry.vals_rel)) in
+          let code_eq : start_entry.fr.code ≡ iappend (lower_body specs (fn_spec_env sup site start start_entry) [] entry.func.body) (stack_tail []) =
+            start_entry.code_eq
+            ∙ ap (λ mg. iappend (lower_body specs (elim mg [ none ↦ [] | some ev ↦ ev ]) [] entry.func.body) (icons RattleWasmModel.Syntax.w_unreachable inil))
+                (fn_spec_gen sup site start start_entry) in
+          let mb1 : MayBecome setting (is_kept proc setting (routine_of site) site.arguments start.cpu)
+              start.memory start.cpu.bytes now1.memory now1.cpu.bytes =
+            subst (λ m. MayBecome setting (is_kept proc setting (routine_of site) site.arguments start.cpu) start.memory start.cpu.bytes m now1.cpu.bytes) (sym mem1)
+              (subst (λ cp. MayBecome setting (is_kept proc setting (routine_of site) site.arguments start.cpu) start.memory start.cpu.bytes start.memory cp.bytes) (sym cpu1)
+                (may_become_refl program specs _ start.memory start.cpu.bytes)) in
+          step_body sup site start start_entry (body_size entry.func.body) {origin = start}
+            entry.func.body [] (get_elem? site.arguments) start_entry.fr omega le_s le_i
+            (th1 ∙ ap (λ t. resumed t site.callers) body_eq) fr1
+            (ap (λ cp. cp.registers.status) cpu1 ∙ start_entry.status_running)
+            (ap (λ cp. cp.registers.frames) cpu1 ∙ start_entry.frames_eq)
+            (ap (λ cp. cp.registers.sp) cpu1)
+            (ap (λ cp. cp.registers.mem_pages) cpu1)
+            (ap (λ cp. cp.registers.mem_max_pages) cpu1)
+            start_entry.ret_arity_eq start_entry.stack_empty start_entry.labels_empty code_eq
+            lrel h_body refl in_s1 mb1 (sfree_of_mb is_entry start_entry mb1)
+
+      go_chk : is_supported_body specs (fn_spec_env sup site start start_entry) (length (local_types start_entry.entry.func)) 0 start_entry.entry.func.body ≡ true
+          → {now1 : State proc}
+          → start.steps ≤ now1.steps → start.instructions ≤ now1.instructions
+          → now1.thread ≡ resumed
+              (or_fault (check_result (ctx_of (fn_spec_env sup site start start_entry)) start_entry.entry.func site.result_type)
+                >>= λ _. run_function (ctx_of (fn_spec_env sup site start start_entry)) start_entry.entry.func site.arguments)
+              site.callers
+          → now1.frames ≡ start.frames → now1.memory ≡ start.memory → now1.cpu ≡ start.cpu
+          → InSync proc setting now1
+          → (mc : Option (Unit {0})) → check_result (ctx_of (fn_spec_env sup site start start_entry)) start_entry.entry.func site.result_type ≡ mc
+          → Reaches proc setting (FnGoal sup site start start_entry start) now1
+      go_chk _ {now1} _ _ th1 _ _ _ _ none eq_none =
+          let c = ctx_of (fn_spec_env sup site start start_entry) in
+          let entry = start_entry.entry in
+          let is_f : (or_fault (check_result c entry.func site.result_type) >>= λ _. run_function c entry.func site.arguments) ≡ node fault =
+            ap (λ o. or_fault o >>= λ _. run_function c entry.func site.arguments) eq_none ∙ fault-bind _ in
+          fault_at_resumed sup site start start_entry {origin = start} th1 is_f
+      go_chk h_body {now1} le_s le_i th1 fr1 mem1 cpu1 in_s1 (some u) eq_some =
+          let c = ctx_of (fn_spec_env sup site start start_entry) in
+          let entry = start_entry.entry in
+          let eq_rf : (or_fault (check_result c entry.func site.result_type) >>= λ _. run_function c entry.func site.arguments)
+                      ≡ run_function c entry.func site.arguments =
+            ap (λ o. or_fault o >>= λ _. run_function c entry.func site.arguments) eq_some ∙ pure-bind u _ in
+          go_ht h_body le_s le_i (th1 ∙ ap (λ t. resumed t site.callers) eq_rf) fr1 mem1 cpu1 in_s1
+            (have_types c site.arguments entry.func.parameters) refl
+
+  -- Discharge `inv_post_call`: 1 MIR `returns` step (pops `call_frame`) + 1 Wasm `w_local_set dst`,
+  -- then enter `step_body` on `tail`!
+  step_post_call : {site : CallSite} {start now : State proc}
+      (is_entry : IsEntry proc setting site start)
+      (start_entry : WasmCallEntry setting specs site.callee site.arguments start.cpu)
+      (dst : RattleLanguage.Syntax.Local) (rv : Value) (ret_word : ℕ)
+      (tail : RattleLanguage.Syntax.Body) (stk : List RattleWasmRefinement.Lower.Control.CtrlFrame)
+      (ml : Locals) (saved_fr : WFrame)
+      → now.thread ≡ at_node (RattleTrees.Node.ret rv)
+          ((λ v. finish_with (ctx_of (fn_spec_env sup site start start_entry)) (local_types start_entry.entry.func) ml dst v
+              >>= and_then (run_body (ctx_of (fn_spec_env sup site start start_entry)) (local_types start_entry.entry.func) tail)
+              >>= eval_stack (ctx_of (fn_spec_env sup site start start_entry)) (local_types start_entry.entry.func) start_entry.entry.func.result stk)
+           ∷ site.callers)
+      → now.frames ≡ RattleFunction.Frames.call_frame ∷ start.frames
+      → now.cpu.registers.status ≡ w_running
+      → now.cpu.registers.frames ≡ record saved_fr { stack = vi32 ret_word ∷ [] } ∷ start_entry.rest
+      → now.cpu.registers.sp ≡ start.cpu.registers.sp
+      → now.cpu.registers.mem_pages ≡ start.cpu.registers.mem_pages
+      → now.cpu.registers.mem_max_pages ≡ start.cpu.registers.mem_max_pages
+      → dst < length (local_types start_entry.entry.func)
+      → RattleWasmRefinement.Lower.Values.ValRel rv (vi32 ret_word)
+      → saved_fr.ret_arity ≡ 1
+      → saved_fr.stack ≡ []
+      → saved_fr.labels ≡ labels_of specs (fn_spec_env sup site start start_entry) stk
+      → saved_fr.code ≡ icons (w_local_set dst)
+          (iappend (lower_body specs (fn_spec_env sup site start start_entry) (shift_of stk) tail) (stack_tail stk))
+      → LocalsRel (length (local_types start_entry.entry.func)) ml saved_fr.locals
+      → RattleWasmRefinement.Lower.Codegen.is_supported_body specs (fn_spec_env sup site start start_entry) (length (local_types start_entry.entry.func)) (RattleWasmRefinement.Lower.Control.mir_depth stk) tail ≡ true
+      → RattleWasmRefinement.Lower.Control.stack_supported specs (fn_spec_env sup site start start_entry) (length (local_types start_entry.entry.func)) stk ≡ true
+      → InSync proc setting now
+      → MayBecome setting (is_kept proc setting (routine_of site) site.arguments start.cpu)
+          start.memory start.cpu.bytes now.memory now.cpu.bytes
+      → Reaches proc setting (FnGoal sup site start start_entry now) now
+  step_post_call {site} {start} {now} is_entry start_entry dst rv ret_word tail stk ml saved_fr
+      eq_th fr_eq sr frs sp_eq pg_eq mpg_eq dst_lt vrel ra1 _ lbls fcode lrel sup_r sup_s in_s mb =
+      let env = fn_spec_env sup site start start_entry in
+      let c = ctx_of env in
+      let types = local_types start_entry.entry.func in
+      let caller_k : RattleMachine.Thread.Caller = λ v.
+        finish_with c types ml dst v
+        >>= and_then (run_body c types tail)
+        >>= eval_stack c types start_entry.entry.func.result stk in
+      let mv_ret : ThreadStep (program_in setting) now.thread (resumed (caller_k rv) site.callers) =
+        subst (λ th. ThreadStep (program_in setting) th (resumed (caller_k rv) site.callers)) (sym eq_th)
+          (returns rv caller_k site.callers) in
+      let fr_eq1 : (after_step proc setting now (resumed (caller_k rv) site.callers) now.memory).frames ≡ start.frames =
+        ap (λ th. RattleFunction.Frames.frames_after th now.frames) eq_th ∙ ap (native.List.drop 1) fr_eq in
+      by_step mv_ret
+        (go_wr fr_eq1 (write c types ml dst rv) refl)
+    where
+      go_wr : RattleFunction.Frames.frames_after now.thread now.frames ≡ start.frames
+          → (mw : Option Locals)
+          → write (ctx_of (fn_spec_env sup site start start_entry)) (local_types start_entry.entry.func) ml dst rv ≡ mw
+          → Reaches proc setting (FnGoal sup site start start_entry now)
+              (after_step proc setting now (resumed
+                (finish_with (ctx_of (fn_spec_env sup site start start_entry)) (local_types start_entry.entry.func) ml dst rv
+                  >>= and_then (run_body (ctx_of (fn_spec_env sup site start start_entry)) (local_types start_entry.entry.func) tail)
+                  >>= eval_stack (ctx_of (fn_spec_env sup site start start_entry)) (local_types start_entry.entry.func) start_entry.entry.func.result stk)
+                site.callers) now.memory)
+      go_wr _ none eq_none =
+          let c = ctx_of (fn_spec_env sup site start start_entry) in
+          let types = local_types start_entry.entry.func in
+          let is_f : (finish_with c types ml dst rv >>= and_then (run_body c types tail) >>= eval_stack c types start_entry.entry.func.result stk) ≡ node fault =
+            ap (λ mo. or_fault (bind mo (λ m. some (RattleDenotation.Denotation.normally m))) >>= and_then (run_body c types tail) >>= eval_stack c types start_entry.entry.func.result stk) eq_none
+            ∙ ap (λ t. t >>= eval_stack c types start_entry.entry.func.result stk) (fault-bind _)
+            ∙ fault-bind _ in
+          fault_at_resumed sup site start start_entry {origin = now} refl is_f
+      go_wr fr_eq1 (some ml') eq_some =
+          let env = fn_spec_env sup site start start_entry in
+          let c = ctx_of env in
+          let types = local_types start_entry.entry.func in
+          let ml_eq : ml' ≡ update ml dst rv = write_some_eq {ctx = c} eq_some in
+          let comp_eq : (finish_with c types ml dst rv >>= and_then (run_body c types tail) >>= eval_stack c types start_entry.entry.func.result stk)
+                        ≡ (run_body c types tail ml' >>= eval_stack c types start_entry.entry.func.result stk) =
+            ap (λ mo. or_fault (bind mo (λ m. some (RattleDenotation.Denotation.normally m))) >>= and_then (run_body c types tail) >>= eval_stack c types start_entry.entry.func.result stk) eq_some
+            ∙ ap (λ t. t >>= eval_stack c types start_entry.entry.func.result stk) (pure-bind (RattleDenotation.Denotation.normally ml') (and_then (run_body c types tail))) in
+          let tail_c = iappend (lower_body specs env (shift_of stk) tail) (stack_tail stk) in
+          let fr1 = record saved_fr { stack = vi32 ret_word ∷ [] } in
+          let now1 = after_step proc setting now (resumed (finish_with c types ml dst rv >>= and_then (run_body c types tail) >>= eval_stack c types start_entry.entry.func.result stk) site.callers) now.memory in
+          let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now1} {cpu = now1.cpu}
+            sr frs (inr (w_local_set dst, tail_c, fcode, refl)) in
+          by_instruction mr λ cpu' step_p.
+            elim (classify_wstep {m = m_wasm} {st = to_wstate now1.cpu} {fr = fr1} {rest = start_entry.rest} frs step_p.0) [
+              vw_local_set d' wv' stk' code' c_eq s_eq _ eq_w' ↦
+                let deq : d' ≡ dst = grind_qf only (fcode, c_eq) in
+                let ceq : code' ≡ tail_c = grind_qf only (fcode, c_eq) in
+                let weq : wv' ≡ vi32 ret_word = grind_qf only s_eq in
+                let seq : stk' ≡ [] = grind_qf only s_eq in
+                let fr2 = record fr1 { locals = set fr1.locals d' wv'; stack = stk'; code = code' } in
+                let lrel2 : LocalsRel (length types) ml' fr2.locals =
+                  subst (λ m. LocalsRel (length types) m (set fr1.locals d' wv')) (sym ml_eq)
+                    (subst (λ d. LocalsRel (length types) (update ml dst rv) (set fr1.locals d wv')) (sym deq)
+                      (subst (λ x. LocalsRel (length types) (update ml dst rv) (set fr1.locals dst x)) (sym weq)
+                        (locals_rel_update lrel dst_lt vrel))) in
+                let b_eq : cpu'.bytes ≡ now.cpu.bytes = ap (λ s. s.mem.bytes) eq_w' in
+                let in_s2 : InSync proc setting (after_instruction proc setting now1 cpu') =
+                  in_sync_same_bytes sup site start start_entry b_eq in_s in
+                let mb2 = may_become_same_bytes sup site start start_entry b_eq mb in
+                step_body sup site start start_entry (body_size tail + stack_size stk) {origin = now}
+                  tail stk ml' fr2 omega omega omega
+                  (ap (λ t. resumed t site.callers) comp_eq) fr_eq1
+                  (ap (λ s. s.status) eq_w' ∙ sr) (ap (λ s. s.frames) eq_w')
+                  (step_p.2 ∙ sp_eq) (ap (λ s. s.mem.pages) eq_w' ∙ pg_eq) (ap (λ s. s.mem.max_pages) eq_w' ∙ mpg_eq)
+                  ra1 seq lbls ceq lrel2 sup_r sup_s in_s2 mb2 (sfree_of_mb is_entry start_entry mb2)
+            | vw_unreachable _ c_eq _ ↦ absurd (grind_qf only (fcode, c_eq))
+            | vw_nop _ c_eq _ ↦ absurd (grind_qf only (fcode, c_eq))
+            | vw_block _ _ _ c_eq _ ↦ absurd (grind_qf only (fcode, c_eq))
+            | vw_loop _ _ _ c_eq _ ↦ absurd (grind_qf only (fcode, c_eq))
+            | vw_if _ _ _ _ _ _ c_eq _ _ ↦ absurd (grind_qf only (fcode, c_eq))
+            | vw_end_label _ _ c_eq _ _ ↦ absurd (grind_qf only (fcode, c_eq))
+            | vw_br_block _ _ _ c_eq _ _ _ ↦ absurd (grind_qf only (fcode, c_eq))
+            | vw_br_loop _ _ _ _ c_eq _ _ _ ↦ absurd (grind_qf only (fcode, c_eq))
+            | vw_call_defined _ _ _ _ c_eq _ _ _ _ ↦ absurd (grind_qf only (fcode, c_eq))
+            | vw_stack_overflow _ _ c_eq _ ↦ absurd (grind_qf only (fcode, c_eq))
+            | vw_return_inner _ _ _ _ c_eq _ _ ↦ absurd (grind_qf only (fcode, c_eq))
+            | vw_return_main _ _ _ _ c_eq _ _ ↦ absurd (grind_qf only (fcode, c_eq))
+            | vw_end_frame_inner _ _ _ c_eq _ ↦ absurd (grind_qf only (fcode, c_eq))
+            | vw_end_frame_main _ c_eq _ ↦ absurd (grind_qf only (fcode, c_eq))
+            | vw_other ins _ c_eq nc ↦
+                let ie : ins ≡ w_local_set dst = grind_qf only (fcode, c_eq) in
+                absurd (grind_qf only (ie, nc))
+            ]
+
+  -- Per-function `Implements` theorem for every `FunctionId` in `program`!
+  pub spec_implements : (id : FunctionId) → Implements proc setting id
+  spec_implements _ record { callee = cal; arguments = args; result_type = rty; way = zero; callers = callers } start _ ie =
+      let site0 : CallSite = record { callee = cal; arguments = args; result_type = rty; way = 0; callers = callers } in
+      let se : WasmCallEntry setting specs cal args start.cpu = ie.is_call.passes in
+      record {
+        Invariant = FnInv sup site0 start se;
+        at_start = inv_entry refl;
+        is_kept = λ now inv. elim inv [
+          inv_entry eq_now ↦
+            subst (λ st. Reaches proc setting (FnGoal sup site0 start se st) st) (sym eq_now)
+              (step_entry ie se)
+        | inv_body body stk ml fr eq_th fr_eq sr frs sp_eq pg_eq mpg_eq ra1 fstk lbls fcode lrel sup_b sup_s in_s mb ↦
+            step_body sup site0 start se (body_size body + stack_size stk) {origin = now}
+              body stk ml fr omega omega omega
+              eq_th fr_eq sr frs sp_eq pg_eq mpg_eq ra1 fstk lbls fcode lrel sup_b sup_s in_s mb
+              (sfree_of_mb ie se mb)
+        | inv_post_call dst rv rw_n tail stk ml sfr eq_th fr_eq sr frs sp_eq pg_eq mpg_eq dst_lt vr ra1 fstk lbls fcode lrel sup_r sup_s in_s mb ↦
+            step_post_call ie se dst rv rw_n tail stk ml sfr
+              eq_th fr_eq sr frs sp_eq pg_eq mpg_eq dst_lt vr ra1 fstk lbls fcode lrel sup_r sup_s in_s mb
+        ];
+      }
+  spec_implements _ record { callee = _; arguments = _; result_type = _; way = suc _; callers = _ } _ _ ie =
+      absurd ie.is_call.passes
+
+-- =============================================================================
+-- 3. Public Top-Level Compiler Correctness Theorems (via `Bridge`)
+-- =============================================================================
+
+pub lowered_program_is_compiled :
+    {config : RuntimeConfig} {program : Program} {main : FunctionId}
+    {specs : List SpecEntry} {bytes : Bytes}
+    → SupportedProgram config program main specs
+    → EncodesAs (lower_program_module specs) bytes
+    → WasmIsCompiledFrom config program main bytes
+lowered_program_is_compiled sup enc =
+    program_implements_is_compiled sup (spec_implements sup) enc
+
+pub lowered_program_is_built :
+    {limits : CompilationConfig} {config : RuntimeConfig} {crates : List CrateCode}
+    {main : FunctionId} {specs : List SpecEntry} {bytes : Bytes}
+    → SupportedProgram config (wasm_program_of limits crates) main specs
+    → EncodesAs (lower_program_module specs) bytes
+    → WasmIsBuiltFrom limits config crates main bytes
+lowered_program_is_built sup enc =
+    program_implements_is_built sup (spec_implements sup) enc

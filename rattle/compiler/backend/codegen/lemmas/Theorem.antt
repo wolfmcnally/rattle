@@ -134,6 +134,7 @@ mod _ (limits : CompilationConfig) (config : RuntimeConfig) (sides : Sides)
   has_declarations : HasDeclarations the_program (declarations_of sides.crates.now)
   has_declarations = record {
     is_x86 = refl;
+    processor_is_x86 = refl;
     types = λ id. ap (λ (it : CrateCode). with_id it.types id) has_code;
     impls = λ id. ap (λ (it : CrateCode). with_id it.impls id) has_code;
     statics = ap (λ (it : CrateCode). it.statics) has_code;

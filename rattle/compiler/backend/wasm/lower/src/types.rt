@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Normalized Wasm32 types, specialization entries, and generic/type resolution.
+
+ghost { from RattleDenotation.Expressions use holds_of };
+ghost { from RattleLanguage.Options use all };
+ghost { use RattleLanguage.Syntax as Syntax };
+ghost { use RattleWasmRefinement.Lower.Types as LowerTypes };
+ghost {
+    from RattleWasmRefinement.Lower.Types use
+        eqb_ty, eqb_tys, in_ids, is_norm_ty_declared, is_result_ty, is_value_ty, lookup_spec,
+        resolve_generic_args, resolve_generics, resolve_ty
+};
+ghost {
+    from Rattle.wasm_lower.specs use function_of, generic_arg_of, generics_of, term_of, ty_of
+};
+ghost { from std.List use map };
+ghost { from std.Option use none, some };
+
+use base::ItemId;
+use mir::{GenericArg, Generics, IntTy, PackedFunction, Term, Ty};
+use std::marker::Model;
+use wasm_binary::EncodeError;
+
+#[derive(Clone, Copy)]
+pub enum LowerError {
+    MissingMain,
+    MissingFunction,
+    UnsupportedStatic,
+    UnsupportedGenerics,
+    UnsupportedSignature,
+    UnsupportedLocalType,
+    UnsupportedCall,
+    UnsupportedBody,
+    TooManyFunctions,
+    TooManyLocals,
+    NestingTooDeep,
+    Encode(EncodeError),
+}
+
+/// Normalized Wasm32 type (resolves `usize` to `u32` and represents zero-arg named types like `!`).
+#[derive(Clone, Copy)]
+pub enum NormTy {
+    Unit,
+    Bool,
+    U8,
+    U32,
+    RawPointer,
+    NonNull,
+    Named(ItemId),
+}
+
+impl Model for NormTy {
+    ghost Value = { Syntax.Ty };
+
+    ghost Unit = { Syntax.Ty.unit };
+    ghost Bool = { Syntax.Ty.bool };
+    ghost U8 = { Syntax.Ty.int Syntax.u8 };
+    ghost U32 = { Syntax.Ty.int Syntax.u32 };
+    ghost RawPointer = { Syntax.Ty.raw_pointer };
+    ghost NonNull = { Syntax.Ty.non_null };
+    ghost Named = { Syntax.Ty.named };
+}
+
+/// One specialized function entry in the closed Wasm32 specialization table.
+/// Entry `0` is `main` with empty `generic_args`.
+#[derive(Drop)]
+pub struct SpecEntry<'a> {
+    id: ItemId,
+    generic_args: Vec<NormTy>,
+    func: &'a PackedFunction,
+}
+
+impl<'a> Model for SpecEntry<'a> {
+    ghost Value = { LowerTypes.SpecEntry };
+
+    ghost SpecEntry = {
+        λ id generic_args func. record {
+          id = id;
+          generic_args = generic_args;
+          func = function_of func.now;
+        }
+    };
+}
+
+impl<'a> SpecEntry<'a> {
+    pub fn new(id: ItemId, generic_args: Vec<NormTy>, func: &'a PackedFunction) -> Self
+        ensures {
+            result ≡ record {
+              id = id;
+              generic_args = generic_args;
+              func = function_of func.now;
+            }
+        }
+    {
+        SpecEntry {
+            id,
+            generic_args,
+            func,
+        }
+    }
+
+    pub fn id(&self) -> ItemId
+        ensures { result ≡ self.now.id }
+    {
+        self.id
+    }
+
+    pub fn generic_args(&self) -> &[NormTy]
+        ensures { result.now ≡ self.now.generic_args }
+    {
+        self.generic_args.as_slice()
+    }
+
+    pub fn func(&self) -> &'a PackedFunction
+        ensures { function_of result.now ≡ self.now.func }
+    {
+        self.func
+    }
+}
+
+pub(crate) fn check_value_ty(ty: NormTy) -> bool
+    ensures { result ≡ is_value_ty ty }
+{
+    match ty {
+        NormTy::Unit | NormTy::Bool | NormTy::U8 | NormTy::U32 => true,
+        _ => false,
+    }
+}
+
+fn eq_ty(a: NormTy, b: NormTy) -> bool
+    ensures { result ≡ eqb_ty a b }
+{
+    match (a, b) {
+        (NormTy::Unit, NormTy::Unit)
+        | (NormTy::Bool, NormTy::Bool)
+        | (NormTy::U8, NormTy::U8)
+        | (NormTy::U32, NormTy::U32)
+        | (NormTy::RawPointer, NormTy::RawPointer)
+        | (NormTy::NonNull, NormTy::NonNull) => true,
+        (NormTy::Named(x), NormTy::Named(y)) => x.to_bits() == y.to_bits(),
+        _ => false,
+    }
+}
+
+fn eq_tys(xs: &[NormTy], ys: &[NormTy]) -> bool
+    ensures { result ≡ eqb_tys xs.now ys.now }
+{
+    if xs.len() != ys.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if !eq_ty(xs[i], ys[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn resolve_ty_rt(env: &[NormTy], ty: Ty) -> Option<NormTy>
+    ensures {
+        elim result [
+          None ↦ resolve_ty env.now (ty_of ty) ≡ none
+        | Some r ↦ resolve_ty env.now (ty_of ty) ≡ some r
+        ]
+    }
+{
+    match ty {
+        Ty::Unit => Some(NormTy::Unit),
+        Ty::Bool => Some(NormTy::Bool),
+        Ty::Int(IntTy::U8) => Some(NormTy::U8),
+        Ty::Int(IntTy::U32) | Ty::Usize => Some(NormTy::U32),
+        Ty::RawPointer => Some(NormTy::RawPointer),
+        Ty::NonNull => Some(NormTy::NonNull),
+        Ty::Term(idx) => match env.get(idx as usize) {
+            Some(&t) => Some(t),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+fn resolve_term_rt(env: &[NormTy], tm: Term<'_>) -> Option<NormTy>
+    ensures {
+        elim result [
+          None ↦ LowerTypes.resolve_term env.now (term_of tm) ≡ none
+        | Some r ↦ LowerTypes.resolve_term env.now (term_of tm) ≡ some r
+        ]
+    }
+{
+    match tm {
+        Term::Type(ty) => resolve_ty_rt(env, ty),
+        Term::Named(id, args) => {
+            if args.len() == 0 {
+                Some(NormTy::Named(id))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn resolve_generics_rt(g: &Generics<'_>, args: &[NormTy]) -> Option<Vec<NormTy>>
+    ensures {
+        elim result [
+          None ↦ resolve_generics (generics_of g.now) args.now ≡ none
+        | Some ev ↦ resolve_generics (generics_of g.now) args.now ≡ some ev
+        ]
+    }
+{
+    if args.len() != g.parameter_count as usize {
+        return None;
+    }
+    let mut env: Vec<NormTy> = Vec::new();
+    for &a in args {
+        env.push(a);
+    }
+    for tm in g.terms.clone() {
+        let Some(t) = resolve_term_rt(env.as_slice(), tm) else {
+            return None;
+        };
+        env.push(t);
+    }
+    Some(env)
+}
+
+pub fn resolve_generic_args_rt(env: &[NormTy], gargs: mir::List<'_, GenericArg>) -> Option<Vec<NormTy>>
+    ensures {
+        elim result [
+          None ↦ resolve_generic_args env.now (map generic_arg_of gargs) ≡ none
+        | Some out ↦ resolve_generic_args env.now (map generic_arg_of gargs) ≡ some out
+        ]
+    }
+{
+    let mut out: Vec<NormTy> = Vec::new();
+    for ga in gargs {
+        match ga {
+            GenericArg::Known(idx) => match env.get(idx as usize) {
+                Some(&t) => out.push(t),
+                None => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+pub fn lookup_spec_rt(specs: &[SpecEntry<'_>], fid: ItemId, gargs: &[NormTy]) -> Option<usize>
+    ensures {
+        elim result [
+          None ↦ lookup_spec specs.now fid gargs.now ≡ none
+        | Some idx ↦ lookup_spec specs.now fid gargs.now ≡ some idx
+        ]
+    }
+{
+    let mut idx: usize = 0;
+    for entry in specs {
+        if entry.id().to_bits() == fid.to_bits() && eq_tys(entry.generic_args(), gargs) {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn in_ids_rt(empty_types: &[ItemId], id: ItemId) -> bool
+    ensures { result ≡ in_ids empty_types.now id }
+{
+    for &x in empty_types {
+        if x.to_bits() == id.to_bits() {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn check_result_ty(empty_types: &[ItemId], ty: NormTy) -> bool
+    ensures { result ≡ is_result_ty empty_types.now ty }
+{
+    match ty {
+        NormTy::Unit | NormTy::Bool | NormTy::U8 | NormTy::U32 => true,
+        NormTy::Named(id) => in_ids_rt(empty_types, id),
+        _ => false,
+    }
+}
+
+pub(crate) fn check_result_tys(empty_types: &[ItemId], tys: &[NormTy]) -> bool
+    ensures { result ≡ all (is_result_ty empty_types.now) tys.now }
+{
+    for &t in tys {
+        if !check_result_ty(empty_types, t) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_norm_ty_declared(empty_types: &[ItemId], ty: NormTy) -> bool
+    ensures { result ≡ is_norm_ty_declared empty_types.now ty }
+{
+    match ty {
+        NormTy::Named(id) => in_ids_rt(empty_types, id),
+        _ => true,
+    }
+}
+
+pub(crate) fn check_resolvable_tys(empty_types: &[ItemId], env: &[NormTy], tys: mir::List<'_, Ty>) -> bool
+    ensures {
+        result ≡ all (λ ty. holds_of (resolve_ty env.now ty) (is_norm_ty_declared empty_types.now)) (map ty_of tys)
+    }
+{
+    for t in tys {
+        match resolve_ty_rt(env, t) {
+            Some(rty) => {
+                if !check_norm_ty_declared(empty_types, rty) {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+    true
+}
+
+pub(crate) fn check_value_tys(env: &[NormTy], tys: mir::List<'_, Ty>) -> bool
+    ensures {
+        result ≡ all (λ ty. holds_of (resolve_ty env.now ty) is_value_ty) (map ty_of tys)
+    }
+{
+    for t in tys {
+        match resolve_ty_rt(env, t) {
+            Some(rty) => {
+                if !check_value_ty(rty) {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+    true
+}

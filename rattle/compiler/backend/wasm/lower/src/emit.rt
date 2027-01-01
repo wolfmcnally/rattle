@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! MIR-to-Wasm32 instruction emission and module assembly.
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { use RattleWasmModel.Syntax as WasmSyntax };
+ghost { use RattleWasmRefinement.Lower.Codegen as LowerCodegen };
+ghost { from RattleWasmRefinement.Lower.Types use iappend };
+ghost {
+    from RattleWasmRefinement.Lower.Codegen use
+        lower_body, lower_operand, lower_operands, lower_program_module, lower_rvalue,
+        lower_stmt, mask_u8
+};
+ghost { use Rattle.wasm_binary.specs as WasmBinSpecs };
+ghost { from Rattle.wasm_binary.specs use funcbody_of, functype_of, instrs_of, module_of };
+ghost { from Rattle.wasm_lower.specs use body_of, operand_of, rvalue_of, statement_of };
+ghost { from native.List use replicate };
+ghost { from std.List use map };
+
+use mir::{AbortKind, Body, Entry, FunctionRef, Operand, Rvalue, Statement, UnaryOp};
+use wasm_binary::{
+    BlockType, ExportDesc, ExportKind, FuncBody, FuncType, Instr, Instrs, ValType, WasmModule,
+};
+
+use crate::check::{lower_bool_binop_instr, lower_u8_binop_instr, lower_u32_binop_instr};
+use crate::types::{
+    LowerError, NormTy, SpecEntry, lookup_spec_rt, resolve_generic_args_rt, resolve_generics_rt,
+    resolve_ty_rt,
+};
+
+fn iappend_rt(a: Instrs, b: Instrs) -> Instrs
+    ensures { instrs_of result ≡ iappend (instrs_of a) (instrs_of b) }
+{
+    match a {
+        Instrs::Nil => b,
+        Instrs::Cons(x, xs) => Instrs::Cons(x, Box::new(iappend_rt(*xs, b))),
+    }
+}
+
+fn one_instr(i: Instr) -> Instrs
+    ensures { instrs_of result ≡ WasmSyntax.icons (WasmBinSpecs.instr_of i) WasmSyntax.inil }
+{
+    Instrs::Cons(Box::new(i), Box::new(Instrs::Nil))
+}
+
+fn mask_u8_rt() -> Instrs
+    ensures { instrs_of result ≡ mask_u8 }
+{
+    Instrs::Cons(
+        Box::new(Instr::I32Const(255)),
+        Box::new(Instrs::Cons(Box::new(Instr::I32And), Box::new(Instrs::Nil))),
+    )
+}
+
+fn lower_constant(bits: u128) -> Result<Instrs, LowerError>
+    ensures { IfOk result λ ins. instrs_of ins ≡ WasmSyntax.icons (WasmSyntax.w_i32_const bits) WasmSyntax.inil }
+{
+    if bits >= 0x1_0000_0000 {
+        return Err(LowerError::UnsupportedBody);
+    }
+    Ok(one_instr(Instr::I32Const(bits as u32)))
+}
+
+fn lower_operand_rt(arg: Operand) -> Result<Instrs, LowerError>
+    ensures { IfOk result λ ins. instrs_of ins ≡ lower_operand (operand_of arg) }
+{
+    match arg {
+        Operand::Copy(l) => Ok(one_instr(Instr::LocalGet(l))),
+        Operand::Constant(_, bits) => lower_constant(bits as u128),
+        Operand::WideConstant(_, bits) => lower_constant(bits),
+    }
+}
+
+fn lower_operands_rt(mut args: mir::List<'_, Operand>) -> Result<Instrs, LowerError>
+    ensures { IfOk result λ ins. instrs_of ins ≡ lower_operands (map operand_of args) }
+{
+    match args.next() {
+        None => Ok(Instrs::Nil),
+        Some(first) => {
+            let lf = lower_operand_rt(first)?;
+            let lr = lower_operands_rt(args)?;
+            Ok(iappend_rt(lf, lr))
+        }
+    }
+}
+
+fn lower_rvalue_rt(env: &[NormTy], rv: Rvalue<'_>) -> Result<Instrs, LowerError>
+    ensures { IfOk result λ ins. instrs_of ins ≡ lower_rvalue env.now (rvalue_of rv) }
+{
+    match rv {
+        Rvalue::Operand(arg) => lower_operand_rt(arg),
+        Rvalue::Unary(UnaryOp::Not, ty, arg) => match resolve_ty_rt(env, ty) {
+            Some(NormTy::Bool) => {
+                let a = lower_operand_rt(arg)?;
+                Ok(iappend_rt(a, one_instr(Instr::I32Eqz)))
+            }
+            _ => Err(LowerError::UnsupportedBody),
+        },
+        Rvalue::Binary(bop, ty, a, b) => match resolve_ty_rt(env, ty) {
+            Some(NormTy::U32) => match lower_u32_binop_instr(bop) {
+                Some(ins) => {
+                    let la = lower_operand_rt(a)?;
+                    let lb = lower_operand_rt(b)?;
+                    Ok(iappend_rt(la, iappend_rt(lb, one_instr(ins))))
+                }
+                None => Ok(one_instr(Instr::Unreachable)),
+            },
+            Some(NormTy::U8) => match lower_u8_binop_instr(bop) {
+                Some((ins, masked)) => {
+                    let la = lower_operand_rt(a)?;
+                    let lb = lower_operand_rt(b)?;
+                    let tail = if masked {
+                        Instrs::Cons(Box::new(ins), Box::new(mask_u8_rt()))
+                    } else {
+                        one_instr(ins)
+                    };
+                    Ok(iappend_rt(la, iappend_rt(lb, tail)))
+                }
+                None => Ok(one_instr(Instr::Unreachable)),
+            },
+            Some(NormTy::Bool) => match lower_bool_binop_instr(bop) {
+                Some(ins) => {
+                    let la = lower_operand_rt(a)?;
+                    let lb = lower_operand_rt(b)?;
+                    Ok(iappend_rt(la, iappend_rt(lb, one_instr(ins))))
+                }
+                None => Ok(one_instr(Instr::Unreachable)),
+            },
+            _ => Err(LowerError::UnsupportedBody),
+        },
+        Rvalue::Cast(_, _, arg) => lower_operand_rt(arg),
+        Rvalue::TruncatingCast(from_ty, to_ty, arg) => {
+            let a = lower_operand_rt(arg)?;
+            match (resolve_ty_rt(env, from_ty), resolve_ty_rt(env, to_ty)) {
+                (Some(NormTy::U32), Some(NormTy::U8)) => Ok(iappend_rt(a, mask_u8_rt())),
+                _ => Ok(a),
+            }
+        }
+        _ => Err(LowerError::UnsupportedBody),
+    }
+}
+
+fn bump_shift(shift: &[u32]) -> Result<Vec<u32>, LowerError>
+    ensures { IfOk result λ out. out ≡ map suc shift.now }
+{
+    let mut out = Vec::new();
+    for &s in shift {
+        let Some(next) = s.checked_add(1) else {
+            return Err(LowerError::NestingTooDeep);
+        };
+        out.push(next);
+    }
+    Ok(out)
+}
+
+fn push_shift_zero(shift: &[u32]) -> Result<Vec<u32>, LowerError>
+    ensures { IfOk result λ out. out ≡ 0 ∷ map suc shift.now }
+{
+    let mut out = Vec::new();
+    out.push(0);
+    for &s in shift {
+        let Some(next) = s.checked_add(1) else {
+            return Err(LowerError::NestingTooDeep);
+        };
+        out.push(next);
+    }
+    Ok(out)
+}
+
+fn lower_stmt_rt(
+    specs: &[SpecEntry<'_>],
+    env: &[NormTy],
+    shift: &[u32],
+    s: Statement<'_>,
+) -> Result<Instrs, LowerError>
+    ensures {
+        IfOk result λ ins.
+            instrs_of ins ≡ lower_stmt specs.now env.now shift.now (statement_of s)
+    }
+{
+    match s {
+        Statement::Assign(dst, rv) => {
+            let r = lower_rvalue_rt(env, rv)?;
+            Ok(iappend_rt(r, one_instr(Instr::LocalSet(dst))))
+        }
+        Statement::Call(dst, callee, args) => match callee {
+            FunctionRef::Function(callee_id, gargs) => {
+                let Some(rgargs) = resolve_generic_args_rt(env, gargs) else {
+                    return Err(LowerError::UnsupportedGenerics);
+                };
+                let Some(cidx) = lookup_spec_rt(specs, callee_id, rgargs.as_slice()) else {
+                    return Err(LowerError::MissingFunction);
+                };
+                if cidx > 0xffff_ffff {
+                    return Err(LowerError::TooManyFunctions);
+                }
+                let la = lower_operands_rt(args)?;
+                let call_tail = Instrs::Cons(
+                    Box::new(Instr::Call(cidx as u32)),
+                    Box::new(one_instr(Instr::LocalSet(dst))),
+                );
+                Ok(iappend_rt(la, call_tail))
+            }
+            _ => Err(LowerError::UnsupportedCall),
+        },
+        Statement::Cond(c, thn, els) => {
+            let lc = lower_operand_rt(c)?;
+            let inner_shift = bump_shift(shift)?;
+            let lt = lower_body_rt(specs, env, inner_shift.as_slice(), thn)?;
+            let le = lower_body_rt(specs, env, inner_shift.as_slice(), els)?;
+            Ok(iappend_rt(
+                lc,
+                one_instr(Instr::If(BlockType::Empty, Box::new(lt), Box::new(le))),
+            ))
+        }
+        Statement::Block(body) => {
+            let inner_shift = push_shift_zero(shift)?;
+            let lb = lower_body_rt(specs, env, inner_shift.as_slice(), body)?;
+            Ok(one_instr(Instr::Block(BlockType::Empty, Box::new(lb))))
+        }
+        Statement::Loop(body) => {
+            let inner_shift = push_shift_zero(shift)?;
+            let lb = lower_body_rt(specs, env, inner_shift.as_slice(), body)?;
+            let loop_body = iappend_rt(lb, one_instr(Instr::Br(0)));
+            Ok(one_instr(Instr::Loop(BlockType::Empty, Box::new(loop_body))))
+        }
+        Statement::Exit(k) => match shift.get(k as usize) {
+            Some(&target) => Ok(one_instr(Instr::Br(target))),
+            None => Ok(one_instr(Instr::Unreachable)),
+        },
+        Statement::Return(arg) => {
+            let la = lower_operand_rt(arg)?;
+            Ok(iappend_rt(la, one_instr(Instr::Return)))
+        }
+        Statement::Label(_) => Ok(one_instr(Instr::Nop)),
+        Statement::Abort(AbortKind::UserAbort) => Ok(one_instr(Instr::Unreachable)),
+        Statement::Unreachable => Ok(one_instr(Instr::Unreachable)),
+        _ => Err(LowerError::UnsupportedBody),
+    }
+}
+
+fn lower_body_rt(
+    specs: &[SpecEntry<'_>],
+    env: &[NormTy],
+    shift: &[u32],
+    mut body: Body<'_>,
+) -> Result<Instrs, LowerError>
+    ensures {
+        IfOk result λ ins.
+            instrs_of ins ≡ lower_body specs.now env.now shift.now (body_of body)
+    }
+{
+    match body.next() {
+        None => Ok(Instrs::Nil),
+        Some(first) => {
+            let lf = lower_stmt_rt(specs, env, shift, first)?;
+            let lr = lower_body_rt(specs, env, shift, body)?;
+            Ok(iappend_rt(lf, lr))
+        }
+    }
+}
+
+fn make_i32_params(count: usize) -> Vec<ValType>
+    ensures { map WasmBinSpecs.valtype_of result ≡ replicate count WasmSyntax.vt_i32 }
+{
+    let mut out: Vec<ValType> = Vec::new();
+    let mut i: usize = 0;
+    while i < count {
+        out.push(ValType::I32);
+        i += 1;
+    }
+    out
+}
+
+fn lower_spec_entry(
+    specs: &[SpecEntry<'_>],
+    entry: &SpecEntry<'_>,
+) -> Result<(FuncType, FuncBody), LowerError>
+    ensures {
+        IfOk result λ pair.
+            (functype_of pair.0 ≡ LowerCodegen.spec_func_type entry.now)
+            × (funcbody_of pair.1 ≡ LowerCodegen.lower_spec_body specs.now entry.now)
+    }
+{
+    let f = entry.func().get();
+    if !matches!(&f.entry, Entry::Start) {
+        return Err(LowerError::UnsupportedSignature);
+    }
+    let Some(env) = resolve_generics_rt(&f.generics, entry.generic_args()) else {
+        return Err(LowerError::UnsupportedGenerics);
+    };
+    let n_vars = f.variables.len();
+    if n_vars > 0xffff_ffff {
+        return Err(LowerError::TooManyLocals);
+    }
+    let shift: Vec<u32> = Vec::new();
+    let lowered = lower_body_rt(specs, env.as_slice(), shift.as_slice(), f.body)?;
+    let wasm_body = iappend_rt(lowered, one_instr(Instr::Unreachable));
+    let ft = FuncType {
+        params: make_i32_params(f.parameters.len()),
+        results: vec![ValType::I32],
+    };
+    let fb = FuncBody {
+        locals: vec![(n_vars as u32, ValType::I32)],
+        body: wasm_body,
+    };
+    Ok((ft, fb))
+}
+
+pub(crate) fn build_program_module(specs: &[SpecEntry<'_>]) -> Result<WasmModule, LowerError>
+    ensures { IfOk result λ m. module_of m ≡ lower_program_module specs.now }
+{
+    if specs.len() > 0xffff_ffff {
+        return Err(LowerError::TooManyFunctions);
+    }
+    let mut types: Vec<FuncType> = Vec::new();
+    let mut funcs: Vec<u32> = Vec::new();
+    let mut codes: Vec<FuncBody> = Vec::new();
+    let mut idx: usize = 0;
+    for entry in specs {
+        let (ft, fb) = lower_spec_entry(specs, entry)?;
+        types.push(ft);
+        funcs.push(idx as u32);
+        codes.push(fb);
+        idx += 1;
+    }
+    Ok(WasmModule {
+        types,
+        imports: Vec::new(),
+        funcs,
+        table: Vec::new(),
+        memory: None,
+        command: None,
+        exports: vec![ExportDesc {
+            name: vec![0x6d, 0x61, 0x69, 0x6e],
+            kind: ExportKind::Func,
+            idx: 0,
+        }],
+        codes,
+        datas: Vec::new(),
+    })
+}

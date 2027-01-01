@@ -14,6 +14,7 @@ from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Bytes use end_of, in_range, range
 from RattleLanguage.Floats use is_pattern
 from RattleLanguage.Syntax use IntTy
+from RattleLanguage.Target use x86_64
 from RattleLanguage.Types use Concrete
 from RattleLanguage.Value use
     Pointer, Provenance, Value, bool, byte, int, maybe_nan, ptr, to_function, unit
@@ -202,6 +203,7 @@ HasStack setting now = setting.stack.start ≤ now.limit × now.sp ≤ end_of se
 
 abbrev pub toy : (code : List Instruction) → Processor
 toy code = record {
+  target = x86_64;
   Registers = Registers;
   program_counter = λ registers. registers.now.pc;
   MayRun = λ _ rights cpu. Permits rights (access_of (fetch code cpu) cpu);

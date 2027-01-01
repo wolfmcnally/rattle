@@ -5,7 +5,7 @@
 
 from Prim.Native.Nat use suc, ℕ, ◌<◌
 from RattleDenotation.Operations use on_memory
-from RattleFunction.Agreement use Agree, IsWellFormed, MayBecome
+from RattleFunction.Agreement use Agree, IsWellFormed, IsWellFormedFor, MayBecome
 from RattleFunction.Cache use Updates, no_updates
 from RattleFunction.Frames use frames_after
 from RattleFunction.Processor use Cpu, Processor, Routine
@@ -108,8 +108,18 @@ until_request {code} service Then cpu m n inside asks rest =
       (λ last. (build.host.kernel.service_at last.registers ≡ some service) × Then last) inside
       asks
       λ last k still holds.
-        (assuming λ is_valid. rest last k code still is_valid.0 holds.0 holds.1,
-          assuming λ is_valid. rest last k true still is_valid.0 holds.0 holds.1)
+        (assuming λ is_valid.
+            rest last k code still
+              (subst
+                (λ target. IsWellFormedFor (setting_of build region) target start.memory last.bytes)
+                given.processor_is_x86 is_valid.0)
+              holds.0 holds.1,
+          assuming λ is_valid.
+            rest last k true still
+              (subst
+                (λ target. IsWellFormedFor (setting_of build region) target start.memory last.bytes)
+                given.processor_is_x86 is_valid.0)
+              holds.0 holds.1)
 
 abbrev pub answered_at : Thread → (later : State processor) (m n : ℕ) → State processor
 answered_at thread later m n = record later {
