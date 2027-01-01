@@ -34,7 +34,8 @@ from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
 
-from RattleWasmRefinement.Lower.Types use iappend, instr_weight
+from RattleWasmRefinement.Lower.Types use iappend
+from RattleWasmRefinement.Processor use instr_load_footprint, instr_store_footprint
 
 
 -- =============================================================================
@@ -122,88 +123,240 @@ run_pure_append wl (icons ins xs) ys stk mid h =
     go none _ bad = absurd (cc only bad)
     go (some stk') ih h' = ih stk' h'
 
-pub pure_instr_weight : (wl : List WVal) (ins : Instr) (stk stk' : List WVal)
+-- Pure stack instructions read/write no linear memory and always have a constructive `WStep`.
+pub pure_no_mem_footprint : (wl : List WVal) (ins : Instr) (stk stk' : List WVal)
     → step_pure_instr wl ins stk ≡ some stk'
-    → instr_weight ins ≡ 1
-pure_instr_weight _ (w_i32_const _) _ _ _ = refl
-pure_instr_weight _ (w_local_get _) _ _ _ = refl
-pure_instr_weight _ w_i32_eqz _ _ _ = refl
-pure_instr_weight _ w_i32_add _ _ _ = refl
-pure_instr_weight _ w_i32_sub _ _ _ = refl
-pure_instr_weight _ w_i32_mul _ _ _ = refl
-pure_instr_weight _ w_i32_and _ _ _ = refl
-pure_instr_weight _ w_i32_or _ _ _ = refl
-pure_instr_weight _ w_i32_xor _ _ _ = refl
-pure_instr_weight _ w_i32_shl _ _ _ = refl
-pure_instr_weight _ w_i32_shr_u _ _ _ = refl
-pure_instr_weight _ w_i32_eq _ _ _ = refl
-pure_instr_weight _ w_i32_ne _ _ _ = refl
-pure_instr_weight _ w_i32_lt_u _ _ _ = refl
-pure_instr_weight _ w_i32_le_u _ _ _ = refl
-pure_instr_weight _ w_i32_gt_u _ _ _ = refl
-pure_instr_weight _ w_i32_ge_u _ _ _ = refl
-pure_instr_weight _ (w_block _ _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_loop _ _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_if _ _ _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_unreachable _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_nop _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_br _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_br_if _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_return _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_call _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_drop _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_select _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_local_set _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_local_tee _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_i32_load _ _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_i32_load8_u _ _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_i32_load8_s _ _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_i32_load16_u _ _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_i32_load16_s _ _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_i64_load _ _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_i32_store _ _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_i32_store8 _ _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_i32_store16 _ _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_i64_store _ _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_memory_size _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_memory_grow _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_i64_const _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ (w_numeric _) _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i32_lt_s _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i32_gt_s _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i32_le_s _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i32_ge_s _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i32_div_u _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i32_div_s _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i32_rem_u _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i32_rem_s _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i32_shr_s _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i32_rotl _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i32_rotr _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_eq _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_ne _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_lt_s _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_lt_u _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_gt_s _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_gt_u _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_le_s _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_le_u _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_ge_s _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_ge_u _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_add _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_sub _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_mul _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_and _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_or _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_xor _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_shl _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_shr_u _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_shr_s _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_rotl _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_rotr _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i32_wrap_i64 _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_extend_i32_u _ _ bad = absurd (cc only bad)
-pure_instr_weight _ w_i64_extend_i32_s _ _ bad = absurd (cc only bad)
+    → (instr_load_footprint ins stk ≡ none) × (instr_store_footprint ins stk ≡ none)
+pure_no_mem_footprint _ (w_i32_const _) _ _ _ = (refl, refl)
+pure_no_mem_footprint _ (w_local_get _) _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_eqz _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_add _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_sub _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_mul _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_and _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_or _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_xor _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_shl _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_shr_u _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_eq _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_ne _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_lt_u _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_le_u _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_gt_u _ _ _ = (refl, refl)
+pure_no_mem_footprint _ w_i32_ge_u _ _ _ = (refl, refl)
+pure_no_mem_footprint _ (w_block _ _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_loop _ _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_if _ _ _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_unreachable _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_nop _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_br _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_br_if _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_return _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_call _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_drop _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_select _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_local_set _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_local_tee _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_i32_load _ _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_i32_load8_u _ _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_i32_load8_s _ _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_i32_load16_u _ _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_i32_load16_s _ _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_i64_load _ _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_i32_store _ _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_i32_store8 _ _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_i32_store16 _ _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_i64_store _ _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_memory_size _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_memory_grow _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_i64_const _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ (w_numeric _) _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i32_lt_s _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i32_gt_s _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i32_le_s _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i32_ge_s _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i32_div_u _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i32_div_s _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i32_rem_u _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i32_rem_s _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i32_shr_s _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i32_rotl _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i32_rotr _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_eq _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_ne _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_lt_s _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_lt_u _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_gt_s _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_gt_u _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_le_s _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_le_u _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_ge_s _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_ge_u _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_add _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_sub _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_mul _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_and _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_or _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_xor _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_shl _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_shr_u _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_shr_s _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_rotl _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_rotr _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i32_wrap_i64 _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_extend_i32_u _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_i64_extend_i32_s _ _ bad = absurd (cc only bad)
+
+pub pure_step_exists : {m : WasmModule} {st : WState closed_host} {fr : WFrame}
+    {rest : List WFrame} {ins : Instr} {code' : Instrs} {stk' : List WVal}
+    → st.status ≡ RattleWasmModel.Semantics.w_running
+    → st.frames ≡ fr ∷ rest
+    → fr.code ≡ icons ins code'
+    → step_pure_instr fr.locals ins fr.stack ≡ some stk'
+    → (w' : WState closed_host) × WStep m closed_host st w'
+pure_step_exists {ins = w_i32_const _} sr frs fcode _ = (_, step_i32_const sr frs fcode)
+pure_step_exists {m} {st} {fr} {ins = w_local_get idx} {stk'} sr frs fcode ok =
+    elim (get_elem? fr.locals idx) as (λ mv. get_elem? fr.locals idx ≡ mv → bind mv (λ v. some (v ∷ fr.stack)) ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      none ↦ λ _ bad. absurd (cc only bad)
+    | some v ↦ λ eq_g _. (_, step_local_get sr frs fcode eq_g)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_eqz} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_eqz s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_eqz sr frs fcode eq_s)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_add} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_add s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_binop sr frs fcode eq_s refl)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_sub} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_sub s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_binop sr frs fcode eq_s refl)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_mul} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_mul s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_binop sr frs fcode eq_s refl)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_and} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_and s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_binop sr frs fcode eq_s refl)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_or} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_or s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_binop sr frs fcode eq_s refl)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_xor} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_xor s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_binop sr frs fcode eq_s refl)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_shl} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_shl s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_binop sr frs fcode eq_s refl)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_shr_u} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_shr_u s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_binop sr frs fcode eq_s refl)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_eq} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_eq s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_binop sr frs fcode eq_s refl)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_ne} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_ne s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_binop sr frs fcode eq_s refl)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_lt_u} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_lt_u s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_binop sr frs fcode eq_s refl)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_le_u} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_le_u s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_binop sr frs fcode eq_s refl)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_gt_u} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_gt_u s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_binop sr frs fcode eq_s refl)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {m} {st} {fr} {ins = w_i32_ge_u} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_i32_ge_u s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ vi32 _ ∷ _ ↦ λ eq_s _. (_, step_i32_binop sr frs fcode eq_s refl)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
+pure_step_exists {ins = w_block _ _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_loop _ _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_if _ _ _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_unreachable} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_nop} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_br _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_br_if _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_return} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_call _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_drop} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_select} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_local_set _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_local_tee _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_load _ _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_load8_u _ _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_load8_s _ _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_load16_u _ _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_load16_s _ _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_load _ _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_store _ _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_store8 _ _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_store16 _ _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_store _ _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_memory_size} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_memory_grow} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_const _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_numeric _} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_lt_s} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_gt_s} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_le_s} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_ge_s} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_div_u} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_div_s} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_rem_u} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_rem_s} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_shr_s} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_rotl} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_rotr} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_eq} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_ne} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_lt_s} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_lt_u} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_gt_s} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_gt_u} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_le_s} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_le_u} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_ge_s} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_ge_u} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_add} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_sub} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_mul} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_and} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_or} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_xor} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_shl} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_shr_u} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_shr_s} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_rotl} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_rotr} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i32_wrap_i64} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_extend_i32_u} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {ins = w_i64_extend_i32_s} _ _ _ bad = absurd (cc only bad)
 
 -- Determinism of pure stack instructions with an arbitrary preserved call-frame suffix `rest`.
 pub pure_step_det : {m : WasmModule} {st st' : WState closed_host} {fr : WFrame}
@@ -460,4 +613,3 @@ pure_step_det {fr} frs code ok (step_end_frame_inner _ f2 c2 _ _) =
     absurd (grind_qf only (frs, f2, code, c2, ok))
 pure_step_det {fr} frs code ok (step_end_frame_main _ f2 c2 _ _) =
     absurd (grind_qf only (frs, f2, code, c2, ok))
-

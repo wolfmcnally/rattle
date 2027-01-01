@@ -410,4 +410,3 @@ pub record SupportedProgram (config : RuntimeConfig) (program : Program) (main :
   pub all_in_program : (i : ℕ) (e : SpecEntry)
       → get_elem? specs i ≡ some e → program.functions e.id ≡ some e.func
   pub all_supported : all (is_supported_spec empty_types specs) specs ≡ true
-

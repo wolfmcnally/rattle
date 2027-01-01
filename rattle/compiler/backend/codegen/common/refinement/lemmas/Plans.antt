@@ -9,8 +9,8 @@ from RattleFunction.Agreement use IsPublic
 from RattleFunction.Frames use call_frame
 from RattleFunction.Function use CallSite, CallsThen, IsEntry, IsExit
 from RattleFunction.Operations use
-    Finds, HasFaulted, IsAtomic, IsLocal, IsOverflowing, IsPanicking, IsRoutine, at_builtin,
-    perform_atomic, perform_local, resumed, routine_result, touched_after
+    FindsFor, HasFaulted, IsAtomic, IsLocal, IsOverflowing, IsPanicking, IsRoutine, at_builtin,
+    perform_atomic, perform_local_for, resumed, routine_result, touched_after
 from RattleFunction.Processor use
     Access, Cpu, Processor, Routine, Setting, atomic, overflow, panic, program_in
 from RattleFunction.Simulation use
@@ -103,9 +103,9 @@ mod _ (processor : Processor) (setting : Setting) (Rest : State processor → Ty
         {next : MemoryAnswer o → Computation} {callers : List Caller}
         → now.thread ≡ at_builtin (on_memory o) next callers
         → (choice : MemoryChoice o) → IsLocal setting now.memory o choice
-        → ((skipped : ℕ) → ¬ (perform_local now.memory o choice skipped ≡ impossible))
+        → ((skipped : ℕ) → ¬ (perform_local_for processor.target now.memory o choice skipped ≡ impossible))
         → ((skipped : ℕ) (answer : MemoryAnswer o) (memory : Memory)
-            → perform_local now.memory o choice skipped ≡ done (answer, memory)
+            → perform_local_for processor.target now.memory o choice skipped ≡ done (answer, memory)
             → Plan steps instructions
                 (record (after_step processor setting now (resumed (next answer) callers) memory) {
                   touched = touched_after (plain_access o answer) now.touched;
@@ -113,7 +113,7 @@ mod _ (processor : Processor) (setting : Setting) (Rest : State processor → Ty
         → Plan steps instructions now
     by_finding :
         {steps instructions : ℕ} {now : State processor} {address : ℕ} {next : Pointer → Thread}
-        → Finds setting now.thread address next
+        → FindsFor setting processor.target now.thread address next
         → InSync processor setting now
         → ((later : State processor) (provenance : Provenance)
             → Synchronizes processor setting now later

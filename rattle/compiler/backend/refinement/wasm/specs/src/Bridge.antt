@@ -27,10 +27,10 @@ from RattleFunction.Operations use
     FindsFor, HasFaulted, IsAtomic, IsLocal, IsOverflowing, IsPanicking, at_builtin,
     finds_exposed, finds_thread_local, is_atomic, is_fence, perform_local_for, resumed
 from RattleFunction.Processor use
-    Cpu, Processor, Setting, program_in
+    Cpu, Processor, Setting, overflow, panic, program_in
 from RattleFunction.Proofs.Compose use WholeSimulation, functions_compose
 from RattleFunction.Simulation use
-    IsValid, Reaches, State, aborts, after_instruction, after_step, arrives,
+    InSync, IsValid, Reaches, State, aborts, after_instruction, after_step, arrives,
     assumes, by_atomic, by_cache, by_finding, by_instruction, by_memory, by_routine, by_step,
     faults, panics, plain_rights, synchronizes
 from RattleGuarantees.Crates use CrateCode
@@ -39,13 +39,13 @@ from RattleIntegers.Integer use pos
 from RattleLanguage.Bytes use in_range
 from RattleLanguage.Limits use CompilationConfig
 from RattleLanguage.MemoryOp use
-    MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack, load, store
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack, load, store
 from RattleLanguage.Options use any
 from RattleLanguage.Syntax use
     AbortKind, FunctionId, Ty, acquire_release, seq_cst, stack_overflow, table_overflow,
     u8, user_abort
 from RattleLanguage.Types use scalar
-from RattleLanguage.Value use BlockId, Value, int
+from RattleLanguage.Value use BlockId, Provenance, Value, int
 from RattleLanguage.Wasm32 use wasm32
 from RattleMachine.Fairness use Run
 from RattleMachine.History use empty_history
@@ -54,10 +54,10 @@ from RattleMachine.Machine use
     moves, no_steps, performs, returned, running, runs_out, schedules, start, trace_of,
     violates
 from RattleMachine.Statics use Placement
-from RattleMachine.Thread use Caller, Thread, at_node, calls, new_thread, returns
+from RattleMachine.Thread use Caller, Computation, Thread, at_node, calls, new_thread, returns
 from RattleMachine.World use World, perform
 from RattleMemory.Memory use
-    Block, Memory, access, find_block, holds_static, load_bytes, mark_exposed,
+    Block, Memory, MemoryChoice, access, find_block, holds_static, load_bytes, mark_exposed,
     perform_memory
 from RattleMemory.Result use Result, done, impossible, undefined
 from RattleTrees.Node use fault, op, ret
@@ -86,8 +86,9 @@ from RattleWasmRefinement.Program use WasmIsBuiltFrom, mk_wasm_is_built_from, wa
 from RattleWasmRefinement.Simulation use
     CleanPlus, CleanStep, CleanSteps, CleanStream, clean_halted_pause,
     clean_plus_to_steps, clean_steps_append, clean_steps_len, clean_steps_to_mir, clean_thread0,
-    cp_cons, cp_one, cs_cons, cs_nil, explains_zero_trace, finite_run, state_at_end, state_at_zero,
-    stream_run, stream_run_fair, stream_state_at_seg, stream_tick, stream_tick_mono
+    cp_cons, cp_one, cs_cons, cs_nil, finite_run, state_at_end, state_at_zero,
+    stream_run, stream_run_fair, stream_state_at_seg, stream_tick, stream_tick_mono,
+    wstep_status_running
 from native.Bool use eqb
 from native.List use get_elem?, length, set
 from std.Bool use cond, false, true, ◌&&◌
@@ -101,24 +102,41 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 -- 1. Zero-trace resource accounting equivalence and world/memory invariants
 -- =============================================================================
 
--- On zero-trace freestanding runs with `wasm_ledger`, `ExplainsFor wasm32` holds identically
--- alongside `Explains` (connecting `bytes_for_target wasm32` to the executable interface).
+-- Target-parameterized zero-trace resource accounting (`ExplainsFor target`), instantiated at
+-- `wasm32` in the live whole-program bridge and explicitly transferred to `Executable.Explains`.
+pub explains_zero_trace_for : (target : RattleLanguage.Target.Target) (source : Source)
+    (run : Run source.program) (time : ℕ) (w : WState closed_host)
+    → Shows (run.state time) (wasm_status w.status) []
+    → trace_of (run.state time) ≡ []
+    → ExplainsFor source target run time (wasm_snapshot closed_observe w)
+explains_zero_trace_for target source run time w shows tr_nil =
+    (shows,
+     may_ask_zero (run.state time) (usage_for target source.config run time),
+     λ has_size. subst (λ tr. refusals_in_for target has_size (λ _. false) tr ≤ 0) (sym tr_nil) omega,
+     λ most. subst (λ tr. refusals_in_for target (RattleBehavior.Behavior.at_most most)
+       (RattleBehavior.Behavior.takes_at_most_for target source.config most) tr ≤ 0 + 0) (sym tr_nil) omega)
+  where
+    may_ask_zero : (s : MirState) (u : Usage)
+        → RattleBehavior.Behavior.MayAskFor target source.config s u (λ _. 0)
+    may_ask_zero (running _ _) _ = λ _. omega
+    may_ask_zero (halted _ _) _ = tt
+
 pub explains_zero_trace_wasm32 : (source : Source) (run : Run source.program) (time : ℕ)
     (w : WState closed_host)
     → Shows (run.state time) (wasm_status w.status) []
     → trace_of (run.state time) ≡ []
     → ExplainsFor source wasm32 run time (wasm_snapshot closed_observe w)
-explains_zero_trace_wasm32 source run time w shows tr_nil =
-    (shows,
-     may_ask_zero (run.state time) (usage_for wasm32 source.config run time),
-     λ has_size. subst (λ tr. refusals_in_for wasm32 has_size (λ _. false) tr ≤ 0) (sym tr_nil) omega,
-     λ most. subst (λ tr. refusals_in_for wasm32 (RattleBehavior.Behavior.at_most most)
-       (RattleBehavior.Behavior.takes_at_most_for wasm32 source.config most) tr ≤ 0 + 0) (sym tr_nil) omega)
-  where
-    may_ask_zero : (s : MirState) (u : Usage)
-        → RattleBehavior.Behavior.MayAskFor wasm32 source.config s u (λ _. 0)
-    may_ask_zero (running _ _) _ = λ _. omega
-    may_ask_zero (halted _ _) _ = tt
+explains_zero_trace_wasm32 = explains_zero_trace_for wasm32
+
+-- Under an empty closed-host trace and zero ledger, `ExplainsFor wasm32` transfers directly
+-- to `Executable`'s default `Explains` interface (`ExplainsFor x86_64`).
+pub explains_zero_wasm32_to_default : (source : Source) (run : Run source.program) (time : ℕ)
+    (w : WState closed_host)
+    → ExplainsFor source wasm32 run time (wasm_snapshot closed_observe w)
+    → trace_of (run.state time) ≡ []
+    → RattleBehavior.Behavior.Explains source run time (wasm_snapshot closed_observe w)
+explains_zero_wasm32_to_default source run time w exp_w tr_nil =
+    explains_zero_trace_for RattleLanguage.Target.x86_64 source run time w exp_w.0 tr_nil
 
 abbrev pub empty_world : World
 empty_world = record { memory = []; history = empty_history; sleepers = []; trace = [] }
@@ -1030,7 +1048,6 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
               arg_wvals = [];
               status_running = is_start.status_running;
               sp_bounds = (omega, omega);
-              sp_at_top = refl;
               spec_idx = main_spec_idx;
               spec_hit = sup.has_main_entry;
               frames_eq = frs0;
@@ -1137,61 +1154,118 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
     acc_snoc_plus {end_mir} (acc_zero _ eq_m) p = subst (λ a. CleanPlus program a end_mir) (sym eq_m) p
     acc_snoc_plus (acc_plus p1) p2 = clean_plus_append p1 (clean_plus_to_steps p2)
 
-    -- Parked result of draining all leading MIR/assumption steps of a `Reaches` tree until
-    -- either `by_instruction` (ready for a `WStep`), `arrives (inr ...)` (next round), or halt.
-    data Drained (origin : State proc) (start_mir : MirState) (w : WState closed_host) : Type 0 where
-      dr_instr : (now' : State proc) (world' : World)
-          → MirAcc origin start_mir now' world'
-          → to_wstate now'.cpu ≡ w
-          → BridgeWorld now' world'
-          → (may_run : WasmMayRun m_wasm setting.image (plain_rights proc setting now') now'.cpu)
-          → (cont : (cpu' : Cpu WasmRegisters)
-              → WasmStep m_wasm setting.image (plain_rights proc setting now') now'.cpu cpu'
-              → Reaches proc setting (RoundGoal origin) (after_instruction proc setting now' cpu'))
-          → Drained origin start_mir w
-      dr_halted : (o : Outcome) (mir_h : MirState)
-          → mir_h ≡ halted o []
-          → Shows mir_h (wasm_status w.status) []
-          → ¬ (w.status ≡ w_running)
-          → CleanPlus program start_mir mir_h
-          → Drained origin start_mir w
-      dr_round : (now' : State proc) (world' : World)
-          → CleanPlus program start_mir (running [ now'.thread ] world')
-          → to_wstate now'.cpu ≡ w
-          → BridgeWorld now' world'
-          → whole.Invariant now'
-          → Drained origin start_mir w
-
-    -- Structural drain of any `Reaches proc setting (RoundGoal origin) now` tree.
-    drain : {origin now : State proc} {start_mir : MirState} {world : World} {w : WState closed_host}
-        → (r : Reaches proc setting (RoundGoal origin) now)
+    -- Shared transition helpers for `by_step`, `by_memory`, `by_finding`, and terminal branches
+    -- reused identically by finite (`drain`) and infinite (`walk_after`) traversals.
+    advance_by_step : {origin now : State proc} {start_mir : MirState} {world : World}
+        {th' : RattleMachine.Thread.Thread}
         → BridgeWorld now world
         → MirAcc origin start_mir now world
-        → to_wstate now.cpu ≡ w
-        → Drained origin start_mir w
-    drain {origin} {now} {world} {w} (arrives (inl ex)) bw acc eq_w =
+        → RattleInstances.Thread.ThreadStep (program_in setting) now.thread th'
+        → BridgeWorld (after_step proc setting now th' now.memory) world
+          × MirAcc origin start_mir (after_step proc setting now th' now.memory) world
+    advance_by_step bw acc mv =
+        let cs = clean_by_thread_step bw.sleepers_nil mv in
+        (record {
+          mem_eq = bw.mem_eq;
+          trace_nil = bw.trace_nil;
+          sleepers_nil = bw.sleepers_nil;
+          zero_mem = bw.zero_mem;
+          bytes_lt = bw.bytes_lt;
+          mem_bounds = bw.mem_bounds;
+          reached = steps_append bw.reached (first_step cs.step (no_steps _));
+        }, acc_snoc acc cs)
+
+    advance_by_memory : {origin now : State proc} {start_mir : MirState} {world : World}
+        {o : MemoryOp} {onward : MemoryAnswer o → Computation} {callers : List Caller}
+        → BridgeWorld now world
+        → MirAcc origin start_mir now world
+        → now.thread ≡ at_builtin (on_memory o) onward callers
+        → (choice : MemoryChoice o) → IsLocal setting now.memory o choice
+        → ((skipped : ℕ) → ¬ (perform_local_for wasm32 now.memory o choice skipped ≡ impossible))
+        → (ans : MemoryAnswer o) × (mem' : Memory) × (world' : World)
+          × (perform_local_for wasm32 now.memory o choice 0 ≡ done (ans, mem'))
+          × let now' = record (after_step proc setting now (resumed (onward ans) callers) mem') {
+              touched = RattleFunction.Operations.touched_after (RattleMachine.World.plain_access o ans) now.touched;
+            } in
+            BridgeWorld now' world' × MirAcc origin start_mir now' world'
+    advance_by_memory {now} bw acc is_at choice is_local possible =
+        let (ans, mem', world', eq_perf, meq', tr', sl', zm', cs) =
+          step_local_memory bw is_at choice is_local possible in
+        (ans, mem', world', eq_perf,
+          (record {
+            mem_eq = meq'; trace_nil = tr'; sleepers_nil = sl';
+            zero_mem = zm'; bytes_lt = bw.bytes_lt; mem_bounds = bw.mem_bounds;
+            reached = steps_append bw.reached (first_step cs.step (no_steps _));
+          },
+          acc_snoc acc cs))
+
+    advance_by_finding : {origin now : State proc} {start_mir : MirState} {world : World}
+        {address : ℕ} {onward : RattleLanguage.Value.Pointer → RattleMachine.Thread.Thread}
+        → BridgeWorld now world
+        → MirAcc origin start_mir now world
+        → FindsFor setting wasm32 now.thread address onward
+        → InSync proc setting now
+        → (prov : Provenance)
+          × RattleFunction.Simulation.Synchronizes proc setting now (record now { touched = [] })
+          × RattleFunction.Agreement.IsPublic (λ _. Unit {0}) now.memory prov
+          × let later = record now { touched = [] } in
+            let now' = after_step proc setting later
+              (onward (record { address = address; provenance = prov })) later.memory in
+            BridgeWorld now' world × MirAcc origin start_mir now' world
+    advance_by_finding {now} bw acc finds in_sync =
+        let (prov, cs, is_pub) = step_finding bw finds in
+        let synced = synchronizes (mk_may_become_refl now.memory now.cpu.bytes) no_updates in_sync
+          (mk_valid now bw.zero_mem bw.bytes_lt) in
+        (prov, synced, is_pub,
+          (record {
+            mem_eq = bw.mem_eq; trace_nil = bw.trace_nil; sleepers_nil = bw.sleepers_nil;
+            zero_mem = bw.zero_mem; bytes_lt = bw.bytes_lt; mem_bounds = bw.mem_bounds;
+            reached = steps_append bw.reached (first_step cs.step (no_steps _));
+          },
+          acc_snoc acc cs))
+
+    halted_of_exit : {origin now : State proc} {start_mir : MirState} {world : World} {w : WState closed_host}
+        → BridgeWorld now world → MirAcc origin start_mir now world → to_wstate now.cpu ≡ w
+        → IsExit proc setting main_site start_state now
+        → (o : Outcome) × (mir_h : MirState) × (mir_h ≡ halted o [])
+          × Shows mir_h (wasm_status w.status) [] × ¬ (w.status ≡ w_running)
+          × CleanPlus program start_mir mir_h
+    halted_of_exit {w} bw acc eq_w ex =
         let (code, st_ex, plus_h) = main_exit_to_halted bw ex in
         let st_ex_w : w.status ≡ w_exited (code % 256) = sym (ap (λ s. s.status) eq_w) ∙ st_ex in
         let shows_h : Shows (halted (returned (int u8 (pos (code % 256)))) []) (wasm_status w.status) [] =
           subst (λ ws. Shows (halted (returned (int u8 (pos (code % 256)))) []) (wasm_status ws) [])
             (sym st_ex_w) has_returned in
-        dr_halted (returned (int u8 (pos (code % 256)))) _ refl shows_h (λ run_eq. cc only (st_ex_w, run_eq))
-          (acc_snoc_plus acc plus_h)
-    drain {now} {world} {w} (arrives (inr (both_moved, inv))) bw (acc_zero eq_s _) _ =
-        absurd (omega (eq_s, both_moved.0))
-    drain {now} {world} {w} (arrives (inr (_, inv))) bw (acc_plus plus) eq_w =
-        dr_round now world plus eq_w bw inv
-    drain (faults hf) bw _ _ = absurd (contradict_fault_thread bw.trace_nil bw.sleepers_nil bw.reached hf)
-    drain {now} {world} {w} (panics is_at is_p) bw acc eq_w =
+        (returned (int u8 (pos (code % 256))), _, refl, shows_h,
+          (λ run_eq. cc only (st_ex_w, run_eq)), acc_snoc_plus acc plus_h)
+
+    halted_of_panic : {origin now : State proc} {start_mir : MirState} {world : World} {w : WState closed_host}
+        → BridgeWorld now world → MirAcc origin start_mir now world → to_wstate now.cpu ≡ w
+        → RattleFunction.Simulation.IsAt proc setting panic now
+        → RattleFunction.Operations.IsPanicking now.thread
+        → (o : Outcome) × (mir_h : MirState) × (mir_h ≡ halted o [])
+          × Shows mir_h (wasm_status w.status) [] × ¬ (w.status ≡ w_running)
+          × CleanPlus program start_mir mir_h
+    halted_of_panic {now} {w} bw acc eq_w is_at is_p =
         let pc1 : proc.program_counter now.cpu.registers ≡ 1 = sym (grind_qf only is_at) in
         let st_tr : now.cpu.registers.status ≡ w_trapped = pc_panic_status now.cpu.registers pc1 in
         let st_tr_w : w.status ≡ w_trapped = sym (ap (λ s. s.status) eq_w) ∙ st_tr in
         let s_p = panic_to_halted bw.trace_nil bw.sleepers_nil is_p in
         let shows_p : Shows (halted (aborted user_abort) []) (wasm_status w.status) [] =
           subst (λ ws. Shows (halted (aborted user_abort) []) (wasm_status ws) []) (sym st_tr_w) has_aborted in
-        dr_halted (aborted user_abort) _ refl shows_p (λ run_eq. cc only (st_tr_w, run_eq))
-          (acc_snoc_plus acc (cp_one s_p))
-    drain {now} {world} {w} (aborts is_at why) bw acc eq_w =
+        (aborted user_abort, _, refl, shows_p,
+          (λ run_eq. cc only (st_tr_w, run_eq)), acc_snoc_plus acc (cp_one s_p))
+
+    halted_of_overflow : {origin now : State proc} {start_mir : MirState} {world : World} {w : WState closed_host}
+        → BridgeWorld now world → MirAcc origin start_mir now world → to_wstate now.cpu ≡ w
+        → RattleFunction.Simulation.IsAt proc setting overflow now
+        → (RattleFunction.Operations.IsOverflowing now.thread
+            ⊎ (RattleMachine.Machine.runs_out now.thread ≡ some stack_overflow)
+            ⊎ (RattleMachine.Machine.runs_out now.thread ≡ some table_overflow))
+        → (o : Outcome) × (mir_h : MirState) × (mir_h ≡ halted o [])
+          × Shows mir_h (wasm_status w.status) [] × ¬ (w.status ≡ w_running)
+          × CleanPlus program start_mir mir_h
+    halted_of_overflow {now} {w} bw acc eq_w is_at why =
         let pc2 : proc.program_counter now.cpu.registers ≡ 2 = sym (grind_qf only is_at) in
         let st_ov : now.cpu.registers.status ≡ w_overflowed = pc_overflow_status now.cpu.registers pc2 in
         let st_ov_w : w.status ≡ w_overflowed = sym (ap (λ s. s.status) eq_w) ∙ st_ov in
@@ -1199,65 +1273,77 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
         let shows_o : Shows (halted (aborted k) []) (wasm_status w.status) [] =
           subst (λ ws. Shows (halted (aborted k) []) (wasm_status ws) []) (sym st_ov_w)
             (subst (λ st. Shows (halted (aborted k) []) st []) sf has_aborted) in
-        dr_halted (aborted k) _ refl shows_o (λ run_eq. cc only (st_ov_w, run_eq))
-          (acc_snoc_plus acc (cp_one s_o))
+        (aborted k, _, refl, shows_o,
+          (λ run_eq. cc only (st_ov_w, run_eq)), acc_snoc_plus acc (cp_one s_o))
+
+    -- Parked result of draining all leading MIR/assumption steps of a `Reaches` tree until
+    -- either `by_instruction` (ready for a `WStep`), `arrives (inr ...)` (next round), or halt.
+    -- `dr_round` retains instruction-progress (`origin.instructions < init_instr`) so fresh-round
+    -- draining derives directly from `drain`.
+    data Drained (origin : State proc) (init_instr : ℕ) (start_mir : MirState) (w : WState closed_host) : Type 0 where
+      dr_instr : (now' : State proc) (world' : World)
+          → MirAcc origin start_mir now' world'
+          → to_wstate now'.cpu ≡ w
+          → BridgeWorld now' world'
+          → (may_run : WasmMayRun m_wasm setting.image (plain_rights proc setting now') now'.cpu)
+          → (cont : (cpu' : Cpu WasmRegisters)
+              → WasmStep m_wasm abi setting.image (plain_rights proc setting now') now'.cpu cpu'
+              → Reaches proc setting (RoundGoal origin) (after_instruction proc setting now' cpu'))
+          → Drained origin init_instr start_mir w
+      dr_halted : (o : Outcome) (mir_h : MirState)
+          → mir_h ≡ halted o []
+          → Shows mir_h (wasm_status w.status) []
+          → ¬ (w.status ≡ w_running)
+          → CleanPlus program start_mir mir_h
+          → Drained origin init_instr start_mir w
+      dr_round : (now' : State proc) (world' : World)
+          → CleanPlus program start_mir (running [ now'.thread ] world')
+          → to_wstate now'.cpu ≡ w
+          → BridgeWorld now' world'
+          → whole.Invariant now'
+          → origin.instructions < init_instr
+          → Drained origin init_instr start_mir w
+
+    -- Structural drain of any `Reaches proc setting (RoundGoal origin) now` tree.
+    drain : {origin now : State proc} {start_mir : MirState} {world : World} {w : WState closed_host}
+        → (r : Reaches proc setting (RoundGoal origin) now)
+        → BridgeWorld now world
+        → MirAcc origin start_mir now world
+        → to_wstate now.cpu ≡ w
+        → Drained origin now.instructions start_mir w
+    drain (arrives (inl ex)) bw acc eq_w =
+        let (o, mir_h, eq_h, sh, nr, pl) = halted_of_exit bw acc eq_w ex in
+        dr_halted o mir_h eq_h sh nr pl
+    drain (arrives (inr (both_moved, _))) _ (acc_zero eq_s _) _ =
+        absurd (omega (eq_s, both_moved.0))
+    drain {now} {world} (arrives (inr (both_moved, inv))) bw (acc_plus plus) eq_w =
+        dr_round now world plus eq_w bw inv both_moved.1
+    drain (faults hf) bw _ _ = absurd (contradict_fault_thread bw.trace_nil bw.sleepers_nil bw.reached hf)
+    drain (panics is_at is_p) bw acc eq_w =
+        let (o, mir_h, eq_h, sh, nr, pl) = halted_of_panic bw acc eq_w is_at is_p in
+        dr_halted o mir_h eq_h sh nr pl
+    drain (aborts is_at why) bw acc eq_w =
+        let (o, mir_h, eq_h, sh, nr, pl) = halted_of_overflow bw acc eq_w is_at why in
+        dr_halted o mir_h eq_h sh nr pl
     drain {now} (assumes next) bw acc eq_w =
         drain (next (mk_valid now bw.zero_mem bw.bytes_lt)) bw acc eq_w
     drain {now} {world} (by_instruction may_run next) bw acc eq_w =
         dr_instr now world acc eq_w bw may_run next
     drain (by_cache _ is_word _ _ _ _) _ _ _ = absurd (grind_qf only is_word)
-    drain {now} {world} (by_step {thread = th'} mv next) bw acc eq_w =
-        let cs = clean_by_thread_step bw.sleepers_nil mv in
-        let bw' : BridgeWorld (after_step proc setting now th' now.memory) world = record {
-          mem_eq = bw.mem_eq;
-          trace_nil = bw.trace_nil;
-          sleepers_nil = bw.sleepers_nil;
-          zero_mem = bw.zero_mem;
-          bytes_lt = bw.bytes_lt;
-          mem_bounds = bw.mem_bounds;
-          reached = steps_append bw.reached (first_step cs.step (no_steps _));
-        } in
-        drain next bw' (acc_snoc acc cs) eq_w
-    drain {now} {world} (by_memory {o} {next = onward} {callers} is_at choice is_local possible next) bw acc eq_w =
-        let (ans, mem', world', eq_perf, meq', tr', sl', zm', cs) =
-          step_local_memory bw is_at choice is_local possible in
-        let now' = record (after_step proc setting now (resumed (onward ans) callers) mem') {
-          touched = RattleFunction.Operations.touched_after (RattleMachine.World.plain_access o ans) now.touched;
-        } in
-        let bw' : BridgeWorld now' world' = record {
-          mem_eq = meq';
-          trace_nil = tr';
-          sleepers_nil = sl';
-          zero_mem = zm';
-          bytes_lt = bw.bytes_lt;
-          mem_bounds = bw.mem_bounds;
-          reached = steps_append bw.reached (first_step cs.step (no_steps _));
-        } in
-        drain (next 0 ans mem' eq_perf) bw' (acc_snoc acc cs) eq_w
-    drain {now} {world} (by_finding {address} {next = onward} finds in_sync next) bw acc eq_w =
-        let (prov, cs, is_pub) = step_finding bw finds in
-        let synced : RattleFunction.Simulation.Synchronizes proc setting now (record now { touched = [] }) =
-          synchronizes (mk_may_become_refl now.memory now.cpu.bytes) no_updates in_sync
-            (mk_valid now bw.zero_mem bw.bytes_lt) in
-        let later = record now { touched = [] } in
-        let now' = after_step proc setting later
-          (onward (record { address = address; provenance = prov })) later.memory in
-        let bw' : BridgeWorld now' world = record {
-          mem_eq = bw.mem_eq;
-          trace_nil = bw.trace_nil;
-          sleepers_nil = bw.sleepers_nil;
-          zero_mem = bw.zero_mem;
-          bytes_lt = bw.bytes_lt;
-          mem_bounds = bw.mem_bounds;
-          reached = steps_append bw.reached (first_step cs.step (no_steps _));
-        } in
-        drain (next later prov synced is_pub) bw' (acc_snoc acc cs) eq_w
+    drain (by_step mv next) bw acc eq_w =
+        let (bw', acc') = advance_by_step bw acc mv in
+        drain next bw' acc' eq_w
+    drain (by_memory is_at choice is_local possible next) bw acc eq_w =
+        let (ans, mem', _, eq_perf, (bw', acc')) = advance_by_memory bw acc is_at choice is_local possible in
+        drain (next 0 ans mem' eq_perf) bw' acc' eq_w
+    drain {now} (by_finding finds in_sync next) bw acc eq_w =
+        let (prov, synced, is_pub, (bw', acc')) = advance_by_finding bw acc finds in_sync in
+        drain (next (record now { touched = [] }) prov synced is_pub) bw' acc' eq_w
     drain (by_atomic is_at _ _ _) bw _ _ = absurd (contradict_atomic bw is_at)
     drain (by_routine _ is_r is_c _) _ _ _ = absurd (contradict_routine is_r is_c)
 
-    -- Wait: check `drain_fresh` starting from `whole.is_kept origin inv` (where `now.instructions = origin.instructions`!).
-    -- Inside a fresh round (0 Wasm instructions taken yet), `dr_round` is IMPOSSIBLE (`both_moved.1`!).
-    -- Let's carry `no_instr : origin.instructions ≡ now.instructions` directly in `drain_fresh`!
+    -- Fresh-round drain result: because no Wasm instruction has run yet (`now.instructions ≡ origin.instructions`),
+    -- `dr_round` is excluded directly from `drain`'s retained instruction-progress witness.
     data FreshParked (origin : State proc) (start_mir : MirState) (w : WState closed_host) : Type 0 where
       fp_instr : (now' : State proc) (world' : World)
           → MirAcc origin start_mir now' world'
@@ -1265,7 +1351,7 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
           → BridgeWorld now' world'
           → (may_run : WasmMayRun m_wasm setting.image (plain_rights proc setting now') now'.cpu)
           → (cont : (cpu' : Cpu WasmRegisters)
-              → WasmStep m_wasm setting.image (plain_rights proc setting now') now'.cpu cpu'
+              → WasmStep m_wasm abi setting.image (plain_rights proc setting now') now'.cpu cpu'
               → Reaches proc setting (RoundGoal origin) (after_instruction proc setting now' cpu'))
           → FreshParked origin start_mir w
       fp_halted : (o : Outcome) (mir_h : MirState)
@@ -1275,8 +1361,6 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
           → CleanPlus program start_mir mir_h
           → FreshParked origin start_mir w
 
-    -- Notice: if `drain` starts at `now` with `now.instructions ≡ origin.instructions`, every non-`by_instruction`
-    -- step preserves `now.instructions`, so `arrives (inr (both_moved, _))` is impossible!
     drain_fresh : {origin now : State proc} {start_mir : MirState} {world : World} {w : WState closed_host}
         → (r : Reaches proc setting (RoundGoal origin) now)
         → now.instructions ≡ origin.instructions
@@ -1284,126 +1368,18 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
         → MirAcc origin start_mir now world
         → to_wstate now.cpu ≡ w
         → FreshParked origin start_mir w
-    drain_fresh {origin} {now} {world} {w} (arrives (inl ex)) _ bw acc eq_w =
-        let (code, st_ex, plus_h) = main_exit_to_halted bw ex in
-        let st_ex_w : w.status ≡ w_exited (code % 256) = sym (ap (λ s. s.status) eq_w) ∙ st_ex in
-        let shows_h : Shows (halted (returned (int u8 (pos (code % 256)))) []) (wasm_status w.status) [] =
-          subst (λ ws. Shows (halted (returned (int u8 (pos (code % 256)))) []) (wasm_status ws) [])
-            (sym st_ex_w) has_returned in
-        fp_halted (returned (int u8 (pos (code % 256)))) _ refl shows_h (λ run_eq. cc only (st_ex_w, run_eq))
-          (acc_snoc_plus acc plus_h)
-    drain_fresh (arrives (inr (both_moved, _))) eq_i _ _ _ = absurd (omega (eq_i, both_moved.1))
-    drain_fresh (faults hf) _ bw _ _ = absurd (contradict_fault_thread bw.trace_nil bw.sleepers_nil bw.reached hf)
-    drain_fresh {now} {world} {w} (panics is_at is_p) _ bw acc eq_w =
-        let pc1 : proc.program_counter now.cpu.registers ≡ 1 = sym (grind_qf only is_at) in
-        let st_tr : now.cpu.registers.status ≡ w_trapped = pc_panic_status now.cpu.registers pc1 in
-        let st_tr_w : w.status ≡ w_trapped = sym (ap (λ s. s.status) eq_w) ∙ st_tr in
-        let s_p = panic_to_halted bw.trace_nil bw.sleepers_nil is_p in
-        let shows_p : Shows (halted (aborted user_abort) []) (wasm_status w.status) [] =
-          subst (λ ws. Shows (halted (aborted user_abort) []) (wasm_status ws) []) (sym st_tr_w) has_aborted in
-        fp_halted (aborted user_abort) _ refl shows_p (λ run_eq. cc only (st_tr_w, run_eq))
-          (acc_snoc_plus acc (cp_one s_p))
-    drain_fresh {now} {world} {w} (aborts is_at why) _ bw acc eq_w =
-        let pc2 : proc.program_counter now.cpu.registers ≡ 2 = sym (grind_qf only is_at) in
-        let st_ov : now.cpu.registers.status ≡ w_overflowed = pc_overflow_status now.cpu.registers pc2 in
-        let st_ov_w : w.status ≡ w_overflowed = sym (ap (λ s. s.status) eq_w) ∙ st_ov in
-        let (k, sf, s_o) = overflow_to_halted bw.trace_nil bw.sleepers_nil why in
-        let shows_o : Shows (halted (aborted k) []) (wasm_status w.status) [] =
-          subst (λ ws. Shows (halted (aborted k) []) (wasm_status ws) []) (sym st_ov_w)
-            (subst (λ st. Shows (halted (aborted k) []) st []) sf has_aborted) in
-        fp_halted (aborted k) _ refl shows_o (λ run_eq. cc only (st_ov_w, run_eq))
-          (acc_snoc_plus acc (cp_one s_o))
-    drain_fresh {now} (assumes next) eq_i bw acc eq_w =
-        drain_fresh (next (mk_valid now bw.zero_mem bw.bytes_lt)) eq_i bw acc eq_w
-    drain_fresh {now} {world} (by_instruction may_run next) _ bw acc eq_w =
-        fp_instr now world acc eq_w bw may_run next
-    drain_fresh (by_cache _ is_word _ _ _ _) _ _ _ _ = absurd (grind_qf only is_word)
-    drain_fresh {now} {world} (by_step {thread = th'} mv next) eq_i bw acc eq_w =
-        let cs = clean_by_thread_step bw.sleepers_nil mv in
-        let bw' : BridgeWorld (after_step proc setting now th' now.memory) world = record {
-          mem_eq = bw.mem_eq; trace_nil = bw.trace_nil; sleepers_nil = bw.sleepers_nil;
-          zero_mem = bw.zero_mem; bytes_lt = bw.bytes_lt; mem_bounds = bw.mem_bounds;
-          reached = steps_append bw.reached (first_step cs.step (no_steps _));
-        } in
-        drain_fresh next eq_i bw' (acc_snoc acc cs) eq_w
-    drain_fresh {now} {world} (by_memory {o} {next = onward} {callers} is_at choice is_local possible next) eq_i bw acc eq_w =
-        let (ans, mem', world', eq_perf, meq', tr', sl', zm', cs) =
-          step_local_memory bw is_at choice is_local possible in
-        let now' = record (after_step proc setting now (resumed (onward ans) callers) mem') {
-          touched = RattleFunction.Operations.touched_after (RattleMachine.World.plain_access o ans) now.touched;
-        } in
-        let bw' : BridgeWorld now' world' = record {
-          mem_eq = meq'; trace_nil = tr'; sleepers_nil = sl';
-          zero_mem = zm'; bytes_lt = bw.bytes_lt; mem_bounds = bw.mem_bounds;
-          reached = steps_append bw.reached (first_step cs.step (no_steps _));
-        } in
-        drain_fresh (next 0 ans mem' eq_perf) eq_i bw' (acc_snoc acc cs) eq_w
-    drain_fresh {now} {world} (by_finding {address} {next = onward} finds in_sync next) eq_i bw acc eq_w =
-        let (prov, cs, is_pub) = step_finding bw finds in
-        let synced = synchronizes (mk_may_become_refl now.memory now.cpu.bytes) no_updates in_sync
-          (mk_valid now bw.zero_mem bw.bytes_lt) in
-        let later = record now { touched = [] } in
-        let now' = after_step proc setting later
-          (onward (record { address = address; provenance = prov })) later.memory in
-        let bw' : BridgeWorld now' world = record {
-          mem_eq = bw.mem_eq; trace_nil = bw.trace_nil; sleepers_nil = bw.sleepers_nil;
-          zero_mem = bw.zero_mem; bytes_lt = bw.bytes_lt; mem_bounds = bw.mem_bounds;
-          reached = steps_append bw.reached (first_step cs.step (no_steps _));
-        } in
-        drain_fresh (next later prov synced is_pub) eq_i bw' (acc_snoc acc cs) eq_w
-    drain_fresh (by_atomic is_at _ _ _) _ bw _ _ = absurd (contradict_atomic bw is_at)
-    drain_fresh (by_routine _ is_r is_c _) _ _ _ _ = absurd (contradict_routine is_r is_c)
+    drain_fresh r eq_i bw acc eq_w =
+        elim (drain r bw acc eq_w) [
+          dr_instr now' world' acc' eq_w' bw' may_run cont ↦
+            fp_instr now' world' acc' eq_w' bw' may_run cont
+        | dr_halted o mir_h eq_h sh nr plus ↦
+            fp_halted o mir_h eq_h sh nr plus
+        | dr_round _ _ _ _ _ _ lt_i ↦ absurd (omega (eq_i, lt_i))
+        ]
 
     -- =========================================================================
     -- 4. `is_defined`, `preserves_mem`, `is_explained` (arbitrary `WReachable`)
     -- =========================================================================
-
-    wstep_status_running : {a b : WState closed_host} → WStep m_wasm closed_host a b → a.status ≡ w_running
-    wstep_status_running (RattleWasmModel.Semantics.step_unreachable sr _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_nop sr _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_i32_const sr _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_i64_const sr _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_drop sr _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_select sr _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_local_get sr _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_local_set sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_local_tee sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_i32_eqz sr _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_i32_binop sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_i32_div_trap sr _ _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_numeric sr _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_numeric_trap sr _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_i64_binop sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_wrap sr _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_extend_u sr _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_extend_s sr _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_load_i32 sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_load_i32_trap sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_load8_u sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_load_i64 sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_store_i32 sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_store_i32_trap sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_store8 sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_store_i64 sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_memory_size sr _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_memory_grow_ok sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_memory_grow_fail sr _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_block sr _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_loop sr _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_if sr _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_end_label sr _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_br_block sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_br_loop sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_br_if_false sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_br_if_true_block sr _ _ _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_br_if_true_loop sr _ _ _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_call_defined sr _ _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_call_import sr _ _ _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_stack_overflow sr _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_return_inner sr _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_return_main sr _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_end_frame_inner sr _ _ _ _) = sr
-    wstep_status_running (RattleWasmModel.Semantics.step_end_frame_main sr _ _ _ _) = sr
 
     data ParkedState (w : WState closed_host) : Type 0 where
       ps_instr : (origin now : State proc) (world : World) (anchor : MirState)
@@ -1413,7 +1389,7 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
           → BridgeWorld now world
           → (may_run : WasmMayRun m_wasm setting.image (plain_rights proc setting now) now.cpu)
           → (cont : (cpu' : Cpu WasmRegisters)
-              → WasmStep m_wasm setting.image (plain_rights proc setting now) now.cpu cpu'
+              → WasmStep m_wasm abi setting.image (plain_rights proc setting now) now.cpu cpu'
               → Reaches proc setting (RoundGoal origin) (after_instruction proc setting now cpu'))
           → ParkedState w
       ps_halted : (o : Outcome) (mir_h : MirState)
@@ -1457,7 +1433,7 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
     step_parked {w'} (ps_instr origin now world anchor cs_a acc eq_w bw may_run cont) wstep =
         let wstep_c : WStep m_wasm closed_host (to_wstate now.cpu) w' =
           subst (λ s. WStep m_wasm closed_host s w') (sym eq_w) wstep in
-        let (step_p, eq_w', _) = lift_wstep {image = setting.image} {rights = plain_rights proc setting now} may_run wstep_c in
+        let (step_p, eq_w', _) = lift_wstep {abi = abi} {image = setting.image} {rights = plain_rights proc setting now} may_run wstep_c in
         let cpu' = cpu_of_wstate now.cpu.registers.sp w' in
         let now' = after_instruction proc setting now cpu' in
         let bw' : BridgeWorld now' world = record {
@@ -1474,7 +1450,7 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
             ps_instr origin now2 world2 anchor cs_a acc2 eq_w2 bw2 mr2 cont2
         | dr_halted o mir_h eq_h sh nr plus_h ↦
             ps_halted o mir_h (clean_steps_append cs_a (clean_plus_to_steps plus_h)) eq_h sh nr
-        | dr_round now2 world2 plus2 eq_w2 bw2 inv2 ↦
+        | dr_round now2 world2 plus2 eq_w2 bw2 inv2 _ ↦
             let cs_next = clean_steps_append cs_a (clean_plus_to_steps plus2) in
             fresh_to_parked {origin = now2} cs_next
               (drain_fresh {origin = now2} (whole.is_kept now2 inv2) refl bw2 (acc_zero refl refl) eq_w2)
@@ -1538,7 +1514,7 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
             → BridgeWorld now world
             → (may_run : WasmMayRun m_wasm setting.image (plain_rights proc setting now) now.cpu)
             → (cont : (cpu' : Cpu WasmRegisters)
-                → WasmStep m_wasm setting.image (plain_rights proc setting now) now.cpu cpu'
+                → WasmStep m_wasm abi setting.image (plain_rights proc setting now) now.cpu cpu'
                 → Reaches proc setting (RoundGoal origin) (after_instruction proc setting now cpu'))
             → RoundMilestone t mir
         rm_halted : (o : Outcome)
@@ -1597,54 +1573,25 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
                 }
               ]
           ]
-      walk_after {now} {mir0} {world} t0 t lt_t exp_so_far _ _ bw acc eq_w (arrives (inl ex)) =
-          let (code, st_ex, plus_h) = main_exit_to_halted bw ex in
-          let st_ex_w : (wrun.state t).status ≡ w_exited (code % 256) = sym (ap (λ s. s.status) eq_w) ∙ st_ex in
-          let not_run : ¬ ((wrun.state t).status ≡ w_running) = λ r. cc only (st_ex_w, r) in
-          let shows_h : Shows (halted (returned (int u8 (pos (code % 256)))) []) (wasm_status (wrun.state t).status) [] =
-            subst (λ ws. Shows (halted (returned (int u8 (pos (code % 256)))) []) (wasm_status ws) []) (sym st_ex_w) has_returned in
+      walk_after t0 t lt_t exp_so_far _ _ bw acc eq_w (arrives (inl ex)) =
+          let (o, mir_h, eq_h, shows_h, not_run, pl) = halted_of_exit bw acc eq_w ex in
           record {
-            t_next = t;
-            mir_next = halted (returned (int u8 (pos (code % 256)))) [];
-            tick_lt = lt_t;
-            plus = acc_snoc_plus acc plus_h;
-            next_ms = rm_halted (returned (int u8 (pos (code % 256)))) refl shows_h not_run;
-            explains_between = exp_so_far;
+            t_next = t; mir_next = mir_h; tick_lt = lt_t; plus = pl;
+            next_ms = rm_halted o eq_h shows_h not_run; explains_between = exp_so_far;
           }
       walk_after _ _ _ _ _ _ bw _ _ (faults hf) =
           absurd (contradict_fault_thread bw.trace_nil bw.sleepers_nil bw.reached hf)
-      walk_after {now} {mir0} {world} t0 t lt_t exp_so_far _ _ bw acc eq_w (panics is_at is_p) =
-          let pc1 : proc.program_counter now.cpu.registers ≡ 1 = sym (grind_qf only is_at) in
-          let st_tr : now.cpu.registers.status ≡ w_trapped = pc_panic_status now.cpu.registers pc1 in
-          let st_tr_w : (wrun.state t).status ≡ w_trapped = sym (ap (λ s. s.status) eq_w) ∙ st_tr in
-          let not_run : ¬ ((wrun.state t).status ≡ w_running) = λ r. cc only (st_tr_w, r) in
-          let s_p = panic_to_halted bw.trace_nil bw.sleepers_nil is_p in
-          let shows_p : Shows (halted (aborted user_abort) []) (wasm_status (wrun.state t).status) [] =
-            subst (λ ws. Shows (halted (aborted user_abort) []) (wasm_status ws) []) (sym st_tr_w) has_aborted in
+      walk_after t0 t lt_t exp_so_far _ _ bw acc eq_w (panics is_at is_p) =
+          let (o, mir_h, eq_h, shows_p, not_run, pl) = halted_of_panic bw acc eq_w is_at is_p in
           record {
-            t_next = t;
-            mir_next = halted (aborted user_abort) [];
-            tick_lt = lt_t;
-            plus = acc_snoc_plus acc (cp_one s_p);
-            next_ms = rm_halted (aborted user_abort) refl shows_p not_run;
-            explains_between = exp_so_far;
+            t_next = t; mir_next = mir_h; tick_lt = lt_t; plus = pl;
+            next_ms = rm_halted o eq_h shows_p not_run; explains_between = exp_so_far;
           }
-      walk_after {now} {mir0} {world} t0 t lt_t exp_so_far _ _ bw acc eq_w (aborts is_at why) =
-          let pc2 : proc.program_counter now.cpu.registers ≡ 2 = sym (grind_qf only is_at) in
-          let st_ov : now.cpu.registers.status ≡ w_overflowed = pc_overflow_status now.cpu.registers pc2 in
-          let st_ov_w : (wrun.state t).status ≡ w_overflowed = sym (ap (λ s. s.status) eq_w) ∙ st_ov in
-          let not_run : ¬ ((wrun.state t).status ≡ w_running) = λ r. cc only (st_ov_w, r) in
-          let (k, sf, s_o) = overflow_to_halted bw.trace_nil bw.sleepers_nil why in
-          let shows_o : Shows (halted (aborted k) []) (wasm_status (wrun.state t).status) [] =
-            subst (λ ws. Shows (halted (aborted k) []) (wasm_status ws) []) (sym st_ov_w)
-              (subst (λ st. Shows (halted (aborted k) []) st []) sf has_aborted) in
+      walk_after t0 t lt_t exp_so_far _ _ bw acc eq_w (aborts is_at why) =
+          let (o, mir_h, eq_h, shows_o, not_run, pl) = halted_of_overflow bw acc eq_w is_at why in
           record {
-            t_next = t;
-            mir_next = halted (aborted k) [];
-            tick_lt = lt_t;
-            plus = acc_snoc_plus acc (cp_one s_o);
-            next_ms = rm_halted (aborted k) refl shows_o not_run;
-            explains_between = exp_so_far;
+            t_next = t; mir_next = mir_h; tick_lt = lt_t; plus = pl;
+            next_ms = rm_halted o eq_h shows_o not_run; explains_between = exp_so_far;
           }
       walk_after {now} t0 t lt_t exp_so_far sh_run tr0 bw acc eq_w (assumes next) =
           walk_after t0 t lt_t exp_so_far sh_run tr0 bw acc eq_w
@@ -1656,7 +1603,7 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
           | inl wstep ↦
               let wstep_c : WStep m_wasm closed_host (to_wstate now.cpu) (wrun.state (suc t)) =
                 subst (λ s. WStep m_wasm closed_host s (wrun.state (suc t))) (sym eq_w) wstep in
-              let (step_p, eq_w', _) = lift_wstep {image = setting.image} {rights = plain_rights proc setting now} may_run wstep_c in
+              let (step_p, eq_w', _) = lift_wstep {abi = abi} {image = setting.image} {rights = plain_rights proc setting now} may_run wstep_c in
               let cpu' = cpu_of_wstate now.cpu.registers.sp (wrun.state (suc t)) in
               let now' = after_instruction proc setting now cpu' in
               let bw' : BridgeWorld now' world = record {
@@ -1678,41 +1625,17 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
               walk_after t0 (suc t) (omega lt_t) exp' sh_run tr0 bw' (acc_after_instr acc) eq_w' (next cpu' step_p)
           ]
       walk_after _ _ _ _ _ _ _ _ _ (by_cache _ is_word _ _ _ _) = absurd (grind_qf only is_word)
-      walk_after {now} {world} t0 t lt_t exp_so_far sh_run tr0 bw acc eq_w (by_step {thread = th'} mv next) =
-          let cs = clean_by_thread_step bw.sleepers_nil mv in
-          let bw' : BridgeWorld (after_step proc setting now th' now.memory) world = record {
-            mem_eq = bw.mem_eq; trace_nil = bw.trace_nil; sleepers_nil = bw.sleepers_nil;
-            zero_mem = bw.zero_mem; bytes_lt = bw.bytes_lt; mem_bounds = bw.mem_bounds;
-            reached = steps_append bw.reached (first_step cs.step (no_steps _));
-          } in
-          walk_after t0 t lt_t exp_so_far sh_run tr0 bw' (acc_snoc acc cs) eq_w next
-      walk_after {now} {world} t0 t lt_t exp_so_far sh_run tr0 bw acc eq_w
-          (by_memory {o} {next = onward} {callers} is_at choice is_local possible next) =
-          let (ans, mem', world', eq_perf, meq', tr', sl', zm', cs) =
-            step_local_memory bw is_at choice is_local possible in
-          let now' = record (after_step proc setting now (resumed (onward ans) callers) mem') {
-            touched = RattleFunction.Operations.touched_after (RattleMachine.World.plain_access o ans) now.touched;
-          } in
-          let bw' : BridgeWorld now' world' = record {
-            mem_eq = meq'; trace_nil = tr'; sleepers_nil = sl';
-            zero_mem = zm'; bytes_lt = bw.bytes_lt; mem_bounds = bw.mem_bounds;
-            reached = steps_append bw.reached (first_step cs.step (no_steps _));
-          } in
-          walk_after t0 t lt_t exp_so_far sh_run tr0 bw' (acc_snoc acc cs) eq_w (next 0 ans mem' eq_perf)
-      walk_after {now} {world} t0 t lt_t exp_so_far sh_run tr0 bw acc eq_w
-          (by_finding {address} {next = onward} finds in_sync next) =
-          let (prov, cs, is_pub) = step_finding bw finds in
-          let synced = synchronizes (mk_may_become_refl now.memory now.cpu.bytes) no_updates in_sync
-            (mk_valid now bw.zero_mem bw.bytes_lt) in
-          let later = record now { touched = [] } in
-          let now' = after_step proc setting later
-            (onward (record { address = address; provenance = prov })) later.memory in
-          let bw' : BridgeWorld now' world = record {
-            mem_eq = bw.mem_eq; trace_nil = bw.trace_nil; sleepers_nil = bw.sleepers_nil;
-            zero_mem = bw.zero_mem; bytes_lt = bw.bytes_lt; mem_bounds = bw.mem_bounds;
-            reached = steps_append bw.reached (first_step cs.step (no_steps _));
-          } in
-          walk_after t0 t lt_t exp_so_far sh_run tr0 bw' (acc_snoc acc cs) eq_w (next later prov synced is_pub)
+      walk_after t0 t lt_t exp_so_far sh_run tr0 bw acc eq_w (by_step mv next) =
+          let (bw', acc') = advance_by_step bw acc mv in
+          walk_after t0 t lt_t exp_so_far sh_run tr0 bw' acc' eq_w next
+      walk_after t0 t lt_t exp_so_far sh_run tr0 bw acc eq_w
+          (by_memory is_at choice is_local possible next) =
+          let (ans, mem', _, eq_perf, (bw', acc')) = advance_by_memory bw acc is_at choice is_local possible in
+          walk_after t0 t lt_t exp_so_far sh_run tr0 bw' acc' eq_w (next 0 ans mem' eq_perf)
+      walk_after {now} t0 t lt_t exp_so_far sh_run tr0 bw acc eq_w
+          (by_finding finds in_sync next) =
+          let (prov, synced, is_pub, (bw', acc')) = advance_by_finding bw acc finds in_sync in
+          walk_after t0 t lt_t exp_so_far sh_run tr0 bw' acc' eq_w (next (record now { touched = [] }) prov synced is_pub)
       walk_after _ _ _ _ _ _ bw _ _ (by_atomic is_at _ _ _) = absurd (contradict_atomic bw is_at)
       walk_after _ _ _ _ _ _ _ _ _ (by_routine _ is_r is_c _) = absurd (contradict_routine is_r is_c)
 
@@ -1724,7 +1647,7 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
           | inl wstep ↦
               let wstep_c : WStep m_wasm closed_host (to_wstate now.cpu) (wrun.state (suc t0)) =
                 subst (λ s. WStep m_wasm closed_host s (wrun.state (suc t0))) (sym eq_w) wstep in
-              let (step_p, eq_w', _) = lift_wstep {image = setting.image} {rights = plain_rights proc setting now} may_run wstep_c in
+              let (step_p, eq_w', _) = lift_wstep {abi = abi} {image = setting.image} {rights = plain_rights proc setting now} may_run wstep_c in
               let cpu' = cpu_of_wstate now.cpu.registers.sp (wrun.state (suc t0)) in
               let now' = after_instruction proc setting now cpu' in
               let bw' : BridgeWorld now' world = record {
@@ -1924,8 +1847,10 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
             let (sh, tr_nil) = (advance_milestone (ms_at n).ms).explains_between k lo hi in
             let eq_st : (stream_run full_stream).state (clock_of k) ≡ (ms_at n).mir =
               stream_state_at_seg full_stream (suc n) in
-            explains_zero_trace src (stream_run full_stream) (clock_of k) (wrun.state k)
-              (subst (λ s. Shows s (wasm_status (wrun.state k).status) []) (sym eq_st) sh)
+            explains_zero_wasm32_to_default src (stream_run full_stream) (clock_of k) (wrun.state k)
+              (explains_zero_trace_wasm32 src (stream_run full_stream) (clock_of k) (wrun.state k)
+                (subst (λ s. Shows s (wasm_status (wrun.state k).status) []) (sym eq_st) sh)
+                (ap trace_of eq_st ∙ tr_nil))
               (ap trace_of eq_st ∙ tr_nil);
       }
 
@@ -1942,8 +1867,10 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
           let at_t = state_at_end cs in
           ∣ (r, t,
              subst (StartsIn src) (sym at_0) starts_first,
-             explains_zero_trace src r t now
-               (subst (λ s. Shows s (wasm_status now.status) []) (sym at_t) sh)
+             explains_zero_wasm32_to_default src r t now
+               (explains_zero_trace_wasm32 src r t now
+                 (subst (λ s. Shows s (wasm_status now.status) []) (sym at_t) sh)
+                 (ap trace_of at_t ∙ tr_nil))
                (ap trace_of at_t ∙ tr_nil)) ∣₁;
       is_allowed = λ wrun. ∣ build_explanation wrun may_hang ∣₁;
     }

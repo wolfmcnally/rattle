@@ -96,26 +96,54 @@ pub clean_steps_to_mir : {program : Program} {a b : State}
 clean_steps_to_mir (cs_nil a) = no_steps a
 clean_steps_to_mir (cs_cons s rest) = first_step s.step (clean_steps_to_mir rest)
 
--- General stuttering simulation witness from concrete Wasm32 `WStep` to Rattle MIR.
-pub record WasmSim (source : Source) (m : WasmModule) (start : WState closed_host) : Type 1 where
-  pub Rel : State → WState closed_host → Type 0
-  pub measure : WState closed_host → ℕ
-  pub first : State
-  pub starts : StartsIn source first
-  pub mem_init : WMemInBounds m start
-  pub mir0 : State
-  pub preamble : CleanSteps source.program first mir0
-  pub init_rel : Rel mir0 start
-  pub rel_trace_nil : (mir : State) (w : WState closed_host) → Rel mir w → trace_of mir ≡ []
-  pub rel_no_stuck : (mir : State) (w : WState closed_host) → Rel mir w → ¬ (w.status ≡ w_stuck)
-  pub rel_shows : (mir : State) (w : WState closed_host)
-      → Rel mir w → Shows mir (wasm_status w.status) []
-  pub rel_halted : (mir : State) (w : WState closed_host)
-      → Rel mir w → ¬ (w.status ≡ w_running) → (o : Outcome) × (mir ≡ halted o [])
-  pub sim_step : (mir : State) (w w' : WState closed_host)
-      → Rel mir w → WStep m closed_host w w'
-      → (Rel mir w' × (measure w' < measure w))
-        ⊎ ((mir' : State) × CleanPlus source.program mir mir' × Rel mir' w')
+-- Every `WStep` originates from a `w_running` state (shared across control and bridge proofs).
+pub wstep_status_running : {m : WasmModule} {a b : WState closed_host}
+    → WStep m closed_host a b → a.status ≡ w_running
+wstep_status_running (RattleWasmModel.Semantics.step_unreachable sr _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_nop sr _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_i32_const sr _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_i64_const sr _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_numeric sr _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_numeric_trap sr _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_drop sr _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_select sr _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_local_get sr _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_local_set sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_local_tee sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_i32_eqz sr _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_i32_binop sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_i32_div_trap sr _ _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_i64_binop sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_wrap sr _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_extend_u sr _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_extend_s sr _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_load_i32 sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_load_i32_trap sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_load8_u sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_load_i64 sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_store_i32 sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_store_i32_trap sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_store8 sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_store_i64 sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_memory_size sr _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_memory_grow_ok sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_memory_grow_fail sr _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_block sr _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_loop sr _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_if sr _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_end_label sr _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_br_block sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_br_loop sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_br_if_false sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_br_if_true_block sr _ _ _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_br_if_true_loop sr _ _ _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_call_defined sr _ _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_call_import sr _ _ _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_stack_overflow sr _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_return_inner sr _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_return_main sr _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_end_frame_inner sr _ _ _ _) = sr
+wstep_status_running (RattleWasmModel.Semantics.step_end_frame_main sr _ _ _ _) = sr
 
 -- ## Constructing a finite MIR run from a `CleanSteps` chain (for `is_explained`)
 
@@ -271,331 +299,3 @@ explains_zero_trace source run time w shows tr_nil =
         → RattleBehavior.Behavior.MayAsk source.config s u (λ _. 0)
     may_ask_zero (running _ _) _ = λ _. omega
     may_ask_zero (halted _ _) _ = tt
-
--- ## Main General Simulation Theorem: `WasmSim` ⇒ `WasmRunsAs`
-
-mod _ {source : Source} {m : WasmModule} {start : WState closed_host}
-    (sim : WasmSim source m start) where
-
-  -- Every reachable Wasm state is related to a reachable MIR state via `CleanSteps`.
-  reach_sim : (now : WState closed_host)
-      → WReachable m closed_host start now
-      → (mir : State) × CleanSteps source.program sim.first mir × sim.Rel mir now
-  reach_sim _ wreach_refl = (sim.mir0, sim.preamble, sim.init_rel)
-  reach_sim _ (wreach_step prev wstep) =
-      let (mir, cs, rel) = reach_sim _ prev in
-      elim (sim.sim_step mir _ _ rel wstep) [
-        inl (rel', _) ↦ (mir, cs, rel')
-      | inr (mir', plus, rel') ↦ (mir', clean_steps_append cs (clean_plus_to_steps plus), rel')
-      ]
-
-  reach_mem : (now : WState closed_host)
-      → WReachable m closed_host start now
-      → WMemInBounds m now
-  reach_mem _ wreach_refl = sim.mem_init
-  reach_mem _ (wreach_step prev wstep) =
-      wstep_preserves_mem m closed_host _ _ (reach_mem _ prev) wstep
-
-  -- Given a WRun, track the simulated MIR state at every Wasm tick `t`,
-  -- along with whether tick `t → suc t` emitted a `CleanPlus` or stuttered.
-  mod _ (wrun : WRun m closed_host start) where
-    -- State at Wasm tick `t` together with `sim.Rel`.
-    abbrev WTraceAt : ℕ → Type 0
-    WTraceAt t = (mir : State) × sim.Rel mir (wrun.state t)
-
-    sim_step_wrun : (t : ℕ) (tr : WTraceAt t)
-        → (mir' : State) × sim.Rel mir' (wrun.state (suc t))
-          × ((mir' ≡ tr.0) × (sim.measure (wrun.state (suc t)) < sim.measure (wrun.state t))
-             ⊎ CleanPlus source.program tr.0 mir')
-    sim_step_wrun t (mir, rel) =
-        elim (wrun.steps t) [
-          inl wstep ↦
-            elim (sim.sim_step mir (wrun.state t) (wrun.state (suc t)) rel wstep) [
-              inl (rel', dec) ↦ (mir, rel', inl (refl, dec))
-            | inr (mir', plus, rel') ↦ (mir', rel', inr plus)
-            ]
-        | inr (not_run, same_w) ↦
-            let (o, is_halt) = sim.rel_halted mir (wrun.state t) rel not_run in
-            let rel' = subst (sim.Rel mir) (sym same_w) rel in
-            let p_step : CleanStep source.program mir mir =
-              subst (λ s. CleanStep source.program s s) (sym is_halt) (clean_halted_pause o) in
-            (mir, rel', inr (cp_one p_step))
-        ]
-
-    -- Wait: let's define `trace_at : (t : ℕ) → WTraceAt t` cleanly!
-    trace_at : (t : ℕ) → WTraceAt t
-    trace_at zero = (sim.mir0, subst (sim.Rel sim.mir0) (sym wrun.starts) sim.init_rel)
-    trace_at (suc t) =
-        let prev = trace_at t in
-        let step_res = sim_step_wrun t prev in
-        (step_res.0, step_res.1)
-
-    -- Advance from Wasm tick `t` until the next non-stuttering MIR step, bounded by `fuel = sim.measure (wrun.state t)`.
-    next_progress_go : (fuel t : ℕ)
-        → sim.measure (wrun.state t) ≤ fuel
-        → (t' : ℕ) × (t ≤ t')
-          × ((k : ℕ) → t ≤ k → k ≤ t' → (trace_at k).0 ≡ (trace_at t).0)
-          × CleanPlus source.program (trace_at t).0 (trace_at (suc t')).0
-    unfolding trace_at sim_step_wrun
-    next_progress_go zero t bound =
-        let res = sim_step_wrun t (trace_at t) in
-        elim res.2 [
-          | inr plus ↦ (t, omega, λ k lo hi. let eq : k ≡ t = omega in ap (λ x. (trace_at x).0) eq, plus)
-          | inl (_, dec) ↦ absurd (omega (bound, dec))
-        ]
-    next_progress_go (suc f') t bound =
-        let res = sim_step_wrun t (trace_at t) in
-        elim res.2 [
-          | inr plus ↦ (t, omega, λ k lo hi. let eq : k ≡ t = omega in ap (λ x. (trace_at x).0) eq, plus)
-          | inl (same_m, dec) ↦
-              let (t', le, stay, plus) = next_progress_go f' (suc t) (omega (bound, dec)) in
-              (t', omega le,
-                λ k lo hi.
-                  let cases : (k ≡ t) ⊎ (suc t ≤ k) = omega in
-                  elim cases [
-                    | inl eq ↦ ap (λ x. (trace_at x).0) eq
-                    | inr gt ↦ stay k gt hi ∙ same_m
-                  ],
-                subst (λ s. CleanPlus source.program s (trace_at (suc t')).0) same_m plus)
-        ]
-
-    -- Milestone Wasm ticks `m_tick n` where each interval `[m_tick n, m_tick (suc n))`
-    -- corresponds to exactly one `CleanPlus` MIR segment!
-    -- Segment 0 handles `sim.preamble` if non-empty; for uniformity, prepend a `CleanSteps`
-    -- or start at `sim.first` if `preamble` is non-empty, or handle `preamble` separately.
-    -- Even simpler: every `WasmSim` starts at `sim.mir0`, and `preamble` is prepended before segment 0!
-    m_tick : ℕ → ℕ
-    m_tick zero = 0
-    m_tick (suc n) =
-        let t = m_tick n in
-        suc (next_progress_go (sim.measure (wrun.state t)) t omega).0
-
-    m_tick_strict : (n : ℕ) → m_tick n < m_tick (suc n)
-    unfolding m_tick
-    m_tick_strict n =
-        let t = m_tick n in
-        omega (next_progress_go (sim.measure (wrun.state t)) t omega).1
-
-    m_tick_ge : (n : ℕ) → n ≤ m_tick n
-    m_tick_ge zero = omega
-    m_tick_ge (suc n) = omega (m_tick_ge n, m_tick_strict n)
-
-    m_seg : (n : ℕ) → CleanPlus source.program (trace_at (m_tick n)).0 (trace_at (m_tick (suc n))).0
-    unfolding m_tick
-    m_seg n =
-        let t = m_tick n in
-        (next_progress_go (sim.measure (wrun.state t)) t omega).3
-
-    -- Every Wasm tick `k` falls in some segment `[m_tick n, m_tick (suc n))` where `trace_at k`
-    -- has the exact same MIR state as `trace_at (m_tick n)`.
-    find_seg : (k n : ℕ) → k < m_tick (suc n)
-        → (idx : ℕ) × (m_tick idx ≤ k) × (k < m_tick (suc idx))
-    unfolding m_tick
-    find_seg k zero lt = (0, omega, lt)
-    find_seg k (suc n) lt =
-        let cases : (m_tick (suc n) ≤ k) ⊎ (k < m_tick (suc n)) = omega in
-        elim cases [
-          inl ge ↦ (suc n, ge, lt)
-        | inr lt' ↦ find_seg k n lt'
-        ]
-
-    seg_of : (k : ℕ) → ℕ
-    seg_of k = (find_seg k k (omega (m_tick_ge k, m_tick_strict k))).0
-
-    seg_of_bounds : (k : ℕ) → (m_tick (seg_of k) ≤ k) × (k < m_tick (suc (seg_of k)))
-    unfolding seg_of
-    seg_of_bounds k =
-        let r = find_seg k k (omega (m_tick_ge k, m_tick_strict k)) in (r.1, r.2)
-
-    seg_of_mono : (k : ℕ) → seg_of k ≤ seg_of (suc k)
-    seg_of_mono k =
-        let (lo1, hi1) = seg_of_bounds k in
-        let (lo2, hi2) = seg_of_bounds (suc k) in
-        let cases : (seg_of k ≤ seg_of (suc k)) ⊎ (suc (seg_of (suc k)) ≤ seg_of k) = omega in
-        elim cases [
-          inl ok ↦ ok
-        | inr bad ↦
-            let grow : (a b : ℕ) → a ≤ b → m_tick a ≤ m_tick b =
-              λ a b le. m_mono a b le in
-            absurd (omega (lo1, hi2, grow (suc (seg_of (suc k))) (seg_of k) bad))
-        ]
-      where
-        m_mono : (a b : ℕ) → a ≤ b → m_tick a ≤ m_tick b
-        m_mono a zero le = let e : a ≡ 0 = omega in omega (ap m_tick e)
-        m_mono a (suc b) le =
-            let cs : (a ≡ suc b) ⊎ (a ≤ b) = omega in
-            elim cs [
-              inl e ↦ omega (ap m_tick e)
-            | inr l ↦ omega (m_mono a b l, m_tick_strict b)
-            ]
-
-    seg_of_unbounded : (target : ℕ) → (k : ℕ) × (target ≤ seg_of k)
-    seg_of_unbounded target =
-        let k = m_tick target in
-        let (lo, hi) = seg_of_bounds k in
-        let cases : (target ≤ seg_of k) ⊎ (suc (seg_of k) ≤ target) = omega in
-        elim cases [
-          inl ok ↦ (k, ok)
-        | inr bad ↦
-            let grow : (a b : ℕ) → a ≤ b → m_tick a ≤ m_tick b =
-              λ a b le. m_mono a b le in
-            absurd (omega (hi, grow (suc (seg_of k)) target bad))
-        ]
-      where
-        m_mono : (a b : ℕ) → a ≤ b → m_tick a ≤ m_tick b
-        m_mono a zero le = let e : a ≡ 0 = omega in omega (ap m_tick e)
-        m_mono a (suc b) le =
-            let cs : (a ≡ suc b) ⊎ (a ≤ b) = omega in
-            elim cs [
-              inl e ↦ omega (ap m_tick e)
-            | inr l ↦ omega (m_mono a b l, m_tick_strict b)
-            ]
-
-    trace_eq_at_seg : (k : ℕ) → (trace_at k).0 ≡ (trace_at (m_tick (seg_of k))).0
-    unfolding next_progress_go m_tick
-    trace_eq_at_seg k =
-        let (lo, hi) = seg_of_bounds k in
-        let n = seg_of k in
-        let t = m_tick n in
-        let pg = next_progress_go (sim.measure (wrun.state t)) t omega in
-        pg.2 k lo (omega hi)
-
-    -- Prepend `sim.preamble` to `m_seg` to form a `CleanStream` starting at `sim.first`.
-    abbrev prepend_preamble : {a b c : State}
-        → CleanSteps source.program a b → CleanPlus source.program b c → CleanPlus source.program a c
-    prepend_preamble (cs_nil _) p = p
-    prepend_preamble (cs_cons s rest) p = cp_cons s (prepend_preamble rest p)
-
-    full_stream : CleanStream source.program sim.first
-    unfolding trace_at m_tick
-    full_stream = record {
-      st = elim [ zero ↦ sim.first | suc n ↦ (trace_at (m_tick (suc n))).0 ];
-      starts = refl;
-      seg = elim [
-        zero ↦ prepend_preamble sim.preamble (m_seg 0)
-      | suc n ↦ m_seg (suc n)
-      ];
-    }
-
-    -- For any Wasm tick `k`, the MIR tick in `stream_run full_stream` is:
-    -- `clean_steps_len sim.preamble` if `seg_of k == 0`, else `stream_tick full_stream (seg_of k)`.
-    preamble_reach : {a b : State} (pre : CleanSteps source.program a b)
-        (p : CleanPlus source.program b (full_stream.st 1))
-        (t : ℕ)
-        → cursor_at full_stream t ≡ record { cur = a; idx = 0; rem = prepend_preamble pre p }
-        → cursor_at full_stream (t + clean_steps_len pre)
-          ≡ record { cur = b; idx = 0; rem = p }
-    preamble_reach (cs_nil a) p t at_t =
-        let eq0 : t + 0 ≡ t = omega in
-        subst (λ x. cursor_at full_stream x ≡ record { cur = a; idx = 0; rem = p }) (sym eq0) at_t
-    preamble_reach {b = end_b} (cs_cons {b = mid} s rest) p t at_t =
-        let eq1 : cursor_at full_stream (suc t) ≡ record { cur = mid; idx = 0; rem = prepend_preamble rest p } =
-          ap (λ c. (cursor_step_of c).0) at_t in
-        let eq2 : t + suc (clean_steps_len rest) ≡ suc t + clean_steps_len rest = omega in
-        subst (λ x. cursor_at full_stream x ≡ record { cur = end_b; idx = 0; rem = p }) (sym eq2)
-          (preamble_reach rest p (suc t) eq1)
-
-    clock_of : ℕ → ℕ
-    clock_of k = elim (seg_of k) [
-      | zero ↦ clean_steps_len sim.preamble
-      | suc n ↦ stream_tick full_stream (suc n)
-    ]
-
-    len_prepend : {a b c : State} (pre : CleanSteps source.program a b) (p : CleanPlus source.program b c)
-        → clean_plus_len (prepend_preamble pre p) ≡ clean_steps_len pre + clean_plus_len p
-    len_prepend (cs_nil _) _ = omega
-    len_prepend (cs_cons _ rest) p = omega (len_prepend rest p)
-
-    clock_mono : (k : ℕ) → clock_of k ≤ clock_of (suc k)
-    unfolding clock_of trace_at m_tick full_stream
-    clock_mono k =
-        let le = seg_of_mono k in
-        go (seg_of k) (seg_of (suc k)) le
-      where
-        tick_mono : (a b : ℕ) → a ≤ b → stream_tick full_stream a ≤ stream_tick full_stream b
-        tick_mono a zero l = let e : a ≡ 0 = omega in omega (ap (stream_tick full_stream) e)
-        tick_mono a (suc b) l =
-            let cs : (a ≡ suc b) ⊎ (a ≤ b) = omega in
-            elim cs [
-              inl e ↦ omega (ap (stream_tick full_stream) e)
-            | inr lt ↦ omega (tick_mono a b lt, stream_tick_mono full_stream b)
-            ]
-        go : (a b : ℕ) → a ≤ b
-            → elim a [ zero ↦ clean_steps_len sim.preamble | suc n ↦ stream_tick full_stream (suc n) ]
-              ≤ elim b [ zero ↦ clean_steps_len sim.preamble | suc n ↦ stream_tick full_stream (suc n) ]
-        go zero zero _ = omega
-        go zero (suc n) _ =
-            let t1 : clean_steps_len sim.preamble ≤ stream_tick full_stream 1 =
-              omega (len_prepend sim.preamble (m_seg 0)) in
-            omega (t1, tick_mono 1 (suc n) omega)
-        go (suc _) zero bad = absurd (omega bad)
-        go (suc a) (suc b) l = tick_mono (suc a) (suc b) l
-
-    clock_unbounded : (target : ℕ) → (k : ℕ) × (target ≤ clock_of k)
-    unfolding clock_of
-    clock_unbounded target =
-        let (k, ge) = seg_of_unbounded (suc target) in
-        (k, go (seg_of k) ge)
-      where
-        tick_ge : (n : ℕ) → n ≤ stream_tick full_stream n
-        tick_ge zero = omega
-        tick_ge (suc n) = omega (tick_ge n, stream_tick_mono full_stream n)
-        go : (s : ℕ) → suc target ≤ s
-            → target ≤ elim s [ zero ↦ clean_steps_len sim.preamble | suc n ↦ stream_tick full_stream (suc n) ]
-        go zero bad = absurd (omega bad)
-        go (suc n) l = omega (l, tick_ge (suc n))
-
-    stream_state_at_clock : (k : ℕ) → (stream_run full_stream).state (clock_of k) ≡ (trace_at k).0
-    unfolding clock_of trace_at m_tick full_stream
-    stream_state_at_clock k =
-        go (seg_of k) refl ∙ sym (trace_eq_at_seg k)
-      where
-        go : (s : ℕ) → seg_of k ≡ s
-            → (stream_run full_stream).state
-                (elim s [ zero ↦ clean_steps_len sim.preamble | suc n ↦ stream_tick full_stream (suc n) ])
-              ≡ (trace_at (m_tick s)).0
-        go zero _ =
-            let eq0 : 0 + clean_steps_len sim.preamble ≡ clean_steps_len sim.preamble = omega in
-            subst (λ k. (cursor_at full_stream k).cur ≡ sim.mir0) eq0
-              (ap (λ c. c.cur) (preamble_reach sim.preamble (m_seg 0) 0 refl))
-        go (suc n) _ = stream_state_at_seg full_stream (suc n)
-
-    pub build_explanation : (may_hang : HangingCalls)
-        → RattleBehavior.Behavior.Explanation source may_hang
-            (λ t. wasm_snapshot closed_observe (wrun.state t))
-    build_explanation may_hang = record {
-      run = stream_run full_stream;
-      starts = subst (StartsIn source) (sym (stream_run_start full_stream)) sim.starts;
-      is_fair = stream_run_fair may_hang full_stream;
-      clock = clock_of;
-      never_goes_back = clock_mono;
-      never_stops = clock_unbounded;
-      explains = λ k.
-          let eq_st = stream_state_at_clock k in
-          let rel = (trace_at k).1 in
-          explains_zero_trace source (stream_run full_stream) (clock_of k) (wrun.state k)
-            (subst (λ s. Shows s (wasm_status (wrun.state k).status) []) (sym eq_st)
-              (sim.rel_shows (trace_at k).0 (wrun.state k) rel))
-            (ap trace_of eq_st ∙ sim.rel_trace_nil (trace_at k).0 (wrun.state k) rel);
-    }
-
-  pub wasm_sim_to_runs_as : (may_hang : HangingCalls)
-      → WasmRunsAs source m closed_host closed_observe may_hang start
-  wasm_sim_to_runs_as may_hang = record {
-    is_defined = λ now reached.
-        let (mir, _, rel) = reach_sim now reached in
-        sim.rel_no_stuck mir now rel;
-    preserves_mem = reach_mem;
-    is_explained = λ now reached.
-        let (mir, cs, rel) = reach_sim now reached in
-        let r = finite_run cs in
-        let t = clean_steps_len cs in
-        let at_0 = state_at_zero cs in
-        let at_t = state_at_end cs in
-        ∣ (r, t,
-           subst (StartsIn source) (sym at_0) sim.starts,
-           explains_zero_trace source r t now
-             (subst (λ s. Shows s (wasm_status now.status) []) (sym at_t) (sim.rel_shows mir now rel))
-             (ap trace_of at_t ∙ sim.rel_trace_nil mir now rel)) ∣₁;
-    is_allowed = λ wrun. ∣ build_explanation wrun may_hang ∣₁;
-  }

@@ -2,7 +2,7 @@
 
 -- WebAssembly 32-bit as a `RattleFunction.Processor.Processor` (mirroring
 -- `Rattle.x86_processor.specs.Processor`). The ABI supplies calling conventions,
--- frame top (`$sp`), lent argument/result slots, and witness-table cache.
+-- frame top (`$sp`), `$sp` transition rule, lent argument/result slots, and witness-table cache.
 
 from Prim.Native.Nat use ℕ, ◌+◌
 from RattleDenotation.Program use Program
@@ -10,14 +10,19 @@ from RattleFunction.Cache use Cache
 from RattleFunction.Processor use
     Cpu, Encoding, Image, Processor, Rights, Routine, Setting, atomic, plain, reads,
     updates, writes
-from RattleLanguage.Bytes use in_range
+from RattleLanguage.Bytes use Range, in_range, range
 from RattleLanguage.Value use Value
 from RattleLanguage.Wasm32 use wasm32
 from RattleWasmModel.Semantics use
-    WFrame, WState, WStatus, WStep, closed_host, w_overflowed, w_running, w_trapped
-from RattleWasmModel.Syntax use WasmModule
+    WFrame, WState, WStatus, WStep, WVal, closed_host, step_load8_u, step_nop, step_store8,
+    vi32, w_overflowed, w_running, w_trapped
+from RattleWasmModel.Syntax use
+    Instr, Instrs, WasmModule, icons, inil, w_i32_load, w_i32_load16_s, w_i32_load16_u,
+    w_i32_load8_s, w_i32_load8_u, w_i32_store, w_i32_store16, w_i32_store8, w_i64_load,
+    w_i64_store, w_local_set, w_nop
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌≡◌
 
 -- Synthetic entry PCs distinguishing trap/overflow/routine/function entry points.
@@ -106,40 +111,58 @@ is_writable_in (atomic (reads _)) _ = false
 is_writable_in (atomic (writes part)) addr = in_range part addr
 is_writable_in (atomic (updates part)) addr = in_range part addr
 
--- Every applicable `WStep` from `cpu` stays within the memory-write rights and preserves
--- an empty closed-host trace. Quantifying over all `w'` guarantees no legal Wasm transition
--- is dropped or filtered out.
-abbrev pub WasmMayRun : WasmModule → Image → Rights → Cpu WasmRegisters → Type 0
-WasmMayRun m _ rights cpu =
-    (cpu.registers.status ≡ w_running)
-    × ((w' : WState closed_host)
-        → WStep m closed_host (to_wstate cpu) w'
-        → (w'.trace ≡ [])
-          × ((a : ℕ) → ¬ (w'.mem.bytes a ≡ cpu.bytes a) → is_writable_in rights a ≡ true))
+-- Linear-memory byte footprint read by the next instruction (independent of whether any byte changes).
+abbrev pub instr_load_footprint : Instr → List WVal → Option Range
+instr_load_footprint (w_i32_load _ off) (vi32 base ∷ _) = some (range (base + off) 4)
+instr_load_footprint (w_i32_load8_u _ off) (vi32 base ∷ _) = some (range (base + off) 1)
+instr_load_footprint (w_i32_load8_s _ off) (vi32 base ∷ _) = some (range (base + off) 1)
+instr_load_footprint (w_i32_load16_u _ off) (vi32 base ∷ _) = some (range (base + off) 2)
+instr_load_footprint (w_i32_load16_s _ off) (vi32 base ∷ _) = some (range (base + off) 2)
+instr_load_footprint (w_i64_load _ off) (vi32 base ∷ _) = some (range (base + off) 8)
+instr_load_footprint _ _ = none
 
--- One concrete WebAssembly step under `RattleFunction.Processor.Step`.
-abbrev pub WasmStep : WasmModule → Image → Rights → (before after : Cpu WasmRegisters) → Type 0
-WasmStep m _ rights before after =
-    WStep m closed_host (to_wstate before) (to_wstate after)
-    × ((a : ℕ) → ¬ (after.bytes a ≡ before.bytes a) → is_writable_in rights a ≡ true)
-    × (after.registers.sp ≡ before.registers.sp)
+-- Linear-memory byte footprint written by the next instruction (even when overwriting with the same byte).
+abbrev pub instr_store_footprint : Instr → List WVal → Option Range
+instr_store_footprint (w_i32_store _ off) (_ ∷ vi32 base ∷ _) = some (range (base + off) 4)
+instr_store_footprint (w_i32_store8 _ off) (_ ∷ vi32 base ∷ _) = some (range (base + off) 1)
+instr_store_footprint (w_i32_store16 _ off) (_ ∷ vi32 base ∷ _) = some (range (base + off) 2)
+instr_store_footprint (w_i64_store _ off) (_ ∷ vi32 base ∷ _) = some (range (base + off) 8)
+instr_store_footprint _ _ = none
 
--- Any observed `WStep` from a `WasmMayRun`-satisfying state lifts directly to `WasmStep`.
-pub lift_wstep : {m : WasmModule} {image : Image} {rights : Rights} {before : Cpu WasmRegisters}
-    {w' : WState closed_host}
-    → WasmMayRun m image rights before
-    → WStep m closed_host (to_wstate before) w'
-    → let after = cpu_of_wstate before.registers.sp w' in
-      WasmStep m image rights before after × (to_wstate after ≡ w') × (w'.trace ≡ [])
-lift_wstep {m} {before} {w'} may_run wstep =
-    let (tr_nil, wr_ok) = may_run.1 w' wstep in
-    let after = cpu_of_wstate before.registers.sp w' in
-    let eq_w : to_wstate after ≡ w' = to_wstate_of_cpu before.registers.sp w' tr_nil in
-    let step_lifted : WStep m closed_host (to_wstate before) (to_wstate after) =
-      subst (WStep m closed_host (to_wstate before)) (sym eq_w) wstep in
-    ((step_lifted, wr_ok, refl), eq_w, tr_nil)
+abbrev pub state_load_footprint : WState closed_host → Option Range
+state_load_footprint st = elim st.frames [
+    [] ↦ none
+  | fr ∷ _ ↦ elim fr.code [
+      inil ↦ none
+    | icons ins _ ↦ instr_load_footprint ins fr.stack
+    ]
+  ]
 
--- `WasmAbi` mirrors `Rattle.x86_processor.specs.Processor.Abi`.
+abbrev pub state_store_footprint : WState closed_host → Option Range
+state_store_footprint st = elim st.frames [
+    [] ↦ none
+  | fr ∷ _ ↦ elim fr.code [
+      inil ↦ none
+    | icons ins _ ↦ instr_store_footprint ins fr.stack
+    ]
+  ]
+
+-- Access-mode and byte-footprint enforcement for `WStep` against `RattleFunction.Processor.Rights`:
+--   * `plain readable writable`: every loaded byte satisfies `readable`, every stored byte
+--     satisfies `writable` (even when writing the same byte), and every changed byte satisfies `writable`;
+--   * `atomic _`: uninhabited until Wasm atomic instructions are modeled (no non-atomic instruction
+--     such as `w_nop` can ever discharge an atomic access obligation).
+abbrev pub StepRespectsRights : Rights → (before after : WState closed_host) → Type 0
+StepRespectsRights (plain readable writable) before after =
+    ((r : Range) → state_load_footprint before ≡ some r
+      → (a : ℕ) → in_range r a ≡ true → readable a ≡ true)
+    × ((r : Range) → state_store_footprint before ≡ some r
+      → (a : ℕ) → in_range r a ≡ true → writable a ≡ true)
+    × ((a : ℕ) → ¬ (after.mem.bytes a ≡ before.mem.bytes a) → writable a ≡ true)
+StepRespectsRights (atomic _) _ _ = ⊥
+
+-- `WasmAbi` mirrors `Rattle.x86_processor.specs.Processor.Abi`, with `next_sp` allowing
+-- frame-pointer updates on linear-memory stack frames while keeping scalar steps unchanged.
 pub record WasmAbi : Type 1 where
   pub Tables : Type 0
   pub Passes :
@@ -154,8 +177,49 @@ pub record WasmAbi : Type 1 where
       Setting → Encoding → Routine → List Value → Cpu WasmRegisters → Value → Cpu WasmRegisters
       → Type 0
   pub frame_top : Setting → Routine → List Value → Cpu WasmRegisters → ℕ
+  pub next_sp : WState closed_host → WState closed_host → ℕ → ℕ
   pub is_lent : Setting → Routine → List Value → Cpu WasmRegisters → ℕ → Bool
   pub cache : Program → Image → Cache Tables
+
+-- Every `by_instruction` step requires:
+--   1. `cpu.registers.status ≡ w_running`;
+--   2. constructive progress: at least one concrete `WStep` successor exists (ruling out stuck states);
+--   3. universal rights & trace safety: every applicable `WStep` preserves an empty closed-host trace
+--      and satisfies `StepRespectsRights rights`.
+abbrev pub WasmMayRun : WasmModule → Image → Rights → Cpu WasmRegisters → Type 0
+WasmMayRun m _ rights cpu =
+    (cpu.registers.status ≡ w_running)
+    × ((w_next : WState closed_host) × WStep m closed_host (to_wstate cpu) w_next)
+    × ((w' : WState closed_host)
+        → WStep m closed_host (to_wstate cpu) w'
+        → (w'.trace ≡ []) × StepRespectsRights rights (to_wstate cpu) w')
+
+-- One concrete WebAssembly step under `RattleFunction.Processor.Step`.
+abbrev pub WasmStep : WasmModule → WasmAbi → Image → Rights → (before after : Cpu WasmRegisters) → Type 0
+WasmStep m abi _ rights before after =
+    WStep m closed_host (to_wstate before) (to_wstate after)
+    × StepRespectsRights rights (to_wstate before) (to_wstate after)
+    × (after.registers.sp ≡ abi.next_sp (to_wstate before) (to_wstate after) before.registers.sp)
+
+-- Any observed `WStep` from a `WasmMayRun`-satisfying state lifts directly to `WasmStep`.
+pub lift_wstep : {m : WasmModule} {abi : WasmAbi} {image : Image} {rights : Rights}
+    {before : Cpu WasmRegisters} {w' : WState closed_host}
+    → WasmMayRun m image rights before
+    → WStep m closed_host (to_wstate before) w'
+    → let after = cpu_of_wstate (abi.next_sp (to_wstate before) w' before.registers.sp) w' in
+      WasmStep m abi image rights before after × (to_wstate after ≡ w') × (w'.trace ≡ [])
+lift_wstep {m} {abi} {rights} {before} {w'} may_run wstep =
+    let (tr_nil, rights_ok) = may_run.2 w' wstep in
+    let sp' = abi.next_sp (to_wstate before) w' before.registers.sp in
+    let after = cpu_of_wstate sp' w' in
+    let eq_w : to_wstate after ≡ w' = to_wstate_of_cpu sp' w' tr_nil in
+    let step_lifted : WStep m closed_host (to_wstate before) (to_wstate after) =
+      subst (WStep m closed_host (to_wstate before)) (sym eq_w) wstep in
+    let rights_lifted : StepRespectsRights rights (to_wstate before) (to_wstate after) =
+      subst (StepRespectsRights rights (to_wstate before)) (sym eq_w) rights_ok in
+    let sp_eq : after.registers.sp ≡ abi.next_sp (to_wstate before) (to_wstate after) before.registers.sp =
+      ap (λ w0. abi.next_sp (to_wstate before) w0 before.registers.sp) (sym eq_w) in
+    ((step_lifted, rights_lifted, sp_eq), eq_w, tr_nil)
 
 -- The uniform `wasm32` `Processor` instance over `RattleWasmModel`.
 abbrev pub wasm_processor : WasmModule → WasmAbi → Processor
@@ -164,7 +228,7 @@ wasm_processor m abi = record {
   Registers = WasmRegisters;
   program_counter = wasm_pc;
   MayRun = WasmMayRun m;
-  Step = WasmStep m;
+  Step = WasmStep m abi;
   Passes = abi.Passes;
   Returns = abi.Returns;
   frame_top = abi.frame_top;
@@ -172,3 +236,107 @@ wasm_processor m abi = record {
   Tables = abi.Tables;
   cache = abi.cache;
 }
+
+-- =============================================================================
+-- Negative contract witnesses for progress and `Rights` enforcement
+-- =============================================================================
+
+-- 1. Stuck state (`w_local_set` with empty operand stack) cannot satisfy `WasmMayRun`.
+pub empty_stack_local_set_cannot_run :
+    (m : WasmModule) (img : Image) (rights : Rights) (cpu : Cpu WasmRegisters)
+    (fr : WFrame) (rest : List WFrame) (idx : ℕ) (tail : Instrs)
+    → cpu.registers.frames ≡ fr ∷ rest
+    → fr.stack ≡ []
+    → fr.code ≡ icons (w_local_set idx) tail
+    → ¬ WasmMayRun m img rights cpu
+empty_stack_local_set_cannot_run _ _ _ _ fr rest _ _ frs_init fstk fcode (_, (_, wstep), _) =
+    elim wstep as (λ st0 _ _. st0.frames ≡ fr ∷ rest → ⊥) [
+      RattleWasmModel.Semantics.step_local_set _ frs' _ s_eq _ ↦ λ frs.
+        absurd (grind_qf only (frs, frs', fstk, s_eq))
+    | RattleWasmModel.Semantics.step_unreachable _ frs' c_eq ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_nop _ frs' c_eq ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_i32_const _ frs' c_eq ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_i64_const _ frs' c_eq ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_drop _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_select _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_local_get _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_local_tee _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_i32_eqz _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_i32_binop _ frs' c_eq _ ev_eq ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq, ev_eq))
+    | RattleWasmModel.Semantics.step_i32_div_trap _ frs' c_eq _ is_d _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq, is_d))
+    | RattleWasmModel.Semantics.step_numeric _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_numeric_trap _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_i64_binop _ frs' c_eq _ ev_eq ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq, ev_eq))
+    | RattleWasmModel.Semantics.step_wrap _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_extend_u _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_extend_s _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_load_i32 _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_load_i32_trap _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_load8_u _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_load_i64 _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_store_i32 _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_store_i32_trap _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_store8 _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_store_i64 _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_memory_size _ frs' c_eq ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_memory_grow_ok _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_memory_grow_fail _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_block _ frs' c_eq ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_loop _ frs' c_eq ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_if _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_end_label _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_br_block _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_br_loop _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_br_if_false _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_br_if_true_block _ frs' c_eq _ _ _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_br_if_true_loop _ frs' c_eq _ _ _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_call_defined _ frs' c_eq _ _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_call_import _ frs' c_eq _ _ _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_stack_overflow _ frs' c_eq ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_return_inner _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_return_main _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_end_frame_inner _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_end_frame_main _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    ] frs_init
+
+-- 2. Non-atomic `w_nop` cannot satisfy `atomic` rights.
+pub nop_cannot_run_atomic :
+    (m : WasmModule) (img : Image) (acc : RattleFunction.Processor.Access) (cpu : Cpu WasmRegisters)
+    (fr : WFrame) (rest : List WFrame) (tail : Instrs)
+    → cpu.registers.frames ≡ fr ∷ rest
+    → fr.code ≡ icons w_nop tail
+    → ¬ WasmMayRun m img (atomic acc) cpu
+nop_cannot_run_atomic _ _ _ _ _ _ _ frs fcode (sr, _, check) =
+    (check _ (step_nop sr frs fcode)).1
+
+-- 3. Unreadable `load8_u` cannot satisfy `plain` rights even though zero bytes change.
+pub unauthorized_load8_cannot_run :
+    (m : WasmModule) (img : Image) (cpu : Cpu WasmRegisters)
+    (fr : WFrame) (rest : List WFrame) (tail : Instrs)
+    → cpu.registers.frames ≡ fr ∷ rest
+    → cpu.registers.mem_pages ≡ 1
+    → fr.stack ≡ vi32 0 ∷ []
+    → fr.code ≡ icons (w_i32_load8_u 0 0) tail
+    → ¬ WasmMayRun m img (plain (λ _. false) (λ _. true)) cpu
+unauthorized_load8_cannot_run _ _ cpu fr rest tail frs pg1 fstk fcode (sr, _, check) =
+    let step_l = step_load8_u sr frs fcode fstk (rw pg1 omega) in
+    let (_, (rd_ok, _, _)) = check _ step_l in
+    let fp_eq : state_load_footprint (to_wstate cpu) ≡ some (range 0 1) =
+      rw (frs, fcode, fstk) refl in
+    cc only (rd_ok (range 0 1) fp_eq 0 refl)
+
+-- 4. Unwritable same-value `store8` cannot satisfy `plain` rights even though `after.bytes ≡ before.bytes`.
+pub same_value_store8_cannot_run :
+    (m : WasmModule) (img : Image) (cpu : Cpu WasmRegisters)
+    (fr : WFrame) (rest : List WFrame) (tail : Instrs)
+    → cpu.registers.frames ≡ fr ∷ rest
+    → cpu.registers.mem_pages ≡ 1
+    → fr.stack ≡ vi32 0 ∷ vi32 0 ∷ []
+    → fr.code ≡ icons (w_i32_store8 0 0) tail
+    → ¬ WasmMayRun m img (plain (λ _. true) (λ _. false)) cpu
+same_value_store8_cannot_run _ _ cpu fr rest tail frs pg1 fstk fcode (sr, _, check) =
+    let step_s = step_store8 sr frs fcode fstk (rw pg1 omega) in
+    let (_, (_, wr_ok, _)) = check _ step_s in
+    let fp_eq : state_store_footprint (to_wstate cpu) ≡ some (range 0 1) =
+      rw (frs, fcode, fstk) refl in
+    cc only (wr_ok (range 0 1) fp_eq 0 refl)

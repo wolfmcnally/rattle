@@ -1348,4 +1348,3 @@ lower_rvalue_ok {rv = Rvalue.table_pointer _} _ _ _ _ sup _ = absurd (cc only su
 lower_rvalue_ok {rv = Rvalue.static_pointer _} _ _ _ _ sup _ = absurd (cc only sup)
 lower_rvalue_ok {rv = Rvalue.thread_local_pointer _} _ _ _ _ sup _ = absurd (cc only sup)
 lower_rvalue_ok {rv = Rvalue.intrinsic _ _} _ _ _ _ sup _ = absurd (cc only sup)
-

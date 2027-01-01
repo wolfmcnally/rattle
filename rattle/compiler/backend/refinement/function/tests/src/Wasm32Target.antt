@@ -1,9 +1,10 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Target-parameterized well-formedness & page-margin checks on `wasm32`, plus
--- qualified `Reaches.*` elaboration checks guarding against `Processor.target` collisions.
+-- Target-parameterized well-formedness & strict page-margin checks on `wasm32`
+-- exercised directly through `IsWellFormedFor.is_mapped`, plus qualified `Reaches.*`
+-- elaboration checks guarding against `Processor.target` collisions.
 
-from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from RattleFunction.Agreement use IsWellFormedFor
 from RattleFunction.Processor use Cpu, Setting
 from RattleFunction.Proofs.Frame use stack_is_low_for
@@ -48,15 +49,41 @@ pub wasm32_stack_low_last :
 wasm32_stack_low_last =
     stack_is_low_for wasm_test_setting wasm32 [] blank 131071 omega wasm32_empty_memory_well_formed refl
 
--- Strict page margin boundary on `wasm32` (`user_space = 2^32`, `page_size = 65536`):
--- `2^32 - 65536 - 1` satisfies the margin while `2^32 - 65536` does not.
-pub wasm32_margin_accepts_last_valid :
-    (2 ^ 32 - 65536 - 1) + wasm32.page_size < user_space wasm32
-wasm32_margin_accepts_last_valid = omega
+-- High-address mapped stack whose last valid byte is `2 ^ 32 - 65536 - 1`:
+-- exercises the strict upper page margin directly through `IsWellFormedFor.is_mapped`.
+abbrev wasm_high_setting : Setting
+wasm_high_setting = record (alone (λ _. pure Value.unit)) {
+  stack = range (2 ^ 32 - 2 * 65536) 65536;
+}
 
-pub wasm32_margin_rejects_boundary :
-    ¬ ((2 ^ 32 - 65536) + wasm32.page_size < user_space wasm32)
-wasm32_margin_rejects_boundary bad = omega bad
+pub wasm32_high_stack_well_formed : IsWellFormedFor wasm_high_setting wasm32 [] blank
+wasm32_high_stack_well_formed = record {
+  has_bytes = λ _. omega;
+  has_image = λ _ _ none_eq. absurd (cc only none_eq);
+  is_mapped = λ address on_stack. (grind only on_stack, grind only on_stack);
+  image_is_apart = λ _ bad. absurd (grind_qf only bad);
+  cache_is_apart = λ _ bad. absurd (grind_qf only bad);
+  has_statics = λ _ _ _ found _. absurd (cc only found);
+  are_disjoint = λ _ _ _ bad. absurd (grind_qf only bad);
+  owns_stack = λ _ _ _ found _ _. absurd (cc only found);
+}
+
+pub wasm32_high_stack_last_valid :
+    (0 < 2 ^ 32 - 65536 - 1) × ((2 ^ 32 - 65536 - 1) + wasm32.page_size < user_space wasm32)
+wasm32_high_stack_last_valid =
+    stack_is_low_for wasm_high_setting wasm32 [] blank (2 ^ 32 - 65536 - 1) omega wasm32_high_stack_well_formed refl
+
+-- Extending that stack by a single byte to include `2 ^ 32 - 65536` makes
+-- `IsWellFormedFor` uninhabited via `wf.is_mapped`.
+abbrev wasm_overflow_setting : Setting
+wasm_overflow_setting = record (alone (λ _. pure Value.unit)) {
+  stack = range (2 ^ 32 - 2 * 65536) 65537;
+}
+
+pub wasm32_invalid_boundary_refuted : ¬ IsWellFormedFor wasm_overflow_setting wasm32 [] blank
+wasm32_invalid_boundary_refuted wf =
+    let (_, upper) = wf.is_mapped (2 ^ 32 - 65536) refl in
+    omega upper
 
 -- Qualified `Reaches.*` elaboration guard on `x86_64` (`(toy []).target ≡ x86_64`).
 pub toy_reaches_arrives_qualified :

@@ -35,7 +35,7 @@ from RattleTrees.Node use fault, op
 from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
 from RattleTrees.Tree use node, pure, ◌>>=◌
 from RattleWasmModel.Binary use Bytes, EncodesAs
-from RattleWasmModel.Semantics use WFrame, WState, closed_host, vi32, w_running
+from RattleWasmModel.Semantics use WFrame, WState, closed_host, step_local_set, vi32, w_running
 from RattleWasmModel.Syntax use WasmModule, icons, inil, w_local_set
 from RattleWasmRefinement.Abi use
     WasmCallEntry, baseline_abi, callee_spec_index, norm_of_concrete, norms_of_concretes,
@@ -446,8 +446,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
           let tail_c = iappend (lower_body specs env (shift_of stk) tail) (stack_tail stk) in
           let fr1 = record saved_fr { stack = vi32 ret_word ∷ [] } in
           let now1 = after_step proc setting now (resumed (finish_with c types ml dst rv >>= and_then (run_body c types tail) >>= eval_stack c types start_entry.entry.func.result stk) site.callers) now.memory in
-          let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now1} {cpu = now1.cpu}
-            sr frs (inr (w_local_set dst, tail_c, fcode, refl)) in
+          let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {cpu = now1.cpu}
+            sr frs (inr (w_local_set dst, tail_c, fcode, refl))
+            (_, step_local_set sr frs fcode refl (subst (λ n. dst < n) (sym lrel.0) dst_lt)) in
           by_instruction mr λ cpu' step_p.
             elim (classify_wstep {m = m_wasm} {st = to_wstate now1.cpu} {fr = fr1} {rest = start_entry.rest} frs step_p.0) [
               vw_local_set d' wv' stk' code' c_eq s_eq _ eq_w' ↦

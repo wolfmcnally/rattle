@@ -14,19 +14,21 @@ from RattleDenotation.Expressions use Locals, evaluate, holds_of, read, read_cal
 from RattleDenotation.Operations use Invocation, abort, call, for_frame, for_tables, reserve
 from RattleDenotation.Program use Program
 from RattleDenotation.Tables use builds_tables, late_method
-from RattleFunction.Agreement use MayBecome, is_private, lies_on, own_part
+from RattleFunction.Agreement use IsWellFormedFor, MayBecome, has_byte, is_own, is_private, is_real, lies_on, own_part
 from RattleFunction.Cache use no_updates
 from RattleFunction.Frames use call_frame
 from RattleFunction.Function use
     BothMoved, CallSite, CallsThen, IsEntry, IsExit, routine_of
 from RattleFunction.Operations use resumed
-from RattleFunction.Processor use Cpu, Processor, Rights, Setting, program_in
+from RattleFunction.Processor use Cpu, Processor, Rights, Setting, plain, program_in
+from RattleFunction.Proofs.Blocks use any_at, any_found
+from RattleFunction.Proofs.Frame use own_found, private_unless_owned_for, same_place
 from RattleFunction.Simulation use
     InSync, IsCall, IsReturn, Reaches, State, aborts, after_instruction, after_step, arrives,
-    by_instruction, by_step, faults, is_kept, panics, plain_rights
+    assumes, by_instruction, by_step, faults, is_kept, panics, plain_rights
 from RattleInstances.Thread use ThreadStep, calls, chooses, reserves, returns
-from RattleLanguage.Bytes use end_of, range
-from RattleLanguage.Options use all, bind, is_some, traverse
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Options use all, any, bind, is_some, only_if, traverse
 from RattleLanguage.Syntax use
     Body, FunctionId, Local, Rvalue, Statement, Ty, TypeDefinition, TypeId, assign, block, exit,
     function, label, local_types, loop, return, skip, stack_overflow, u8, unreachable, user_abort,
@@ -41,13 +43,15 @@ from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind, r
 from RattleTrees.Tree use node, pure, root, step, ◌>>=◌
 from RattleWasmModel.Semantics use
     WFrame, WState, WStep, WVal, closed_host, func_body_of, func_type_of, init_frame,
-    replace_frame, step_call_defined, vi32, w_exited, w_overflowed, w_running, w_trapped, W32
+    replace_frame, step_block, step_br_block, step_br_loop, step_call_defined, step_end_label,
+    step_if, step_local_set, step_loop, step_nop, step_return_main, step_unreachable, vi32,
+    w_exited, w_overflowed, w_running, w_trapped, W32
 from RattleWasmModel.Syntax use
     Instr, Instrs, WasmModule, bt_empty, icons, inil, vt_i32, w_block, w_br, w_call, w_if,
     w_local_set, w_loop, w_nop, w_return, w_unreachable
 from RattleWasmRefinement.Abi use
-    WasmCallEntry, WasmCallReturn, baseline_abi, callee_spec_index,
-    norms_of_map_to_concrete, wasm_setting
+    WasmCallEntry, WasmCallReturn, arg_lent_ranges, baseline_abi, callee_spec_index,
+    lent_slot_range, norms_of_map_to_concrete, wasm_is_lent, wasm_setting
 from RattleWasmRefinement.Lower.Codegen use
     SupportedProgram, func_body_of_lower, func_type_of_lower, is_supported_body,
     is_supported_operand, is_supported_rvalue, is_supported_spec, is_supported_stmt, lower_body,
@@ -70,10 +74,11 @@ from RattleWasmRefinement.Lower.Types use
     lookup_spec, lookup_spec_some, resolve_generic_args, resolve_generic_args_ok,
     resolve_generics, resolve_generics_norm, resolve_ty, resolve_ty_norm, to_concrete, to_mir_env
 from RattleWasmRefinement.Lower.Values use
-    LocalsRel, ValRel, ValsRel, pure_step_det, run_pure,
+    LocalsRel, ValRel, ValsRel, pure_no_mem_footprint, pure_step_det, pure_step_exists, run_pure,
     step_pure_instr, vals_rel_len
 from RattleWasmRefinement.Processor use
-    WasmAbi, WasmMayRun, WasmRegisters, WasmStep, to_wstate, wasm_processor
+    StepRespectsRights, WasmAbi, WasmMayRun, WasmRegisters, WasmStep, instr_load_footprint,
+    instr_store_footprint, state_load_footprint, state_store_footprint, to_wstate, wasm_processor
 from native.Bool use eqb
 from native.List use
     drop, drop-length, get_elem?, length, length-append, length-replicate, length-reverse, set,
@@ -336,7 +341,7 @@ return_boundary_progress {specs} {w} {fr} {saved} {outer_w} {wv} {code'} st_r fr
     pop_frame {m = lower_program_module specs} w fr saved outer_w wv [] st_r frs ra1 stk_eq
       (inl (code', fcode))
 
--- `MayBecome` reflexivity and transitivity under `wasm_setting` (zero-footprint stack).
+-- General `MayBecome` reflexivity and transitivity (valid for any stack, empty or nonempty).
 pub may_become_refl : (program : Program) (specs : List SpecEntry)
     (kept : ℕ → Bool) (mem : Memory) (bytes : ℕ → ℕ)
     → MayBecome (wasm_setting program specs) kept mem bytes mem bytes
@@ -346,21 +351,111 @@ may_become_refl _ _ _ _ _ = record {
   same_private_bytes = λ _ _ _. refl;
 }
 
-pub may_become_trans : {program : Program} {specs : List SpecEntry}
+is_private_after_same_stack_blocks : {setting : Setting} {m1 m2 : Memory} {b2 : ℕ → ℕ}
+    → IsWellFormedFor setting wasm32 m2 b2
+    → ((id : RattleLanguage.Value.BlockId) → own_part setting m2 id ≡ own_part setting m1 id)
+    → (a : ℕ) → is_private setting m1 a ≡ true → is_private setting m2 a ≡ true
+is_private_after_same_stack_blocks {setting} {m1} {m2} {b2} wf2 same_sb a priv1 =
+    let on_stack : in_range setting.stack a ≡ true = grind_qf only priv1 in
+    private_unless_owned_for setting wasm32 m2 b2 a wf2 on_stack
+      λ id part found2 has.
+        let is_old = sym (same_sb id) ∙ found2 in
+        let old = own_found setting m1 id part is_old in
+        let same = (same_place setting (is_real old.0) old.0 part old.3).1 a in
+        grind_qf only (any_at (has_byte a) m1 id old.0 old.1 (same ∙ has), priv1)
+
+pub may_become_trans : {setting : Setting}
     {k1 k2 : ℕ → Bool} {m1 m2 m3 : Memory} {b1 b2 b3 : ℕ → ℕ}
-    → MayBecome (wasm_setting program specs) k1 m1 b1 m2 b2
-    → MayBecome (wasm_setting program specs) k2 m2 b2 m3 b3
-    → MayBecome (wasm_setting program specs) k1 m1 b1 m3 b3
-may_become_trans {program} {specs} mb1 mb2 = record {
+    → IsWellFormedFor setting wasm32 m2 b2
+    → ((a : ℕ) → k1 a ≡ true → k2 a ≡ true)
+    → MayBecome setting k1 m1 b1 m2 b2
+    → MayBecome setting k2 m2 b2 m3 b3
+    → MayBecome setting k1 m1 b1 m3 b3
+may_become_trans {setting} wf2 kept_mono mb1 mb2 = record {
   same_addresses = λ id b hit vis.
       let (b', hit', keq, aeq) = mb1.same_addresses id b hit vis in
-      let vis' : RattleFunction.Agreement.is_visible (wasm_setting program specs) b' ≡ true =
+      let vis' : RattleFunction.Agreement.is_visible setting b' ≡ true =
         grind_qf only (vis, keq, aeq) in
       let (b2, hit2, keq2, aeq2) = mb2.same_addresses id b' hit' vis' in
       (b2, hit2, keq2 ∙ keq, aeq2 ∙ aeq);
   same_stack_blocks = λ id. mb2.same_stack_blocks id ∙ mb1.same_stack_blocks id;
-  same_private_bytes = λ _ _ priv. absurd (grind_qf only priv);
+  same_private_bytes = λ a k1_a priv1.
+      let priv2 = is_private_after_same_stack_blocks wf2 mb1.same_stack_blocks a priv1 in
+      mb2.same_private_bytes a (kept_mono a k1_a) priv2 ∙ mb1.same_private_bytes a k1_a priv1;
 }
+
+-- Scalar/empty-type arguments and results lend no memory bytes (works on any stack geometry).
+scalar_val_lent_false : (decls : RattleLanguage.Types.Declarations) (v : Value) (wv : WVal)
+    → ValRel v wv → (cursor a : ℕ)
+    → in_range (lent_slot_range decls (RattleWasmRefinement.Abi.value_concrete_type v) cursor) a ≡ false
+scalar_val_lent_false _ Value.unit _ _ _ _ = grind_qf
+scalar_val_lent_false _ (Value.bool _) _ _ _ _ = grind_qf
+scalar_val_lent_false _ (Value.int u8 _) _ _ _ _ = grind_qf
+scalar_val_lent_false _ (Value.int RattleLanguage.Syntax.u32 _) _ _ _ _ = grind_qf
+scalar_val_lent_false _ (Value.int RattleLanguage.Syntax.i8 _) _ bad _ _ = absurd bad
+scalar_val_lent_false _ (Value.int RattleLanguage.Syntax.i16 _) _ bad _ _ = absurd bad
+scalar_val_lent_false _ (Value.int RattleLanguage.Syntax.u16 _) _ bad _ _ = absurd bad
+scalar_val_lent_false _ (Value.int RattleLanguage.Syntax.i32 _) _ bad _ _ = absurd bad
+scalar_val_lent_false _ (Value.int RattleLanguage.Syntax.i64 _) _ bad _ _ = absurd bad
+scalar_val_lent_false _ (Value.int RattleLanguage.Syntax.u64 _) _ bad _ _ = absurd bad
+scalar_val_lent_false _ (Value.int RattleLanguage.Syntax.i128 _) _ bad _ _ = absurd bad
+scalar_val_lent_false _ (Value.int RattleLanguage.Syntax.u128 _) _ bad _ _ = absurd bad
+scalar_val_lent_false _ (Value.float _ _) _ bad _ _ = absurd bad
+scalar_val_lent_false _ (Value.maybe_nan _ _) _ bad _ _ = absurd bad
+scalar_val_lent_false _ (Value.ptr _) _ bad _ _ = absurd bad
+scalar_val_lent_false _ (Value.any_bytes _ _) _ bad _ _ = absurd bad
+scalar_val_lent_false _ (Value.aggregate _ _ _) _ bad _ _ = absurd bad
+
+scalar_args_lent_false : (decls : RattleLanguage.Types.Declarations) (vs : List Value) (wvs : List WVal)
+    → ValsRel vs wvs → (cursor a : ℕ) → arg_lent_ranges decls vs cursor a ≡ false
+scalar_args_lent_false _ [] [] _ _ _ = refl
+scalar_args_lent_false _ [] (_ ∷ _) bad _ _ = absurd bad
+scalar_args_lent_false _ (_ ∷ _) [] bad _ _ = absurd bad
+scalar_args_lent_false decls (v ∷ vs) (wv ∷ wvs) (vr, rest) cursor a =
+    let h1 = scalar_val_lent_false decls v wv vr cursor a in
+    let h2 = scalar_args_lent_false decls vs wvs rest (end_of (lent_slot_range decls (RattleWasmRefinement.Abi.value_concrete_type v) cursor)) a in
+    rw (h1, h2) refl
+
+empty_type_size_zero : (decls : RattleLanguage.Types.Declarations) (id : TypeId) (td : TypeDefinition)
+    → decls.target ≡ wasm32
+    → decls.types id ≡ some td
+    → is_empty_type_def td ≡ true
+    → RattleWasmRefinement.Abi.wasm_type_size decls (to_concrete (Ty.named id)) ≡ 0
+empty_type_size_zero decls id td tgt has_td emp =
+    let gp0 : td.generics.parameter_count ≡ 0 = grind only emp in
+    let gt0 : td.generics.terms ≡ [] = nil_of_len0 td.generics.terms (grind_qf only emp) in
+    let vs0 : td.variants ≡ [] = nil_of_len0 td.variants (grind_qf only emp) in
+    let ro0 : td.repr.orders ≡ [] = nil_of_len0 td.repr.orders (grind_qf only emp) in
+    let rd0 : td.repr.discriminants ≡ [] = nil_of_len0 td.repr.discriminants (grind_qf only emp) in
+    let rt0 : td.repr.tag ≡ none = none_of_not_some td.repr.tag (grind_qf only emp) in
+    let ra1 : td.repr.align ≡ 1 = grind only emp in
+    let rv0 : td.repr.valid ≡ none = none_of_not_some td.repr.valid (grind_qf only emp) in
+    let gen_eq : td.generics ≡ record { parameter_count = 0; terms = [] } = rw (gp0, gt0) refl in
+    let rep_eq : td.repr ≡ RattleLanguage.Syntax.default_repr = rw (ro0, rd0, rt0, ra1, rv0) refl in
+    let td_eq : td ≡ record { generics = record { parameter_count = 0; terms = [] }; variants = []; repr = RattleLanguage.Syntax.default_repr; hides_niche = td.hides_niche } =
+      rw (gen_eq, vs0, rep_eq) refl in
+    let has_td' = has_td ∙ ap some td_eq in
+    grind only (tgt, has_td')
+
+norm_ty_lent_false : (decls : RattleLanguage.Types.Declarations) (empty_types : List TypeId) (ty : Ty)
+    → decls.target ≡ wasm32
+    → ((id : TypeId) → in_ids empty_types id ≡ true → (td : TypeDefinition) × (decls.types id ≡ some td) × (is_empty_type_def td ≡ true))
+    → is_norm_ty ty ≡ true
+    → is_norm_ty_declared empty_types ty ≡ true
+    → (cursor a : ℕ) → in_range (lent_slot_range decls (to_concrete ty) cursor) a ≡ false
+norm_ty_lent_false _ _ Ty.unit _ _ _ _ _ _ = grind_qf
+norm_ty_lent_false _ _ Ty.bool _ _ _ _ _ _ = grind_qf
+norm_ty_lent_false _ _ (Ty.int u8) _ _ _ _ _ _ = grind_qf
+norm_ty_lent_false _ _ (Ty.int RattleLanguage.Syntax.u32) _ _ _ _ _ _ = grind_qf
+norm_ty_lent_false _ _ Ty.raw_pointer _ _ _ _ _ _ = grind_qf
+norm_ty_lent_false _ _ Ty.non_null _ _ _ _ _ _ = grind_qf
+norm_ty_lent_false decls empty_types (Ty.named id) tgt_w emp_ok _ decl_ok cursor a =
+    let (td, hit, is_e) = emp_ok id decl_ok in
+    let sz0 = empty_type_size_zero decls id td tgt_w hit is_e in
+    let l0 : lent_slot_range decls (to_concrete (Ty.named id)) cursor ≡ range cursor 0 =
+      rw sz0 refl in
+    rw l0 grind_qf
+norm_ty_lent_false _ _ _ _ _ bad _ _ _ = absurd (cc only bad)
 
 -- Unpack `is_supported_spec` for any entry in `specs`.
 pub spec_info : {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : List SpecEntry}
@@ -433,45 +528,153 @@ spec_info {program} {specs} sup i e hit =
 -- 2. `WasmMayRun` and pure-instruction execution over `Reaches`
 -- =============================================================================
 
--- Every pure instruction leaves memory and trace untouched, so `WasmMayRun` holds for any rights.
-pub pure_may_run : {m : WasmModule} {img : RattleFunction.Processor.Image} {rights : Rights}
+-- Every pure instruction leaves memory and trace untouched, has empty load/store footprint,
+-- and constructs an explicit `WStep` successor, so `WasmMayRun` holds for any `plain` rights.
+pub pure_may_run : {m : WasmModule} {img : RattleFunction.Processor.Image}
+    {readable writable : ℕ → Bool}
     {cpu : Cpu WasmRegisters} {fr : WFrame} {rest : List WFrame}
     {ins : Instr} {code' : Instrs} {stk' : List WVal}
     → cpu.registers.status ≡ w_running
     → cpu.registers.frames ≡ fr ∷ rest
     → fr.code ≡ icons ins code'
     → step_pure_instr fr.locals ins fr.stack ≡ some stk'
-    → WasmMayRun m img rights cpu
+    → WasmMayRun m img (plain readable writable) cpu
 pure_may_run {m} {cpu} {fr} {rest} {ins} {code'} {stk'} sr frs fcode sp =
-    (sr, λ w' wstep.
+    let (ld_none, st_none) = pure_no_mem_footprint fr.locals ins fr.stack stk' sp in
+    let sl_none : state_load_footprint (to_wstate cpu) ≡ none = rw (frs, fcode) ld_none in
+    let ss_none : state_store_footprint (to_wstate cpu) ≡ none = rw (frs, fcode) st_none in
+    (sr,
+     pure_step_exists {m = m} {st = to_wstate cpu} {fr = fr} {rest = rest} {ins = ins} {code' = code'} {stk' = stk'} sr frs fcode sp,
+     λ w' wstep.
       let eq_w' = pure_step_det {m = m} {st = to_wstate cpu} {st' = w'} {fr = fr} {rest = rest} {ins = ins} {code' = code'} {stk' = stk'} frs fcode sp wstep in
       (ap (λ s. s.trace) eq_w',
-       λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq_w'))))
+       (λ _ bad _ _. absurd (cc only (sl_none, bad)),
+        λ _ bad _ _. absurd (cc only (ss_none, bad)),
+        λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq_w')))))
 
--- Every control instruction (or `inil` with a nonempty label stack) leaves memory and trace untouched!
-pub ctrl_may_run : {m : WasmModule} {img : RattleFunction.Processor.Image} {rights : Rights}
+ctrl_no_mem_footprint : (ins : Instr) → is_ctrl_instr ins ≡ true → (stk : List WVal)
+    → (instr_load_footprint ins stk ≡ none) × (instr_store_footprint ins stk ≡ none)
+ctrl_no_mem_footprint w_unreachable _ _ = (refl, refl)
+ctrl_no_mem_footprint w_nop _ _ = (refl, refl)
+ctrl_no_mem_footprint (w_local_set _) _ _ = (refl, refl)
+ctrl_no_mem_footprint (w_block _ _) _ _ = (refl, refl)
+ctrl_no_mem_footprint (w_loop _ _) _ _ = (refl, refl)
+ctrl_no_mem_footprint (w_if _ _ _) _ _ = (refl, refl)
+ctrl_no_mem_footprint (w_br _) _ _ = (refl, refl)
+ctrl_no_mem_footprint (w_call _) _ _ = (refl, refl)
+ctrl_no_mem_footprint w_return _ _ = (refl, refl)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_i32_load _ _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_i32_load8_u _ _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_i32_load8_s _ _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_i32_load16_u _ _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_i32_load16_s _ _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_i64_load _ _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_i32_store _ _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_i32_store8 _ _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_i32_store16 _ _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_i64_store _ _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_br_if _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_drop bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_select bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_local_get _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_local_tee _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_memory_size bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_memory_grow bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_numeric _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_i32_const _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint (RattleWasmModel.Syntax.w_i64_const _) bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_eqz bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_eq bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_ne bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_lt_u bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_lt_s bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_gt_u bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_gt_s bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_le_u bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_le_s bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_ge_u bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_ge_s bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_add bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_sub bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_mul bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_div_u bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_div_s bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_rem_u bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_rem_s bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_and bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_or bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_xor bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_shl bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_shr_u bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_shr_s bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_rotl bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_rotr bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_eq bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_ne bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_lt_s bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_lt_u bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_gt_s bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_gt_u bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_le_s bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_le_u bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_ge_s bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_ge_u bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_add bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_sub bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_mul bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_and bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_or bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_xor bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_shl bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_shr_u bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_shr_s bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_rotl bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_rotr bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i32_wrap_i64 bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_extend_i32_u bad _ = absurd (cc only bad)
+ctrl_no_mem_footprint RattleWasmModel.Syntax.w_i64_extend_i32_s bad _ = absurd (cc only bad)
+
+-- Every control instruction (or `inil` with a nonempty label stack) leaves memory and trace untouched,
+-- has empty load/store footprint, and accepts an explicit constructive `WStep` progress witness!
+pub ctrl_may_run : {m : WasmModule} {img : RattleFunction.Processor.Image}
+    {readable writable : ℕ → Bool}
     {cpu : Cpu WasmRegisters} {fr : WFrame} {rest : List WFrame}
     → cpu.registers.status ≡ w_running
     → cpu.registers.frames ≡ fr ∷ rest
     → ((fr.code ≡ inil) × (lbl : RattleWasmModel.Semantics.WLabel) × (lbls : List RattleWasmModel.Semantics.WLabel) × (fr.labels ≡ lbl ∷ lbls))
       ⊎ ((ins : Instr) × (code' : Instrs) × (fr.code ≡ icons ins code') × (is_ctrl_instr ins ≡ true))
-    → WasmMayRun m img rights cpu
-ctrl_may_run {m} {cpu} {fr} {rest} sr frs ctrl_ok =
-    (sr, λ w' wstep.
+    → (w_next : WState closed_host) × WStep m closed_host (to_wstate cpu) w_next
+    → WasmMayRun m img (plain readable writable) cpu
+ctrl_may_run {m} {readable} {writable} {cpu} {fr} {rest} sr frs ctrl_ok prog =
+    let (sl_none, ss_none) : (state_load_footprint (to_wstate cpu) ≡ none) × (state_store_footprint (to_wstate cpu) ≡ none) =
+      elim ctrl_ok [
+        inl (is_nil, _, _, _) ↦ (rw (frs, is_nil) refl, rw (frs, is_nil) refl)
+      | inr (ins0, _, eq_ic, is_c) ↦
+          let (ln, sn) = ctrl_no_mem_footprint ins0 is_c fr.stack in
+          (rw (frs, eq_ic) ln, rw (frs, eq_ic) sn)
+      ] in
+    let mk_ok : (w' : WState closed_host) → w'.trace ≡ [] → (w'.mem.bytes ≡ cpu.bytes)
+        → (w'.trace ≡ []) × StepRespectsRights (plain readable writable) (to_wstate cpu) w' =
+      λ _ tr_eq b_eq.
+        (tr_eq,
+         (λ _ bad _ _. absurd (cc only (sl_none, bad)),
+          λ _ bad _ _. absurd (cc only (ss_none, bad)),
+          λ a neq. absurd (neq (ap (λ f. f a) b_eq)))) in
+    (sr, prog, λ w' wstep.
       elim (classify_wstep {m = m} {st = to_wstate cpu} {fr = fr} {rest = rest} frs wstep) [
-        vw_unreachable _ _ eq ↦ (ap (λ s. s.trace) eq, λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq)))
-      | vw_nop _ _ eq ↦ (ap (λ s. s.trace) eq, λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq)))
-      | vw_local_set _ _ _ _ _ _ _ eq ↦ (ap (λ s. s.trace) eq, λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq)))
-      | vw_block _ _ _ _ eq ↦ (ap (λ s. s.trace) eq, λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq)))
-      | vw_loop _ _ _ _ eq ↦ (ap (λ s. s.trace) eq, λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq)))
-      | vw_if _ _ _ _ _ _ _ _ eq ↦ (ap (λ s. s.trace) eq, λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq)))
-      | vw_end_label _ _ _ _ eq ↦ (ap (λ s. s.trace) eq, λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq)))
-      | vw_br_block _ _ _ _ _ _ eq ↦ (ap (λ s. s.trace) eq, λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq)))
-      | vw_br_loop _ _ _ _ _ _ _ eq ↦ (ap (λ s. s.trace) eq, λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq)))
-      | vw_call_defined _ _ _ _ _ _ _ _ eq ↦ (ap (λ s. s.trace) eq, λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq)))
-      | vw_stack_overflow _ _ _ eq ↦ (ap (λ s. s.trace) eq, λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq)))
-      | vw_return_inner _ _ _ _ _ _ eq ↦ (ap (λ s. s.trace) eq, λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq)))
-      | vw_return_main _ _ _ _ _ _ eq ↦ (ap (λ s. s.trace) eq, λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq)))
+        vw_unreachable _ _ eq ↦ mk_ok w' (ap (λ s. s.trace) eq) (ap (λ s. s.mem.bytes) eq)
+      | vw_nop _ _ eq ↦ mk_ok w' (ap (λ s. s.trace) eq) (ap (λ s. s.mem.bytes) eq)
+      | vw_local_set _ _ _ _ _ _ _ eq ↦ mk_ok w' (ap (λ s. s.trace) eq) (ap (λ s. s.mem.bytes) eq)
+      | vw_block _ _ _ _ eq ↦ mk_ok w' (ap (λ s. s.trace) eq) (ap (λ s. s.mem.bytes) eq)
+      | vw_loop _ _ _ _ eq ↦ mk_ok w' (ap (λ s. s.trace) eq) (ap (λ s. s.mem.bytes) eq)
+      | vw_if _ _ _ _ _ _ _ _ eq ↦ mk_ok w' (ap (λ s. s.trace) eq) (ap (λ s. s.mem.bytes) eq)
+      | vw_end_label _ _ _ _ eq ↦ mk_ok w' (ap (λ s. s.trace) eq) (ap (λ s. s.mem.bytes) eq)
+      | vw_br_block _ _ _ _ _ _ eq ↦ mk_ok w' (ap (λ s. s.trace) eq) (ap (λ s. s.mem.bytes) eq)
+      | vw_br_loop _ _ _ _ _ _ _ eq ↦ mk_ok w' (ap (λ s. s.trace) eq) (ap (λ s. s.mem.bytes) eq)
+      | vw_call_defined _ _ _ _ _ _ _ _ eq ↦ mk_ok w' (ap (λ s. s.trace) eq) (ap (λ s. s.mem.bytes) eq)
+      | vw_stack_overflow _ _ _ eq ↦ mk_ok w' (ap (λ s. s.trace) eq) (ap (λ s. s.mem.bytes) eq)
+      | vw_return_inner _ _ _ _ _ _ eq ↦ mk_ok w' (ap (λ s. s.trace) eq) (ap (λ s. s.mem.bytes) eq)
+      | vw_return_main _ _ _ _ _ _ eq ↦ mk_ok w' (ap (λ s. s.trace) eq) (ap (λ s. s.mem.bytes) eq)
       | vw_end_frame_inner _ _ _ fcode l_nil ↦ elim ctrl_ok [
           inl (_, _, _, l_cons) ↦ absurd (grind_qf only (l_cons, l_nil))
         | inr (_, _, eq_ic, _) ↦ absurd (grind_qf only (eq_ic, fcode))
@@ -535,7 +738,7 @@ exec_pure_instrs {program} {specs} {Goal} (icons ins rest_p) tail_code res_stk {
             → Reaches proc setting Goal now) [
       none ↦ λ _ bad. absurd (cc only bad)
     | some stk1 ↦ λ eq_sp rp_rest.
-        let mr = pure_may_run {m = lower_program_module specs} {img = setting.image} {rights = plain_rights proc setting now} {cpu = now.cpu}
+        let mr = pure_may_run {m = lower_program_module specs} {img = setting.image} {cpu = now.cpu}
           sr frs fcode eq_sp in
         by_instruction mr λ cpu' step_p.
           let eq_w' = pure_step_det {m = lower_program_module specs} {st = to_wstate now.cpu} {st' = to_wstate cpu'}
@@ -633,6 +836,10 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
   pub fn_spec_norm : all is_norm_ty fn_spec_env ≡ true
   unfolding fn_spec_env spec_info
   fn_spec_norm = let (_, _, _, _, _, nrm, _, _, _, _) = spec_info sup start_entry.idx start_entry.entry start_entry.spec_hit in nrm
+
+  pub fn_spec_locs : all (λ ty. holds_of (resolve_ty fn_spec_env ty) (is_norm_ty_declared sup.empty_types)) (local_types start_entry.entry.func) ≡ true
+  unfolding fn_spec_env spec_info
+  fn_spec_locs = let (_, _, _, _, _, _, locs, _, _, _) = spec_info sup start_entry.idx start_entry.entry start_entry.spec_hit in locs
 
   pub fn_spec_body_sup : is_supported_body specs fn_spec_env (length (local_types start_entry.entry.func)) 0 start_entry.entry.func.body ≡ true
   unfolding fn_spec_env spec_info
@@ -787,8 +994,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
   step_body (suc fuel') {origin} {now} skip (cf_block tail ∷ outer) ml fr bound le_s le_i eq_th fr_eq sr frs sp_eq pg_eq mpg_eq ra1 fstk lbls fcode lrel _ sup_s in_s mb sfree =
       let c = ctx_of fn_spec_env in
       let types = local_types start_entry.entry.func in
-      let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now} {cpu = now.cpu}
-        sr frs (inl (fcode, label_of_frame specs fn_spec_env (cf_block tail) outer, labels_of specs fn_spec_env outer, lbls)) in
+      let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {cpu = now.cpu}
+        sr frs (inl (fcode, label_of_frame specs fn_spec_env (cf_block tail) outer, labels_of specs fn_spec_env outer, lbls))
+        (_, step_end_label sr frs fcode lbls) in
       by_instruction mr λ cpu' step_p.
         elim (classify_wstep {m = m_wasm} {st = to_wstate now.cpu} {fr = fr} {rest = start_entry.rest} frs step_p.0) [
           vw_end_label lbl0 lbls0 _ l_eq eq_w' ↦
@@ -832,8 +1040,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
   step_body (suc fuel') {origin} {now} skip (cf_if tail ∷ outer) ml fr bound le_s le_i eq_th fr_eq sr frs sp_eq pg_eq mpg_eq ra1 fstk lbls fcode lrel _ sup_s in_s mb sfree =
       let c = ctx_of fn_spec_env in
       let types = local_types start_entry.entry.func in
-      let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now} {cpu = now.cpu}
-        sr frs (inl (fcode, label_of_frame specs fn_spec_env (cf_if tail) outer, labels_of specs fn_spec_env outer, lbls)) in
+      let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {cpu = now.cpu}
+        sr frs (inl (fcode, label_of_frame specs fn_spec_env (cf_if tail) outer, labels_of specs fn_spec_env outer, lbls))
+        (_, step_end_label sr frs fcode lbls) in
       by_instruction mr λ cpu' step_p.
         elim (classify_wstep {m = m_wasm} {st = to_wstate now.cpu} {fr = fr} {rest = start_entry.rest} frs step_p.0) [
           vw_end_label lbl0 lbls0 _ l_eq eq_w' ↦
@@ -887,8 +1096,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
         frames_after_choose eq_st ∙ fr_eq in
       step_tree_reaches {origin = origin} eq_st
         (let now1 = after_step proc setting now (resumed target_comp site.callers) now.memory in
-         let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now1} {cpu = now1.cpu}
-           sr frs (inr (w_br 0, inil, fcode, refl)) in
+         let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {cpu = now1.cpu}
+           sr frs (inr (w_br 0, inil, fcode, refl))
+           (_, step_br_loop {lbl = label_of_frame specs fn_spec_env (cf_loop lbody tail) outer} sr frs fcode (rw lbls refl) refl) in
          by_instruction mr λ cpu' step_p.
            elim (classify_wstep {m = m_wasm} {st = to_wstate now1.cpu} {fr = fr} {rest = start_entry.rest} frs step_p.0) [
              vw_br_loop d lbl0 body0 _ c_eq at_d has_lb eq_w' ↦
@@ -1001,8 +1211,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
                                  ≡ (run_body c types tail ml' >>= eval_stack c types start_entry.entry.func.result stk) =
                     ap (λ mo. or_fault (bind mo (λ m. some (RattleDenotation.Denotation.normally m))) >>= and_then (run_body c types tail) >>= eval_stack c types start_entry.entry.func.result stk) eq_ws
                     ∙ ap (λ t. t >>= eval_stack c types start_entry.entry.func.result stk) (pure-bind (RattleDenotation.Denotation.normally ml') (and_then (run_body c types tail))) in
-                  let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now1} {cpu = now1.cpu}
-                    sr1 frs1 (inr (w_local_set dst, tail_c, cd1, refl)) in
+                  let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {cpu = now1.cpu}
+                    sr1 frs1 (inr (w_local_set dst, tail_c, cd1, refl))
+                    (_, step_local_set sr1 frs1 cd1 stk1 (subst (λ n. dst < n) (sym (subst (LocalsRel (length types) ml) (sym loc1) lrel).0) dst_lt)) in
                   by_instruction mr λ cpu' step_p.
                     elim (classify_wstep {m = m_wasm} {st = to_wstate now1.cpu} {fr = fr1} {rest = start_entry.rest} frs1 step_p.0) [
                       vw_local_set d' wv' stk' code' c_eq s_eq _ eq_w' ↦
@@ -1143,8 +1354,10 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
                 ∙ ap (λ fs. call_frame ∷ fs) (f_eq ∙ fr_eq) in
               by_step mv_call
                 (let now2 = after_step proc setting now1 (resumed (RattleInstances.Program.enter (program_in setting) inv) (caller_k ∷ site.callers)) now1.memory in
-                 let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now2} {cpu = now2.cpu}
-                   sr1 frs1 (inr (w_call cidx, after_call_code, cd1, refl)) in
+                 let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {cpu = now2.cpu}
+                   sr1 frs1 (inr (w_call cidx, after_call_code, cd1, refl))
+                   (_, (call_boundary_progress {specs = specs} {callee_idx = cidx} {callee_entry = ce}
+                     {arg_vals = arg_vals} {arg_wvals = arg_wvals} ce_hit len_av vrel sr1 frs1 cd1 stk1).0) in
                  by_instruction mr λ cpu' step_p.
                    elim (classify_wstep {m = m_wasm} {st = to_wstate now2.cpu} {fr = fr1} {rest = start_entry.rest} frs1 step_p.0) [
                      vw_stack_overflow _ _ _ eq_w' ↦
@@ -1218,7 +1431,6 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
                              arg_wvals = arg_wvals;
                              status_running = sr3;
                              sp_bounds = subst (λ x. (setting.stack.start ≤ x) × (x ≤ end_of setting.stack)) (sym sp3) start_entry.sp_bounds;
-                             sp_at_top = sp3 ∙ start_entry.sp_at_top;
                              spec_idx = cs_idx_eq;
                              spec_hit = ce_hit;
                              frames_eq = frs3;
@@ -1238,8 +1450,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
                          };
                          has_frame = fr_eq1 ∙ ap (λ fs. call_frame ∷ drop 1 fs) (sym fr_eq1);
                        } in
-                       let resume_after : (after : State proc) → IsExit proc setting callee_site now3 after → FnInv after =
-                         λ after ex.
+                       let resume_after : IsWellFormedFor setting wasm32 now3.memory now3.cpu.bytes
+                           → (after : State proc) → IsExit proc setting callee_site now3 after → FnInv after =
+                         λ wf3 after ex.
                            let ret_r : WasmCallReturn now3.cpu ex.result after.cpu = ex.is_return.returns in
                            let (sr_a, frs_a) =
                              subst (λ fs. elim fs [
@@ -1249,14 +1462,43 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
                                ]) frs3 ret_r.frame_restored in
                            let frs_a' : after.cpu.registers.frames ≡ record saved_fr { stack = vi32 ret_r.ret_word ∷ [] } ∷ start_entry.rest =
                              frs_a ∙ ap (λ ds. record saved_fr { stack = vi32 ret_r.ret_word ∷ ds } ∷ start_entry.rest) drop_eq in
+                           let exp_res_lent : (a : ℕ) → in_range (lent_slot_range program.declarations exp_res now3.cpu.registers.sp) a ≡ false =
+                             elim (get_elem? types dst)
+                               as (λ mt. get_elem? types dst ≡ mt → bind mt (concrete c) ≡ some exp_res → (a : ℕ) → in_range (lent_slot_range program.declarations exp_res now3.cpu.registers.sp) a ≡ false) [
+                               none ↦ λ _ bad. absurd (cc only bad)
+                             | some dst_ty ↦ λ hit_dt eq_conc.
+                                 let h_dt : holds_of (resolve_ty fn_spec_env dst_ty) (is_norm_ty_declared sup.empty_types) ≡ true =
+                                   all_get_elem? (λ ty. holds_of (resolve_ty fn_spec_env ty) (is_norm_ty_declared sup.empty_types)) types dst dst_ty fn_spec_locs hit_dt in
+                                 elim (resolve_ty fn_spec_env dst_ty)
+                                   as (λ mr. resolve_ty fn_spec_env dst_ty ≡ mr → holds_of mr (is_norm_ty_declared sup.empty_types) ≡ true → (a : ℕ) → in_range (lent_slot_range program.declarations exp_res now3.cpu.registers.sp) a ≡ false) [
+                                   none ↦ λ _ bad. absurd (cc only bad)
+                                 | some rty ↦ λ eq_rty decl_ok a.
+                                     let h_norm_r : is_norm_ty rty ≡ true = resolve_ty_norm fn_spec_env dst_ty rty fn_spec_norm eq_rty in
+                                     let c_eq : concrete c dst_ty ≡ some (to_concrete rty) =
+                                       concrete_resolve program.declarations.target fn_spec_env dst_ty rty sup.target_is_wasm32 eq_rty in
+                                     let er_eq : exp_res ≡ to_concrete rty = sym (grind_qf only (eq_conc, c_eq)) in
+                                     subst (λ x. in_range (lent_slot_range program.declarations x now3.cpu.registers.sp) a ≡ false) (sym er_eq)
+                                       (norm_ty_lent_false program.declarations sup.empty_types rty sup.target_is_wasm32 sup.empty_types_valid h_norm_r decl_ok now3.cpu.registers.sp a)
+                                 ] refl h_dt
+                             ] refl eq_some in
+                           let kept_mono : (a : ℕ) → kept_outer a ≡ true → is_kept proc setting (routine_of callee_site) arg_vals now3.cpu a ≡ true =
+                             λ a k_a.
+                               let le_sp : native.Bool.leb start.cpu.registers.sp a ≡ true = grind_qf only k_a in
+                               let le_sp3 : native.Bool.leb now3.cpu.registers.sp a ≡ true =
+                                 subst (λ x. native.Bool.leb x a ≡ true) (sym sp3) le_sp in
+                               let l1 = exp_res_lent a in
+                               let l2 = scalar_args_lent_false program.declarations arg_vals arg_wvals vrel
+                                 (end_of (lent_slot_range program.declarations exp_res now3.cpu.registers.sp)) a in
+                               rw (le_sp3, l1, l2) refl in
                            inv_post_call dst ex.result ret_r.ret_word tail stk ml saved_fr
                              ex.is_returning (ex.same_frames ∙ fr_eq1)
                              sr_a frs_a'
                              (ret_r.sp_kept ∙ sp3) (ret_r.pages_kept ∙ pg3) (ret_r.max_pages_kept ∙ mpg3)
                              dst_lt ret_r.val_rel (ra1' ∙ ra1) drop_eq (lbl1 ∙ lbls) code_eq
                              (subst (LocalsRel (length types) ml) (sym loc1) lrel) sup_r sup_s
-                             ex.is_return.in_sync (may_become_trans mb3 ex.is_return.memory) in
-                       arrives (inr ((omega (le_s, s_eq), omega (le_i, i_le)), inr (callee_site, callee_entry, resume_after)))
+                             ex.is_return.in_sync (may_become_trans wf3 kept_mono mb3 ex.is_return.memory) in
+                       assumes λ valid3.
+                         arrives (inr ((omega (le_s, s_eq), omega (le_i, i_le)), inr (callee_site, callee_entry, resume_after valid3.0)))
                    | vw_unreachable _ c_eq _ ↦ absurd (grind_qf only (cd1, c_eq))
                    | vw_nop _ c_eq _ ↦ absurd (grind_qf only (cd1, c_eq))
                    | vw_local_set _ _ _ _ c_eq _ _ _ ↦ absurd (grind_qf only (cd1, c_eq))
@@ -1406,8 +1648,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
                 {now = now} {fr = fr} {rest = start_entry.rest}
                 sr frs fcode' rp
                 (λ now1 fr1 t_eq m_eq f_eq _ steps_eq _ i_le sr1 frs1 sp1 pg1 mpg1 b1 ra1' loc1 lbl1 stk1 cd1.
-                  let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now1} {cpu = now1.cpu}
-                    sr1 frs1 (inr (w_if bt_empty thn_w els_w, tail_c, cd1, refl)) in
+                  let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {cpu = now1.cpu}
+                    sr1 frs1 (inr (w_if bt_empty thn_w els_w, tail_c, cd1, refl))
+                    (_, step_if sr1 frs1 cd1 stk1) in
                   by_instruction mr λ cpu' step_p.
                     elim (classify_wstep {m = m_wasm} {st = to_wstate now1.cpu} {fr = fr1} {rest = start_entry.rest} frs1 step_p.0) [
                       vw_if bt0 thn0 els0 code0 cval stk0 c_eq s_eq eq_w' ↦
@@ -1475,8 +1718,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
       let tail_c = iappend (lower_body specs fn_spec_env (shift_of stk) tail) (stack_tail stk) in
       let fcode' : fr.code ≡ icons (w_block bt_empty inner_w) tail_c =
         fcode ∙ iappend_assoc (icons (w_block bt_empty inner_w) inil) (lower_body specs fn_spec_env (shift_of stk) tail) (stack_tail stk) in
-      let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now} {cpu = now.cpu}
-        sr frs (inr (w_block bt_empty inner_w, tail_c, fcode', refl)) in
+      let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {cpu = now.cpu}
+        sr frs (inr (w_block bt_empty inner_w, tail_c, fcode', refl))
+        (_, step_block sr frs fcode') in
       by_instruction mr λ cpu' step_p.
         elim (classify_wstep {m = m_wasm} {st = to_wstate now.cpu} {fr = fr} {rest = start_entry.rest} frs step_p.0) [
           vw_block bt0 body0 code0 c_eq eq_w' ↦
@@ -1527,8 +1771,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
       let tail_c = iappend (lower_body specs fn_spec_env (shift_of stk) tail) (stack_tail stk) in
       let fcode' : fr.code ≡ icons (w_loop bt_empty inner_w) tail_c =
         fcode ∙ iappend_assoc (icons (w_loop bt_empty inner_w) inil) (lower_body specs fn_spec_env (shift_of stk) tail) (stack_tail stk) in
-      let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now} {cpu = now.cpu}
-        sr frs (inr (w_loop bt_empty inner_w, tail_c, fcode', refl)) in
+      let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {cpu = now.cpu}
+        sr frs (inr (w_loop bt_empty inner_w, tail_c, fcode', refl))
+        (_, step_loop sr frs fcode') in
       by_instruction mr λ cpu' step_p.
         elim (classify_wstep {m = m_wasm} {st = to_wstate now.cpu} {fr = fr} {rest = start_entry.rest} frs step_p.0) [
           vw_loop _ body0 code0 c_eq eq_w' ↦
@@ -1585,8 +1830,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
         ∙ pure-bind (RattleDenotation.Denotation.exiting k ml) (eval_stack c types start_entry.entry.func.result stk) in
       elim tgt [
         exit_to_block r o lbl at_w lb_none ar0 ss0 ct0 dr_eq sup_r sup_o ev_eq sz_lt ↦
-          let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now} {cpu = now.cpu}
-            sr frs (inr (w_br widx, tail_c, fcode', refl)) in
+          let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {cpu = now.cpu}
+            sr frs (inr (w_br widx, tail_c, fcode', refl))
+            (_, step_br_block sr frs fcode' (subst (λ ls. get_elem? ls widx ≡ some lbl) (sym lbls) at_w) lb_none) in
           by_instruction mr λ cpu' step_p.
             elim (classify_wstep {m = m_wasm} {st = to_wstate now.cpu} {fr = fr} {rest = start_entry.rest} frs step_p.0) [
               vw_br_block d lbl0 _ c_eq at_d _ eq_w' ↦
@@ -1638,8 +1884,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
             frames_after_choose eq_st ∙ fr_eq in
           step_tree_reaches {origin = origin} eq_st
             (let now1 = after_step proc setting now (resumed target_comp site.callers) now.memory in
-             let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now1} {cpu = now1.cpu}
-               sr frs (inr (w_br widx, tail_c, fcode', refl)) in
+             let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {cpu = now1.cpu}
+               sr frs (inr (w_br widx, tail_c, fcode', refl))
+               (_, step_br_loop sr frs fcode' (subst (λ ls. get_elem? ls widx ≡ some lbl) (sym lbls) at_w) lb_some) in
              by_instruction mr λ cpu' step_p.
                elim (classify_wstep {m = m_wasm} {st = to_wstate now1.cpu} {fr = fr} {rest = start_entry.rest} frs step_p.0) [
                  vw_br_loop d lbl0 body0 _ c_eq at_d has_lb eq_w' ↦
@@ -1736,8 +1983,14 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
               let ret_th : now1.thread ≡ at_node (ret v) site.callers =
                 t_eq ∙ eq_th ∙ ap (λ t. resumed t site.callers) comp_eq
                 ∙ ap (λ nd. at_node nd site.callers) (root-node (ret v)) in
-              let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now1} {cpu = now1.cpu}
-                sr1 frs1 (inr (w_return, tail_c, cd1, refl)) in
+              let ret_prog : (w_next : WState closed_host) × WStep m_wasm closed_host (to_wstate now1.cpu) w_next =
+                elim start_entry.rest
+                  as (λ rs. start_entry.rest ≡ rs → (w_next : WState closed_host) × WStep m_wasm closed_host (to_wstate now1.cpu) w_next) [
+                  [] ↦ λ r_eq. (_, step_return_main sr1 (frs1 ∙ ap (λ r. fr1 ∷ r) r_eq) cd1 stk1)
+                | c0 ∷ o0 ↦ λ r_eq. (_, return_boundary_progress {specs = specs} sr1 (frs1 ∙ ap (λ r. fr1 ∷ r) r_eq) (ra1' ∙ ra1) stk1 cd1)
+                ] refl in
+              let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {cpu = now1.cpu}
+                sr1 frs1 (inr (w_return, tail_c, cd1, refl)) ret_prog in
               by_instruction mr λ cpu' step_p.
                 elim (classify_wstep {m = m_wasm} {st = to_wstate now1.cpu} {fr = fr1} {rest = start_entry.rest} frs1 step_p.0) [
                   vw_return_inner caller outer _ r_eq _ _ eq_w' ↦
@@ -1847,8 +2100,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
       let tail_c = iappend (lower_body specs fn_spec_env (shift_of stk) tail) (stack_tail stk) in
       let fcode' : fr.code ≡ icons w_nop tail_c =
         fcode ∙ iappend_assoc (icons w_nop inil) (lower_body specs fn_spec_env (shift_of stk) tail) (stack_tail stk) in
-      let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now} {cpu = now.cpu}
-        sr frs (inr (w_nop, tail_c, fcode', refl)) in
+      let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {cpu = now.cpu}
+        sr frs (inr (w_nop, tail_c, fcode', refl))
+        (_, step_nop sr frs fcode') in
       by_instruction mr λ cpu' step_p.
         elim (classify_wstep {m = m_wasm} {st = to_wstate now.cpu} {fr = fr} {rest = start_entry.rest} frs step_p.0) [
           vw_nop code0 c_eq eq_w' ↦
@@ -1898,8 +2152,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
       let is_p_th : now.thread ≡ at_node (op (inl (abort user_abort)) _) site.callers =
         eq_th ∙ ap (λ t. resumed t site.callers) comp_eq
         ∙ ap (λ nd. at_node nd site.callers) (root-node (op (inl (abort user_abort)) _)) in
-      let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {rights = plain_rights proc setting now} {cpu = now.cpu}
-        sr frs (inr (w_unreachable, tail_c, fcode', refl)) in
+      let mr = ctrl_may_run {m = m_wasm} {img = setting.image} {cpu = now.cpu}
+        sr frs (inr (w_unreachable, tail_c, fcode', refl))
+        (_, step_unreachable sr frs fcode') in
       by_instruction mr λ cpu' step_p.
         elim (classify_wstep {m = m_wasm} {st = to_wstate now.cpu} {fr = fr} {rest = start_entry.rest} frs step_p.0) [
           vw_unreachable _ _ eq_w' ↦

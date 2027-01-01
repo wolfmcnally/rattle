@@ -46,8 +46,14 @@ wasm32_bytes_overflow = refl
 pub x86_64_bytes_one : bytes_for 1 ≡ 4096
 x86_64_bytes_one = refl
 
-pub x86_64_bytes_matches_for_target : bytes_for 4097 ≡ bytes_for_target x86_64 4097
-x86_64_bytes_matches_for_target = refl
+pub x86_64_bytes_two_pages : bytes_for 4097 ≡ 8192
+x86_64_bytes_two_pages = refl
+
+pub x86_64_bytes_max_valid : bytes_for (2 ^ 47 - 2 * 4096) ≡ 2 ^ 47 - 2 * 4096
+x86_64_bytes_max_valid = refl
+
+pub x86_64_bytes_overflow : bytes_for (2 ^ 47 - 2 * 4096 + 1) ≡ 0
+x86_64_bytes_overflow = refl
 
 abbrev sample_config : RuntimeConfig
 sample_config = record {

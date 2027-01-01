@@ -51,46 +51,6 @@ pub iappend_assoc : (xs ys zs : Instrs) → iappend (iappend xs ys) zs ≡ iappe
 iappend_assoc inil _ _ = refl
 iappend_assoc (icons x xs) ys zs = ap (icons x) (iappend_assoc xs ys zs)
 
-abbrev mutual
-  pub instr_weight : Instr → ℕ
-  instr_weight (w_block _ body) = 2 + instrs_weight body
-  instr_weight (w_loop _ body) = 2 + instrs_weight body
-  instr_weight (w_if _ thn els) = 2 + instrs_weight thn + instrs_weight els
-  instr_weight _ = 1
-
-  pub instrs_weight : Instrs → ℕ
-  instrs_weight inil = 0
-  instrs_weight (icons ins rest) = instr_weight ins + instrs_weight rest
-
-pub instrs_weight_append : (xs ys : Instrs)
-    → instrs_weight (iappend xs ys) ≡ instrs_weight xs + instrs_weight ys
-instrs_weight_append inil _ = omega
-instrs_weight_append (icons ins xs) ys = omega (instrs_weight_append xs ys)
-
-abbrev pub label_weight : WLabel → ℕ
-label_weight lbl = 1 + instrs_weight lbl.cont
-
-abbrev pub labels_weight : List WLabel → ℕ
-labels_weight [] = 0
-labels_weight (lbl ∷ rest) = label_weight lbl + labels_weight rest
-
-abbrev pub frame_weight : WFrame → ℕ
-frame_weight fr = instrs_weight fr.code + labels_weight fr.labels
-
-abbrev pub state_measure : WState closed_host → ℕ
-state_measure st = elim st.frames [ [] ↦ 0 | fr ∷ _ ↦ frame_weight fr ]
-
-pub labels_weight_drop : (lbls : List WLabel) (d : ℕ) (lbl : WLabel)
-    → get_elem? lbls d ≡ some lbl
-    → label_weight lbl + labels_weight (drop (suc d) lbls) ≤ labels_weight lbls
-labels_weight_drop [] zero _ bad = absurd (cc only bad)
-labels_weight_drop [] (suc _) _ bad = absurd (cc only bad)
-labels_weight_drop (x ∷ xs) zero lbl h =
-    let same : x ≡ lbl = grind_qf only h in
-    omega (ap label_weight same)
-labels_weight_drop (x ∷ xs) (suc d) lbl h =
-    omega (labels_weight_drop xs d lbl h)
-
 -- =============================================================================
 -- 2. Scalar normalization, generic specialization, and specialization table
 -- =============================================================================
@@ -576,4 +536,3 @@ resolve_generic_args_ok {ctx} {ml} {env} (ga ∷ rest) rgargs henv h =
     go_first _ none _ bad = absurd (cc only bad)
     go_first ih (some t) eq_mt h' =
         go_rest ih t (first_ok t eq_mt) (resolve_generic_args env rest) refl h'
-

@@ -2,12 +2,12 @@
 
 -- Baseline frame-based WebAssembly 32-bit ABI (`WasmAbi`), image, and thread setting.
 --
--- Defines the uniform calling convention once for all Track B phases:
+-- Defines the uniform calling convention once for freestanding and linear-memory Wasm32 lowering:
 --   * scalar values pass in Wasm locals/operand stack (`i32`/`i64`/`f32`/`f64`, with scalar
 --     `unit` represented as one `i32` word in the current internal ABI);
 --   * aggregates and indirect values pass by address on the `$sp` shadow stack using
 --     `RattleLanguage.Layout.layout_of`, with `frame_top = sp` and `is_lent` marking
---     by-address argument and return slots above `$sp`;
+--     by-address argument and return slots above `$sp` inside `setting.stack`;
 --   * closed scalar modules with `memory = none` use a zero-footprint stack `range 65536 0`
 --     (`sp = 65536`) so every usable stack byte vacuously fits `mem_size st.mem = 0`.
 
@@ -187,7 +187,7 @@ wasm_image specs = record {
 
 -- Zero-footprint stack (`range 65536 0`, `sp = 65536`) for closed scalar modules with
 -- `memory = none`: every usable stack byte vacuously fits `mem_size st.mem = 0`, while
--- `65536 = wasm32.page_size` aligns cleanly with the linear-memory page floor for `prove-frames-statics`.
+-- `65536 = wasm32.page_size` aligns cleanly with the linear-memory page floor.
 abbrev pub wasm_setting : Program → List SpecEntry → Setting
 wasm_setting program specs = record {
   program = program;
@@ -197,6 +197,9 @@ wasm_setting program specs = record {
 }
 
 -- Entry condition for a direct call to a compiled specialization in `specs`.
+-- Permits any bounded `$sp` inside `setting.stack` (`sp_bounds`), supporting both
+-- zero-footprint scalar modules (`stack = range 65536 0`, where `sp_bounds` fixes `sp = 65536`)
+-- and nested linear-memory frames (`sp < end_of setting.stack`) with lent slots above `$sp`.
 pub record WasmCallEntry (setting : Setting) (specs : List SpecEntry) (callee : Callee)
     (args : List Value) (cpu : Cpu WasmRegisters) : Type 0 where
   pub idx : ℕ
@@ -206,7 +209,6 @@ pub record WasmCallEntry (setting : Setting) (specs : List SpecEntry) (callee : 
   pub arg_wvals : List WVal
   pub status_running : cpu.registers.status ≡ w_running
   pub sp_bounds : (setting.stack.start ≤ cpu.registers.sp) × (cpu.registers.sp ≤ end_of setting.stack)
-  pub sp_at_top : cpu.registers.sp ≡ end_of setting.stack
   pub spec_idx : callee_spec_index specs callee ≡ some idx
   pub spec_hit : get_elem? specs idx ≡ some entry
   pub frames_eq : cpu.registers.frames ≡ fr ∷ rest
@@ -251,6 +253,34 @@ baseline_abi specs = record {
     | _ ↦ ⊥
   ];
   frame_top = λ _ _ _ start. start.registers.sp;
+  next_sp = λ _ _ sp. sp;
   is_lent = wasm_is_lent;
   cache = empty_cache;
 }
+
+-- Positive nonempty-stack witness: when `$sp = 131040` sits below `end_of (range 65536 65536) = 131072`,
+-- a 16-byte by-address return slot (`[u32; 4]`) is placed strictly inside `setting.stack` at `[131040, 131056)`
+-- and `wasm_is_lent` marks its bytes as lent while leaving lower stack bytes unlent.
+pub nonempty_stack_lent_witness :
+    (setting : Setting) (callee : Callee) (cpu : Cpu WasmRegisters) (d : ℕ)
+    → setting.program.declarations.target ≡ RattleLanguage.Wasm32.wasm32
+    → setting.program.declarations.limits.max_type_depth ≡ suc (suc d)
+    → setting.stack ≡ range 65536 65536
+    → cpu.registers.sp ≡ 131040
+    → let ret_ty = RattleLanguage.Types.array_of (scalar (Ty.int u32)) 4 in
+      (setting.stack.start ≤ cpu.registers.sp)
+      × (cpu.registers.sp + 16 ≤ end_of setting.stack)
+      × (wasm_is_lent setting (function callee ret_ty zero) [] cpu 131040 ≡ true)
+      × (wasm_is_lent setting (function callee ret_ty zero) [] cpu 131055 ≡ true)
+      × (wasm_is_lent setting (function callee ret_ty zero) [] cpu 131056 ≡ false)
+      × (wasm_is_lent setting (function callee ret_ty zero) [] cpu 131039 ≡ false)
+nonempty_stack_lent_witness setting callee cpu _ tgt_w depth_eq stk_eq sp_eq =
+    let s1 : setting.stack.start ≤ cpu.registers.sp = rw (stk_eq, sp_eq) omega in
+    let s2 : cpu.registers.sp + 16 ≤ end_of setting.stack = rw (stk_eq, sp_eq) omega in
+    let l_sz : wasm_type_size setting.program.declarations (RattleLanguage.Types.array_of (scalar (Ty.int u32)) 4) ≡ 16 =
+      rw (tgt_w, depth_eq) refl in
+    (s1, s2,
+     rw (sp_eq, l_sz) refl,
+     rw (sp_eq, l_sz) refl,
+     rw (sp_eq, l_sz) refl,
+     rw (sp_eq, l_sz) refl)
