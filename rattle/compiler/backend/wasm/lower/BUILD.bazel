@@ -12,6 +12,7 @@ wasm_library(
     deps = [
         "//library/std",
         "//compiler/backend/wasm/binary:wasm_binary",
+        "//compiler/base",
         "//compiler/mir",
     ],
 )

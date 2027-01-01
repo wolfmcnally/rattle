@@ -3,7 +3,61 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
 
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.codegen.specs.Crate use as_type, code_of, selected
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.wasm_build.crate.needs {𝓁} use is_declared_empty_type-returns-in-Some-goal
+from RattleGuarantees.Crates use all_code, with_id
+from RattleLanguage.Syntax use TypeDefinition
+from RattleWasmRefinement.Lowering use in_ids, is_empty_type_def
 from RattleWasmRefinement.Program use mk_wasm_is_built_from
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
 
-pub ruleset default_tactic = (auto, mk_wasm_is_built_from)
+pub get_elem?_push_zero : {A : Type 0} (xs : List A) (x : A)
+    → 0 < length xs → get_elem? (xs ++ [ x ]) 0 ≡ get_elem? xs 0
+get_elem?_push_zero [] _ bad = absurd (omega only bad)
+get_elem?_push_zero (_ ∷ _) _ _ = refl
+
+pub get_elem?_push_cases : {A : Type 0} (xs : List A) (x : A) (i : ℕ) (v : A)
+    → get_elem? (xs ++ [ x ]) i ≡ some v
+    → (get_elem? xs i ≡ some v) ⊎ (x ≡ v)
+get_elem?_push_cases [] x zero v h = inr (grind_qf only h)
+get_elem?_push_cases [] _ (suc zero) _ bad = absurd (cc only bad)
+get_elem?_push_cases [] _ (suc (suc _)) _ bad = absurd (cc only bad)
+get_elem?_push_cases (_ ∷ _) _ zero _ h = inl h
+get_elem?_push_cases (_ ∷ xs) x (suc i) v h = get_elem?_push_cases xs x i v h
+
+pub in_ids_push_cases : (xs : List ℕ) (x id : ℕ)
+    → in_ids (xs ++ [ x ]) id ≡ true
+    → (in_ids xs id ≡ true) ⊎ (x ≡ id)
+in_ids_push_cases [] x id h = inr (grind only h)
+in_ids_push_cases (a ∷ xs) x id h =
+    elim (eqb a id)
+      as (λ b. (b || in_ids (xs ++ [ x ]) id) ≡ true
+          → ((b || in_ids xs id) ≡ true) ⊎ (x ≡ id)) [
+      true ↦ λ _. inl refl
+    | false ↦ λ h'.
+        elim (in_ids_push_cases xs x id h') [
+          inl hit ↦ inl hit
+        | inr eq_x ↦ inr eq_x
+        ]
+    ] h
+
+pub ruleset default_tactic =
+    (auto, mk_wasm_is_built_from, get_elem?_push_zero, get_elem?_push_cases, in_ids_push_cases)
+
+pub is_declared_empty_type-returns-in-Some : is_declared_empty_type-returns-in-Some-goal
+is_declared_empty_type-returns-in-Some known is_true =
+    let tail = (all_code (map code_of known.borrow-next.new)).types in
+    let hit = rw known.in-Some-lookup_type_empty.is at known.lookup_type_empty.ensures.value tail in
+    let (td, eq_td, eq_ok) = hit in
+    let step_eq : with_id (all_code (map code_of known.args.crates.now)).types known.args.target
+        ≡ with_id (selected as_type known.declarations.result.now ++ tail) known.args.target =
+      grind default_tactic in
+    (td, step_eq ∙ eq_td, eq_ok ∙ is_true)

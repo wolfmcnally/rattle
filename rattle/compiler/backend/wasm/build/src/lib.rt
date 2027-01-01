@@ -2,28 +2,42 @@
 
 //! Whole-program build entry point for the proved freestanding Wasm32 compiler backend.
 //!
-//! Mirrors `compiler/backend/build`: takes a closed freestanding MIR program and returns
-//! validated WebAssembly 32-bit bytes guaranteed to satisfy `WasmIsBuiltFrom` — which transfers
-//! every `IsVerified` MIR claim to `WasmMeetsClaim`.
+//! Mirrors `compiler/backend/build`: collects reachable scalar specializations starting
+//! from `main` across all verdict crates, lowers and validates the resulting multi-function
+//! module via `wasm_lower::compile_program`, and returns bytes guaranteed to satisfy
+//! `WasmIsBuiltFrom` — which transfers every `IsVerified` MIR claim to `WasmMeetsClaim`.
 
 #![never_panics]
 
-ghost { from Rattle.codegen.specs.Crate use as_static, code_of, function_entry, selected };
-ghost { from Rattle.mir.specs.Items use function_of };
+ghost { from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌ };
+ghost { from Rattle.codegen.specs.Crate use as_static, as_type, code_of, function_entry, selected };
+ghost { from Rattle.mir.specs.Items use function_of, type_definition_of };
+ghost { from Rattle.wasm_build.specs use AllInCrates, EmptyTypesValid };
 ghost { from RattleGuarantees.Crates use all_code, with_id };
-ghost { from RattleLanguage.Syntax use Function };
+ghost { from RattleLanguage.Syntax use Function, TypeDefinition, TypeId };
 ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleWasmRefinement.Lowering use SpecEntry as MirSpecEntry, in_ids, is_empty_type_def };
 ghost { from RattleWasmRefinement.Platform use wasm_runtime_config };
 ghost { from RattleWasmRefinement.Program use WasmIsBuiltFrom };
+ghost { from native.List use get_elem?, length };
+ghost { from std.Bool use true };
 ghost { from std.List use map };
-ghost { from std.Option use some };
+ghost { from std.Option use none, some };
 
 use base::ItemId;
 use codegen::{Named, Unit};
 use limits::CompilationConfig;
-use mir::{Declaration, PackedDeclaration, PackedFunction};
+use mir::{
+    Body, Declaration, Entry, FunctionRef, PackedDeclaration, PackedFunction, Statement,
+    TypeDefinition,
+};
 pub use wasm_lower::{EncodeError, LowerError};
-use wasm_lower::compile_function;
+use wasm_lower::{
+    NormTy, SpecEntry, compile_program, lookup_spec_rt, resolve_generic_args_rt,
+    resolve_generics_rt,
+};
+
+const MAX_SPECS: usize = 4096;
 
 #[derive(Clone, Copy)]
 pub struct Program<'a> {
@@ -49,40 +63,245 @@ fn check_declarations(items: &[Named<PackedDeclaration>]) -> Result<(), LowerErr
     Ok(())
 }
 
+fn check_no_statics(crates: &[Unit]) -> Result<(), LowerError>
+    ensures { IfOk result λ _. (all_code (map code_of crates.now)).statics ≡ [] }
+{
+    for unit in crates {
+        check_declarations(unit.declarations())?;
+    }
+    Ok(())
+}
+
 // Linking uses the first matching id in crate order. The tail represents later crates.
-fn lookup(items: &[Named<PackedFunction>], main: ItemId) -> Option<&PackedFunction>
+fn lookup(items: &[Named<PackedFunction>], target: ItemId) -> Option<&PackedFunction>
     ensures {
         (tail : List (ℕ × Function)) →
-          with_id (map function_entry items.now ++ tail) main ≡
+          with_id (map function_entry items.now ++ tail) target ≡
             elim result [
               Some f ↦ some (function_of f.now)
-            | None ↦ with_id tail main
+            | None ↦ with_id tail target
             ]
     }
 {
     for item in items {
-        if item.id().to_bits() == main.to_bits() {
+        if item.id().to_bits() == target.to_bits() {
             return Some(item.item());
         }
     }
     None
 }
 
-fn entry(crates: &[Unit], main: ItemId) -> Result<&PackedFunction, LowerError>
+fn find_function(crates: &[Unit], target: ItemId) -> Option<&PackedFunction>
     ensures {
-        IfOk result λ f.
-            let linked = all_code (map code_of crates.now) in
-            (linked.statics ≡ []) × (with_id linked.functions main ≡ some (function_of f.now))
+        with_id (all_code (map code_of crates.now)).functions target ≡
+          elim result [
+            Some f ↦ some (function_of f.now)
+          | None ↦ none
+          ]
     }
 {
-    let mut found = None;
     for unit in crates {
-        check_declarations(unit.declarations())?;
-        if found.is_none() {
-            found = lookup(unit.functions(), main);
+        if let Some(found) = lookup(unit.functions(), target) {
+            return Some(found);
         }
     }
-    found.ok_or(LowerError::MissingMain)
+    None
+}
+
+fn intern_spec<'a>(
+    crates: &'a [Unit],
+    callee_id: ItemId,
+    generic_args: Vec<NormTy>,
+    specs: &mut Vec<SpecEntry<'a>>,
+) -> Result<(), LowerError>
+    requires {
+        AllInCrates (map code_of crates.now) specs.old
+        × (0 < length specs.old)
+        × (length specs.old ≤ types.MAX_SPECS)
+    }
+    ensures {
+        AllInCrates (map code_of crates.now) specs.new
+        × (0 < length specs.new)
+        × (length specs.new ≤ types.MAX_SPECS)
+        × (get_elem? specs.new 0 ≡ get_elem? specs.old 0)
+    }
+{
+    if lookup_spec_rt(specs.as_slice(), callee_id, generic_args.as_slice()).is_some() {
+        return Ok(());
+    }
+    if specs.len() >= MAX_SPECS {
+        return Err(LowerError::TooManyFunctions);
+    }
+    let Some(callee_fn) = find_function(crates, callee_id) else {
+        return Err(LowerError::MissingFunction);
+    };
+    specs.push(SpecEntry::new(callee_id, generic_args, callee_fn));
+    Ok(())
+}
+
+fn collect_stmt<'a>(
+    crates: &'a [Unit],
+    env: &[NormTy],
+    s: Statement<'_>,
+    specs: &mut Vec<SpecEntry<'a>>,
+) -> Result<(), LowerError>
+    requires {
+        AllInCrates (map code_of crates.now) specs.old
+        × (0 < length specs.old)
+        × (length specs.old ≤ types.MAX_SPECS)
+    }
+    ensures {
+        AllInCrates (map code_of crates.now) specs.new
+        × (0 < length specs.new)
+        × (length specs.new ≤ types.MAX_SPECS)
+        × (get_elem? specs.new 0 ≡ get_elem? specs.old 0)
+    }
+{
+    match s {
+        Statement::Call(_, callee, _) => match callee {
+            FunctionRef::Function(callee_id, gargs) => {
+                if let Some(rgargs) = resolve_generic_args_rt(env, gargs) {
+                    intern_spec(crates, callee_id, rgargs, specs)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        },
+        Statement::Cond(_, thn, els) => {
+            collect_body(crates, env, thn, specs)?;
+            collect_body(crates, env, els, specs)
+        }
+        Statement::Block(inner) | Statement::Loop(inner) => collect_body(crates, env, inner, specs),
+        _ => Ok(()),
+    }
+}
+
+fn collect_body<'a>(
+    crates: &'a [Unit],
+    env: &[NormTy],
+    mut body: Body<'_>,
+    specs: &mut Vec<SpecEntry<'a>>,
+) -> Result<(), LowerError>
+    requires {
+        AllInCrates (map code_of crates.now) specs.old
+        × (0 < length specs.old)
+        × (length specs.old ≤ types.MAX_SPECS)
+    }
+    ensures {
+        AllInCrates (map code_of crates.now) specs.new
+        × (0 < length specs.new)
+        × (length specs.new ≤ types.MAX_SPECS)
+        × (get_elem? specs.new 0 ≡ get_elem? specs.old 0)
+    }
+{
+    match body.next() {
+        None => Ok(()),
+        Some(first) => {
+            collect_stmt(crates, env, first, specs)?;
+            collect_body(crates, env, body, specs)
+        }
+    }
+}
+
+// Interns `(id, normalized_generic_args)` entries in BFS order starting from `(main, [])`,
+// recording each entry before inspecting its body so direct and mutual recursion terminate.
+fn collect_specs<'a>(crates: &'a [Unit], main: ItemId) -> Result<Vec<SpecEntry<'a>>, LowerError>
+    ensures {
+        IfOk result λ specs.
+            (0 < length specs)
+            × ((e0 : MirSpecEntry) → get_elem? specs 0 ≡ some e0
+                → (e0.id ≡ main) × (e0.generic_args ≡ []))
+            × AllInCrates (map code_of crates.now) specs
+    }
+{
+    let Some(main_fn) = find_function(crates, main) else {
+        return Err(LowerError::MissingMain);
+    };
+    let mut specs: Vec<SpecEntry<'a>> = Vec::new();
+    specs.push(SpecEntry::new(main, Vec::new(), main_fn));
+    let mut cursor: usize = 0;
+    while cursor < specs.len() {
+        let Some(entry) = specs.get(cursor) else {
+            break;
+        };
+        let f = entry.func().get();
+        if !matches!(&f.entry, Entry::Start) {
+            return Err(LowerError::UnsupportedSignature);
+        }
+        let Some(env) = resolve_generics_rt(&f.generics, entry.generic_args()) else {
+            return Err(LowerError::UnsupportedGenerics);
+        };
+        let body = f.body;
+        collect_body(crates, env.as_slice(), body, &mut specs)?;
+        cursor += 1;
+    }
+    Ok(specs)
+}
+
+fn is_empty_type_def_rt(td: &TypeDefinition<'_>) -> bool
+    ensures { result ≡ is_empty_type_def (type_definition_of td.now) }
+{
+    td.generics.parameter_count == 0
+        && td.generics.terms.len() == 0
+        && td.variants.len() == 0
+        && td.repr.orders.len() == 0
+        && td.repr.discriminants.len() == 0
+        && td.repr.tag.is_none()
+        && td.repr.align == 1
+        && td.repr.valid.is_none()
+}
+
+fn lookup_type_empty(items: &[Named<PackedDeclaration>], target: ItemId) -> Option<bool>
+    ensures {
+        (tail : List (ℕ × TypeDefinition)) →
+          elim result [
+            Some ok ↦
+              (td : TypeDefinition) × (with_id (selected as_type items.now ++ tail) target ≡ some td)
+              × (is_empty_type_def td ≡ ok)
+          | None ↦
+              with_id (selected as_type items.now ++ tail) target ≡ with_id tail target
+          ]
+    }
+{
+    for item in items {
+        if let Declaration::Type(td) = item.item().get() {
+            if item.id().to_bits() == target.to_bits() {
+                return Some(is_empty_type_def_rt(&td));
+            }
+        }
+    }
+    None
+}
+
+fn is_declared_empty_type(crates: &[Unit], target: ItemId) -> bool
+    ensures {
+        result ≡ true
+        → (td : TypeDefinition) × (with_id (all_code (map code_of crates.now)).types target ≡ some td)
+          × (is_empty_type_def td ≡ true)
+    }
+{
+    for unit in crates {
+        if let Some(ok) = lookup_type_empty(unit.declarations(), target) {
+            return ok;
+        }
+    }
+    false
+}
+
+fn collect_empty_types(crates: &[Unit]) -> Vec<ItemId>
+    ensures { EmptyTypesValid (map code_of crates.now) result }
+{
+    let mut out: Vec<ItemId> = Vec::new();
+    for unit in crates {
+        for item in unit.declarations() {
+            if matches!(item.item().get(), Declaration::Type(_))
+                && is_declared_empty_type(crates, item.id())
+            {
+                out.push(item.id());
+            }
+        }
+    }
+    out
 }
 
 /// Build only from the verdict's ordered units. The caller supplies no substitute body.
@@ -96,8 +315,10 @@ where
                 (map code_of program.crates.now) program.main built.bytes
     }
 {
-    let main = entry(program.crates, program.main)?;
-    let bytes = compile_function(main.get())?;
+    check_no_statics(program.crates)?;
+    let empty_types = collect_empty_types(program.crates);
+    let specs = collect_specs(program.crates, program.main)?;
+    let bytes = compile_program(empty_types.as_slice(), specs.as_slice())?;
     Ok(WasmBuilt { bytes })
 }
 

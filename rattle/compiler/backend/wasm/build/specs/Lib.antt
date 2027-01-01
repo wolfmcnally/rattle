@@ -1,9 +1,30 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Whole-program Wasm32 build specification re-exports.
+-- Whole-program Wasm32 build specification re-exports and specialization-table predicate.
+
+from Prim.Native.Nat use ℕ
+from RattleGuarantees.Crates use CrateCode, all_code, with_id
+from RattleLanguage.Syntax use TypeDefinition, TypeId
+from RattleWasmRefinement.Lowering use SpecEntry, in_ids, is_empty_type_def
+from native.List use get_elem?
+from std.Bool use true
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
 
 pub from RattleWasmRefinement.Claim use WasmMeetsClaim, wasm_meets_of_compiled
 pub from RattleWasmRefinement.Executable use WasmIsCompiledFrom
 pub from RattleWasmRefinement.Platform use bare_wasm_calls, bare_wasm_loader, wasm_runtime_config
 pub from RattleWasmRefinement.Program use
     WasmIsBuiltFrom, mk_wasm_is_built_from, wasm_meets_any_claim, wasm_program_of
+
+abbrev pub AllInCrates : List CrateCode → List SpecEntry → Type 0
+AllInCrates crates specs =
+    (i : ℕ) (e : SpecEntry) → get_elem? specs i ≡ some e
+    → with_id (all_code crates).functions e.id ≡ some e.func
+
+abbrev pub EmptyTypesValid : List CrateCode → List TypeId → Type 0
+EmptyTypesValid crates ids =
+    (id : TypeId) → in_ids ids id ≡ true
+    → (td : TypeDefinition) × (with_id (all_code crates).types id ≡ some td)
+      × (is_empty_type_def td ≡ true)

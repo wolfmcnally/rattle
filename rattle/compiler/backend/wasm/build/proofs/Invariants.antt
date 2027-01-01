@@ -3,14 +3,17 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ
-from Rattle.codegen.specs.Crate use as_static, code_of, function_entry, selected
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.codegen.specs.Crate use as_static, as_type, code_of, function_entry, selected
 from Rattle.mir.specs.Items use function_of
 use Rattle.wasm_build.crate.given {𝓁} as goal
+from Rattle.wasm_build.specs use AllInCrates, EmptyTypesValid
 from RattleGuarantees.Crates use all_code, with_id
-from RattleLanguage.Syntax use Function
+from RattleLanguage.Syntax use Function, TypeDefinition
+from RattleWasmRefinement.Lowering use SpecEntry
+from native.List use get_elem?, length
 from std.List use List, [], map, ◌++◌
-from std.Option use none as None, some as Some
+from std.Option use some
 from std.Path use ◌≡◌
 
 abbrev pub check_declarations : goal.check_declarations-given
@@ -18,21 +21,53 @@ check_declarations = record {
   loop-item = λ now. selected as_static now.item-iterator ≡ selected as_static now.items.now;
 }
 
+abbrev pub check_no_statics : goal.check_no_statics-given
+check_no_statics = record {
+  loop-unit = λ now.
+      (all_code (map code_of now.unit-iterator)).statics
+      ≡ (all_code (map code_of now.crates.now)).statics;
+}
+
 abbrev pub lookup : goal.lookup-given
 lookup = record {
   loop-item = λ now. (tail : List (ℕ × Function)) →
-      with_id (map function_entry now.item-iterator ++ tail) now.main
-      ≡ with_id (map function_entry now.items.now ++ tail) now.main;
+      with_id (map function_entry now.item-iterator ++ tail) now.target
+      ≡ with_id (map function_entry now.items.now ++ tail) now.target;
 }
 
-abbrev pub entry : goal.entry-given
-entry = record {
+abbrev pub find_function : goal.find_function-given
+find_function = record {
   loop-unit = λ now.
-      let rest = all_code (map code_of now.unit-iterator) in
-      let linked = all_code (map code_of now.crates.now) in
-      (linked.statics ≡ rest.statics) ×
-      (with_id linked.functions now.main ≡ elim now.found [
-        Some f ↦ Some (function_of f.now)
-      | None ↦ with_id rest.functions now.main
-      ]);
+      with_id (all_code (map code_of now.unit-iterator)).functions now.target
+      ≡ with_id (all_code (map code_of now.crates.now)).functions now.target;
+}
+
+abbrev pub collect_specs : goal.collect_specs-given
+collect_specs = record {
+  loop-cursor = λ now.
+      (0 < length now.specs)
+      × (length now.specs ≤ 4096)
+      × ((e0 : SpecEntry) → get_elem? now.specs 0 ≡ some e0
+          → (e0.id ≡ now.args.main) × (e0.generic_args ≡ []))
+      × AllInCrates (map code_of now.args.crates.now) now.specs;
+}
+
+abbrev pub lookup_type_empty : goal.lookup_type_empty-given
+lookup_type_empty = record {
+  loop-item = λ now. (tail : List (ℕ × TypeDefinition)) →
+      with_id (selected as_type now.item-iterator ++ tail) now.target
+      ≡ with_id (selected as_type now.items.now ++ tail) now.target;
+}
+
+abbrev pub is_declared_empty_type : goal.is_declared_empty_type-given
+is_declared_empty_type = record {
+  loop-unit = λ now.
+      with_id (all_code (map code_of now.unit-iterator)).types now.target
+      ≡ with_id (all_code (map code_of now.crates.now)).types now.target;
+}
+
+abbrev pub collect_empty_types : goal.collect_empty_types-given
+collect_empty_types = record {
+  loop-unit = λ now. EmptyTypesValid (map code_of now.args.crates.now) now.out;
+  loop-item = λ now. EmptyTypesValid (map code_of now.args.crates.now) now.out;
 }

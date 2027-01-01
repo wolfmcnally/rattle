@@ -3,21 +3,99 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use suc
+from Prim.Native.Nat use suc, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.wasm_binary.specs use funcbody_of, functype_of, valtype_of
 from Rattle.wasm_lower.crate.given {𝓁} use
-    bump_shift-given, check_tys-given, push_shift_zero-given
-from Rattle.wasm_lower.specs use ty_of
-from RattleLanguage.Options use all
-from RattleWasmRefinement.Lowering use is_supported_ty
+    build_program_module-given, bump_shift-given, check_norm_tys-given, check_operands-given,
+    check_resolvable_tys-given, check_specs-given, check_value_tys-given, eq_tys-given,
+    in_ids_rt-given, lookup_spec_rt-given, make_i32_params-given, push_shift_zero-given,
+    resolve_generic_args_rt-given, resolve_generics_rt-given
+from Rattle.wasm_lower.specs use generic_arg_of, operand_of, term_of, ty_of
+from RattleDenotation.Expressions use holds_of
+from RattleLanguage.Options use all, bind, is_some
+from RattleWasmModel.Syntax use vt_i32
+from RattleWasmRefinement.Lowering use
+    add_scalar_terms, eqb_tys, in_ids, indices_from, is_norm_ty, is_norm_ty_declared,
+    is_supported_operand, is_supported_spec, is_value_ty, lookup_spec, lookup_spec_from,
+    lower_spec_body, resolve_generic_args, resolve_ty, spec_func_type
+from native.List use drop, length, replicate
 from std.Bool use true
 from std.List use map, ◌++◌, ◌∷◌
+from std.Option use some
 from std.Path use ◌≡◌
 
-abbrev pub check_tys : check_tys-given
-check_tys = record {
+abbrev pub check_norm_tys : check_norm_tys-given
+check_norm_tys = record {
   loop-t = λ now.
-      all is_supported_ty (map ty_of now.t-iterator)
-      ≡ all is_supported_ty (map ty_of now.args.tys);
+      all is_norm_ty now.t-iterator
+      ≡ all is_norm_ty now.args.tys.now;
+}
+
+abbrev pub eq_tys : eq_tys-given
+eq_tys = record {
+  loop-i = λ now.
+      (now.i ≤ length now.args.xs.now)
+      × (eqb_tys (drop now.i now.args.xs.now) (drop now.i now.args.ys.now)
+         ≡ eqb_tys now.args.xs.now now.args.ys.now);
+}
+
+abbrev pub resolve_generics_rt : resolve_generics_rt-given
+resolve_generics_rt = record {
+  loop-a = λ now.
+      now.env ++ now.a-iterator ≡ now.args.args.now;
+  loop-tm = λ now.
+      add_scalar_terms (map term_of now.tm-iterator) now.env
+      ≡ add_scalar_terms (map term_of now.args.g.now.terms) now.args.args.now;
+}
+
+abbrev pub resolve_generic_args_rt : resolve_generic_args_rt-given
+resolve_generic_args_rt = record {
+  loop-ga = λ now.
+      bind (resolve_generic_args now.args.env.now (map generic_arg_of now.ga-iterator))
+        (λ tl. some (now.out ++ tl))
+      ≡ resolve_generic_args now.args.env.now (map generic_arg_of now.args.gargs);
+}
+
+abbrev pub lookup_spec_rt : lookup_spec_rt-given
+lookup_spec_rt = record {
+  loop-entry = λ now.
+      (now.idx + length now.entry-iterator ≡ length now.args.specs.now)
+      × (lookup_spec_from now.idx now.entry-iterator now.args.fid now.args.gargs.now
+         ≡ lookup_spec now.args.specs.now now.args.fid now.args.gargs.now);
+}
+
+abbrev pub check_operands : check_operands-given
+check_operands = record {
+  loop-arg = λ now.
+      all (is_supported_operand now.args.env.now now.args.n_locals) (map operand_of now.arg-iterator)
+      ≡ all (is_supported_operand now.args.env.now now.args.n_locals) (map operand_of now.args.args);
+}
+
+abbrev pub in_ids_rt : in_ids_rt-given
+in_ids_rt = record {
+  loop-x = λ now.
+      in_ids now.x-iterator now.args.id ≡ in_ids now.args.empty_types.now now.args.id;
+}
+
+abbrev pub check_resolvable_tys : check_resolvable_tys-given
+check_resolvable_tys = record {
+  loop-t = λ now.
+      all (λ ty. holds_of (resolve_ty now.args.env.now ty) (is_norm_ty_declared now.args.empty_types.now)) (map ty_of now.t-iterator)
+      ≡ all (λ ty. holds_of (resolve_ty now.args.env.now ty) (is_norm_ty_declared now.args.empty_types.now)) (map ty_of now.args.tys);
+}
+
+abbrev pub check_value_tys : check_value_tys-given
+check_value_tys = record {
+  loop-t = λ now.
+      all (λ ty. holds_of (resolve_ty now.args.env.now ty) is_value_ty) (map ty_of now.t-iterator)
+      ≡ all (λ ty. holds_of (resolve_ty now.args.env.now ty) is_value_ty) (map ty_of now.args.tys);
+}
+
+abbrev pub check_specs : check_specs-given
+check_specs = record {
+  loop-entry = λ now.
+      all (is_supported_spec now.args.empty_types.now now.args.specs.now) now.entry-iterator
+      ≡ all (is_supported_spec now.args.empty_types.now now.args.specs.now) now.args.specs.now;
 }
 
 abbrev pub bump_shift : bump_shift-given
@@ -30,4 +108,24 @@ abbrev pub push_shift_zero : push_shift_zero-given
 push_shift_zero = record {
   loop-s = λ now.
       now.out ++ map suc now.s-iterator ≡ 0 ∷ map suc now.args.shift.now;
+}
+
+abbrev pub make_i32_params : make_i32_params-given
+make_i32_params = record {
+  loop-i = λ now.
+      (now.i ≤ now.args.count)
+      × (map valtype_of now.out ++ replicate (now.args.count - now.i) vt_i32
+         ≡ replicate now.args.count vt_i32);
+}
+
+abbrev pub build_program_module : build_program_module-given
+build_program_module = record {
+  loop-entry = λ now.
+      (now.idx + length now.entry-iterator ≡ length now.args.specs.now)
+      × (map functype_of now.types ++ map spec_func_type now.entry-iterator
+         ≡ map spec_func_type now.args.specs.now)
+      × (now.funcs ++ indices_from now.idx (length now.entry-iterator)
+         ≡ indices_from 0 (length now.args.specs.now))
+      × (map funcbody_of now.codes ++ map (lower_spec_body now.args.specs.now) now.entry-iterator
+         ≡ map (lower_spec_body now.args.specs.now) now.args.specs.now);
 }
