@@ -38,9 +38,9 @@ from RattleWasmModel.Binary use Bytes, EncodesAs
 from RattleWasmModel.Semantics use IsStart, Loadable, WFrame, WLabel, WMemInBounds, WState, WStep, WVal, closed_host, expand_locals, func_body_of, func_type_of, init_frame, replace_frame, step_block, step_br_block, step_br_if_false, step_br_if_true_block, step_br_if_true_loop, step_br_loop, step_call_defined, step_call_import, step_drop, step_end_frame_inner, step_end_frame_main, step_end_label, step_extend_s, step_extend_u, step_i32_binop, step_i32_const, step_i32_div_trap, step_i32_eqz, step_i64_binop, step_i64_const, step_if, step_load8_u, step_load_i32, step_load_i32_trap, step_load_i64, step_local_get, step_local_set, step_local_tee, step_loop, step_memory_grow_fail, step_memory_grow_ok, step_memory_size, step_nop, step_numeric, step_numeric_trap, step_return_inner, step_return_main, step_select, step_stack_overflow, step_store8, step_store_i32, step_store_i32_trap, step_store_i64, step_unreachable, step_wrap, vi32, w_exited, w_overflowed, w_running, w_trapped, W32
 from RattleWasmModel.Syntax use BlockType, FuncBody, FuncType, Instr, Instrs, WasmModule, bt_empty, icons, inil, w_block, w_br, w_call, w_if, w_local_set, w_loop, w_nop, w_return, w_unreachable
 from RattleWasmModel.Validate use HasNoWritableCode
-from RattleWasmRefinement.Calls use resume
+from RattleWasmRefinement.Calls use pop_frame, resume
 from RattleWasmRefinement.Executable use WasmIsCompiledFrom
-from RattleWasmRefinement.Lowering use CtrlFrame, LocalsRel, SpecEntry, SupportedProgram, ValRel, ValsRel, all_get_elem?, all_is_some_to_mir_env, cf_block, cf_if, cf_loop, concrete_resolve, eval_stack, eval_stack_exit, eval_stack_loop_end, eval_stack_return, exit_to_block, exit_to_loop, func_body_of_lower, func_type_of_lower, has_type_resolve, has_type_u8, iappend, iappend_assoc, iappend_nil, in_ids, instantiate_resolve_generics, instr_weight, instrs_weight, is_empty_type_def, is_norm_ty, is_norm_ty_declared, is_supported_body, is_supported_operand, is_supported_rvalue, is_supported_spec, is_supported_stmt, label_of_frame, labels_of, labels_weight, labels_weight_drop, locals_rel_call_init, locals_rel_init, locals_rel_update, lookup_spec, lookup_spec_some, loop_unfold_stack, lower_body, lower_operand, lower_operand_ok, lower_operands, lower_operands_ok, lower_program_has_main, lower_program_module, lower_program_valid, lower_rvalue, lower_rvalue_ok, lower_spec_body, mir_depth, pure_instr_weight, pure_step_det, resolve_generic_args, resolve_generic_args_ok, resolve_generics, resolve_generics_norm, resolve_ty, resolve_ty_norm, run_pure, shift_of, spec_func_type, stack_supported, stack_tail, state_measure, step_pure_instr, to_concrete, to_mir_env, val_rel_bool, val_rel_u8, vals_rel_len
+from RattleWasmRefinement.Lowering use CtrlFrame, LocalsRel, SpecEntry, SupportedProgram, ValRel, ValsRel, all_get_elem?, all_is_some_to_mir_env, all_result_ty_norm, cf_block, cf_if, cf_loop, concrete_resolve, eval_stack, eval_stack_exit, eval_stack_loop_end, eval_stack_return, exit_to_block, exit_to_loop, func_body_of_lower, func_type_of_lower, has_type_resolve, has_type_u8, iappend, iappend_assoc, iappend_nil, in_ids, instantiate_resolve_generics, instr_weight, instrs_weight, is_empty_type_def, is_norm_ty, is_norm_ty_declared, is_result_ty, is_result_ty_declared, is_supported_body, is_supported_operand, is_supported_rvalue, is_supported_spec, is_supported_stmt, label_of_frame, labels_of, labels_weight, labels_weight_drop, locals_rel_call_init, locals_rel_init, locals_rel_update, lookup_spec, lookup_spec_some, loop_unfold_stack, lower_body, lower_operand, lower_operand_ok, lower_operands, lower_operands_ok, lower_program_has_main, lower_program_module, lower_program_valid, lower_rvalue, lower_rvalue_ok, lower_spec_body, mir_depth, pure_instr_weight, pure_step_det, resolve_generic_args, resolve_generic_args_ok, resolve_generics, resolve_generics_norm, resolve_ty, resolve_ty_norm, run_pure, shift_of, spec_func_type, stack_supported, stack_tail, state_measure, step_pure_instr, to_concrete, to_mir_env, val_rel_bool, val_rel_u8, vals_rel_len
 from RattleWasmRefinement.Program use WasmIsBuiltFrom, mk_wasm_is_built_from, wasm_program_of
 from RattleWasmRefinement.Simulation use CleanPlus, CleanStep, CleanSteps, WasmSim, clean_plus_to_steps, clean_steps_to_mir, clean_thread0, cp_cons, cp_one, wasm_sim_to_runs_as
 from native.Bool use eqb
@@ -797,6 +797,111 @@ clean_abort_user {program} callers =
     cp_one s1
 
 -- =============================================================================
+-- 2b. Direct call-boundary & inner-return progress (integrating `Calls.pop_frame`)
+-- =============================================================================
+
+-- Shared callee-frame local relation for a lowered specialization entry.
+callee_frame_locals_rel :
+    {specs : List SpecEntry} {callee_idx : ℕ} {callee_entry : SpecEntry}
+    {arg_vals : List Value} {arg_wvals : List WVal}
+    → length arg_vals ≡ length callee_entry.func.parameters
+    → ValsRel arg_vals arg_wvals
+    → let callee_fr = init_frame callee_idx (spec_func_type callee_entry) (lower_spec_body specs callee_entry) arg_wvals in
+      LocalsRel (length (local_types callee_entry.func)) (get_elem? arg_vals) callee_fr.locals
+callee_frame_locals_rel {specs} {callee_idx} {callee_entry} {arg_vals} {arg_wvals} len_a vrel =
+    let callee_fr = init_frame callee_idx (spec_func_type callee_entry) (lower_spec_body specs callee_entry) arg_wvals in
+    let callee_locs_eq : callee_fr.locals ≡ arg_wvals ++ native.List.replicate (length callee_entry.func.variables) (vi32 0) =
+      ap (λ tail0. arg_wvals ++ tail0) (append-nil _) in
+    let callee_n_eq : length arg_vals + length callee_entry.func.variables ≡ length (local_types callee_entry.func) =
+      ap (λ x. x + length callee_entry.func.variables) len_a
+      ∙ sym (length-append callee_entry.func.parameters callee_entry.func.variables) in
+    subst (λ n. LocalsRel n (get_elem? arg_vals) callee_fr.locals) callee_n_eq
+      (subst (LocalsRel (length arg_vals + length callee_entry.func.variables) (get_elem? arg_vals))
+        (sym callee_locs_eq)
+        (locals_rel_call_init {n_vars = length callee_entry.func.variables} {vs = arg_vals} {wvs = arg_wvals} vrel))
+
+-- Non-overflow call-boundary progress: from any running Wasm state poised at `w_call callee_idx`
+-- with related argument words on the operand stack, `step_call_defined` constructs a genuine
+-- non-overflow transition into the specialized callee frame (independent of any incoming `WStep`),
+-- ruling out overflow-only vacuity at call boundaries.
+pub call_boundary_progress :
+    {specs : List SpecEntry} {w : WState closed_host} {fr : WFrame} {rest : List WFrame}
+    {callee_idx : ℕ} {callee_entry : SpecEntry}
+    {arg_vals : List Value} {arg_wvals : List WVal} {code' : Instrs}
+    → get_elem? specs callee_idx ≡ some callee_entry
+    → length arg_vals ≡ length callee_entry.func.parameters
+    → ValsRel arg_vals arg_wvals
+    → w.status ≡ w_running
+    → w.frames ≡ fr ∷ rest
+    → fr.code ≡ icons (w_call callee_idx) code'
+    → fr.stack ≡ reverse arg_wvals
+    → let ft = spec_func_type callee_entry in
+      let fb = lower_spec_body specs callee_entry in
+      let callee_fr = init_frame callee_idx ft fb arg_wvals in
+      let saved_fr = record fr { stack = []; code = code' } in
+      WStep (lower_program_module specs) closed_host w
+        (record w { frames = callee_fr ∷ saved_fr ∷ rest })
+      × (callee_fr.ret_arity ≡ 1)
+      × LocalsRel (length (local_types callee_entry.func)) (get_elem? arg_vals) callee_fr.locals
+call_boundary_progress {specs} {w} {fr} {rest} {callee_idx} {callee_entry} {arg_vals} {arg_wvals} {code'}
+    chit len_a vrel st_r frs fcode stk_eq =
+    let m = lower_program_module specs in
+    let ft = spec_func_type callee_entry in
+    let fb = lower_spec_body specs callee_entry in
+    let ft_at : func_type_of m callee_idx ≡ some ft = func_type_of_lower specs callee_idx callee_entry chit in
+    let fb_at : func_body_of m callee_idx ≡ some fb = func_body_of_lower specs callee_idx callee_entry chit in
+    let len_ft : length ft.params ≡ length (reverse arg_wvals) =
+      length-replicate (length callee_entry.func.parameters) RattleWasmModel.Syntax.vt_i32
+      ∙ sym len_a
+      ∙ sym (vals_rel_len {vs = arg_vals} {wvs = arg_wvals} vrel)
+      ∙ sym (length-reverse arg_wvals) in
+    let enough : length ft.params ≤ length fr.stack =
+      omega (len_ft, ap length stk_eq) in
+    let take_eq : reverse (take (length ft.params) fr.stack) ≡ arg_wvals =
+      rw (stk_eq, len_ft, take-length (reverse arg_wvals), reverse-reverse arg_wvals) refl in
+    let drop_eq : drop (length ft.params) fr.stack ≡ [] =
+      rw (stk_eq, len_ft, drop-length (reverse arg_wvals)) refl in
+    let raw_step : WStep m closed_host w _ =
+      step_call_defined {st = w} {fr = fr} {rest = rest}
+        {callee = callee_idx} {ft = ft} {fb = fb} {code' = code'} st_r frs fcode ft_at fb_at enough in
+    let step_ok : WStep m closed_host w
+        (record w { frames = init_frame callee_idx ft fb arg_wvals ∷ record fr { stack = []; code = code' } ∷ rest }) =
+      subst (λ ws. WStep m closed_host w
+        (record w { frames = init_frame callee_idx ft fb ws ∷ record fr { stack = []; code = code' } ∷ rest }))
+        take_eq
+        (subst (λ ds. WStep m closed_host w
+          (record w { frames = init_frame callee_idx ft fb (reverse (take (length ft.params) fr.stack)) ∷ record fr { stack = ds; code = code' } ∷ rest }))
+          drop_eq raw_step) in
+    (step_ok, refl, callee_frame_locals_rel {specs = specs} {callee_idx = callee_idx} {callee_entry = callee_entry} len_a vrel)
+
+-- Shared one-word return equality consumed by both inner-return simulation and `Calls.pop_frame`.
+pub return_inner_is_resume :
+    {w : WState closed_host} {fr saved : WFrame} {outer_w : List WFrame} {wv : WVal}
+    → fr.ret_arity ≡ 1
+    → fr.stack ≡ [ wv ]
+    → record w { frames = record saved { stack = take fr.ret_arity fr.stack ++ saved.stack } ∷ outer_w }
+      ≡ resume w saved outer_w wv
+return_inner_is_resume {fr} {wv} ra1 stk_eq =
+    let take_eq : take fr.ret_arity fr.stack ≡ [ wv ] = rw (ra1, stk_eq) refl in
+    rw take_eq refl
+
+-- Inner return-boundary progress: delegates directly to `Calls.pop_frame` to construct a
+-- concrete inner-return `WStep` into `Calls.resume w saved outer_w wv` from any related
+-- returning inner frame (independent of any incoming `WStep`).
+pub return_boundary_progress :
+    {specs : List SpecEntry} {w : WState closed_host} {fr saved : WFrame}
+    {outer_w : List WFrame} {wv : WVal} {code' : Instrs}
+    → w.status ≡ w_running
+    → w.frames ≡ fr ∷ saved ∷ outer_w
+    → fr.ret_arity ≡ 1
+    → fr.stack ≡ [ wv ]
+    → fr.code ≡ icons w_return code'
+    → WStep (lower_program_module specs) closed_host w (resume w saved outer_w wv)
+return_boundary_progress {specs} {w} {fr} {saved} {outer_w} {wv} {code'} st_r frs ra1 stk_eq fcode =
+    pop_frame {m = lower_program_module specs} w fr saved outer_w wv [] st_r frs ra1 stk_eq
+      (inl (code', fcode))
+
+-- =============================================================================
 -- 3. Whole-program multi-function simulation (`WasmSim`)
 -- =============================================================================
 
@@ -832,7 +937,8 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
         × (is_supported_body specs env (length (local_types e.func)) 0 e.func.body ≡ true)
   spec_info i e hit =
       let sp : is_supported_spec sup.empty_types specs e ≡ true = all_get_elem? (is_supported_spec sup.empty_types specs) specs i e sup.all_supported hit in
-      let h_args : all is_norm_ty e.generic_args ≡ true = grind_qf only sp in
+      let h_rargs : all (is_result_ty sup.empty_types) e.generic_args ≡ true = grind_qf only sp in
+      let h_args : all is_norm_ty e.generic_args ≡ true = all_result_ty_norm sup.empty_types e.generic_args h_rargs in
       go_gen (resolve_generics e.func.generics e.generic_args) refl h_args (grind_qf only sp)
     where
       go_res : (env : List Ty) → resolve_generics e.func.generics e.generic_args ≡ some env
@@ -840,7 +946,7 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
           → all is_norm_ty env ≡ true
           → all (λ ty. holds_of (resolve_ty env ty) (is_norm_ty_declared sup.empty_types)) (local_types e.func) ≡ true
           → (mr : Option Ty) → resolve_ty env e.func.result ≡ mr
-          → holds_of mr (is_norm_ty_declared sup.empty_types) ≡ true
+          → holds_of mr (is_result_ty sup.empty_types) ≡ true
           → is_supported_body specs env (length (local_types e.func)) 0 e.func.body ≡ true
           → (env0 : List Ty) × (ret_ty : Ty)
             × (program.functions e.id ≡ some e.func)
@@ -852,8 +958,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
             × (is_norm_ty_declared sup.empty_types ret_ty ≡ true)
             × (is_supported_body specs env0 (length (local_types e.func)) 0 e.func.body ≡ true)
       go_res _ _ _ _ _ none _ bad _ = absurd (cc only bad)
-      go_res env eq_g h_args h_norm h_locs (some ret_ty) eq_r decl_ok h_body =
-          (env, ret_ty, sup.all_in_program i e hit, h_args, eq_g, h_norm, h_locs, eq_r, decl_ok, h_body)
+      go_res env eq_g h_args h_norm h_locs (some ret_ty) eq_r res_ok h_body =
+          (env, ret_ty, sup.all_in_program i e hit, h_args, eq_g, h_norm, h_locs, eq_r,
+           is_result_ty_declared sup.empty_types ret_ty res_ok, h_body)
 
       go_gen : (mg : Option (List Ty)) → resolve_generics e.func.generics e.generic_args ≡ mg
           → all is_norm_ty e.generic_args ≡ true
@@ -862,7 +969,7 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
             | some env ↦
                 all (λ ty. holds_of (resolve_ty env ty) (is_norm_ty_declared sup.empty_types)) (local_types e.func)
                 && all (λ ty. holds_of (resolve_ty env ty) RattleWasmRefinement.Lowering.is_value_ty) e.func.parameters
-                && holds_of (resolve_ty env e.func.result) (is_norm_ty_declared sup.empty_types)
+                && holds_of (resolve_ty env e.func.result) (is_result_ty sup.empty_types)
                 && is_supported_body specs env (length (local_types e.func)) 0 e.func.body
             ] ≡ true
           → (env0 : List Ty) × (ret_ty : Ty)
@@ -1529,19 +1636,13 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
                       rw (stk_eq, len_ft, drop-length (reverse arg_wvals)) refl in
                     let saved_fr = record fr { stack = drop (length ft0.params) fr.stack; code = c0 } in
                     let callee_fr = init_frame cid0 ft0 fb0 (reverse (take (length ft0.params) fr.stack)) in
+                    let callee_fr_eq : callee_fr ≡ init_frame callee_idx (spec_func_type callee_entry) (lower_spec_body specs callee_entry) arg_wvals =
+                      rw (take_eq, cid_eq, ft_eq, fb_eq) refl in
                     let callee_ra1 : callee_fr.ret_arity ≡ 1 = ap (λ t. length t.results) ft_eq in
-                    let callee_locs_eq : callee_fr.locals ≡ arg_wvals ++ native.List.replicate (length callee_entry.func.variables) (vi32 0) =
-                      ap (λ as0. as0 ++ expand_locals fb0.locals) take_eq
-                      ∙ ap (λ fb. arg_wvals ++ expand_locals fb.locals) fb_eq
-                      ∙ ap (λ tail0. arg_wvals ++ tail0) (append-nil _) in
-                    let callee_n_eq : length arg_vals + length callee_entry.func.variables ≡ length (local_types callee_entry.func) =
-                      ap (λ x. x + length callee_entry.func.variables) len_a
-                      ∙ sym (length-append callee_entry.func.parameters callee_entry.func.variables) in
                     let callee_lrel : LocalsRel (length (local_types callee_entry.func)) (get_elem? arg_vals) callee_fr.locals =
-                      subst (λ n. LocalsRel n (get_elem? arg_vals) callee_fr.locals) callee_n_eq
-                        (subst (LocalsRel (length arg_vals + length callee_entry.func.variables) (get_elem? arg_vals))
-                          (sym callee_locs_eq)
-                          (locals_rel_call_init {n_vars = length callee_entry.func.variables} {vs = arg_vals} {wvs = arg_wvals} vrel)) in
+                      subst (λ cf. LocalsRel (length (local_types callee_entry.func)) (get_elem? arg_vals) cf.locals)
+                        (sym callee_fr_eq)
+                        (callee_frame_locals_rel {specs = specs} {callee_idx = callee_idx} {callee_entry = callee_entry} len_a vrel) in
                     let callee_code_eq : callee_fr.code ≡ iappend (lower_body specs cenv [] callee_entry.func.body) (stack_tail []) =
                       ap (λ fb. fb.body) fb_eq
                       ∙ ap (λ mg. iappend (lower_body specs (elim mg [ some ev ↦ ev | none ↦ [] ]) [] callee_entry.func.body) (icons w_unreachable inil)) ceq_g in
@@ -1684,9 +1785,9 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
                 λ r_eq eq_m_in.
                 let saved_eq : caller0 ≡ saved = sym (grind_qf only r_eq) in
                 let outer_eq : outer0 ≡ outer_w = sym (grind_qf only r_eq) in
-                let take_eq : take fr.ret_arity fr.stack ≡ [ wv ] = rw (ra1, stk_eq) refl in
                 let det_resume : w' ≡ resume w saved outer_w wv =
-                  det ∙ rw (saved_eq, outer_eq, take_eq) refl in
+                  det
+                  ∙ rw (saved_eq, outer_eq) (return_inner_is_resume {w = w} {fr = fr} {saved = saved} {outer_w = outer_w} {wv = wv} ra1 stk_eq) in
                 let saved' = record saved { stack = wv ∷ saved.stack } in
                 let rp_inil : run_pure saved'.locals inil saved'.stack ≡ some [ wv ] = rw s_stk refl in
                 let caller_k : Caller = λ rv.
@@ -2604,6 +2705,13 @@ specs_pos_len (_ ∷ _) _ _ = omega
 -- General whole-program compiler correctness: for ANY closed freestanding Rattle MIR
 -- program in the multi-function direct-call subset, canonical Wasm32 lowering + encoding
 -- satisfies `WasmIsCompiledFrom`.
+--
+-- Progress boundary: `WasmSim` proves backward stuttering simulation over every observed
+-- `WStep` run (ruling out stuck execution and matching returns, traps, stack overflow, and
+-- divergence). `call_boundary_progress` and `return_boundary_progress` above additionally
+-- construct concrete non-overflow `step_call_defined` and `Calls.pop_frame` transitions from
+-- every related call and inner-return boundary independently of an incoming `WStep`; general
+-- forward-progress liveness for non-call instructions remains outside `WRunsAs`.
 pub lowered_program_is_compiled :
     {config : RuntimeConfig} {program : Program} {main : FunctionId}
     {specs : List SpecEntry} {bytes : Bytes}

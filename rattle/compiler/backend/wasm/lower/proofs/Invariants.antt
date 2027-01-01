@@ -6,16 +6,16 @@ mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, ◌+◌, ◌-◌, ◌≤◌
 from Rattle.wasm_binary.specs use funcbody_of, functype_of, valtype_of
 from Rattle.wasm_lower.crate.given {𝓁} use
-    build_program_module-given, bump_shift-given, check_norm_tys-given, check_operands-given,
-    check_resolvable_tys-given, check_specs-given, check_value_tys-given, eq_tys-given,
-    in_ids_rt-given, lookup_spec_rt-given, make_i32_params-given, push_shift_zero-given,
+    build_program_module-given, bump_shift-given, check_operands-given, check_resolvable_tys-given,
+    check_result_tys-given, check_specs-given, check_value_tys-given, eq_tys-given, in_ids_rt-given,
+    lookup_spec_rt-given, make_i32_params-given, push_shift_zero-given,
     resolve_generic_args_rt-given, resolve_generics_rt-given
 from Rattle.wasm_lower.specs use generic_arg_of, operand_of, term_of, ty_of
 from RattleDenotation.Expressions use holds_of
 from RattleLanguage.Options use all, bind, is_some
 from RattleWasmModel.Syntax use vt_i32
 from RattleWasmRefinement.Lowering use
-    add_scalar_terms, eqb_tys, in_ids, indices_from, is_norm_ty, is_norm_ty_declared,
+    add_scalar_terms, eqb_tys, in_ids, indices_from, is_norm_ty_declared, is_result_ty,
     is_supported_operand, is_supported_spec, is_value_ty, lookup_spec, lookup_spec_from,
     lower_spec_body, resolve_generic_args, resolve_ty, spec_func_type
 from native.List use drop, length, replicate
@@ -24,11 +24,11 @@ from std.List use map, ◌++◌, ◌∷◌
 from std.Option use some
 from std.Path use ◌≡◌
 
-abbrev pub check_norm_tys : check_norm_tys-given
-check_norm_tys = record {
+abbrev pub check_result_tys : check_result_tys-given
+check_result_tys = record {
   loop-t = λ now.
-      all is_norm_ty now.t-iterator
-      ≡ all is_norm_ty now.args.tys.now;
+      all (is_result_ty now.args.empty_types.now) now.t-iterator
+      ≡ all (is_result_ty now.args.empty_types.now) now.args.tys.now;
 }
 
 abbrev pub eq_tys : eq_tys-given

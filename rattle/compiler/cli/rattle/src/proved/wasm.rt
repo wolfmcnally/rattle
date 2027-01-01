@@ -100,8 +100,10 @@ where
 
 /// Unified scalar build attempt for explicitly unverified (`--unproved`) freestanding browser
 /// builds. Uses the exact same `wasm_build::build_checked` lowering and encoding path as verified
-/// builds, returning `Ok(None)` only for unsupported-subset errors while propagating lowering
-/// limits and encoding errors.
+/// builds, returning `Ok(None)` for unsupported-subset errors — including the proved specialization
+/// table cap (`TooManyFunctions`, 4096 entries) — while propagating encoding and structural lowering
+/// errors (`TooManyLocals`, `NestingTooDeep`, `Encode`). Verified builds (`build_wasm`) fail closed
+/// on every `LowerError`.
 #[never_panics]
 pub fn try_build_proved(
     arguments: &Arguments<'_>,

@@ -25,7 +25,7 @@ ghost { from RattleWasmRefinement.Executable use WasmIsCompiledFrom };
 ghost { use RattleWasmRefinement.Lowering as WasmLower };
 ghost {
     from RattleWasmRefinement.Lowering use
-        eqb_ty, eqb_tys, iappend, in_ids, is_empty_type_def, is_norm_ty, is_norm_ty_declared,
+        eqb_ty, eqb_tys, iappend, in_ids, is_empty_type_def, is_norm_ty_declared, is_result_ty,
         is_supported_body, is_supported_cast, is_supported_const, is_supported_operand,
         is_supported_rvalue, is_supported_spec, is_supported_stmt, is_supported_trunc_cast,
         is_value_ty, lookup_spec, lower_body, lower_operand, lower_operands, lower_program_module,
@@ -152,31 +152,6 @@ impl<'a> SpecEntry<'a> {
     {
         self.func
     }
-}
-
-fn check_norm_ty(ty: NormTy) -> bool
-    ensures { result ≡ is_norm_ty ty }
-{
-    match ty {
-        NormTy::Unit
-        | NormTy::Bool
-        | NormTy::U8
-        | NormTy::U32
-        | NormTy::RawPointer
-        | NormTy::NonNull
-        | NormTy::Named(_) => true,
-    }
-}
-
-fn check_norm_tys(tys: &[NormTy]) -> bool
-    ensures { result ≡ all is_norm_ty tys.now }
-{
-    for &t in tys {
-        if !check_norm_ty(t) {
-            return false;
-        }
-    }
-    true
 }
 
 fn check_value_ty(ty: NormTy) -> bool
@@ -372,6 +347,7 @@ fn check_cast(from_ty: NormTy, to_ty: NormTy) -> bool
 {
     match (from_ty, to_ty) {
         (NormTy::U8, NormTy::U32)
+        | (NormTy::U32, NormTy::U8)
         | (NormTy::U8, NormTy::U8)
         | (NormTy::U32, NormTy::U32)
         | (NormTy::Bool, NormTy::U8)
@@ -630,6 +606,27 @@ fn in_ids_rt(empty_types: &[ItemId], id: ItemId) -> bool
     false
 }
 
+fn check_result_ty(empty_types: &[ItemId], ty: NormTy) -> bool
+    ensures { result ≡ is_result_ty empty_types.now ty }
+{
+    match ty {
+        NormTy::Unit | NormTy::Bool | NormTy::U8 | NormTy::U32 => true,
+        NormTy::Named(id) => in_ids_rt(empty_types, id),
+        _ => false,
+    }
+}
+
+fn check_result_tys(empty_types: &[ItemId], tys: &[NormTy]) -> bool
+    ensures { result ≡ all (is_result_ty empty_types.now) tys.now }
+{
+    for &t in tys {
+        if !check_result_ty(empty_types, t) {
+            return false;
+        }
+    }
+    true
+}
+
 fn check_norm_ty_declared(empty_types: &[ItemId], ty: NormTy) -> bool
     ensures { result ≡ is_norm_ty_declared empty_types.now ty }
 {
@@ -678,7 +675,7 @@ fn check_value_tys(env: &[NormTy], tys: mir::List<'_, Ty>) -> bool
 fn check_spec(empty_types: &[ItemId], specs: &[SpecEntry<'_>], entry: &SpecEntry<'_>) -> Result<(), LowerError>
     ensures { IfOk result λ _. is_supported_spec empty_types.now specs.now entry.now ≡ true }
 {
-    if !check_norm_tys(entry.generic_args()) {
+    if !check_result_tys(empty_types, entry.generic_args()) {
         return Err(LowerError::UnsupportedGenerics);
     }
     let f = entry.func().get();
@@ -694,7 +691,7 @@ fn check_spec(empty_types: &[ItemId], specs: &[SpecEntry<'_>], entry: &SpecEntry
     let Some(rres) = resolve_ty_rt(env.as_slice(), f.result) else {
         return Err(LowerError::UnsupportedSignature);
     };
-    if !check_norm_ty_declared(empty_types, rres) {
+    if !check_result_ty(empty_types, rres) {
         return Err(LowerError::UnsupportedSignature);
     }
     if !check_resolvable_tys(empty_types, env.as_slice(), f.parameters.clone())

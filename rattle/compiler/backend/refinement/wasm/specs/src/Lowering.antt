@@ -143,6 +143,43 @@ abbrev pub is_norm_ty_declared : List TypeId → Ty → Bool
 is_norm_ty_declared empty_types (Ty.named id) = in_ids empty_types id
 is_norm_ty_declared _ _ = true
 
+-- Callee result and generic specialization key domain: scalar value types plus declared
+-- zero-variant empty types (e.g. `!` for `core::process::abort() -> !`). Excludes raw pointers,
+-- `NonNull`, and undeclared named types.
+abbrev pub is_result_ty : List TypeId → Ty → Bool
+is_result_ty _ Ty.unit = true
+is_result_ty _ Ty.bool = true
+is_result_ty _ (Ty.int u8) = true
+is_result_ty _ (Ty.int u32) = true
+is_result_ty empty_types (Ty.named id) = in_ids empty_types id
+is_result_ty _ _ = false
+
+pub is_result_ty_norm : (empty_types : List TypeId) (ty : Ty)
+    → is_result_ty empty_types ty ≡ true → is_norm_ty ty ≡ true
+is_result_ty_norm _ Ty.unit _ = refl
+is_result_ty_norm _ Ty.bool _ = refl
+is_result_ty_norm _ (Ty.int u8) _ = refl
+is_result_ty_norm _ (Ty.int u32) _ = refl
+is_result_ty_norm _ (Ty.named _) _ = refl
+is_result_ty_norm _ _ bad = absurd (cc only bad)
+
+pub is_result_ty_declared : (empty_types : List TypeId) (ty : Ty)
+    → is_result_ty empty_types ty ≡ true → is_norm_ty_declared empty_types ty ≡ true
+is_result_ty_declared _ Ty.unit _ = refl
+is_result_ty_declared _ Ty.bool _ = refl
+is_result_ty_declared _ (Ty.int u8) _ = refl
+is_result_ty_declared _ (Ty.int u32) _ = refl
+is_result_ty_declared _ (Ty.named _) h = h
+is_result_ty_declared _ _ bad = absurd (cc only bad)
+
+pub all_result_ty_norm : (empty_types : List TypeId) (tys : List Ty)
+    → all (is_result_ty empty_types) tys ≡ true → all is_norm_ty tys ≡ true
+all_result_ty_norm _ [] _ = refl
+all_result_ty_norm empty_types (t ∷ ts) h =
+    let ht = is_result_ty_norm empty_types t (grind_qf only h) in
+    let hts = all_result_ty_norm empty_types ts (grind_qf only h) in
+    grind_qf only (ht, hts)
+
 -- Resolve a MIR type against a normalized generic environment on wasm32.
 abbrev pub resolve_ty : List Ty → Ty → Option Ty
 resolve_ty _ Ty.unit = some Ty.unit
@@ -615,6 +652,7 @@ bool_binop_instr _ = none
 
 abbrev pub is_supported_cast : Ty → Ty → Bool
 is_supported_cast (Ty.int u8) (Ty.int u32) = true
+is_supported_cast (Ty.int u32) (Ty.int u8) = true
 is_supported_cast (Ty.int u8) (Ty.int u8) = true
 is_supported_cast (Ty.int u32) (Ty.int u32) = true
 is_supported_cast Ty.bool (Ty.int u8) = true
@@ -782,13 +820,13 @@ abbrev mutual
 
 abbrev pub is_supported_spec : List TypeId → List SpecEntry → SpecEntry → Bool
 is_supported_spec empty_types specs e =
-    all is_norm_ty e.generic_args
+    all (is_result_ty empty_types) e.generic_args
     && elim (resolve_generics e.func.generics e.generic_args) [
       none ↦ false
     | some env ↦
         all (λ ty. holds_of (resolve_ty env ty) (is_norm_ty_declared empty_types)) (local_types e.func)
         && all (λ ty. holds_of (resolve_ty env ty) is_value_ty) e.func.parameters
-        && holds_of (resolve_ty env e.func.result) (is_norm_ty_declared empty_types)
+        && holds_of (resolve_ty env e.func.result) (is_result_ty empty_types)
         && is_supported_body specs env (length (local_types e.func)) 0 e.func.body
     ]
 
@@ -2296,6 +2334,13 @@ cast_resolved_ok {ctx} {env} {wl} (Ty.int u8) (Ty.int u32) arg tgt henv hnorm lr
     let (_, eq_wv) = val_rel_u8 _ wv vr na eq_va in
     let v_eq : _ ≡ Value.int u32 (pos na) = grind only (cv, eq_va, ha) in
     (wv, rp, subst (λ x. ValRel x wv) (sym v_eq) (rw eq_wv (omega ha, refl)))
+cast_resolved_ok {ctx} {env} {wl} (Ty.int u32) (Ty.int u8) arg tgt henv hnorm lrel _ sup_a rd ht cv =
+    let (na, eq_va, _) = has_type_u32 {ctx = ctx} tgt ht in
+    let (wv, rp, vr) = lower_operand_ok {ctx = ctx} {env = env} {stk = []} tgt henv hnorm lrel sup_a rd in
+    let (_, eq_wv) = val_rel_u32 _ wv vr na eq_va in
+    let na_lt : na < 256 = grind only (cv, eq_va) in
+    let v_eq : _ ≡ Value.int u8 (pos na) = grind only (cv, eq_va, na_lt) in
+    (wv, rp, subst (λ x. ValRel x wv) (sym v_eq) (rw eq_wv (na_lt, refl)))
 cast_resolved_ok {ctx} {env} {wl} (Ty.int u8) (Ty.int u8) arg tgt henv hnorm lrel _ sup_a rd ht cv =
     let (na, eq_va, ha) = has_type_u8 {ctx = ctx} tgt ht in
     let (wv, rp, vr) = lower_operand_ok {ctx = ctx} {env = env} {stk = []} tgt henv hnorm lrel sup_a rd in

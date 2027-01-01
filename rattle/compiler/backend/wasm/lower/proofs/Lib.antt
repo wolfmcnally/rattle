@@ -12,7 +12,7 @@ from Rattle.wasm_lower.specs use ty_of
 from RattleLanguage.Options use all, bind
 from RattleWasmModel.Syntax use vt_i32
 from RattleWasmRefinement.Lowering use
-    SpecEntry, SupportedProgram, all_append, lower_program_module, map_append
+    SpecEntry, SupportedProgram, all_append, get_elem?_map, lower_program_module, map_append
 from RattleWasmRefinement.LoweringProof use lowered_program_is_compiled
 from native.List use drop, get_elem?, length, length-map, replicate
 from std.Bool use Bool, true
@@ -30,13 +30,6 @@ get_elem?_none [] zero _ = refl
 get_elem?_none [] (suc _) _ = refl
 get_elem?_none (_ ∷ _) zero h = absurd (omega only h)
 get_elem?_none (_ ∷ xs) (suc k) h = get_elem?_none xs k (omega only h)
-
-pub get_elem?_map_rt : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ)
-    → get_elem? (map f xs) i ≡ bind (get_elem? xs i) (λ x. some (f x))
-get_elem?_map_rt _ [] zero = refl
-get_elem?_map_rt _ [] (suc _) = refl
-get_elem?_map_rt _ (_ ∷ _) zero = refl
-get_elem?_map_rt f (_ ∷ xs) (suc i) = get_elem?_map_rt f xs i
 
 pub bind_some_id : {A : Type 0} (x : Option A) → bind x some ≡ x
 bind_some_id none = refl
@@ -74,7 +67,7 @@ eqb_tys_diff_len (x ∷ xs) (y ∷ ys) neq =
 
 pub ruleset default_tactic =
     (auto, append-nil, append_assoc, length-map, map_append, all_append, nil_of_length_zero,
-     get_elem?_none, get_elem?_map_rt, bind_some_id, drop_step, drop_all, replicate_step,
+     get_elem?_none, get_elem?_map, bind_some_id, drop_step, drop_all, replicate_step,
      eqb_tys_diff_len)
 
 pub make_i32_params-loop-i-preserved : make_i32_params-loop-i-preserved-goal

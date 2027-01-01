@@ -294,10 +294,10 @@ fn collect_empty_types(crates: &[Unit]) -> Vec<ItemId>
     let mut out: Vec<ItemId> = Vec::new();
     for unit in crates {
         for item in unit.declarations() {
-            if matches!(item.item().get(), Declaration::Type(_))
-                && is_declared_empty_type(crates, item.id())
-            {
-                out.push(item.id());
+            if let Declaration::Type(td) = item.item().get() {
+                if is_empty_type_def_rt(&td) && is_declared_empty_type(crates, item.id()) {
+                    out.push(item.id());
+                }
             }
         }
     }
