@@ -83,7 +83,7 @@ from RattleWasmRefinement.Lower.LinearEval use
     step_copy_zone2_to_slot, step_fields_lin, step_finish_empty, step_finish_reg,
     step_finish_tag_decode, write_gives_has_type
 from RattleWasmRefinement.Lower.LinearMemory use
-    copy_bytes_at, tag_only_number_read, write_byte_at, write_byte_other, write_le_4_bytes,
+    copy_bytes_at, read_le_of_encodes, write_byte_at, write_byte_other, write_le_4_bytes,
     write_le_outside, zero_tag_read_variant
 from RattleWasmRefinement.Lower.LinearOps use
     all_tags_lt_w32, holds_of_bool_byte, holds_of_non_null_le, holds_of_ptr_le, holds_of_u32_le,
@@ -116,7 +116,6 @@ from RattleWasmRefinement.Lower.Types use iappend, iappend_assoc, iappend_nil
 from RattleWasmRefinement.Lower.Values use run_pure, run_pure_append
 from RattleWasmRefinement.Memory use Image as MemImage
 from RattleWasmRefinement.Processor use WasmRegisters, to_wstate, wasm_processor
-from RattleWasmRefinement.Storage use read_bytes
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length, length-set, set
 from std.Bool use Bool, cond, false, true, ◌&&◌
@@ -1014,48 +1013,18 @@ read_variant_tag_word {mem} {shape} {wm} {base} {variant} {bs} hb fits_b rv sz_c
     | inr (inl sz1) ↦
         let (n, rn, vot) = bind_found (read_number little_endian shape.tag.size bs) (RattleLanguage.Layout.Shapes.variant_of_tag shape) rv in
         let rn1 : read_number little_endian 1 bs ≡ some n = subst (λ k. read_number little_endian k bs ≡ some n) sz1 rn in
-        let eq_n : wm.bytes base % 256 ≡ n =
-          elim (bs 0) as (λ b0. bs 0 ≡ b0 → read_number little_endian 1 bs ≡ some n → wm.bytes base % 256 ≡ n) [
-            uninit ↦ λ eb bad. absurd (grind_qf only (eb, bad))
-          | byte bv _ ↦ λ eb rn0.
-              let eq_bv : bv ≡ n = grind_qf only (eb, rn0) in
-              let eq_b0 : wm.bytes (base + 0) ≡ bv = (subst (λ b. Encodes (λ _. Unit {0}) mem b (wm.bytes (base + 0))) eb (fits_b 0 (omega sz1))).0 in
-              let z0 : base ≡ base + 0 = omega in
-              omega (hb base, ap wm.bytes z0 ∙ eq_b0 ∙ eq_bv)
-          ] refl rn1 in
+        let fits1 : (i : ℕ) → i < 1 → Encodes (λ _. Unit {0}) mem (bs i) (wm.bytes (base + i)) =
+          λ i lt. fits_b i (omega (lt, sz1)) in
+        let rl1 : read_le wm base 1 ≡ n = read_le_of_encodes {mem = mem} wm base 1 bs n hb fits1 rn1 in
+        let eq_n : wm.bytes base % 256 ≡ n = omega (hb base, rl1) in
         subst (λ k. (elim k [ zero ↦ 0 | suc zero ↦ wm.bytes base % 256 | _ ↦ read_le wm base 4 ] < W32) × (RattleLanguage.Layout.Shapes.variant_of_tag shape (elim k [ zero ↦ 0 | suc zero ↦ wm.bytes base % 256 | _ ↦ read_le wm base 4 ]) ≡ some variant))
           (sym sz1) (omega, subst (λ x. RattleLanguage.Layout.Shapes.variant_of_tag shape x ≡ some variant) (sym eq_n) vot)
     | inr (inr sz4) ↦
         let (n, rn, vot) = bind_found (read_number little_endian shape.tag.size bs) (RattleLanguage.Layout.Shapes.variant_of_tag shape) rv in
         let rn4 : read_number little_endian 4 bs ≡ some n = subst (λ k. read_number little_endian k bs ≡ some n) sz4 rn in
-        let eq_n : read_le wm base 4 ≡ n =
-          let byte_ok : (i : ℕ) → i < 4 → (n_i : ℕ) → (p_i : Provenance) → bs i ≡ byte n_i p_i → wm.bytes (base + i) ≡ n_i =
-            λ i lt ni pi ebi. (subst (λ b. Encodes (λ _. Unit {0}) mem b (wm.bytes (base + i))) ebi (fits_b i (omega (lt, sz4)))).0 in
-          elim (bs 0) as (λ b0. bs 0 ≡ b0 → read_number little_endian 4 bs ≡ some n → read_le wm base 4 ≡ n) [
-            uninit ↦ λ eb0 bad. absurd (grind_qf only (eb0, bad))
-          | byte v0 p0 ↦ λ eb0 rn0.
-            elim (bs 1) as (λ b1. bs 1 ≡ b1 → read_number little_endian 4 bs ≡ some n → read_le wm base 4 ≡ n) [
-              uninit ↦ λ eb1 bad. absurd (grind_qf only (eb0, eb1, bad))
-            | byte v1 p1 ↦ λ eb1 rn1.
-              elim (bs 2) as (λ b2. bs 2 ≡ b2 → read_number little_endian 4 bs ≡ some n → read_le wm base 4 ≡ n) [
-                uninit ↦ λ eb2 bad. absurd (grind_qf only (eb0, eb1, eb2, bad))
-              | byte v2 p2 ↦ λ eb2 rn2.
-                elim (bs 3) as (λ b3. bs 3 ≡ b3 → read_number little_endian 4 bs ≡ some n → read_le wm base 4 ≡ n) [
-                  uninit ↦ λ eb3 bad. absurd (grind_qf only (eb0, eb1, eb2, eb3, bad))
-                | byte v3 p3 ↦ λ eb3 rn3.
-                    let z0 : base ≡ base + 0 = omega in
-                    let z2 : base + 1 + 1 ≡ base + 2 = omega in
-                    let z3 : base + 1 + 1 + 1 ≡ base + 3 = omega in
-                    let e0 = ap wm.bytes z0 ∙ byte_ok 0 omega v0 p0 eb0 in
-                    let e1 = byte_ok 1 omega v1 p1 eb1 in
-                    let e2 = ap wm.bytes z2 ∙ byte_ok 2 omega v2 p2 eb2 in
-                    let e3 = ap wm.bytes z3 ∙ byte_ok 3 omega v3 p3 eb3 in
-                    let eq_v : v0 + 256 * (v1 + 256 * (v2 + 256 * v3)) ≡ n = grind_qf only (eb0, eb1, eb2, eb3, rn3) in
-                    omega (e0, e1, e2, e3, eq_v)
-                ] refl rn2
-              ] refl rn1
-            ] refl rn0
-          ] refl rn4 in
+        let fits4 : (i : ℕ) → i < 4 → Encodes (λ _. Unit {0}) mem (bs i) (wm.bytes (base + i)) =
+          λ i lt. fits_b i (omega (lt, sz4)) in
+        let eq_n : read_le wm base 4 ≡ n = read_le_of_encodes {mem = mem} wm base 4 bs n hb fits4 rn4 in
         subst (λ k. (elim k [ zero ↦ 0 | suc zero ↦ wm.bytes base % 256 | _ ↦ read_le wm base 4 ] < W32) × (RattleLanguage.Layout.Shapes.variant_of_tag shape (elim k [ zero ↦ 0 | suc zero ↦ wm.bytes base % 256 | _ ↦ read_le wm base 4 ]) ≡ some variant))
           (sym sz4) (read_le_4_lt wm base hb, subst (λ x. RattleLanguage.Layout.Shapes.variant_of_tag shape x ≡ some variant) (sym eq_n) vot)
     ]

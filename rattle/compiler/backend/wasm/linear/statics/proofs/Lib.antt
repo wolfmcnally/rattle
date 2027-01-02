@@ -12,9 +12,9 @@ from Rattle.mir.specs.Meaning use ty_of
 from Rattle.core.specs.Lemmas.Auto use auto
 use Rattle.wasm_linear_statics.crate.needs {𝓁} as goal
 from Rattle.wasm_linear_types.specs use
-    array_shape_of_shape, div_256_pow_suc, field_count_matches, field_of_matches, learns_owns_all,
-    learns_refl, learns_trans, learns_weaken, static_byte_ok_number_bytes, static_byte_ok_overwrite,
-    type_of_offset_hit
+    array_shape_of_shape, div_256_pow_suc, drop_all, drop_step, field_count_matches,
+    field_of_matches, get_elem?_none, learns_owns_all, learns_refl, learns_trans, learns_weaken,
+    static_byte_ok_number_bytes, static_byte_ok_overwrite, type_of_offset_hit
 from RattleDenotation.Program use Program
 from RattleLanguage.Bytes use Bytes, in_range, number_bytes, overwrite, range
 from RattleLanguage.Layout use Layout as MirLayout, layout_of, shape_of
@@ -48,26 +48,6 @@ from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-
-pub get_elem?_none : {A : Type 0} (xs : List A) (k : ℕ) → length xs ≤ k → get_elem? xs k ≡ none
-get_elem?_none [] zero _ = refl
-get_elem?_none [] (suc _) _ = refl
-get_elem?_none (_ ∷ _) zero bad = absurd (omega only bad)
-get_elem?_none (_ ∷ xs) (suc k) le = get_elem?_none xs k (omega only le)
-
-pub drop_step : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
-    → get_elem? xs i ≡ some x
-    → drop i xs ≡ x ∷ drop (suc i) xs
-drop_step [] zero _ bad = absurd (cc only bad)
-drop_step [] (suc _) _ bad = absurd (cc only bad)
-drop_step (a ∷ xs) zero x hit = ap (λ z. z ∷ xs) (grind_qf only hit)
-drop_step (_ ∷ xs) (suc i) x hit = drop_step xs i x hit
-
-pub drop_all : {A : Type 0} (xs : List A) (i : ℕ) → length xs ≤ i → drop i xs ≡ []
-drop_all [] zero _ = refl
-drop_all [] (suc _) _ = refl
-drop_all (_ ∷ _) zero bad = absurd (omega only bad)
-drop_all (_ ∷ xs) (suc i) le = drop_all xs i (omega only le)
 
 pub ruleset default_tactic =
     (auto, append-nil, append_assoc, get_elem?_none, drop_step, drop_all)
@@ -306,7 +286,7 @@ encode_agg_fields-encode_constant-requires known =
      learns_owns_all l_both known.requires.1,
      grind_qf only (known.requires.2, known.in-Some-checked_add.is, known.checked_add-fend.ensures.value,
                     known.if-fend-size.is, known.in-Some-checked_add-2.is, known.checked_add-abs_off.ensures.value,
-                    known.borrow-encode_agg_fields-2.length))
+                    known.borrow-encode_agg_fields.length))
 
 pub encode_agg_fields-returns :
     goal.encode_agg_fields-returns-goal
@@ -425,7 +405,7 @@ encode_agg_fields-returns known =
                        let out_pos : (known.args.off + i < abs_off) ⊎ (abs_off + fsz ≤ known.args.off + i) =
                          grind_qf only (ho, abs_eq, fld_off_eq, fl_sz_eq) in
                        let same_b : get_or known.args.buf.new (known.args.off + i) 0
-                                    ≡ get_or known.borrow-encode_agg_fields-2.new (known.args.off + i) 0 =
+                                    ≡ get_or known.borrow-encode_agg_fields.new (known.args.off + i) 0 =
                          ap (λ buf. get_or buf (known.args.off + i) 0) known.end-buf ∙ out_h (known.args.off + i) out_pos in
                        subst (λ b. StaticByteOk (length plans) (enc_r i) b) (sym same_b) (bytes_r i ilt)) in
                (next_value v_h vs_r, enc_all, vals_all, ef_all, bytes_all)))

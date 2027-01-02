@@ -479,7 +479,7 @@ copy_bytes_at off (suc n) src_reg dst_reg =
             (copy_bytes_at (suc off) n src_reg dst_reg))))
 
 -- =============================================================================
--- 4. Tag, niche, padding, and empty-slice lemmas (`PLAN-F011`)
+-- 4. Tag, niche, padding, and empty-slice lemmas
 -- =============================================================================
 
 -- Zero-sized tag (`shape.tag.size ≡ 0`) determines the variant without reading any byte.
@@ -517,11 +517,31 @@ pub empty_slice_access : (mem : Memory) (p : Pointer) (align : ℕ) (bs : Bytes)
     → (load_bytes mem p 0 align ≡ done λ _. uninit) × (store_bytes mem p 0 align bs ≡ done mem)
 empty_slice_access = empty_access
 
--- Connecting `Memory.antt::number_read` to `read_variant`: if loaded bytes at `shape.tag`
--- match `Image` of `read_bytes mem addr shape.tag.size`, `read_le mem addr shape.tag.size`
--- equals the exact tag integer decoded by MIR without reading any byte outside `shape.tag`!
-pub tag_only_number_read : (m : WMem) (a n : ℕ) (bs : Bytes) (v : ℕ)
-    → MemImage bs (read_bytes m a n)
+read_bytes_length : (m : WMem) (a n : ℕ) → length (read_bytes m a n) ≡ n
+read_bytes_length _ _ zero = refl
+read_bytes_length m a (suc n) = ap suc (read_bytes_length m (a + 1) n)
+
+read_bytes_at : (m : WMem) (a n i : ℕ) → i < n → get_or (read_bytes m a n) i 0 ≡ m.bytes (a + i)
+read_bytes_at _ _ zero _ bad = absurd omega
+read_bytes_at m a (suc n) zero _ = ap m.bytes omega
+read_bytes_at m a (suc n) (suc i) lt = read_bytes_at m (a + 1) n i (omega lt) ∙ ap m.bytes omega
+
+-- Connecting `Storage.read_bytes` and `Memory.number_read` to per-function `Encodes`
+-- hypotheses: when loaded bytes at `[a, a + n)` satisfy `Encodes` for `bs`, `read_le m a n`
+-- equals the exact integer decoded by `read_number little_endian n bs`.
+pub read_le_of_encodes : {mem : Memory} (m : WMem) (a n : ℕ) (bs : Bytes) (v : ℕ)
+    → ((x : ℕ) → m.bytes x < 256)
+    → ((i : ℕ) → i < n → Encodes (λ _. Unit {0}) mem (bs i) (m.bytes (a + i)))
     → read_number little_endian n bs ≡ some v
     → read_le m a n ≡ v
-tag_only_number_read = number_read
+read_le_of_encodes {mem} m a n bs v hb fits_b rn =
+    let img : MemImage bs (read_bytes m a n) =
+      λ i lt.
+        let i_lt : i < n = omega (lt, read_bytes_length m a n) in
+        let eq_g : get_or (read_bytes m a n) i 0 ≡ m.bytes (a + i) = read_bytes_at m a n i i_lt in
+        elim (bs i) as (λ b. Encodes (λ _. Unit {0}) mem b (m.bytes (a + i))
+            → RattleWasmRefinement.Memory.Encodes b (get_or (read_bytes m a n) i 0)) [
+          uninit ↦ λ _. tt
+        | byte bv _ ↦ λ enc. (omega (hb (a + i), enc.0), eq_g ∙ enc.0)
+        ] (fits_b i i_lt) in
+    number_read m a n bs v img rn

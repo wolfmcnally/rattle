@@ -15,7 +15,6 @@ from Rattle.layout.types use
     types-View as LayoutView
 from Rattle.mir.specs.Items use function_of, generics_of, static_of, type_definition_of
 from Rattle.mir.specs.Meaning use ty_of
-from Rattle.wasm_binary.specs use funcbody_of, functype_of, instrs_of
 from RattleDenotation.Context use Context
 from RattleDenotation.Program use Program
 from RattleLanguage.Bytes use Range, end_of, range
@@ -43,7 +42,7 @@ from RattleWasmRefinement.Lower.LinearRvalue use NoNanLayout
 from RattleWasmRefinement.Lower.LinearStatics use StaticPlan
 from RattleWasmRefinement.Lower.LinearStep use FramePlan, LocalHome, lh_empty, lh_reg, lh_slot
 from native.Bool use eqb, ltb
-from native.List use get_elem?, get_or, length
+from native.List use drop, drop_of_length-le, get_elem?, get_elem?-eq-none, get_or, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
@@ -246,6 +245,22 @@ eqb_handles_diff_len (_ ∷ _) [] _ = refl
 eqb_handles_diff_len (_ ∷ xs) (_ ∷ ys) neq =
     let ih = eqb_handles_diff_len xs ys (λ e. neq (ap suc e)) in
     grind_qf only ih
+
+-- Shared list-tactic adapters for the split linear crates (reusing `native.List`
+-- theorems with explicit index arguments so `default_tactic` rewrites match directly).
+pub get_elem?_none : {A : Type 0} (xs : List A) (k : ℕ) → length xs ≤ k → get_elem? xs k ≡ none
+get_elem?_none xs k le = get_elem?-eq-none xs {n = k} le
+
+pub drop_all : {A : Type 0} (xs : List A) (i : ℕ) → length xs ≤ i → drop i xs ≡ []
+drop_all xs i le = drop_of_length-le xs {i = i} le
+
+pub drop_step : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x
+    → drop i xs ≡ x ∷ drop (suc i) xs
+drop_step [] zero _ bad = absurd (cc only bad)
+drop_step [] (suc _) _ bad = absurd (cc only bad)
+drop_step (a ∷ xs) zero x hit = ap (λ z. z ∷ xs) (grind_qf only hit)
+drop_step (_ ∷ xs) (suc i) x hit = drop_step xs i x hit
 
 -- Pre-computed signature summary for every spec entry (fixed before lowering function bodies).
 pub record SpecSigModel : Type 0 where

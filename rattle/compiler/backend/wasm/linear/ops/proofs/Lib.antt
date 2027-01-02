@@ -13,8 +13,9 @@ from Rattle.wasm_binary.specs use instrs_of
 from Rattle.core.specs.Lemmas.Auto use auto
 use Rattle.wasm_linear_ops.crate.needs {𝓁} as goal
 from Rattle.wasm_linear_types.specs use
-    FramePlanModel, FramePlanValid, array_shape_of_shape, field_of_matches, fp_of, learns_owns_all,
-    learns_refl, learns_trans, learns_weaken
+    FramePlanModel, FramePlanValid, array_shape_of_shape, drop_all, drop_step, field_of_matches,
+    fp_of, get_elem?_none as get_elem?_none_ge, learns_owns_all, learns_refl, learns_trans,
+    learns_weaken
 from RattleDenotation.Context use Context
 from RattleLanguage.Layout use Layout as MirLayout, layout_of, shape_of
 from RattleLanguage.Syntax use Place as MirPlace, Ty, constant, deref, u32, u8
@@ -42,26 +43,6 @@ in_bounds_index : {A : Type 0} (xs : List A) (i : ℕ)
 in_bounds_index [] _ bad = absurd (omega only bad)
 in_bounds_index (a ∷ _) zero _ = (a, refl)
 in_bounds_index (_ ∷ xs) (suc i) lt = in_bounds_index xs i (omega only lt)
-
-drop_all : {A : Type 0} (xs : List A) (i : ℕ) → length xs ≤ i → drop i xs ≡ []
-drop_all [] zero _ = refl
-drop_all [] (suc _) _ = refl
-drop_all (_ ∷ _) zero bad = absurd (omega only bad)
-drop_all (_ ∷ xs) (suc i) le = drop_all xs i (omega only le)
-
-drop_step : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
-    → get_elem? xs i ≡ some x
-    → drop i xs ≡ x ∷ drop (suc i) xs
-drop_step [] zero _ bad = absurd (cc only bad)
-drop_step [] (suc _) _ bad = absurd (cc only bad)
-drop_step (a ∷ xs) zero x hit = ap (λ z. z ∷ xs) (grind_qf only hit)
-drop_step (_ ∷ xs) (suc i) x hit = drop_step xs i x hit
-
-get_elem?_none_ge : {A : Type 0} (xs : List A) (i : ℕ) → length xs ≤ i → get_elem? xs i ≡ none
-get_elem?_none_ge [] zero _ = refl
-get_elem?_none_ge [] (suc _) _ = refl
-get_elem?_none_ge (_ ∷ _) zero bad = absurd (omega only bad)
-get_elem?_none_ge (_ ∷ xs) (suc i) le = get_elem?_none_ge xs i (omega only le)
 
 get_elem?_map_to : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A)
     → get_elem? xs i ≡ some x

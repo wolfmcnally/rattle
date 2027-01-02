@@ -51,6 +51,7 @@ use wasm_linear_types::{LinearError, StaticAddr, StaticEntry, align_up_u32, plai
 const STATIC_BASE: u32 = 131_072;
 const MAX_STATIC_PAGES: u32 = 65_534;
 const MAX_CONST_DEPTH: u32 = 64;
+const MAX_CONST_ELEMS: u64 = 1024;
 
 #[derive(Drop)]
 pub struct PlannedStatics {
@@ -342,7 +343,7 @@ fn encode_agg_fields<'a>(
         buf,
         off,
         size,
-        fuel - 1,
+        fuel,
     )?;
     encode_constant(types, env, addrs, fc, fty, buf, abs_off, fsz as usize, fuel - 1)
 }
@@ -506,6 +507,9 @@ fn encode_constant<'a>(
                     tag.size(),
                 )
             };
+            if fcount > MAX_CONST_ELEMS {
+                return Err(LinearError::UnsupportedStatic);
+            }
             encode_agg_fields(
                 types, env, addrs, cty, variant, 0, fcount, fields, buf, off, size, fuel,
             )?;
@@ -582,6 +586,9 @@ fn encode_constant<'a>(
                     fuel - 1,
                 )?;
                 return Ok(());
+            }
+            if count > MAX_CONST_ELEMS {
+                return Err(LinearError::UnsupportedStatic);
             }
             encode_repeat_go(
                 types,

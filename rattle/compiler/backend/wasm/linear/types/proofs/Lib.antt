@@ -7,9 +7,9 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto
 use Rattle.wasm_linear_types.crate.needs {𝓁} as goal
 from Rattle.wasm_linear_types.specs use
-    FramePlanValid, agg_layout_of_array, agg_layout_of_instance, eqb_handles_diff_len,
-    field_of_matches, good_shape_of_shape, no_nan_aggregate, no_nan_scalar, tags_differ_of_shape,
-    type_of_offset_hit
+    FramePlanValid, agg_layout_of_array, agg_layout_of_instance, drop_all, drop_step,
+    eqb_handles_diff_len, field_of_matches, get_elem?_none, good_shape_of_shape, no_nan_aggregate,
+    no_nan_scalar, tags_differ_of_shape, type_of_offset_hit
 from RattleWasmRefinement.Lower.LinearStep use LocalHome, lh_empty, lh_reg, lh_slot
 from native.List use drop, get_elem?, get_or, length, length-map
 from std.Bool use false, true
@@ -17,12 +17,6 @@ from std.List use List, [], map, ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-
-pub get_elem?_none : {A : Type 0} (xs : List A) (k : ℕ) → length xs ≤ k → get_elem? xs k ≡ none
-get_elem?_none [] zero _ = refl
-get_elem?_none [] (suc _) _ = refl
-get_elem?_none (_ ∷ _) zero bad = absurd (omega only bad)
-get_elem?_none (_ ∷ xs) (suc k) le = get_elem?_none xs k (omega only le)
 
 pub get_or_oob : {A : Type 0} (xs : List A) (k : ℕ) (d : A) → length xs ≤ k → get_or xs k d ≡ d
 get_or_oob [] zero _ _ = refl
@@ -36,20 +30,6 @@ get_or_eq_some [] zero _ _ bad = absurd (cc only bad)
 get_or_eq_some [] (suc _) _ _ bad = absurd (cc only bad)
 get_or_eq_some (a ∷ _) zero x _ hit = grind_qf only hit
 get_or_eq_some (_ ∷ xs) (suc k) x d hit = get_or_eq_some xs k x d hit
-
-pub drop_step : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
-    → get_elem? xs i ≡ some x
-    → drop i xs ≡ x ∷ drop (suc i) xs
-drop_step [] zero _ bad = absurd (cc only bad)
-drop_step [] (suc _) _ bad = absurd (cc only bad)
-drop_step (a ∷ xs) zero x hit = ap (λ z. z ∷ xs) (grind_qf only hit)
-drop_step (_ ∷ xs) (suc i) x hit = drop_step xs i x hit
-
-pub drop_all : {A : Type 0} (xs : List A) (i : ℕ) → length xs ≤ i → drop i xs ≡ []
-drop_all [] zero _ = refl
-drop_all [] (suc _) _ = refl
-drop_all (_ ∷ _) zero bad = absurd (omega only bad)
-drop_all (_ ∷ xs) (suc i) le = drop_all xs i (omega only le)
 
 pub ruleset default_tactic =
     (auto, get_elem?_none, drop_step, drop_all, eqb_handles_diff_len)
