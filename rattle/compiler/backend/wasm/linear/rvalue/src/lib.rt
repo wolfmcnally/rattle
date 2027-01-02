@@ -494,6 +494,15 @@ fn lower_rvalue_cast(
         return Err(LinearError::UnsupportedBody);
     }
     if !matches!(types.view(tty), View::Scalar(Ty::Int(IntTy::U32 | IntTy::U8))) {
+        if matches!(types.view(fty), View::Scalar(Ty::Int(IntTy::I8)))
+            && matches!(types.view(tty), View::Scalar(Ty::Int(IntTy::I32)))
+        {
+            let (op_ty, ins_s) = lower_scalar_op(types, env, fp, local_tys, src)?;
+            if op_ty != fty {
+                return Err(LinearError::UnsupportedBody);
+            }
+            return Ok(iappend_rt(ins_s, one_instr(Instr::LocalSet(wloc))));
+        }
         return Err(LinearError::UnsupportedBody);
     }
     if !matches!(
@@ -549,6 +558,18 @@ fn lower_rvalue_trunc_cast(
     };
     if !types.owns(fty) || !types.owns(tty) {
         return Err(LinearError::UnsupportedBody);
+    }
+    if matches!(types.view(fty), View::Scalar(Ty::Int(IntTy::I8)))
+        && matches!(types.view(tty), View::Scalar(Ty::Int(IntTy::U8)))
+    {
+        let (op_ty, ins_s) = lower_scalar_op(types, env, fp, local_tys, src)?;
+        if op_ty != fty {
+            return Err(LinearError::UnsupportedBody);
+        }
+        return Ok(iappend_rt(
+            ins_s,
+            iappend_rt(mask_u8_rt(), one_instr(Instr::LocalSet(wloc))),
+        ));
     }
     let is_to_u8 = match types.view(tty) {
         View::Scalar(Ty::Int(IntTy::U8)) => true,

@@ -23,10 +23,11 @@ ghost { use RattleWasmRefinement.Command as Command };
 ghost { use RattleWasmModel.Syntax as WasmSyntax };
 ghost {
     from RattleWasmModel.Validate use
-        AllCallIndirectValid, AllCodeLocalsBounded, AllDataInBounds, AllExportsValid,
-        AllFuncTypesValid, AllImportTypesValid, ExportValid, HasMainExport, HasNoWritableCode,
-        InstrCallIndirectValid, InstrsCallIndirectValid, MAX_WASM_PAGES, PAGE_SIZE, ValidMemLimits,
-        ValidModule, local_groups_count, name_main
+        AllBulkMemValid, AllCallIndirectValid, AllCodeLocalsBounded, AllDataInBounds,
+        AllExportsValid, AllFuncTypesValid, AllImportTypesValid, ExportValid, HasMainExport,
+        HasNoWritableCode, InstrCallIndirectValid, InstrNoBulkMem, InstrsCallIndirectValid,
+        InstrsNoBulkMem, MAX_WASM_PAGES, PAGE_SIZE, ValidMemLimits, ValidModule,
+        local_groups_count, name_main
 };
 ghost { from RattleLemmas.Results use IfOk };
 ghost { from native.List use get_elem? };
@@ -1380,6 +1381,45 @@ fn check_call_indirect_codes(
     Ok(())
 }
 
+fn check_no_bulk_mem_instr(ins: &Instr) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. InstrNoBulkMem (specs.instr_of ins.now) }
+{
+    match ins {
+        Instr::Block(_, body) => check_no_bulk_mem_instrs(body),
+        Instr::Loop(_, body) => check_no_bulk_mem_instrs(body),
+        Instr::If(_, thn, els) => {
+            check_no_bulk_mem_instrs(thn)?;
+            check_no_bulk_mem_instrs(els)
+        }
+        Instr::MemoryCopy | Instr::MemoryFill => Err(EncodeError::InvalidMemLimits),
+        _ => Ok(()),
+    }
+}
+
+fn check_no_bulk_mem_instrs(instrs: &Instrs) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. InstrsNoBulkMem (specs.instrs_of instrs.now) }
+{
+    for ins in instrs.items.as_slice() {
+        check_no_bulk_mem_instr(ins)?;
+    }
+    Ok(())
+}
+
+fn check_bulk_mem_codes(mem: Option<MemLimits>, codes: &[FuncBody]) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _.
+            AllBulkMemValid (specs.opt_memlimits_of mem) (map specs.funcbody_of codes.now)
+    }
+{
+    if mem.is_some() {
+        return Ok(());
+    }
+    for fb in codes {
+        check_no_bulk_mem_instrs(&fb.body)?;
+    }
+    Ok(())
+}
+
 fn validate_structure(m: &WasmModule) -> Result<(), EncodeError>
     ensures { IfOk result λ _. ValidModule (specs.module_of m.now) }
 {
@@ -1398,6 +1438,7 @@ fn validate_structure(m: &WasmModule) -> Result<(), EncodeError>
     check_datas(m.memory, m.datas.as_slice())?;
     check_funcs(n_funcs, m.table.as_slice())?;
     check_call_indirect_codes(n_types, m.table.len(), m.codes.as_slice())?;
+    check_bulk_mem_codes(m.memory, m.codes.as_slice())?;
     if let Some(names) = &m.command {
         if m.memory.is_none() || names.len() != m.funcs.len() {
             return Err(EncodeError::InvalidCommand);

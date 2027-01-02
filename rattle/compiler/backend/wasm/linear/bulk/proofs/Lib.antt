@@ -25,12 +25,7 @@ from std.Logic use inl, inr
 from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-pub iappend_s_eq : (a b : RattleWasmModel.Syntax.Instrs)
-    → iappend_s a b ≡ RattleWasmRefinement.Lower.Types.iappend a b
-iappend_s_eq inil _ = refl
-iappend_s_eq (icons x xs) ys = ap (icons x) (iappend_s_eq xs ys)
-
-pub ruleset default_tactic = (auto, append-nil, append_assoc, iappend_s_eq)
+pub ruleset default_tactic = (auto, append-nil, append_assoc)
 
 get_elem?_map_b : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A)
     → get_elem? xs i ≡ some x → get_elem? (map f xs) i ≡ some (f x)

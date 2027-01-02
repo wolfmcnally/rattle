@@ -338,6 +338,7 @@ valid_command _ = record {
   funcs_valid = (omega, tt);
   table_valid = (omega, tt);
   call_indirect_valid = ((tt, (tt, (tt, (tt, tt)))), tt);
+  bulk_mem_valid = tt;
   command_valid = refl;
   memory_valid = (omega, (omega, omega));
   exports_valid = (omega, ((refl, (_, refl)), tt));

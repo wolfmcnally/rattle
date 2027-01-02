@@ -3,19 +3,29 @@
 -- Concrete positive and negative semantic/validation witnesses for Core Wasm 3.0
 -- bulk-memory (`memory.copy`, `memory.fill`) and indirect-call (`call_indirect`) rules.
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌%◌
 from RattleWasmModel.Semantics use
-    WFrame, WMem, WState, WStep, closed_host, init_frame, read_bytes, step_call_indirect_defined,
-    step_call_indirect_trap, step_memory_copy, step_memory_copy_trap, step_memory_fill,
-    step_memory_fill_trap, vi32, w_running, w_trapped, write_bytes, zero_mem
+    W32, WFrame, WMem, WState, WStep, closed_host, func_type_of, init_frame, read_bytes,
+    step_block, step_br_block, step_br_if_false, step_br_if_true_block, step_br_if_true_loop,
+    step_br_loop, step_call_defined, step_call_import, step_call_indirect_defined,
+    step_call_indirect_overflow, step_call_indirect_trap, step_drop, step_end_frame_inner,
+    step_end_frame_main, step_end_label, step_extend_s, step_extend_u, step_i32_binop,
+    step_i32_const, step_i32_div_trap, step_i32_eqz, step_i64_binop, step_i64_const, step_if,
+    step_load8_u, step_load_i32, step_load_i32_trap, step_load_i64, step_local_get, step_local_set,
+    step_local_tee, step_loop, step_memory_copy, step_memory_copy_trap, step_memory_fill,
+    step_memory_fill_trap, step_memory_grow_fail, step_memory_grow_ok, step_memory_size, step_nop,
+    step_numeric, step_numeric_trap, step_return_inner, step_return_main, step_select,
+    step_stack_overflow, step_store8, step_store_i32, step_store_i32_trap, step_store_i64,
+    step_unreachable, step_wrap, table_lookup, vi32, w_running, w_trapped, write_bytes, zero_mem
 from RattleWasmModel.Syntax use
-    FuncBody, FuncType, WasmModule, icons, inil, vt_i32, vt_i64, w_call_indirect, w_i32_const,
-    w_memory_copy, w_memory_fill
-from RattleWasmModel.Validate use AllCallIndirectValid
+    FuncBody, FuncType, WasmModule, bt_empty, icons, inil, vt_i32, vt_i64, w_block,
+    w_call_indirect, w_i32_const, w_memory_copy, w_memory_fill
+from RattleWasmModel.Validate use AllBulkMemValid, AllCallIndirectValid
+from native.List use get_elem?
 from std.List use List, [], ◌∷◌
-from std.Logic use inl, inr
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use none, some
-from std.Path use refl, ◌≡◌
+from std.Path use refl, subst, sym, ◌≡◌
 
 -- ---------------------------------------------------------------------------
 -- Bulk memory: overlapping forward/backward copy, fill, and OOB trap witnesses
@@ -172,3 +182,127 @@ bad_call_indirect_empty_table (((_, pos_tbl), _), _) = omega pos_tbl
 pub bad_call_indirect_oob_type :
     AllCallIndirectValid 1 1 [ record { locals = []; body = icons (w_call_indirect 1) inil } ] → ⊥
 bad_call_indirect_oob_type (((lt_ty, _), _), _) = omega lt_ty
+
+-- Exclusivity helper: any `WStep` from `state_ci tidx elem` either traps or has a
+-- matching table entry and function type (rules out stray defined/overflow steps).
+call_indirect_step_cases : {st1 st2 : WState closed_host} {tidx elem : ℕ}
+    → WStep indirect_mod closed_host st1 st2
+    → st1 ≡ state_ci tidx elem
+    → (st2.status ≡ w_trapped)
+      ⊎ ((ft : FuncType) × (callee : ℕ)
+          × (get_elem? indirect_mod.types tidx ≡ some ft)
+          × (table_lookup indirect_mod (elem % W32) ≡ some callee)
+          × (func_type_of indirect_mod callee ≡ some ft))
+call_indirect_step_cases {tidx} {elem} (step_call_indirect_defined {fr} {tidx = t0} {elem_idx = e0} {callee} {ft} _ eq_f eq_c eq_s eq_ft eq_el eq_ft2 _ _) eq =
+    let ef : fr ≡ frame_ci tidx elem = grind_qf only (eq, eq_f) in
+    let ec : icons (w_call_indirect t0) _ ≡ icons (w_call_indirect tidx) inil =
+      subst (λ f. icons (w_call_indirect t0) _ ≡ f.code) ef (sym eq_c) in
+    let es : vi32 e0 ∷ _ ≡ [ vi32 elem, vi32 99 ] =
+      subst (λ f. vi32 e0 ∷ _ ≡ f.stack) ef (sym eq_s) in
+    inr (ft, callee, grind_qf only (ec, eq_ft), grind_qf only (es, eq_el), eq_ft2)
+call_indirect_step_cases {tidx} {elem} (step_call_indirect_overflow {fr} {tidx = t0} {elem_idx = e0} {callee} {ft} _ eq_f eq_c eq_s eq_ft eq_el eq_ft2) eq =
+    let ef : fr ≡ frame_ci tidx elem = grind_qf only (eq, eq_f) in
+    let ec : icons (w_call_indirect t0) _ ≡ icons (w_call_indirect tidx) inil =
+      subst (λ f. icons (w_call_indirect t0) _ ≡ f.code) ef (sym eq_c) in
+    let es : vi32 e0 ∷ _ ≡ [ vi32 elem, vi32 99 ] =
+      subst (λ f. vi32 e0 ∷ _ ≡ f.stack) ef (sym eq_s) in
+    inr (ft, callee, grind_qf only (ec, eq_ft), grind_qf only (es, eq_el), eq_ft2)
+call_indirect_step_cases (step_call_indirect_trap _ _ _ _ _ _) _ = inl refl
+call_indirect_step_cases (step_unreachable _ eq_f eq_c) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_nop _ eq_f eq_c) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_i32_const _ eq_f eq_c) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_i64_const _ eq_f eq_c) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_drop _ eq_f eq_c _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_select _ eq_f eq_c _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_local_get _ eq_f eq_c _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_local_set _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_local_tee _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_i32_eqz _ eq_f eq_c _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_i32_binop _ eq_f eq_c _ eq_ev) eq =
+    absurd (cc only (eq, eq_f, eq_c, eq_ev))
+call_indirect_step_cases (step_i32_div_trap _ eq_f eq_c _ is_div _) eq =
+    absurd (cc only (eq, eq_f, eq_c, is_div))
+call_indirect_step_cases (step_numeric _ eq_f eq_c _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_numeric_trap _ eq_f eq_c _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_i64_binop _ eq_f eq_c _ eq_ev) eq =
+    absurd (cc only (eq, eq_f, eq_c, eq_ev))
+call_indirect_step_cases (step_wrap _ eq_f eq_c _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_extend_u _ eq_f eq_c _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_extend_s _ eq_f eq_c _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_load_i32 _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_load_i32_trap _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_load8_u _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_load_i64 _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_store_i32 _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_store_i32_trap _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_store8 _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_store_i64 _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_memory_size _ eq_f eq_c) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_memory_grow_ok _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_memory_grow_fail _ eq_f eq_c _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_memory_copy _ eq_f eq_c _ _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_memory_copy_trap _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_memory_fill _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_memory_fill_trap _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_block _ eq_f eq_c) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_loop _ eq_f eq_c) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_if _ eq_f eq_c _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_end_label _ eq_f eq_c _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_br_block _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_br_loop _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_br_if_false _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_br_if_true_block _ eq_f eq_c _ _ _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_br_if_true_loop _ eq_f eq_c _ _ _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_call_defined _ eq_f eq_c _ _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_call_import _ eq_f eq_c _ _ _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_stack_overflow _ eq_f eq_c) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_return_inner _ eq_f eq_c _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_return_main _ eq_f eq_c _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_end_frame_inner _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+call_indirect_step_cases (step_end_frame_main _ eq_f eq_c _ _) eq = absurd (cc only (eq, eq_f, eq_c))
+
+-- Exclusivity witnesses: EVERY successor of null, OOB, or signature-mismatched
+-- `call_indirect` states is `w_trapped` (rules out stray defined/overflow transitions).
+pub call_indirect_null_only_traps :
+    (st' : WState closed_host) → WStep indirect_mod closed_host (state_ci 0 0) st'
+    → st'.status ≡ w_trapped
+call_indirect_null_only_traps _ stp =
+    elim (call_indirect_step_cases stp refl) [
+      inl ok ↦ ok
+    | inr (_, _, _, bad, _) ↦ absurd (cc only bad)
+    ]
+
+pub call_indirect_oob_only_traps :
+    (st' : WState closed_host) → WStep indirect_mod closed_host (state_ci 0 3) st'
+    → st'.status ≡ w_trapped
+call_indirect_oob_only_traps _ stp =
+    elim (call_indirect_step_cases stp refl) [
+      inl ok ↦ ok
+    | inr (_, _, _, bad, _) ↦ absurd (cc only bad)
+    ]
+
+pub call_indirect_sig_mismatch_only_traps :
+    (st' : WState closed_host) → WStep indirect_mod closed_host (state_ci 0 2) st'
+    → st'.status ≡ w_trapped
+call_indirect_sig_mismatch_only_traps _ stp =
+    elim (call_indirect_step_cases stp refl) [
+      inl ok ↦ ok
+    | inr (_, _, eq_ft, eq_el, eq_ft2) ↦ absurd (cc only (eq_ft, eq_el, eq_ft2))
+    ]
+
+-- Bulk-memory validation witnesses: memoryless copy/fill (including nested) rejected;
+-- zero-page declared memory accepted.
+pub bad_memoryless_copy :
+    AllBulkMemValid none [ record { locals = []; body = icons w_memory_copy inil } ] → ⊥
+bad_memoryless_copy ((bad, _), _) = bad
+
+pub bad_memoryless_fill_nested :
+    AllBulkMemValid none
+      [ record { locals = []; body = icons (w_block bt_empty (icons w_memory_fill inil)) inil } ]
+    → ⊥
+bad_memoryless_fill_nested (((bad, _), _), _) = bad
+
+pub valid_zero_page_bulk_mem :
+    AllBulkMemValid (some (record { min_pages = 0; max_pages = none }))
+      [ record { locals = []; body = icons w_memory_copy (icons w_memory_fill inil) } ]
+valid_zero_page_bulk_mem = tt

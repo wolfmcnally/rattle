@@ -164,10 +164,6 @@ get_or_cases [] (suc _) _ _ h = inl (refl, h)
 get_or_cases (_ ∷ _) zero _ _ h = inr (ap some h)
 get_or_cases (_ ∷ xs) (suc i) d y h = get_or_cases xs i d y h
 
-pub iappend_s_eq : (a b : Instrs) → iappend_s a b ≡ iappend a b
-iappend_s_eq inil _ = refl
-iappend_s_eq (icons h t) b = λ i. icons h (iappend_s_eq t b i)
-
 pub get_elem?_map_eq : {A B : Type 0} (f : A → B) (xs : List A) (k : ℕ)
     → get_elem? (map f xs) k ≡ bind (get_elem? xs k) (λ x. some (f x))
 get_elem?_map_eq _ [] zero = refl
@@ -188,6 +184,6 @@ get_elem?_map_pres f xs ys pres k v hit =
 pub ruleset default_tactic =
     (auto, all_i32_snoc, map_snoc, snoc_append, learns_owns, sig_meta_weaken, sigs_meta_weaken,
      sig_matches_weaken, each_snoc, get_elem?_snoc_lt, get_elem?_snoc_end, get_or_some,
-     iappend_assoc, iappend_nil, iappend_s_eq,
+     iappend_assoc, iappend_nil,
      all_below_cons, all_below_disjoint, drop_all, drop_step, each_at, get_elem?_none,
      learns_owns_all, learns_refl, learns_trans, learns_weaken)

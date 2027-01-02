@@ -2,12 +2,11 @@
 
 -- Instruction sequence concatenation and associativity/identity lemmas.
 
-from RattleWasmModel.Syntax use Instrs, icons, inil
+from RattleWasmModel.Syntax use Instrs, iappend as model_iappend, icons, inil
 from std.Path use ap, refl, ◌≡◌
 
 abbrev pub iappend : Instrs → Instrs → Instrs
-iappend inil ys = ys
-iappend (icons x xs) ys = icons x (iappend xs ys)
+iappend = model_iappend
 
 pub iappend_nil : (xs : Instrs) → iappend xs inil ≡ xs
 iappend_nil inil = refl

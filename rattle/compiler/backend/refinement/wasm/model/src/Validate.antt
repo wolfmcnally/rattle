@@ -143,6 +143,25 @@ AllCallIndirectValid n_types table_len (fb ∷ rest) =
     InstrsCallIndirectValid n_types table_len fb.body
     × AllCallIndirectValid n_types table_len rest
 
+-- Bulk-memory instructions (`memory.copy`, `memory.fill`) require linear memory 0.
+abbrev mutual
+  pub InstrsNoBulkMem : Instrs → Type 0
+  InstrsNoBulkMem inil = Unit
+  InstrsNoBulkMem (icons ins rest) = InstrNoBulkMem ins × InstrsNoBulkMem rest
+
+  pub InstrNoBulkMem : Instr → Type 0
+  InstrNoBulkMem (w_block _ body) = InstrsNoBulkMem body
+  InstrNoBulkMem (w_loop _ body) = InstrsNoBulkMem body
+  InstrNoBulkMem (w_if _ thn els) = InstrsNoBulkMem thn × InstrsNoBulkMem els
+  InstrNoBulkMem w_memory_copy = ⊥
+  InstrNoBulkMem w_memory_fill = ⊥
+  InstrNoBulkMem _ = Unit
+
+abbrev pub AllBulkMemValid : Option MemLimits → List FuncBody → Type 0
+AllBulkMemValid (some _) _ = Unit
+AllBulkMemValid none [] = Unit
+AllBulkMemValid none (fb ∷ rest) = InstrsNoBulkMem fb.body × AllBulkMemValid none rest
+
 abbrev pub ValidMemLimits : Option MemLimits → Type 0
 ValidMemLimits none = Unit
 ValidMemLimits (some lim) =
@@ -184,6 +203,7 @@ pub record ValidModule (m : WasmModule) : Type 0 where
   pub funcs_valid : AllFuncTypesValid (length m.types) m.funcs
   pub table_valid : AllFuncTypesValid (length m.imports + length m.funcs) m.table
   pub call_indirect_valid : AllCallIndirectValid (length m.types) (length m.table) m.codes
+  pub bulk_mem_valid : AllBulkMemValid m.memory m.codes
   pub command_valid : ValidCommand m.command m.memory (length m.funcs)
   pub memory_valid : ValidMemLimits m.memory
   pub exports_valid :

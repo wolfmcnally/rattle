@@ -44,13 +44,7 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-pub iappend_s_eq : (a b : RattleWasmModel.Syntax.Instrs)
-    → iappend_s a b ≡ RattleWasmRefinement.Lower.Types.iappend a b
-iappend_s_eq RattleWasmModel.Syntax.inil _ = refl
-iappend_s_eq (RattleWasmModel.Syntax.icons x xs) ys =
-    ap (RattleWasmModel.Syntax.icons x) (iappend_s_eq xs ys)
-
-pub ruleset default_tactic = (auto, append-nil, append_assoc, iappend_s_eq)
+pub ruleset default_tactic = (auto, append-nil, append_assoc)
 
 in_bounds_index : {A : Type 0} (xs : List A) (i : ℕ)
     → i < length xs → (x : A) × (get_elem? xs i ≡ some x)

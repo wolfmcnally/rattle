@@ -813,13 +813,20 @@ pub data LowersRvalue (table : LinearCalleeTable) (ctx : Context) (fp : FramePla
       → LowersScalarOp ctx fp local_tys rhs (scalar Ty.bool) ins_r
       → LowersRvalue table ctx fp local_tys static_addr dst (binary op raw_ty lhs rhs)
           (iappend ins_l (iappend ins_r (icons w_op (icons (w_local_set wloc) inil))))
-  -- `cast` / `truncating_cast` (identity, `u8 → u32`, `bool → u32`, `u32/u8/bool → u8`, `u32 → u8` truncating)
+  -- `cast` / `truncating_cast` (identity, `u8 → u32`, `bool → u32`, `u32/u8/bool → u8`, `i8 → i32`, `u32/i8 → u8` truncating)
   lr_cast_widen : (from_ty to_ty : Ty) (src : Operand) (src_ty : Concrete) (wloc : ℕ) (ins_s : Instrs)
       → fp.home dst ≡ lh_reg wloc
       → concrete ctx from_ty ≡ some src_ty
       → ((src_ty ≡ scalar (Ty.int u8)) ⊎ (src_ty ≡ scalar Ty.bool) ⊎ (src_ty ≡ scalar (Ty.int u32)))
       → concrete ctx to_ty ≡ some (scalar (Ty.int u32))
       → LowersScalarOp ctx fp local_tys src src_ty ins_s
+      → LowersRvalue table ctx fp local_tys static_addr dst (cast from_ty to_ty src)
+          (iappend ins_s (icons (w_local_set wloc) inil))
+  lr_cast_i8_i32 : (from_ty to_ty : Ty) (src : Operand) (wloc : ℕ) (ins_s : Instrs)
+      → fp.home dst ≡ lh_reg wloc
+      → concrete ctx from_ty ≡ some (scalar (Ty.int i8))
+      → concrete ctx to_ty ≡ some (scalar (Ty.int i32))
+      → LowersScalarOp ctx fp local_tys src (scalar (Ty.int i8)) ins_s
       → LowersRvalue table ctx fp local_tys static_addr dst (cast from_ty to_ty src)
           (iappend ins_s (icons (w_local_set wloc) inil))
   lr_cast_to_u8 : (from_ty to_ty : Ty) (src : Operand) (src_ty : Concrete) (wloc : ℕ) (ins_s : Instrs)
@@ -835,6 +842,13 @@ pub data LowersRvalue (table : LinearCalleeTable) (ctx : Context) (fp : FramePla
       → concrete ctx from_ty ≡ some (scalar (Ty.int u32))
       → concrete ctx to_ty ≡ some (scalar (Ty.int u8))
       → LowersScalarOp ctx fp local_tys src (scalar (Ty.int u32)) ins_s
+      → LowersRvalue table ctx fp local_tys static_addr dst (truncating_cast from_ty to_ty src)
+          (iappend ins_s (icons (w_i32_const 255) (icons w_i32_and (icons (w_local_set wloc) inil))))
+  lr_trunc_i8_u8 : (from_ty to_ty : Ty) (src : Operand) (wloc : ℕ) (ins_s : Instrs)
+      → fp.home dst ≡ lh_reg wloc
+      → concrete ctx from_ty ≡ some (scalar (Ty.int i8))
+      → concrete ctx to_ty ≡ some (scalar (Ty.int u8))
+      → LowersScalarOp ctx fp local_tys src (scalar (Ty.int i8)) ins_s
       → LowersRvalue table ctx fp local_tys static_addr dst (truncating_cast from_ty to_ty src)
           (iappend ins_s (icons (w_i32_const 255) (icons w_i32_and (icons (w_local_set wloc) inil))))
   lr_trunc_preserve : (from_ty to_ty : Ty) (src : Operand) (src_ty dst_ty : Concrete) (wloc : ℕ) (ins_s : Instrs)

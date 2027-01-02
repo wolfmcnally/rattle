@@ -20,12 +20,14 @@ pub from Rattle.wasm_linear_rvalue.crate.proofs.RvalueA {𝓁} use
     lower_fields-returns-then-idx-fcount,
     lower_rvalue_binary-returns,
     lower_rvalue_cast-returns,
+    lower_rvalue_cast-returns-then-matches,
     lower_rvalue_load-returns,
     lower_rvalue_not_bool-returns,
     lower_rvalue_operand-returns,
     lower_rvalue_operand-returns-then-src-dst,
     lower_rvalue_trunc_cast-returns-3,
-    lower_rvalue_trunc_cast-returns-then-is_to_u8
+    lower_rvalue_trunc_cast-returns-then-is_to_u8,
+    lower_rvalue_trunc_cast-returns-then-matches
 pub from Rattle.wasm_linear_rvalue.crate.proofs.RvalueB {𝓁} use
     lower_rvalue-returns,
     lower_rvalue_construct-lower_fields-ins_fields-requires,
@@ -45,14 +47,6 @@ pub from Rattle.wasm_linear_rvalue.crate.proofs.Store {𝓁} use
     lower_store-returns-then-size-eq0
 
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.wasm_binary.specs use iappend_s
 from std.List use append-nil, append_assoc
-from std.Path use ap, refl, ◌≡◌
 
-pub iappend_s_eq : (a b : RattleWasmModel.Syntax.Instrs)
-    → iappend_s a b ≡ RattleWasmRefinement.Lower.Types.iappend a b
-iappend_s_eq RattleWasmModel.Syntax.inil _ = refl
-iappend_s_eq (RattleWasmModel.Syntax.icons x xs) ys =
-    ap (RattleWasmModel.Syntax.icons x) (iappend_s_eq xs ys)
-
-pub ruleset default_tactic = (auto, append-nil, append_assoc, iappend_s_eq)
+pub ruleset default_tactic = (auto, append-nil, append_assoc)

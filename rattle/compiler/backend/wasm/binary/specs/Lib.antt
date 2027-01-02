@@ -157,8 +157,7 @@ numeric_of (Numeric.Binary op) = S.w_numeric (float_binary_of op)
 numeric_of (Numeric.Conversion op) = S.w_numeric (convert_of op)
 
 abbrev pub iappend_s : S.Instrs → S.Instrs → S.Instrs
-iappend_s S.inil ys = ys
-iappend_s (S.icons x xs) ys = S.icons x (iappend_s xs ys)
+iappend_s = S.iappend
 
 abbrev mutual
   pub instr_list_of : Instr-list → S.Instrs

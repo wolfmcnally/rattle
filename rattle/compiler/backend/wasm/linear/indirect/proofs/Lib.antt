@@ -30,12 +30,7 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-pub iappend_s_eq : (a b : RattleWasmModel.Syntax.Instrs)
-    → iappend_s a b ≡ RattleWasmRefinement.Lower.Types.iappend a b
-iappend_s_eq inil _ = refl
-iappend_s_eq (icons x xs) ys = ap (icons x) (iappend_s_eq xs ys)
-
-pub ruleset default_tactic = (auto, append-nil, append_assoc, iappend_s_eq)
+pub ruleset default_tactic = (auto, append-nil, append_assoc)
 
 all_i32_snoc : (xs : List MirValType) → AllValTypesI32 xs → AllValTypesI32 (xs ++ [ vt_i32 ])
 all_i32_snoc [] _ = (refl, tt)

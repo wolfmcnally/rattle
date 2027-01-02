@@ -20,7 +20,7 @@ from Rattle.wasm_linear_body.crate.needs {𝓁} use
     body-lower_stmt-lower_body-ins_e-requires-goal,
     body-lower_stmt-returns-goal
 from Rattle.wasm_linear_body.crate.proofs.Helpers {𝓁} use
-    default_tactic, extent_align_eq, extent_size_eq, get_elem?_map_pres, get_or_some, iappend_s_eq
+    default_tactic, extent_align_eq, extent_size_eq, get_elem?_map_pres, get_or_some
 from Rattle.wasm_linear_body.specs use sigs_meta_weaken
 from Rattle.wasm_linear_types.specs use
     aligned_sp_32, aligned_sum_32, all_below_cons, all_below_disjoint, learns_owns_all,
@@ -209,7 +209,7 @@ body-lower_body-loop-body-preserved known =
         ≡ RattleLanguage.Syntax.◌⨾◌ (Rattle.mir.specs.Bodies.statement_of known.in-Some.field-0) (Rattle.mir.specs.Bodies.body_of known.borrow-next.new) =
       grind default_tactic in
     let out_eq : instrs_of known.borrow-append.new ≡ iappend (instrs_of known.loop-body.out) (instrs_of known.in_ok-ins_f.field-0) =
-      known.append.ensures.value ∙ iappend_s_eq (instrs_of known.loop-body.out) (instrs_of known.in_ok-ins_f.field-0) in
+      known.append.ensures.value in
     (omega (le1, le2),
      λ k lt. pres2 k (omega (lt, le1)) ∙ pres1 k lt,
      learns_weaken (λ m _ (h_prev, hf) mw tb pl me fpv z3 tail_ins tgt ag ta fna vta htn tyk sa s32 ab h_tail.

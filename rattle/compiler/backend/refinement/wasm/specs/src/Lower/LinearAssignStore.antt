@@ -79,12 +79,14 @@ from RattleWasmRefinement.Lower.LinearPlace use
 from RattleWasmRefinement.Lower.LinearRvalue use
     LowersRvalue, LowersStore, copy_slot_instrs, holds_extract_field, live_byte_lt_mem_size,
     locals_match_grows, locals_match_set_tmp, locals_match_update_slot, lr_address_of, lr_align_of,
-    lr_bin_bool, lr_bin_i8, lr_bin_u32, lr_bin_u8, lr_cast_to_u8, lr_cast_widen, lr_const_value,
+    lr_bin_bool, lr_bin_i8, lr_bin_u32, lr_bin_u8, lr_cast_i8_i32, lr_cast_to_u8, lr_cast_widen,
+    lr_const_value,
     lr_construct_empty, lr_construct_slot, lr_extract_empty, lr_extract_i32, lr_extract_slot,
     lr_extract_u8, lr_func_ptr, lr_intr_addr, lr_intr_bb_empty, lr_intr_bb_reg, lr_intr_offset,
     lr_intr_select_reg, lr_intr_with_addr, lr_load_empty, lr_load_i32, lr_load_slot, lr_load_u8,
     lr_not_bool, lr_op_empty, lr_op_reg, lr_op_slot, lr_op_slot_self, lr_size_of, lr_static_ptr,
-    lr_table_ptr, lr_trunc_preserve, lr_trunc_u32_u8, lr_variant_at, lr_variant_of, ls_empty,
+    lr_table_ptr, lr_trunc_i8_u8, lr_trunc_preserve, lr_trunc_u32_u8, lr_variant_at, lr_variant_of,
+    ls_empty,
     ls_i32, ls_slot, ls_u8, set_sp_offset_instrs, step_set_sp_offset_lin
 from RattleWasmRefinement.Lower.LinearRvalueStep use
     find_static_not_impossible, holds_aggregate_own_eq, load_not_impossible, ptr_lt_of_has_type,
@@ -922,6 +924,66 @@ step_rvalue {m} {table} {ov} {setting} {ctx} {raw_tys} env {Goal} {now} {ml} {ds
         step_finish_reg env pt home_d th_fin fcode rp_s lvr_res cont
     ] refl
 
+-- 9c. `lr_cast_i8_i32` (sign-extended `i8` in `i32` register is already valid `i32`)
+step_rvalue {m} {table} {ov} {setting} {ctx} {raw_tys} env {Goal} {now} {ml} {dst} {cont_k} {callers}
+    pt (lr_cast_i8_i32 from_ty to_ty src wloc ins_s home_d cf_eq ct_eq lso) eq_th fcode cont =
+    let k_ev : Value → Computation = λ v. finish_with ctx raw_tys ml dst v >>= cont_k in
+    let eq_th1 = eq_th ∙ ap (λ t. resumed t callers) (bind_assoc (run_action (evaluate ctx ml (cast from_ty to_ty src))) (finish_with ctx raw_tys ml dst) cont_k) in
+    elim (evaluate ctx ml (cast from_ty to_ty src)) as (λ ma. evaluate ctx ml (cast from_ty to_ty src) ≡ ma → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now) [
+      none ↦ λ eq_n. lin_faults (eq_th1 ∙ ap (λ o. resumed (run_action o >>= k_ev) callers) eq_n) (fault-bind k_ev)
+    | some act ↦ λ eq_act.
+        let (v', cv_all, h_g) = bind_found (RattleDenotation.Expressions.cast_by ctx ml cast_value from_ty to_ty src) gives eq_act in
+        let (v0, ra0, h_ct) = bind_found (read_as ctx ml from_ty src) _ cv_all in
+        let (v_rd, rd0, ht0) = bind_found (read ctx ml src) _ ra0 in
+        let (ht_ok, eq_v0) = only_if_found (has_type ctx v_rd from_ty) v_rd ht0 in
+        let (w, rp_s, lvr0) = eval_scalar_op_ok {D = LinearDescribes table} {stk = []} env.tgt pt.lmatch lso rd0 in
+        let lvr_v0 = subst (λ x. LinearValRel (Encodes (LinearDescribes table) now.memory) x w) eq_v0 lvr0 in
+        let cv_eq : cast_value (Ty.int i32) v0 ≡ some v' =
+          subst (λ mc. bind mc (elim [ scalar t ↦ cast_value t v0 | _ ↦ none ]) ≡ some v') ct_eq h_ct in
+        let ht_i8 : RattleLanguage.Options.is_some ((RattleLanguage.Layout.Scalars.int_layout wasm32 RattleLanguage.Syntax.i8).encode 0 v0) ≡ true =
+          let h1 = subst (λ mc. RattleLanguage.Options.is_some (bind (bind mc (layout_of ctx.declarations)) (λ l. l.encode 0 v_rd)) ≡ true) cf_eq ht_ok in
+          let h2 = subst (λ tg. RattleLanguage.Options.is_some (bind (scalar_layout tg (Ty.int RattleLanguage.Syntax.i8)) (λ l. l.encode 0 v_rd)) ≡ true) env.tgt h1 in
+          subst (λ x. RattleLanguage.Options.is_some ((RattleLanguage.Layout.Scalars.int_layout wasm32 RattleLanguage.Syntax.i8).encode 0 x) ≡ true) eq_v0 h2 in
+        let (z, eq_z) : (z : ℤ) × (v0 ≡ int RattleLanguage.Syntax.i8 z) =
+          elim v0 as (λ x. RattleLanguage.Options.is_some ((RattleLanguage.Layout.Scalars.int_layout wasm32 RattleLanguage.Syntax.i8).encode 0 x) ≡ true → (z : ℤ) × (x ≡ int RattleLanguage.Syntax.i8 z)) [
+            int it z0 ↦ elim it as (λ ity. RattleLanguage.Options.is_some ((RattleLanguage.Layout.Scalars.int_layout wasm32 RattleLanguage.Syntax.i8).encode 0 (int ity z0)) ≡ true → (z : ℤ) × (int ity z0 ≡ int RattleLanguage.Syntax.i8 z)) [
+              RattleLanguage.Syntax.i8 ↦ λ _. (z0, refl)
+            | _ ↦ λ bad. absurd (cc only bad)
+            ]
+          | _ ↦ λ bad. absurd (cc only bad)
+          ] ht_i8 in
+        let lvr_z = subst (λ x. LinearValRel (Encodes (LinearDescribes table) now.memory) x w) eq_z lvr_v0 in
+        let (wn, eq_w, f_i8, eq_tb) : (wn : ℕ) × (w ≡ vi32 wn) × (fits RattleLanguage.Syntax.i8 z ≡ true)
+            × (wn ≡ RattleWasmModel.Semantics.sign_extend 8 32 (to_bits RattleLanguage.Syntax.i8 z)) =
+          elim w as (λ w0. LinearValRel (Encodes (LinearDescribes table) now.memory) (int RattleLanguage.Syntax.i8 z) w0
+              → (wn : ℕ) × (w0 ≡ vi32 wn) × (fits RattleLanguage.Syntax.i8 z ≡ true)
+                × (wn ≡ RattleWasmModel.Semantics.sign_extend 8 32 (to_bits RattleLanguage.Syntax.i8 z))) [
+            vi32 n ↦ λ (f, en). (n, refl, f, en)
+          | RattleWasmModel.Semantics.vi64 _ ↦ λ bad. absurd bad
+          | RattleWasmModel.Numerics.vf32 _ ↦ λ bad. absurd bad
+          | RattleWasmModel.Numerics.vf64 _ ↦ λ bad. absurd bad
+          ] lvr_z in
+        let (f_i32, eq_tb32) : (fits i32 z ≡ true) × (wn ≡ to_bits i32 z) =
+          elim z as (λ zz. fits RattleLanguage.Syntax.i8 zz ≡ true
+              → wn ≡ RattleWasmModel.Semantics.sign_extend 8 32 (to_bits RattleLanguage.Syntax.i8 zz)
+              → (fits i32 zz ≡ true) × (wn ≡ to_bits i32 zz)) [
+            pos k ↦ λ h ew. let k_lt : k < 128 = grind_qf only h in (grind only k_lt, grind only (k_lt, ew))
+          | RattleIntegers.Integer.negsuc k ↦ λ h ew. let k_lt : k < 128 = grind_qf only h in (grind only k_lt, grind only (k_lt, ew))
+          ] f_i8 eq_tb in
+        let eq_v' : int i32 z ≡ v' =
+          let cv1 : cond (fits i32 z) (some (int i32 z)) none ≡ some v' =
+            subst (λ x. cast_value (Ty.int i32) x ≡ some v') eq_z cv_eq in
+          grind_qf only (subst (λ b. cond b (some (int i32 z)) none ≡ some v') f_i32 cv1) in
+        let lvr_res : LinearValRel (Encodes (LinearDescribes table) now.memory) v' w =
+          subst (λ w0. LinearValRel (Encodes (LinearDescribes table) now.memory) v' w0) (sym eq_w)
+            (subst (λ x. LinearValRel (Encodes (LinearDescribes table) now.memory) x (vi32 wn)) eq_v' (f_i32, eq_tb32)) in
+        let eq_act' : act ≡ RattleTrees.Node.ret v' = sym (grind_qf only h_g) in
+        let th_fin = eq_th1 ∙ ap (λ o. resumed (run_action o >>= k_ev) callers) eq_act
+          ∙ ap (λ x. resumed (node (map_children or_fault x) >>= k_ev) callers) eq_act'
+          ∙ ap (λ t. resumed t callers) (pure-bind v' k_ev) in
+        step_finish_reg env pt home_d th_fin fcode rp_s lvr_res cont
+    ] refl
+
 -- 9b. `lr_cast_to_u8`
 step_rvalue {m} {table} {ov} {setting} {ctx} {raw_tys} env {Goal} {now} {ml} {dst} {cont_k} {callers}
     pt (lr_cast_to_u8 from_ty to_ty src src_ty wloc ins_s home_d cf_eq src_cs ct_eq lso) eq_th fcode cont =
@@ -1029,6 +1091,72 @@ step_rvalue {m} {table} {ov} {setting} {ctx} {raw_tys} env {Goal} {now} {ml} {fr
             pos k ↦ λ fk ew. let k_lt : k < W32 = grind_qf only fk in (omega (k_lt, ew), grind only (k_lt, ew))
           | RattleIntegers.Integer.negsuc _ ↦ λ bad _. absurd (grind_qf only bad)
           ] f32 eq_tb in
+        let p_ins = iappend ins_s (icons (w_i32_const 255) (icons w_i32_and inil)) in
+        let rp_p : run_pure fr.locals p_ins [] ≡ some [ vi32 (wn % 256) ] =
+          run_pure_append fr.locals ins_s (icons (w_i32_const 255) (icons w_i32_and inil)) [] _ (rp_s ∙ ap (λ w0. some [ w0 ]) eq_w)
+          ∙ ap (λ n. some [ vi32 n ]) (omega (bit_and_255_mod (wn % W32), wn_lt)) in
+        let fcode' : fr.code ≡ iappend (iappend p_ins (icons (w_local_set wloc) inil)) tail =
+          fcode ∙ ap (λ c. iappend c tail)
+            (sym (iappend_assoc ins_s (icons (w_i32_const 255) (icons w_i32_and inil)) (icons (w_local_set wloc) inil))) in
+        let eq_act' : act ≡ RattleTrees.Node.ret v' = sym (grind_qf only h_g) in
+        let th_fin = eq_th1 ∙ ap (λ o. resumed (run_action o >>= k_ev) callers) eq_act
+          ∙ ap (λ x. resumed (node (map_children or_fault x) >>= k_ev) callers) eq_act'
+          ∙ ap (λ t. resumed t callers) (pure-bind v' k_ev) in
+        let lvr_res : LinearValRel (Encodes (LinearDescribes table) now.memory) v' (vi32 (wn % 256)) =
+          subst (λ x. LinearValRel (Encodes (LinearDescribes table) now.memory) x (vi32 (wn % 256))) eq_v'
+            (subst (λ zz. LinearValRel (Encodes (LinearDescribes table) now.memory) (int u8 zz) (vi32 (wn % 256))) (sym z_pos_eq)
+              (grind_qf, omega)) in
+        step_finish_reg env pt home_d th_fin fcode' rp_p lvr_res cont
+    ] refl
+
+-- 10c. `lr_trunc_i8_u8` (masks sign-extended `i8` in `i32` register with `0xff`)
+step_rvalue {m} {table} {ov} {setting} {ctx} {raw_tys} env {Goal} {now} {ml} {fr} {dst} {tail} {cont_k} {callers}
+    pt (lr_trunc_i8_u8 from_ty to_ty src wloc ins_s home_d cf_eq ct_eq lso) eq_th fcode cont =
+    let k_ev : Value → Computation = λ v. finish_with ctx raw_tys ml dst v >>= cont_k in
+    let eq_th1 = eq_th ∙ ap (λ t. resumed t callers) (bind_assoc (run_action (evaluate ctx ml (truncating_cast from_ty to_ty src))) (finish_with ctx raw_tys ml dst) cont_k) in
+    elim (evaluate ctx ml (truncating_cast from_ty to_ty src)) as (λ ma. evaluate ctx ml (truncating_cast from_ty to_ty src) ≡ ma → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now) [
+      none ↦ λ eq_n. lin_faults (eq_th1 ∙ ap (λ o. resumed (run_action o >>= k_ev) callers) eq_n) (fault-bind k_ev)
+    | some act ↦ λ eq_act.
+        let (v', tv_all, h_g) = bind_found (RattleDenotation.Expressions.cast_by ctx ml truncated_value from_ty to_ty src) gives eq_act in
+        let (v0, ra0, h_ct) = bind_found (read_as ctx ml from_ty src) _ tv_all in
+        let (v_rd, rd0, ht0) = bind_found (read ctx ml src) _ ra0 in
+        let (ht_ok, eq_v0) = only_if_found (has_type ctx v_rd from_ty) v_rd ht0 in
+        let (w, rp_s, lvr0) = eval_scalar_op_ok {D = LinearDescribes table} {stk = []} env.tgt pt.lmatch lso rd0 in
+        let lvr_v0 = subst (λ x. LinearValRel (Encodes (LinearDescribes table) now.memory) x w) eq_v0 lvr0 in
+        let tv_eq : truncated_value (Ty.int u8) v0 ≡ some v' =
+          subst (λ mc. bind mc (elim [ scalar t ↦ truncated_value t v0 | _ ↦ none ]) ≡ some v') ct_eq h_ct in
+        let ht_i8 : RattleLanguage.Options.is_some ((RattleLanguage.Layout.Scalars.int_layout wasm32 RattleLanguage.Syntax.i8).encode 0 v0) ≡ true =
+          let h1 = subst (λ mc. RattleLanguage.Options.is_some (bind (bind mc (layout_of ctx.declarations)) (λ l. l.encode 0 v_rd)) ≡ true) cf_eq ht_ok in
+          let h2 = subst (λ tg. RattleLanguage.Options.is_some (bind (scalar_layout tg (Ty.int RattleLanguage.Syntax.i8)) (λ l. l.encode 0 v_rd)) ≡ true) env.tgt h1 in
+          subst (λ x. RattleLanguage.Options.is_some ((RattleLanguage.Layout.Scalars.int_layout wasm32 RattleLanguage.Syntax.i8).encode 0 x) ≡ true) eq_v0 h2 in
+        let (z, eq_z) : (z : ℤ) × (v0 ≡ int RattleLanguage.Syntax.i8 z) =
+          elim v0 as (λ x. RattleLanguage.Options.is_some ((RattleLanguage.Layout.Scalars.int_layout wasm32 RattleLanguage.Syntax.i8).encode 0 x) ≡ true → (z : ℤ) × (x ≡ int RattleLanguage.Syntax.i8 z)) [
+            int it z0 ↦ elim it as (λ ity. RattleLanguage.Options.is_some ((RattleLanguage.Layout.Scalars.int_layout wasm32 RattleLanguage.Syntax.i8).encode 0 (int ity z0)) ≡ true → (z : ℤ) × (int ity z0 ≡ int RattleLanguage.Syntax.i8 z)) [
+              RattleLanguage.Syntax.i8 ↦ λ _. (z0, refl)
+            | _ ↦ λ bad. absurd (cc only bad)
+            ]
+          | _ ↦ λ bad. absurd (cc only bad)
+          ] ht_i8 in
+        let lvr_z = subst (λ x. LinearValRel (Encodes (LinearDescribes table) now.memory) x w) eq_z lvr_v0 in
+        let (wn, eq_w, f_i8, eq_tb) : (wn : ℕ) × (w ≡ vi32 wn) × (fits RattleLanguage.Syntax.i8 z ≡ true)
+            × (wn ≡ RattleWasmModel.Semantics.sign_extend 8 32 (to_bits RattleLanguage.Syntax.i8 z)) =
+          elim w as (λ w0. LinearValRel (Encodes (LinearDescribes table) now.memory) (int RattleLanguage.Syntax.i8 z) w0
+              → (wn : ℕ) × (w0 ≡ vi32 wn) × (fits RattleLanguage.Syntax.i8 z ≡ true)
+                × (wn ≡ RattleWasmModel.Semantics.sign_extend 8 32 (to_bits RattleLanguage.Syntax.i8 z))) [
+            vi32 n ↦ λ (f, en). (n, refl, f, en)
+          | RattleWasmModel.Semantics.vi64 _ ↦ λ bad. absurd bad
+          | RattleWasmModel.Numerics.vf32 _ ↦ λ bad. absurd bad
+          | RattleWasmModel.Numerics.vf64 _ ↦ λ bad. absurd bad
+          ] lvr_z in
+        let eq_v' : int u8 (RattleLanguage.Operators.wrap u8 z) ≡ v' =
+          grind_qf only (subst (λ x. truncated_value (Ty.int u8) x ≡ some v') eq_z tv_eq) in
+        let (wn_lt, z_pos_eq) : (wn < W32) × (RattleLanguage.Operators.wrap u8 z ≡ pos (wn % 256)) =
+          elim z as (λ zz. fits RattleLanguage.Syntax.i8 zz ≡ true
+              → wn ≡ RattleWasmModel.Semantics.sign_extend 8 32 (to_bits RattleLanguage.Syntax.i8 zz)
+              → (wn < W32) × (RattleLanguage.Operators.wrap u8 zz ≡ pos (wn % 256))) [
+            pos k ↦ λ fk ew. let k_lt : k < 128 = grind_qf only fk in (grind only (k_lt, ew), grind only (k_lt, ew))
+          | RattleIntegers.Integer.negsuc k ↦ λ fk ew. let k_lt : k < 128 = grind_qf only fk in (grind only (k_lt, ew), grind only (k_lt, ew))
+          ] f_i8 eq_tb in
         let p_ins = iappend ins_s (icons (w_i32_const 255) (icons w_i32_and inil)) in
         let rp_p : run_pure fr.locals p_ins [] ≡ some [ vi32 (wn % 256) ] =
           run_pure_append fr.locals ins_s (icons (w_i32_const 255) (icons w_i32_and inil)) [] _ (rp_s ∙ ap (λ w0. some [ w0 ]) eq_w)

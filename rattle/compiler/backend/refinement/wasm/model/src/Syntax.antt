@@ -172,3 +172,8 @@ pub record WasmModule : Type 0 where
   pub exports : List ExportDesc
   pub codes : List FuncBody
   pub datas : List DataSeg
+
+-- Canonical instruction-sequence concatenation shared across specs and crates.
+abbrev pub iappend : Instrs → Instrs → Instrs
+iappend inil ys = ys
+iappend (icons x xs) ys = icons x (iappend xs ys)

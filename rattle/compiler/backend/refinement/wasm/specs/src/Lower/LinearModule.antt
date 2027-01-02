@@ -73,12 +73,14 @@ from RattleWasmRefinement.Lower.LinearPlace use
 from RattleWasmRefinement.Lower.LinearRvalue use
     LowersFields, LowersRvalue, LowersStore, copy_slot_instrs, lf_empty, lf_nil, lf_reg_i32,
     lf_reg_u8, lf_slot, lr_address_of, lr_align_of, lr_bin_bool, lr_bin_i8, lr_bin_u32, lr_bin_u8,
-    lr_cast_to_u8, lr_cast_widen, lr_const_value, lr_construct_empty, lr_construct_slot,
+    lr_cast_i8_i32, lr_cast_to_u8, lr_cast_widen, lr_const_value, lr_construct_empty,
+    lr_construct_slot,
     lr_extract_empty, lr_extract_i32, lr_extract_slot, lr_extract_u8, lr_func_ptr, lr_intr_addr,
     lr_intr_bb_empty, lr_intr_bb_reg, lr_intr_offset, lr_intr_select_reg, lr_intr_with_addr,
     lr_load_empty, lr_load_i32, lr_load_slot, lr_load_u8, lr_not_bool, lr_op_empty, lr_op_reg,
-    lr_op_slot, lr_op_slot_self, lr_size_of, lr_static_ptr, lr_table_ptr, lr_trunc_preserve,
-    lr_trunc_u32_u8, lr_variant_at, lr_variant_of, ls_empty, ls_i32, ls_slot, ls_u8,
+    lr_op_slot, lr_op_slot_self, lr_size_of, lr_static_ptr, lr_table_ptr, lr_trunc_i8_u8,
+    lr_trunc_preserve, lr_trunc_u32_u8, lr_variant_at, lr_variant_of, ls_empty, ls_i32, ls_slot,
+    ls_u8,
     set_sp_offset_instrs
 from RattleWasmRefinement.Lower.LinearStatics use
     PlansOrdered, StaticPlan, StaticsMatch, block_of_match, init_mem_exposed_real, init_mem_of,
@@ -713,9 +715,13 @@ lowers_rvalue_safe {fp} {dst} (lr_bin_bool op _ _ _ wloc _ _ w_op eq_h _ eq_op l
         (record { ok = (bool_binop_safe fp.num_wlocals op w_op eq_op, (home_reg_lt fp dst wloc eq_h, tt)) }))
 lowers_rvalue_safe {fp} {dst} (lr_cast_widen _ _ _ _ wloc _ eq_h _ _ _ lso) =
     s_app (lowers_scalar_op_safe lso) (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h))
+lowers_rvalue_safe {fp} {dst} (lr_cast_i8_i32 _ _ _ wloc _ eq_h _ _ lso) =
+    s_app (lowers_scalar_op_safe lso) (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h))
 lowers_rvalue_safe {fp} {dst} (lr_cast_to_u8 _ _ _ _ wloc _ eq_h _ _ _ lso) =
     s_app (lowers_scalar_op_safe lso) (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h))
 lowers_rvalue_safe {fp} {dst} (lr_trunc_u32_u8 _ _ _ wloc _ eq_h _ _ lso) =
+    s_app (lowers_scalar_op_safe lso) (record { ok = (tt, (tt, (home_reg_lt fp dst wloc eq_h, tt))) })
+lowers_rvalue_safe {fp} {dst} (lr_trunc_i8_u8 _ _ _ wloc _ eq_h _ _ lso) =
     s_app (lowers_scalar_op_safe lso) (record { ok = (tt, (tt, (home_reg_lt fp dst wloc eq_h, tt))) })
 lowers_rvalue_safe {fp} {dst} (lr_trunc_preserve _ _ _ _ _ wloc _ eq_h _ _ _ lso) =
     s_app (lowers_scalar_op_safe lso) (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h))

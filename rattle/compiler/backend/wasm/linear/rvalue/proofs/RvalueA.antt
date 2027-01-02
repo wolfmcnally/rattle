@@ -22,7 +22,7 @@ from RattleDenotation.Context use concrete
 from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of, shape_of
 from RattleLanguage.Layout.Shapes use Field as MirField, Shape as MirShape, aggregate_layout
 from RattleLanguage.Syntax use
-    StaticId, Ty, binary, cast, copy, i8, not, operand, truncating_cast, u32, u8, unary
+    StaticId, Ty, binary, cast, copy, i32, i8, not, operand, truncating_cast, u32, u8, unary
 from RattleLanguage.Syntax use Rvalue as SynRvalue
 from RattleLanguage.Types use Concrete as MirConcrete, Environment as MirEnv, concrete_type, scalar
 from RattleLanguage.Wasm32 use wasm32
@@ -35,9 +35,10 @@ from RattleWasmRefinement.Lower.LinearOps use lin_i8_cmp_instr, lin_u32_binop_in
 from RattleWasmRefinement.Lower.LinearPlace use LowersPlace, LowersScalarOp, add_offset_instrs
 from RattleWasmRefinement.Lower.LinearRvalue use
     LowersFields, LowersRvalue, NoNanLayout, copy_slot_instrs, lf_empty, lf_nil, lf_reg_i32,
-    lf_reg_u8, lf_slot, lr_bin_bool, lr_bin_i8, lr_bin_u32, lr_bin_u8, lr_cast_to_u8, lr_cast_widen,
-    lr_load_empty, lr_load_i32, lr_load_slot, lr_load_u8, lr_not_bool, lr_op_empty, lr_op_reg,
-    lr_op_slot, lr_op_slot_self, lr_trunc_preserve, lr_trunc_u32_u8, set_sp_offset_instrs
+    lf_reg_u8, lf_slot, lr_bin_bool, lr_bin_i8, lr_bin_u32, lr_bin_u8, lr_cast_i8_i32,
+    lr_cast_to_u8, lr_cast_widen, lr_load_empty, lr_load_i32, lr_load_slot, lr_load_u8, lr_not_bool,
+    lr_op_empty, lr_op_reg, lr_op_slot, lr_op_slot_self, lr_trunc_i8_u8, lr_trunc_preserve,
+    lr_trunc_u32_u8, set_sp_offset_instrs
 from RattleWasmRefinement.Lower.LinearStep use LocalHome, lh_empty, lh_reg, lh_slot
 from RattleWasmRefinement.Lower.Types use iappend
 from native.List use drop, get_elem?, get_or, length
@@ -1108,6 +1109,58 @@ lower_rvalue_binary-returns known =
     | inr (inr (inr (inr w))) ↦ subst Goal (sym w.value-is) tt
     ]
 
+pub lower_rvalue_cast-returns-then-matches :
+    goal.lower_rvalue_cast-returns-then-matches-goal
+lower_rvalue_cast-returns-then-matches known table m me fpv sa hm tgt ag =
+    let wloc = known.in-Reg.field-0 in
+    let fty = known.in-Ok.field-0 in
+    let tty = known.in-Ok-resolve_wasm32.field-0 in
+    let home_eq = get_or_of_get_elem? known.args.fp.now.homes known.args.dst (lh_reg wloc) lh_empty
+      (known.requires.1 ∙ ap some known.in-Reg.is) in
+    let vm_f : value_of m fty ≡ scalar (Ty.int i8) =
+      elim known.matches!after-match-view-then-not-matches.branch [
+        inl w ↦
+          subst (IsViewOf m (value_of m fty))
+            (w.matches!in-Scalar-view.is ∙ ap LayoutView.Scalar (w.matches!in-Int-view.is ∙ ap MirTy.Int w.matches!in-I8.is))
+            (known.matches!view-then-not-matches.ensures.value m hm)
+      | inr w ↦ absurd (grind_qf only (known.matches!if.is, w.value-is))
+      ] in
+    let vm_t : value_of m tty ≡ scalar (Ty.int i32) =
+      elim known.matches!after-match-view-then.branch [
+        inl w ↦
+          subst (IsViewOf m (value_of m tty))
+            (w.matches!in-Scalar-view-2.is ∙ ap LayoutView.Scalar (w.matches!in-Int-view-2.is ∙ ap MirTy.Int w.matches!in-I32.is))
+            (known.matches!view-then.ensures.value m hm)
+      | inr w ↦ absurd (grind_qf only (known.matches!if-then.is, w.value-is))
+      ] in
+    let gv_f = subst (λ r. Gives r (value_of m) (concrete_type wasm32 me (ty_of known.args.from_ty)))
+      known.in-Ok.is (known.resolve_wasm32-fty.ensures.agrees m me ag) in
+    let cf : concrete (record { declarations = m.program; environment = me }) (ty_of known.args.from_ty) ≡ some (scalar (Ty.int i8)) =
+      subst (λ tg. concrete_type tg me (ty_of known.args.from_ty) ≡ some (value_of m fty)) (sym tgt) gv_f ∙ ap some vm_f in
+    let gv_t = subst (λ r. Gives r (value_of m) (concrete_type wasm32 me (ty_of known.args.to_ty)))
+      known.in-Ok-resolve_wasm32.is (known.resolve_wasm32-tty.ensures.agrees m me ag) in
+    let ct : concrete (record { declarations = m.program; environment = me }) (ty_of known.args.to_ty) ≡ some (scalar (Ty.int i32)) =
+      subst (λ tg. concrete_type tg me (ty_of known.args.to_ty) ≡ some (value_of m tty)) (sym tgt) gv_t ∙ ap some vm_t in
+    let lso_ok = subst (λ r. IfOk r λ p.
+        (m0 : Meaning) (me0 : MirEnv) (fpv0 : FramePlanValid known.args.fp.now)
+        → IsMeaningOf m0 known.args.types.now → m0.program.target ≡ wasm32 → Agrees m0 known.args.env.now me0
+        → LowersScalarOp (record { declarations = m0.program; environment = me0 })
+            (fp_of known.args.fp.now fpv0) (map (value_of m0) known.args.local_tys.now)
+            (operand_of known.args.src) (value_of m0 p.0) (instrs_of p.1))
+      known.in_ok-op_ty.is known.lower_scalar_op-op_ty.ensures.value m me fpv hm tgt ag in
+    let eq_op : known.in_ok-op_ty.field-0.0 ≡ fty = grind_qf only (known.eq.ensures.value, known.if-not-eq.is) in
+    let lso = subst (λ t. LowersScalarOp (record { declarations = m.program; environment = me })
+        (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+        (operand_of known.args.src) t (instrs_of known.in_ok-op_ty.field-0.1)) (ap (value_of m) eq_op ∙ vm_f) lso_ok in
+    let ins_eq : instrs_of known.iappend_rt.result ≡ iappend (instrs_of known.in_ok-op_ty.field-0.1) (icons (w_local_set wloc) inil) =
+      known.iappend_rt.ensures.value ∙ ap (iappend (instrs_of known.in_ok-op_ty.field-0.1)) known.one_instr.ensures.value in
+    subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
+        (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+        sa known.args.dst (cast (ty_of known.args.from_ty) (ty_of known.args.to_ty) (operand_of known.args.src)) ins)
+      (sym ins_eq)
+      (lr_cast_i8_i32 (ty_of known.args.from_ty) (ty_of known.args.to_ty) (operand_of known.args.src)
+        wloc (instrs_of known.in_ok-op_ty.field-0.1) home_eq cf ct lso)
+
 pub lower_rvalue_cast-returns :
     goal.lower_rvalue_cast-returns-goal
 lower_rvalue_cast-returns known table m me fpv sa hm tgt ag =
@@ -1142,12 +1195,70 @@ lower_rvalue_cast-returns known table m me fpv sa hm tgt ag =
           elim w.matches!after-match-view-in-Scalar.branch [
             inl w1 ↦
               elim w1.matches!after-match-view-in-Int-2.branch [
-                inl w2 ↦ inl (subst (IsViewOf m (value_of m fty)) (w.matches!in-Scalar-view.is ∙ ap LayoutView.Scalar (w1.matches!in-Int-view.is ∙ ap MirTy.Int w2.matches!in-U8-view.is)) vh)
-              | inr w2 ↦ inr (inr (subst (IsViewOf m (value_of m fty)) (w.matches!in-Scalar-view.is ∙ ap LayoutView.Scalar (w1.matches!in-Int-view.is ∙ ap MirTy.Int w2.matches!in-U32-view.is)) vh))
+                inl w2 ↦ inl (subst (IsViewOf m (value_of m fty)) (w.matches!in-Scalar-view-3.is ∙ ap LayoutView.Scalar (w1.matches!in-Int-view-3.is ∙ ap MirTy.Int w2.matches!in-U8-view.is)) vh)
+              | inr w2 ↦ inr (inr (subst (IsViewOf m (value_of m fty)) (w.matches!in-Scalar-view-3.is ∙ ap LayoutView.Scalar (w1.matches!in-Int-view-3.is ∙ ap MirTy.Int w2.matches!in-U32-view.is)) vh))
               ]
-          | inr w1 ↦ inr (inl (subst (IsViewOf m (value_of m fty)) (w.matches!in-Scalar-view.is ∙ ap LayoutView.Scalar w1.matches!in-Bool.is) vh))
+          | inr w1 ↦ inr (inl (subst (IsViewOf m (value_of m fty)) (w.matches!in-Scalar-view-3.is ∙ ap LayoutView.Scalar w1.matches!in-Bool.is) vh))
           ]
       ] in
+    let lso_ok = subst (λ r. IfOk r λ p.
+        (m0 : Meaning) (me0 : MirEnv) (fpv0 : FramePlanValid known.args.fp.now)
+        → IsMeaningOf m0 known.args.types.now → m0.program.target ≡ wasm32 → Agrees m0 known.args.env.now me0
+        → LowersScalarOp (record { declarations = m0.program; environment = me0 })
+            (fp_of known.args.fp.now fpv0) (map (value_of m0) known.args.local_tys.now)
+            (operand_of known.args.src) (value_of m0 p.0) (instrs_of p.1))
+      known.in_ok-op_ty-2.is known.lower_scalar_op-op_ty-2.ensures.value m me fpv hm tgt ag in
+    let eq_op : known.in_ok-op_ty-2.field-0.0 ≡ fty = grind_qf only (known.eq-2.ensures.value, known.if-not-eq-2.is) in
+    let lso = subst (λ t. LowersScalarOp (record { declarations = m.program; environment = me })
+        (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+        (operand_of known.args.src) (value_of m t) (instrs_of known.in_ok-op_ty-2.field-0.1)) eq_op lso_ok in
+    let ins_eq : instrs_of known.iappend_rt-2.result ≡ iappend (instrs_of known.in_ok-op_ty-2.field-0.1) (icons (w_local_set wloc) inil) =
+      known.iappend_rt-2.ensures.value ∙ ap (iappend (instrs_of known.in_ok-op_ty-2.field-0.1)) known.one_instr-2.ensures.value in
+    subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
+        (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+        sa known.args.dst (cast (ty_of known.args.from_ty) (ty_of known.args.to_ty) (operand_of known.args.src)) ins)
+      (sym ins_eq)
+      (elim t_cases [
+        inl eq32 ↦
+          lr_cast_widen (ty_of known.args.from_ty) (ty_of known.args.to_ty) (operand_of known.args.src)
+            (value_of m fty) wloc (instrs_of known.in_ok-op_ty-2.field-0.1) home_eq cf f_cases (ct_raw ∙ ap some eq32) lso
+      | inr eq8 ↦
+          lr_cast_to_u8 (ty_of known.args.from_ty) (ty_of known.args.to_ty) (operand_of known.args.src)
+            (value_of m fty) wloc (instrs_of known.in_ok-op_ty-2.field-0.1) home_eq cf f_cases (ct_raw ∙ ap some eq8) lso
+      ])
+
+pub lower_rvalue_trunc_cast-returns-then-matches :
+    goal.lower_rvalue_trunc_cast-returns-then-matches-goal
+lower_rvalue_trunc_cast-returns-then-matches known table m me fpv sa hm tgt ag =
+    let wloc = known.in-Reg.field-0 in
+    let fty = known.in-Ok.field-0 in
+    let tty = known.in-Ok-resolve_wasm32.field-0 in
+    let home_eq = get_or_of_get_elem? known.args.fp.now.homes known.args.dst (lh_reg wloc) lh_empty
+      (known.requires.1 ∙ ap some known.in-Reg.is) in
+    let vm_f : value_of m fty ≡ scalar (Ty.int i8) =
+      elim known.matches!after-match-view.branch [
+        inl w ↦
+          subst (IsViewOf m (value_of m fty))
+            (w.matches!in-Scalar.is ∙ ap LayoutView.Scalar (w.matches!in-Int.is ∙ ap MirTy.Int w.matches!in-I8.is))
+            (known.matches!view.ensures.value m hm)
+      | inr w ↦ absurd (grind_qf only (known.matches!if.is, w.value-is))
+      ] in
+    let vm_t : value_of m tty ≡ scalar (Ty.int u8) =
+      elim known.matches!after-match-view-then.branch [
+        inl w ↦
+          subst (IsViewOf m (value_of m tty))
+            (w.matches!in-Scalar-view.is ∙ ap LayoutView.Scalar (w.matches!in-Int-view.is ∙ ap MirTy.Int w.matches!in-U8.is))
+            (known.matches!view-then.ensures.value m hm)
+      | inr w ↦ absurd (grind_qf only (known.matches!if-then.is, w.value-is))
+      ] in
+    let gv_f = subst (λ r. Gives r (value_of m) (concrete_type wasm32 me (ty_of known.args.from_ty)))
+      known.in-Ok.is (known.resolve_wasm32-fty.ensures.agrees m me ag) in
+    let cf : concrete (record { declarations = m.program; environment = me }) (ty_of known.args.from_ty) ≡ some (scalar (Ty.int i8)) =
+      subst (λ tg. concrete_type tg me (ty_of known.args.from_ty) ≡ some (value_of m fty)) (sym tgt) gv_f ∙ ap some vm_f in
+    let gv_t = subst (λ r. Gives r (value_of m) (concrete_type wasm32 me (ty_of known.args.to_ty)))
+      known.in-Ok-resolve_wasm32.is (known.resolve_wasm32-tty.ensures.agrees m me ag) in
+    let ct : concrete (record { declarations = m.program; environment = me }) (ty_of known.args.to_ty) ≡ some (scalar (Ty.int u8)) =
+      subst (λ tg. concrete_type tg me (ty_of known.args.to_ty) ≡ some (value_of m tty)) (sym tgt) gv_t ∙ ap some vm_t in
     let lso_ok = subst (λ r. IfOk r λ p.
         (m0 : Meaning) (me0 : MirEnv) (fpv0 : FramePlanValid known.args.fp.now)
         → IsMeaningOf m0 known.args.types.now → m0.program.target ≡ wasm32 → Agrees m0 known.args.env.now me0
@@ -1158,21 +1269,18 @@ lower_rvalue_cast-returns known table m me fpv sa hm tgt ag =
     let eq_op : known.in_ok-op_ty.field-0.0 ≡ fty = grind_qf only (known.eq.ensures.value, known.if-not-eq.is) in
     let lso = subst (λ t. LowersScalarOp (record { declarations = m.program; environment = me })
         (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-        (operand_of known.args.src) (value_of m t) (instrs_of known.in_ok-op_ty.field-0.1)) eq_op lso_ok in
-    let ins_eq : instrs_of known.iappend_rt.result ≡ iappend (instrs_of known.in_ok-op_ty.field-0.1) (icons (w_local_set wloc) inil) =
-      known.iappend_rt.ensures.value ∙ ap (iappend (instrs_of known.in_ok-op_ty.field-0.1)) known.one_instr.ensures.value in
+        (operand_of known.args.src) t (instrs_of known.in_ok-op_ty.field-0.1)) (ap (value_of m) eq_op ∙ vm_f) lso_ok in
+    let ins_eq : instrs_of known.iappend_rt-then-matches.result
+        ≡ iappend (instrs_of known.in_ok-op_ty.field-0.1) (icons (w_i32_const 255) (icons w_i32_and (icons (w_local_set wloc) inil))) =
+      known.iappend_rt-then-matches.ensures.value
+      ∙ ap (iappend (instrs_of known.in_ok-op_ty.field-0.1))
+          (known.iappend_rt.ensures.value ∙ grind_qf only (known.mask_u8_rt.ensures.value, known.one_instr.ensures.value)) in
     subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
         (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-        sa known.args.dst (cast (ty_of known.args.from_ty) (ty_of known.args.to_ty) (operand_of known.args.src)) ins)
+        sa known.args.dst (truncating_cast (ty_of known.args.from_ty) (ty_of known.args.to_ty) (operand_of known.args.src)) ins)
       (sym ins_eq)
-      (elim t_cases [
-        inl eq32 ↦
-          lr_cast_widen (ty_of known.args.from_ty) (ty_of known.args.to_ty) (operand_of known.args.src)
-            (value_of m fty) wloc (instrs_of known.in_ok-op_ty.field-0.1) home_eq cf f_cases (ct_raw ∙ ap some eq32) lso
-      | inr eq8 ↦
-          lr_cast_to_u8 (ty_of known.args.from_ty) (ty_of known.args.to_ty) (operand_of known.args.src)
-            (value_of m fty) wloc (instrs_of known.in_ok-op_ty.field-0.1) home_eq cf f_cases (ct_raw ∙ ap some eq8) lso
-      ])
+      (lr_trunc_i8_u8 (ty_of known.args.from_ty) (ty_of known.args.to_ty) (operand_of known.args.src)
+        wloc (instrs_of known.in_ok-op_ty.field-0.1) home_eq cf ct lso)
 
 pub lower_rvalue_trunc_cast-returns-then-is_to_u8 :
     goal.lower_rvalue_trunc_cast-returns-then-is_to_u8-goal
@@ -1183,7 +1291,7 @@ lower_rvalue_trunc_cast-returns-then-is_to_u8 known table m me fpv sa hm tgt ag 
     let home_eq = get_or_of_get_elem? known.args.fp.now.homes known.args.dst (lh_reg wloc) lh_empty
       (known.requires.1 ∙ ap some known.in-Reg.is) in
     let vm_t : value_of m tty ≡ scalar (Ty.int u8) =
-      elim known.after-match-view.branch [
+      elim known.after-match-view-2.branch [
         inl w ↦
           subst (IsViewOf m (value_of m tty))
             (known.in-Scalar.is ∙ ap LayoutView.Scalar (known.in-Int.is ∙ ap MirTy.Int w.in-U8.is))
@@ -1191,7 +1299,7 @@ lower_rvalue_trunc_cast-returns-then-is_to_u8 known table m me fpv sa hm tgt ag 
       | inr w ↦ absurd (grind_qf only (known.if-is_to_u8.is, w.is_to_u8-is))
       ] in
     let vm_f : value_of m fty ≡ scalar (Ty.int u32) =
-      elim known.after-match-view-2.branch [
+      elim known.after-match-view-3.branch [
         inl w ↦
           subst (IsViewOf m (value_of m fty))
             (known.in-Scalar-view.is ∙ ap LayoutView.Scalar (w.in-Int-view.is ∙ ap MirTy.Int w.in-U32-view.is))
@@ -1212,22 +1320,22 @@ lower_rvalue_trunc_cast-returns-then-is_to_u8 known table m me fpv sa hm tgt ag 
         → LowersScalarOp (record { declarations = m0.program; environment = me0 })
             (fp_of known.args.fp.now fpv0) (map (value_of m0) known.args.local_tys.now)
             (operand_of known.args.src) (value_of m0 p.0) (instrs_of p.1))
-      known.in_ok-op_ty.is known.lower_scalar_op-op_ty.ensures.value m me fpv hm tgt ag in
-    let eq_op : known.in_ok-op_ty.field-0.0 ≡ fty = grind_qf only (known.eq.ensures.value, known.if-not-eq.is) in
+      known.in_ok-op_ty-2.is known.lower_scalar_op-op_ty-2.ensures.value m me fpv hm tgt ag in
+    let eq_op : known.in_ok-op_ty-2.field-0.0 ≡ fty = grind_qf only (known.eq-2.ensures.value, known.if-not-eq-2.is) in
     let lso = subst (λ t. LowersScalarOp (record { declarations = m.program; environment = me })
         (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-        (operand_of known.args.src) t (instrs_of known.in_ok-op_ty.field-0.1)) (ap (value_of m) eq_op ∙ vm_f) lso_ok in
-    let ins_eq : instrs_of known.iappend_rt-then-is_to_u8.result
-        ≡ iappend (instrs_of known.in_ok-op_ty.field-0.1) (icons (w_i32_const 255) (icons w_i32_and (icons (w_local_set wloc) inil))) =
-      known.iappend_rt-then-is_to_u8.ensures.value
-      ∙ ap (iappend (instrs_of known.in_ok-op_ty.field-0.1))
-          (known.iappend_rt.ensures.value ∙ grind_qf only (known.mask_u8_rt.ensures.value, known.one_instr.ensures.value)) in
+        (operand_of known.args.src) t (instrs_of known.in_ok-op_ty-2.field-0.1)) (ap (value_of m) eq_op ∙ vm_f) lso_ok in
+    let ins_eq : instrs_of known.iappend_rt-then-is_to_u8-2.result
+        ≡ iappend (instrs_of known.in_ok-op_ty-2.field-0.1) (icons (w_i32_const 255) (icons w_i32_and (icons (w_local_set wloc) inil))) =
+      known.iappend_rt-then-is_to_u8-2.ensures.value
+      ∙ ap (iappend (instrs_of known.in_ok-op_ty-2.field-0.1))
+          (known.iappend_rt-then-is_to_u8.ensures.value ∙ grind_qf only (known.mask_u8_rt-then-is_to_u8.ensures.value, known.one_instr-then-is_to_u8.ensures.value)) in
     subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
         (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
         sa known.args.dst (truncating_cast (ty_of known.args.from_ty) (ty_of known.args.to_ty) (operand_of known.args.src)) ins)
       (sym ins_eq)
       (lr_trunc_u32_u8 (ty_of known.args.from_ty) (ty_of known.args.to_ty) (operand_of known.args.src)
-        wloc (instrs_of known.in_ok-op_ty.field-0.1) home_eq cf ct lso)
+        wloc (instrs_of known.in_ok-op_ty-2.field-0.1) home_eq cf ct lso)
 
 pub lower_rvalue_trunc_cast-returns-3 :
     goal.lower_rvalue_trunc_cast-returns-3-goal
@@ -1251,20 +1359,20 @@ lower_rvalue_trunc_cast-returns-3 known table m me fpv sa hm tgt ag =
         → LowersScalarOp (record { declarations = m0.program; environment = me0 })
             (fp_of known.args.fp.now fpv0) (map (value_of m0) known.args.local_tys.now)
             (operand_of known.args.src) (value_of m0 p.0) (instrs_of p.1))
-      known.in_ok-op_ty.is known.lower_scalar_op-op_ty.ensures.value m me fpv hm tgt ag in
-    let eq_op : known.in_ok-op_ty.field-0.0 ≡ fty = grind_qf only (known.eq.ensures.value, known.if-not-eq.is) in
+      known.in_ok-op_ty-2.is known.lower_scalar_op-op_ty-2.ensures.value m me fpv hm tgt ag in
+    let eq_op : known.in_ok-op_ty-2.field-0.0 ≡ fty = grind_qf only (known.eq-2.ensures.value, known.if-not-eq-2.is) in
     let lso = subst (λ t. LowersScalarOp (record { declarations = m.program; environment = me })
         (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-        (operand_of known.args.src) (value_of m t) (instrs_of known.in_ok-op_ty.field-0.1)) eq_op lso_ok in
+        (operand_of known.args.src) (value_of m t) (instrs_of known.in_ok-op_ty-2.field-0.1)) eq_op lso_ok in
     let pair_ok : (((value_of m fty ≡ scalar (Ty.int u8)) ⊎ (value_of m fty ≡ scalar Ty.bool) ⊎ (value_of m fty ≡ scalar (Ty.int u32))) × (value_of m tty ≡ scalar (Ty.int u32)))
         ⊎ (((value_of m fty ≡ scalar (Ty.int u8)) ⊎ (value_of m fty ≡ scalar Ty.bool)) × (value_of m tty ≡ scalar (Ty.int u8))) =
-      elim known.after-match-view.branch [
+      elim known.after-match-view-2.branch [
         inl wt8 ↦
           let vm_t : value_of m tty ≡ scalar (Ty.int u8) =
             subst (IsViewOf m (value_of m tty))
               (known.in-Scalar.is ∙ ap LayoutView.Scalar (known.in-Int.is ∙ ap MirTy.Int wt8.in-U8.is))
               (known.view.ensures.value m hm) in
-          elim known.after-match-view-2.branch [
+          elim known.after-match-view-3.branch [
             inl wf32 ↦
               absurd (elim known.not-then-is_from_u32.branch [
                 inl wn ↦ grind_qf only (wf32.is_from_u32-is, wn.if-is_from_u32.is)
@@ -1286,7 +1394,7 @@ lower_rvalue_trunc_cast-returns-3 known table m me fpv sa hm tgt ag =
               (known.view.ensures.value m hm) in
           let vh = known.view-2.ensures.value m hm in
           let f_cs : (value_of m fty ≡ scalar (Ty.int u8)) ⊎ (value_of m fty ≡ scalar Ty.bool) ⊎ (value_of m fty ≡ scalar (Ty.int u32)) =
-            elim known.after-match-view-2.branch [
+            elim known.after-match-view-3.branch [
               inl wf32 ↦ inr (inr (subst (IsViewOf m (value_of m fty)) (known.in-Scalar-view.is ∙ ap LayoutView.Scalar (wf32.in-Int-view.is ∙ ap MirTy.Int wf32.in-U32-view.is)) vh))
             | inr wnf ↦
                 elim wnf.after-match-view-else-view.branch [
@@ -1296,14 +1404,14 @@ lower_rvalue_trunc_cast-returns-3 known table m me fpv sa hm tgt ag =
             ] in
           inl (f_cs, vm_t)
       ] in
-    let ins_eq : instrs_of known.iappend_rt-2.result ≡ iappend (instrs_of known.in_ok-op_ty.field-0.1) (icons (w_local_set wloc) inil) =
-      known.iappend_rt-2.ensures.value ∙ ap (iappend (instrs_of known.in_ok-op_ty.field-0.1)) known.one_instr-2.ensures.value in
+    let ins_eq : instrs_of known.iappend_rt-2.result ≡ iappend (instrs_of known.in_ok-op_ty-2.field-0.1) (icons (w_local_set wloc) inil) =
+      known.iappend_rt-2.ensures.value ∙ ap (iappend (instrs_of known.in_ok-op_ty-2.field-0.1)) known.one_instr-2.ensures.value in
     subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
         (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
         sa known.args.dst (truncating_cast (ty_of known.args.from_ty) (ty_of known.args.to_ty) (operand_of known.args.src)) ins)
       (sym ins_eq)
       (lr_trunc_preserve (ty_of known.args.from_ty) (ty_of known.args.to_ty) (operand_of known.args.src)
-        (value_of m fty) (value_of m tty) wloc (instrs_of known.in_ok-op_ty.field-0.1) home_eq cf ct pair_ok lso)
+        (value_of m fty) (value_of m tty) wloc (instrs_of known.in_ok-op_ty-2.field-0.1) home_eq cf ct pair_ok lso)
 
 -- =============================================================================
 -- 4. `lower_rvalue_load`

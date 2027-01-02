@@ -131,7 +131,9 @@ sed '/^    if boundary/i\    core::sync::atomic::fence(core::sync::atomic::Order
 sed 's/wrapping_add(2)/checked_add(2).unwrap()/' "$src" > "$work/service.rt"
 # Unsliced clients retain even uncalled functions.
 { cat "$src"; echo 'async fn later() -> u8 { 3 }'; } > "$work/coroutine.rt"
-{ cat "$src"; echo 'pub fn callback() -> fn() -> u8 { || 1 }'; } > "$work/indirect.rt"
+{ cat "$src"; echo 'pub fn callback() -> fn() -> u8 { || 1 }'; } > "$work/internal_indirect.rt"
+{ cat "$src"; echo 'extern "C" fn foreign_target() -> u8 { 1 }
+pub fn c_callback() -> extern "C" fn() -> u8 { foreign_target }'; } > "$work/indirect.rt"
 
 for mode in x86_64-linux wasm32; do
     mkdir "$work/$mode"
@@ -199,6 +201,14 @@ EOF
 
     refuse 'goal returns,' theorem width "$out/wrong" "${proof[@]}" "${client[@]}" "$work/wrong.rt"
     grep -F 'result ≡ 43' "$out/wrong.log"
+    steps theorem width "$out/internal_indirect.theorem" "${proof[@]}" "${client[@]}" "$work/internal_indirect.rt"
+    steps verdict width "$out/internal_indirect" "${proof[@]}" "$out/core.theorem" "$out/internal_indirect.theorem"
+    if [[ $target == wasm32 ]]; then
+        grep -F 'checked MIR: width::main on wasm32' "$out/internal_indirect"
+        grep -Fx 'axioms: none' "$out/internal_indirect"
+    else
+        run_native "$out/internal_indirect"
+    fi
     for challenge in wide atomic service coroutine indirect; do
         steps theorem width "$out/$challenge.theorem" "${proof[@]}" "${client[@]}" "$work/$challenge.rt"
         if [[ $target == wasm32 ]]; then
