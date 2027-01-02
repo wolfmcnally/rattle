@@ -1,0 +1,873 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Linear-memory Wasm32 lowering specifications and `abi/layout` bridge lemmas.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Errors use Gives, Relates, to_maybe
+from Rattle.layout.specs.Handles use Agrees, Meaning, target_of, value_of
+from Rattle.layout.specs.Internal.Memos use HasShape
+from Rattle.layout.specs.Interpreting use
+    IsLaidOut, IsMeaningOf, IsViewOf, Known, Learns, Owns, OwnsAll, Shows, shape_in, size_in
+from Rattle.layout.specs.Shape use Matches, as_extent, at_field, bytes_of, offsets_in, tags_in, types_in
+from Rattle.layout.specs.Types.Shape use Shape as OwnShape
+from Rattle.layout.types use
+    concrete-Concrete as LayoutConcrete, error-Error as LayoutError, layout-Layout as OwnLayout,
+    types-View as LayoutView
+from Rattle.mir.specs.Items use function_of, generics_of, static_of, type_definition_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.wasm_binary.specs use funcbody_of, functype_of, instrs_of
+from RattleDenotation.Context use Context
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Range, end_of, range
+from RattleLanguage.Layout use Layout, extent_of, if_small, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, array_shape, tags_differ
+from RattleLanguage.Options use all, bind, only_if, traverse
+from RattleLanguage.Proofs.Layout use GoodShape, GoodVariant, shape_is_good
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Usable.Layouts use is_proper_within
+from RattleLanguage.Syntax use
+    Function, FunctionId, Static, StaticId, Ty, TypeDefinition, i16, i32, i8, u16, u32, u8
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, array_of, concrete_type, instance_of, instantiate,
+    scalar, variants_of
+from RattleLanguage.Value use Callee
+from RattleLanguage.Wasm32 use wasm32
+from RattleUsable.Conditions use Each
+from RattleUsable.Proofs.Deeper use is_found_deeper
+from RattleWasmModel.Semantics use func_body_of, func_type_of
+from RattleWasmModel.Syntax use FuncBody, FuncType, WasmModule
+from RattleWasmRefinement.Abi use
+    LinearCalleeTable, WasmPassKind, wasm_passing_of_linear, wp_by_address, wp_i32, wp_none
+from RattleWasmRefinement.Lower.LinearRvalue use NoNanLayout
+from RattleWasmRefinement.Lower.LinearStatics use StaticPlan
+from RattleWasmRefinement.Lower.LinearStep use FramePlan, LocalHome, lh_empty, lh_reg, lh_slot
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none as None, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+
+-- =============================================================================
+-- 1. `Learns` combinators
+-- =============================================================================
+
+pub learns_refl : {k : Known} → Learns k k (λ _. ⊤)
+learns_refl = record {
+  items = refl;
+  mode = refl;
+  owns = λ _ h. h;
+  laid_out = λ _ h. h;
+  shows = λ _ _ h. h;
+  sizes = λ _ _ h. h;
+  shapes = λ _ _ h. h;
+  at = λ _ h. (h, tt);
+}
+
+pub learns_trans : {a b c : Known} {P Q : Meaning → Type 0}
+    → Learns a b P → Learns b c Q → Learns a c (λ m. P m × Q m)
+learns_trans l1 l2 = record {
+  items = l2.items ∙ l1.items;
+  mode = l2.mode ∙ l1.mode;
+  owns = λ h o. l2.owns h (l1.owns h o);
+  laid_out = λ t o. l2.laid_out t (l1.laid_out t o);
+  shows = λ h v o. l2.shows h v (l1.shows h v o);
+  sizes = λ t s o. l2.sizes t s (l1.sizes t s o);
+  shapes = λ t s o. l2.shapes t s (l1.shapes t s o);
+  at = λ m hm.
+      let (hb, qm) = l2.at m hm in
+      let (ha, pm) = l1.at m hb in
+      (ha, (pm, qm));
+}
+
+pub learns_weaken : {a b : Known} {P Q : Meaning → Type 0}
+    → ((m : Meaning) → IsMeaningOf m b → P m → Q m)
+    → Learns a b P → Learns a b Q
+learns_weaken f l = record {
+  items = l.items;
+  mode = l.mode;
+  owns = l.owns;
+  laid_out = l.laid_out;
+  shows = l.shows;
+  sizes = l.sizes;
+  shapes = l.shapes;
+  at = λ m hm.
+      let (ha, pm) = l.at m hm in
+      (ha, f m hm pm);
+}
+
+pub learns_owns_all : {a b : Known} {P : Meaning → Type 0}
+    {hs : List (Result LayoutConcrete LayoutError)}
+    → Learns a b P → OwnsAll a hs → OwnsAll b hs
+learns_owns_all {a} {b} l oa = record {
+  each = λ x has. elim x as (λ r. RattleLemmas.Results.IfOk r (Owns a) → RattleLemmas.Results.IfOk r (Owns b)) [
+    Ok h ↦ l.owns h
+  | Err _ ↦ λ _. tt
+  ] (oa.each x has);
+}
+
+pub each_at : {A : Type 0} {P : A → Type 0} (xs : List A) (i : ℕ) (x : A)
+    → Each P xs → get_elem? xs i ≡ some x → P x
+each_at _ i x all hit = all x (i, hit)
+
+-- =============================================================================
+-- 2. Model records for linear-memory specs, statics, and frame plans
+-- =============================================================================
+
+pub record LinearSpecModel : Type 0 where
+  pub id : FunctionId
+  pub generic_args : List LayoutConcrete
+  pub func : Function
+
+pub record StaticAddrModel : Type 0 where
+  pub id : StaticId
+  pub addr : ℕ
+  pub size : ℕ
+
+abbrev pub static_of_decl : Rattle.mir.specs.Types.Items.ItemDeclaration.Declaration → Static
+static_of_decl (Rattle.mir.types.item-Declaration.Static st) = static_of st
+static_of_decl _ = record { id = 0; terms = []; type = Ty.unit; initial = RattleLanguage.Syntax.scalar_constant Ty.unit 0; writable = false }
+
+pub record FramePlanModel : Type 0 where
+  pub frame_size : ℕ
+  pub scratch_size : ℕ
+  pub locals_end : ℕ
+  pub tmp0 : ℕ
+  pub tmp1 : ℕ
+  pub num_wlocals : ℕ
+  pub homes : List LocalHome
+
+abbrev pub HomesValid : (scratch locals_end tmp0 tmp1 num_wlocals : ℕ) → List LocalHome → Type 0
+HomesValid scratch locals_end tmp0 tmp1 num_wlocals homes =
+    (l : ℕ) → elim (get_or homes l lh_empty) [
+      lh_empty ↦ ⊤
+    | lh_reg wloc ↦ (0 < wloc) × (wloc < num_wlocals) × (wloc ≢ tmp0) × (wloc ≢ tmp1)
+    | lh_slot off sz ↦ (scratch ≤ off) × (off + sz ≤ locals_end)
+    ]
+
+abbrev pub HomesApart : List LocalHome → Type 0
+HomesApart homes =
+    (i j : ℕ) → i ≢ j
+    → elim (get_or homes i lh_empty) [
+        lh_empty ↦ ⊤
+      | lh_reg wi ↦ elim (get_or homes j lh_empty) [ lh_reg wj ↦ wi ≢ wj | _ ↦ ⊤ ]
+      | lh_slot oi si ↦
+          elim (get_or homes j lh_empty) [
+            lh_slot oj sj ↦ (oi + si ≤ oj) ⊎ (oj + sj ≤ oi)
+          | _ ↦ ⊤
+          ]
+      ]
+
+pub record FramePlanValid (fp : FramePlanModel) : Type 0 where
+  pub frame_aligned : fp.frame_size % 32 ≡ 0
+  pub frame_fits : fp.frame_size ≤ 65536
+  pub scratch_le_locals : fp.scratch_size ≤ fp.locals_end
+  pub locals_le_frame : fp.locals_end ≤ fp.frame_size
+  pub tmps_ok : (0 < fp.tmp0) × (fp.tmp0 < fp.tmp1) × (fp.tmp1 < fp.num_wlocals)
+  pub homes_valid : HomesValid fp.scratch_size fp.locals_end fp.tmp0 fp.tmp1 fp.num_wlocals fp.homes
+  pub homes_apart : HomesApart fp.homes
+
+abbrev pub fp_of : (fp : FramePlanModel) → FramePlanValid fp → FramePlan
+fp_of fp v = record {
+  scratch_size = fp.scratch_size;
+  locals_end = fp.locals_end;
+  frame_size = fp.frame_size;
+  num_wlocals = fp.num_wlocals;
+  tmp0 = fp.tmp0;
+  tmp1 = fp.tmp1;
+  home = λ l. get_or fp.homes l lh_empty;
+  scratch_le_locals = v.scratch_le_locals;
+  locals_le_frame = v.locals_le_frame;
+  frame_aligned = v.frame_aligned;
+  frame_fits = v.frame_fits;
+  tmps_ok = v.tmps_ok;
+  homes_valid = v.homes_valid;
+  homes_apart = v.homes_apart;
+}
+
+-- Every active Zone-3 range in `z3` ends at or before `cursor`.
+abbrev pub AllBelow : (cursor : ℕ) → List Range → Type 0
+AllBelow _ [] = ⊤
+AllBelow cursor (r ∷ rest) = (r.start + r.size ≤ cursor) × AllBelow cursor rest
+
+pub all_below_disjoint : (cursor off sz : ℕ) (z3 : List Range)
+    → AllBelow cursor z3
+    → cursor ≤ off
+    → RattleWasmRefinement.Lower.LinearControl.ranges_disjoint (range off sz) z3 ≡ true
+all_below_disjoint _ _ _ [] _ _ = refl
+all_below_disjoint cursor off sz (r ∷ rest) (end_le, below_r) c_le =
+    let no_ov : RattleLanguage.Bytes.overlap r (range off sz) ≡ false =
+      grind_qf only (end_le, c_le) in
+    let rec = all_below_disjoint cursor off sz rest below_r c_le in
+    rw (no_ov, rec) refl
+
+pub all_below_cons : (cursor off sz : ℕ) (z3 : List Range)
+    → AllBelow cursor z3
+    → cursor ≤ off
+    → AllBelow (off + sz) (range off sz ∷ z3)
+all_below_cons cursor off sz z3 below c_le = (omega, lift cursor (off + sz) z3 below (omega c_le))
+  where
+    lift : (a b : ℕ) (rs : List Range) → AllBelow a rs → a ≤ b → AllBelow b rs
+    lift _ _ [] _ _ = tt
+    lift a b (r ∷ rs) (h, hr) ab = (omega (h, ab), lift a b rs hr ab)
+
+-- Lookup in `StaticAddrModel` list (matching `static_addr_of`).
+abbrev pub static_addr_lookup_from : ℕ → List StaticAddrModel → StaticId → Option (ℕ × ℕ)
+static_addr_lookup_from _ [] _ = None
+static_addr_lookup_from idx (e ∷ rest) sid =
+    cond (eqb e.id sid) (Some (idx, e.addr)) (static_addr_lookup_from (suc idx) rest sid)
+
+abbrev pub static_addr_lookup : List StaticAddrModel → StaticId → Option (ℕ × ℕ)
+static_addr_lookup = static_addr_lookup_from 0
+
+-- Lookup in `LinearSpecModel` list by `(id, generic_args)`.
+abbrev pub eqb_handles : List LayoutConcrete → List LayoutConcrete → Bool
+eqb_handles [] [] = true
+eqb_handles (a ∷ xs) (b ∷ ys) = eqb a.index b.index && eqb_handles xs ys
+eqb_handles _ _ = false
+
+abbrev pub lookup_linear_spec_from : ℕ → List LinearSpecModel → FunctionId → List LayoutConcrete → Option ℕ
+lookup_linear_spec_from _ [] _ _ = None
+lookup_linear_spec_from idx (e ∷ rest) fid args =
+    cond (eqb e.id fid && eqb_handles e.generic_args args) (Some idx) (lookup_linear_spec_from (suc idx) rest fid args)
+
+abbrev pub lookup_linear_spec : List LinearSpecModel → FunctionId → List LayoutConcrete → Option ℕ
+lookup_linear_spec = lookup_linear_spec_from 0
+
+pub eqb_handles_diff_len : (xs ys : List LayoutConcrete)
+    → ¬ (length xs ≡ length ys)
+    → eqb_handles xs ys ≡ false
+eqb_handles_diff_len [] [] bad = absurd (bad refl)
+eqb_handles_diff_len [] (_ ∷ _) _ = refl
+eqb_handles_diff_len (_ ∷ _) [] _ = refl
+eqb_handles_diff_len (_ ∷ xs) (_ ∷ ys) neq =
+    let ih = eqb_handles_diff_len xs ys (λ e. neq (ap suc e)) in
+    grind_qf only ih
+
+-- Pre-computed signature summary for every spec entry (fixed before lowering function bodies).
+pub record SpecSigModel : Type 0 where
+  pub id : FunctionId
+  pub generic_args : List LayoutConcrete
+  pub param_tys : List LayoutConcrete
+  pub res_ty : LayoutConcrete
+  pub ft : FuncType
+
+-- Agreement between a concrete `(m_wasm, table)` pair and the fixed `sigs` list under meaning `m`.
+pub record TableAgrees (m : Meaning) (sigs : List SpecSigModel)
+    (m_wasm : WasmModule) (table : LinearCalleeTable) : Type 0 where
+  pub lookup_at : (idx : ℕ) (s : SpecSigModel)
+      → get_elem? sigs idx ≡ some s
+      → table.lookup (record { id = s.id; generic_args = map (value_of m) s.generic_args }) ≡ some idx
+  pub ft_at : (idx : ℕ) (s : SpecSigModel)
+      → get_elem? sigs idx ≡ some s
+      → (table.func_type idx ≡ some s.ft) × (func_type_of m_wasm idx ≡ some s.ft)
+  pub fb_at : (idx : ℕ) (s : SpecSigModel)
+      → get_elem? sigs idx ≡ some s
+      → (fb : FuncBody) × (table.func_body idx ≡ some fb) × (func_body_of m_wasm idx ≡ some fb)
+  pub params_at : (idx : ℕ) (s : SpecSigModel)
+      → get_elem? sigs idx ≡ some s
+      → table.param_types idx ≡ map (value_of m) s.param_tys
+  pub res_at : (idx : ℕ) (s : SpecSigModel)
+      → get_elem? sigs idx ≡ some s
+      → table.result_type idx ≡ some (value_of m s.res_ty)
+
+-- =============================================================================
+-- 3. `abi/layout` -> `RattleLanguage.Layout` bridge lemmas
+-- =============================================================================
+
+pub agg_layout_of_array : {m : Meaning} {ty elem : Concrete} {count : ℕ} {lay : Layout} {own_sh : OwnShape}
+    → m.program.target ≡ wasm32
+    → ty ≡ array_of elem count
+    → layout_of m.program ty ≡ some lay
+    → HasShape m ty own_sh
+    → (sh : Shape)
+      × (shape_of m.program ty ≡ some sh)
+      × (layout_of m.program ty ≡ some (aggregate_layout wasm32 ty sh))
+      × Matches own_sh sh
+      × (sh.size ≡ lay.size)
+      × (sh.align ≡ lay.align)
+agg_layout_of_array {m} {ty} {elem} {count} {lay} tgt eq_arr hl hs =
+    let hl_arr : layout_of m.program (array_of elem count) ≡ some lay =
+      subst (λ t. layout_of m.program t ≡ some lay) eq_arr hl in
+    let sh_arr : shape_of m.program (array_of elem count) ≡ some hs.shape =
+      subst (λ t. shape_of m.program t ≡ some hs.shape) eq_arr hs.found in
+    let (sh1, h_if, eq_lay) =
+      bind_found (bind (shape_of m.program (array_of elem count)) (if_small m.program)) _ hl_arr in
+    let (sh0, h_sh0, h_sm) = bind_found (shape_of m.program (array_of elem count)) (if_small m.program) h_if in
+    let (_, eq_sh01) = only_if_found _ sh0 h_sm in
+    let eq_sh : sh1 ≡ hs.shape = sym eq_sh01 ∙ grind_qf only (h_sh0, sh_arr) in
+    let agg_eq : aggregate_layout wasm32 ty hs.shape ≡ lay =
+      subst (λ tg. aggregate_layout tg ty hs.shape ≡ lay) tgt
+        (subst (λ t. aggregate_layout m.program.target t hs.shape ≡ lay) (sym eq_arr)
+          (subst (λ s. aggregate_layout m.program.target (array_of elem count) s ≡ lay) eq_sh
+            (grind_qf only eq_lay))) in
+    (hs.shape, hs.found, hl ∙ ap some (sym agg_eq), hs.matches,
+     ap (λ (l : Layout). l.size) agg_eq, ap (λ (l : Layout). l.align) agg_eq)
+
+pub agg_layout_of_instance : {m : Meaning} {ty : Concrete} {id : ℕ}
+    {args : RattleLanguage.Types.GenericArgs} {td : TypeDefinition} {lay : Layout} {own_sh : OwnShape}
+    → m.program.target ≡ wasm32
+    → ty ≡ instance_of id args
+    → m.program.types id ≡ some td
+    → td.repr.valid ≡ none
+    → td.hides_niche ≡ false
+    → layout_of m.program ty ≡ some lay
+    → HasShape m ty own_sh
+    → (sh : Shape)
+      × (shape_of m.program ty ≡ some sh)
+      × (layout_of m.program ty ≡ some (aggregate_layout wasm32 ty sh))
+      × Matches own_sh sh
+      × (sh.size ≡ lay.size)
+      × (sh.align ≡ lay.align)
+agg_layout_of_instance {m} {ty} {id} {args} {td} {lay} tgt eq_inst td_at no_val no_hide hl hs =
+    let hl_i : layout_of m.program (instance_of id args) ≡ some lay =
+      subst (λ t. layout_of m.program t ≡ some lay) eq_inst hl in
+    let sh_i : shape_of m.program (instance_of id args) ≡ some hs.shape =
+      subst (λ t. shape_of m.program t ≡ some hs.shape) eq_inst hs.found in
+    let (def0, h_def0, r1) = bind_found (m.program.types id) _ hl_i in
+    let eq_def : def0 ≡ td = grind_qf only (h_def0, td_at) in
+    let r1' = subst (λ d. bind (bind (RattleLanguage.Layout.composite_layout m.program (layout_within m.program m.program.limits.max_type_depth) (instance_of id args)) (λ plain. some (RattleLanguage.Layout.Scalars.restricted m.program.target d.repr.valid plain))) (λ l. some (record l { niche = cond d.hides_niche RattleLanguage.Layout.Scalars.no_niche l.niche })) ≡ some lay) eq_def r1 in
+    let r1'' = rw (no_val, no_hide) at r1' in
+    let (l0, h_l0, eq_l0) = bind_found (bind (RattleLanguage.Layout.composite_layout m.program (layout_within m.program m.program.limits.max_type_depth) (instance_of id args)) some) _ r1'' in
+    let (plain, h_comp, eq_pl) = bind_found (RattleLanguage.Layout.composite_layout m.program (layout_within m.program m.program.limits.max_type_depth) (instance_of id args)) some h_l0 in
+    let (sh1, h_if, eq_agg) = bind_found (bind (shape_of m.program (instance_of id args)) (if_small m.program)) _ h_comp in
+    let (sh0, h_sh0, h_sm) = bind_found (shape_of m.program (instance_of id args)) (if_small m.program) h_if in
+    let (_, eq_sh01) = only_if_found _ sh0 h_sm in
+    let eq_sh : sh1 ≡ hs.shape = sym eq_sh01 ∙ grind_qf only (h_sh0, sh_i) in
+    let e_agg : aggregate_layout m.program.target (instance_of id args) sh1 ≡ plain = grind_qf only eq_agg in
+    let e_pl : plain ≡ l0 = grind_qf only eq_pl in
+    let e_l0 : l0 ≡ lay = grind_qf only eq_l0 in
+    let lay_eq : aggregate_layout wasm32 ty hs.shape ≡ lay =
+      subst (λ tg. aggregate_layout tg ty hs.shape ≡ lay) tgt
+        (subst (λ t. aggregate_layout m.program.target t hs.shape ≡ lay) (sym eq_inst)
+          (subst (λ s. aggregate_layout m.program.target (instance_of id args) s ≡ lay) eq_sh
+            (e_agg ∙ e_pl ∙ e_l0))) in
+    (hs.shape, hs.found, hl ∙ ap some (sym lay_eq), hs.matches,
+     ap (λ (l : Layout). l.size) lay_eq, ap (λ (l : Layout). l.align) lay_eq)
+
+-- `tags_differ shape.tags ≡ true` holds for EVERY `shape_of`!
+pub tags_differ_of_shape : {decls : Declarations} {ty : Concrete} {sh : Shape}
+    → shape_of decls ty ≡ some sh
+    → tags_differ sh.tags ≡ true
+tags_differ_of_shape {decls} {ty = array_of elem count} {sh} h =
+    let (l, _, eq) = bind_found (layout_within decls decls.limits.max_type_depth elem) (λ x. some (array_shape x count)) h in
+    let eq_s : array_shape l count ≡ sh = grind_qf only eq in
+    subst (λ (s : Shape). tags_differ s.tags ≡ true) eq_s refl
+tags_differ_of_shape {decls} {ty = RattleLanguage.Types.simd_of elem count} {sh} h =
+    let (l, _, eq) = bind_found (bind (only_if (RattleLanguage.Layout.is_vector elem count) elem) (layout_within decls decls.limits.max_type_depth)) (λ x. some (record (array_shape x count) { align = count * x.size })) h in
+    let eq_s : record (array_shape l count) { align = count * l.size } ≡ sh = grind_qf only eq in
+    subst (λ (s : Shape). tags_differ s.tags ≡ true) eq_s refl
+tags_differ_of_shape {decls} {ty = instance_of id args} {sh} h =
+    let (defn, _, r1) = bind_found (decls.types id) _ h in
+    let (vts, _, r2) = bind_found (variants_of decls (instance_of id args)) _ r1 in
+    let (vls, _, r3) = bind_found (traverse (traverse (layout_within decls decls.limits.max_type_depth)) vts) (RattleLanguage.Layout.arrange decls defn.repr vts) r2 in
+    let s0 = RattleLanguage.Layout.shape_from (RattleLanguage.Layout.Rules.arrangement_of decls.target defn.repr (map (map extent_of) vls)) vls in
+    let (ok, eq) = only_if_found (tags_differ s0.tags && RattleLanguage.Layout.is_supported decls.target defn.repr vts s0) s0 r3 in
+    subst (λ (s : Shape). tags_differ s.tags ≡ true) eq (grind_qf only ok)
+tags_differ_of_shape {ty = scalar _} bad = absurd (cc only bad)
+tags_differ_of_shape {ty = RattleLanguage.Types.maybe_uninit_of _} bad = absurd (cc only bad)
+tags_differ_of_shape {ty = RattleLanguage.Types.a_const _} bad = absurd (cc only bad)
+tags_differ_of_shape {ty = RattleLanguage.Types.witness_of _ _} bad = absurd (cc only bad)
+
+-- `GoodShape` (giving `tag_inside` and `GoodVariant`) from `shape_of`!
+pub good_shape_of_shape : {decls : Declarations} {ty : Concrete} {sh : Shape}
+    → decls.target ≡ wasm32
+    → shape_of decls ty ≡ some sh
+    → GoodShape wasm32 sh
+good_shape_of_shape {decls} {ty} {sh} tgt h =
+    let gs = (shape_is_good (λ _. ⊤) decls (layout_within decls decls.limits.max_type_depth)
+                (λ _ _ _. tt)
+                (is_proper_within decls decls.limits.max_type_depth)
+                ty sh h).0 in
+    subst (λ tg. GoodShape tg sh) tgt gs
+
+-- Extract a `Field` and its `layout_of` directly from `shape_of` + `Matches` + `variants_of`!
+get_elem?_map_some : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (y : B)
+    → get_elem? (map f xs) i ≡ some y
+    → (x : A) × (get_elem? xs i ≡ some x) × (f x ≡ y)
+get_elem?_map_some _ [] zero _ bad = absurd (cc only bad)
+get_elem?_map_some _ [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_map_some f (a ∷ _) zero y hit = (a, refl, grind_qf only hit)
+get_elem?_map_some f (_ ∷ xs) (suc i) y hit = get_elem?_map_some f xs i y hit
+
+get_elem?_map_to : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x
+    → get_elem? (map f xs) i ≡ some (f x)
+get_elem?_map_to _ [] zero _ bad = absurd (cc only bad)
+get_elem?_map_to _ [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_map_to f (a ∷ _) zero x hit = ap (λ z. some (f z)) (grind_qf only hit)
+get_elem?_map_to f (_ ∷ xs) (suc i) x hit = get_elem?_map_to f xs i x hit
+
+get_elem?_pair_up : {A B C : Type 0} (f : A → B → C) (xs : List A) (ys : List B) (i : ℕ) (c : C)
+    → get_elem? (RattleLanguage.Options.pair_up f xs ys) i ≡ some c
+    → (a : A) × (b : B) × (get_elem? xs i ≡ some a) × (get_elem? ys i ≡ some b) × (f a b ≡ c)
+get_elem?_pair_up _ [] _ zero _ bad = absurd (cc only bad)
+get_elem?_pair_up _ [] _ (suc _) _ bad = absurd (cc only bad)
+get_elem?_pair_up _ (_ ∷ _) [] zero _ bad = absurd (cc only bad)
+get_elem?_pair_up _ (_ ∷ _) [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_pair_up f (a ∷ _) (b ∷ _) zero c hit = (a, b, refl, refl, grind_qf only hit)
+get_elem?_pair_up f (_ ∷ xs) (_ ∷ ys) (suc i) c hit = get_elem?_pair_up f xs ys i c hit
+
+get_elem?_traverse : {A B : Type 0} (f : A → Option B) (xs : List A) (ys : List B) (i : ℕ) (x : A) (y : B)
+    → traverse f xs ≡ some ys
+    → get_elem? xs i ≡ some x
+    → get_elem? ys i ≡ some y
+    → f x ≡ some y
+get_elem?_traverse _ [] _ zero _ _ _ bad _ = absurd (cc only bad)
+get_elem?_traverse _ [] _ (suc _) _ _ _ bad _ = absurd (cc only bad)
+get_elem?_traverse f (a ∷ xs) ys i x y tr x_at y_at =
+    let (b, fb, r1) = bind_found (f a) _ tr in
+    let (bs, tbs, eq_ys) = bind_found (traverse f xs) _ r1 in
+    let ys_is : b ∷ bs ≡ ys = grind_qf only eq_ys in
+    let y_at' : get_elem? (b ∷ bs) i ≡ some y = subst (λ l. get_elem? l i ≡ some y) (sym ys_is) y_at in
+    elim i as (λ k. get_elem? (a ∷ xs) k ≡ some x → get_elem? (b ∷ bs) k ≡ some y → f x ≡ some y) [
+      zero ↦ λ hx hy.
+        let ea : a ≡ x = grind_qf only hx in
+        let eb : b ≡ y = grind_qf only hy in
+        subst (λ z. f z ≡ some y) ea (fb ∙ ap some eb)
+    | suc j ↦ λ hx hy. get_elem?_traverse f xs bs j x y tbs hx hy
+    ] x_at y_at'
+
+elements_layout : (lay : Layout) (start count idx : ℕ) (fld : Field)
+    → get_elem? (RattleLanguage.Layout.Shapes.elements lay start count) idx ≡ some fld
+    → fld.layout ≡ lay
+elements_layout _ _ zero zero _ bad = absurd (cc only bad)
+elements_layout _ _ zero (suc _) _ bad = absurd (cc only bad)
+elements_layout lay start (suc _) zero fld hit =
+    let eq_f : record { offset = start; layout = lay } ≡ fld = grind_qf only hit in
+    sym (ap (λ (f : Field). f.layout) eq_f)
+elements_layout lay start (suc count) (suc idx) fld hit =
+    elements_layout lay (start + lay.size) count idx fld hit
+
+repeat_get : {A : Type 0} (count idx : ℕ) (a x : A)
+    → get_elem? (RattleLanguage.Options.repeat count a) idx ≡ some x
+    → x ≡ a
+repeat_get zero zero _ _ bad = absurd (cc only bad)
+repeat_get zero (suc _) _ _ bad = absurd (cc only bad)
+repeat_get (suc _) zero _ _ hit = sym (grind_qf only hit)
+repeat_get (suc count) (suc idx) a x hit = repeat_get count idx a x hit
+
+pub field_layout_from_shape : {decls : Declarations} {ty field_ty : Concrete} {sh : Shape}
+    {variants : List (List Concrete)} {fields : List Field} {fld : Field} {v idx : ℕ}
+    → shape_of decls ty ≡ some sh
+    → variants_of decls ty ≡ some variants
+    → get_elem? sh.variants v ≡ some fields
+    → get_elem? fields idx ≡ some fld
+    → bind (get_elem? variants v) (λ ts. get_elem? ts idx) ≡ some field_ty
+    → layout_of decls field_ty ≡ some fld.layout
+field_layout_from_shape {decls} {ty = array_of elem count} {field_ty} {sh} {variants} {fields} {fld} {v} {idx}
+    h_sh h_vars fs_at f_at ft_at =
+    let (el_lay, h_el, eq_sh) = bind_found (layout_within decls decls.limits.max_type_depth elem) _ h_sh in
+    let sh_is : array_shape el_lay count ≡ sh = grind_qf only eq_sh in
+    let vars_is : [ RattleLanguage.Options.repeat count elem ] ≡ variants = grind_qf only h_vars in
+    let fs_at' : get_elem? [ RattleLanguage.Layout.Shapes.elements el_lay 0 count ] v ≡ some fields =
+      subst (λ (s : Shape). get_elem? s.variants v ≡ some fields) (sym sh_is) fs_at in
+    let ft_at' : bind (get_elem? [ RattleLanguage.Options.repeat count elem ] v) (λ ts. get_elem? ts idx) ≡ some field_ty =
+      subst (λ vs. bind (get_elem? vs v) (λ ts. get_elem? ts idx) ≡ some field_ty) (sym vars_is) ft_at in
+    elim v as (λ k. get_elem? [ RattleLanguage.Layout.Shapes.elements el_lay 0 count ] k ≡ some fields
+        → bind (get_elem? [ RattleLanguage.Options.repeat count elem ] k) (λ ts. get_elem? ts idx) ≡ some field_ty
+        → layout_of decls field_ty ≡ some fld.layout) [
+      zero ↦ λ hfs hft.
+        let eq_fs : RattleLanguage.Layout.Shapes.elements el_lay 0 count ≡ fields = grind_qf only hfs in
+        let fl_eq : fld.layout ≡ el_lay =
+          elements_layout el_lay 0 count idx fld (subst (λ l. get_elem? l idx ≡ some fld) (sym eq_fs) f_at) in
+        let ty_eq : field_ty ≡ elem = repeat_get count idx elem field_ty hft in
+        subst (λ t. layout_of decls t ≡ some fld.layout) (sym ty_eq)
+          (is_found_deeper decls decls.limits.max_type_depth elem el_lay h_el ∙ ap some (sym fl_eq))
+    | suc zero ↦ λ bad _. absurd (cc only bad)
+    | suc (suc _) ↦ λ bad _. absurd (cc only bad)
+    ] fs_at' ft_at'
+field_layout_from_shape {decls} {ty = instance_of id args} {field_ty} {sh} {variants} {fields} {fld} {v} {idx}
+    h_sh h_vars fs_at f_at ft_at =
+    let (defn, _, r1) = bind_found (decls.types id) _ h_sh in
+    let (vts, h_vts, r2) = bind_found (variants_of decls (instance_of id args)) _ r1 in
+    let eq_vts : vts ≡ variants = grind_qf only (h_vts, h_vars) in
+    let (vls, h_tr, r3) = bind_found (traverse (traverse (layout_within decls decls.limits.max_type_depth)) vts) _ r2 in
+    let (_, eq_sh) = only_if_found _ _ r3 in
+    let (v_ts, vts_at, fty_at) = bind_found (get_elem? variants v) (λ ts. get_elem? ts idx) ft_at in
+    let vts_at' : get_elem? vts v ≡ some v_ts = subst (λ xs. get_elem? xs v ≡ some v_ts) (sym eq_vts) vts_at in
+    let fs_at' : get_elem? (RattleLanguage.Options.pair_up (RattleLanguage.Options.pair_up {C = Field} λ o l. record { offset = o; layout = l }) (RattleLanguage.Layout.Rules.arrangement_of decls.target defn.repr (map (map extent_of) vls)).offsets vls) v ≡ some fields =
+      subst (λ (s : Shape). get_elem? s.variants v ≡ some fields) (sym eq_sh) fs_at in
+    let (offs_v, ls_v, _, lsv_at, eq_fs) = get_elem?_pair_up _ _ vls v fields fs_at' in
+    let f_at' : get_elem? (RattleLanguage.Options.pair_up {C = Field} (λ o l. record { offset = o; layout = l }) offs_v ls_v) idx ≡ some fld =
+      subst (λ xs. get_elem? xs idx ≡ some fld) (sym eq_fs) f_at in
+    let (_, fl_l, _, fl_at, eq_f) = get_elem?_pair_up _ offs_v ls_v idx fld f_at' in
+    let eq_fl : fl_l ≡ fld.layout = ap (λ (f : Field). f.layout) eq_f in
+    let tr_v : traverse (layout_within decls decls.limits.max_type_depth) v_ts ≡ some ls_v =
+      get_elem?_traverse (traverse (layout_within decls decls.limits.max_type_depth)) vts vls v v_ts ls_v h_tr vts_at' lsv_at in
+    let lw_f : layout_within decls decls.limits.max_type_depth field_ty ≡ some fl_l =
+      get_elem?_traverse (layout_within decls decls.limits.max_type_depth) v_ts ls_v idx field_ty fl_l tr_v fty_at fl_at in
+    is_found_deeper decls decls.limits.max_type_depth field_ty fl_l lw_f ∙ ap some eq_fl
+field_layout_from_shape {decls} {ty = RattleLanguage.Types.simd_of elem count} {field_ty} {sh} {variants} {fields} {fld} {v} {idx}
+    h_sh h_vars fs_at f_at ft_at =
+    let (el_lay, h_el0, eq_sh) =
+      bind_found (bind (only_if (RattleLanguage.Layout.is_vector elem count) elem) (layout_within decls decls.limits.max_type_depth)) _ h_sh in
+    let (e0, h_oi, h_lw) = bind_found (only_if (RattleLanguage.Layout.is_vector elem count) elem) (layout_within decls decls.limits.max_type_depth) h_el0 in
+    let (_, eq_e0) = only_if_found _ elem h_oi in
+    let h_el : layout_within decls decls.limits.max_type_depth elem ≡ some el_lay =
+      subst (λ t. layout_within decls decls.limits.max_type_depth t ≡ some el_lay) (sym eq_e0) h_lw in
+    let sh_is : record (array_shape el_lay count) { align = count * el_lay.size } ≡ sh = grind_qf only eq_sh in
+    let vars_is : [ RattleLanguage.Options.repeat count elem ] ≡ variants = grind_qf only h_vars in
+    let fs_at' : get_elem? [ RattleLanguage.Layout.Shapes.elements el_lay 0 count ] v ≡ some fields =
+      subst (λ (s : Shape). get_elem? s.variants v ≡ some fields) (sym sh_is) fs_at in
+    let ft_at' : bind (get_elem? [ RattleLanguage.Options.repeat count elem ] v) (λ ts. get_elem? ts idx) ≡ some field_ty =
+      subst (λ vs. bind (get_elem? vs v) (λ ts. get_elem? ts idx) ≡ some field_ty) (sym vars_is) ft_at in
+    elim v as (λ k. get_elem? [ RattleLanguage.Layout.Shapes.elements el_lay 0 count ] k ≡ some fields
+        → bind (get_elem? [ RattleLanguage.Options.repeat count elem ] k) (λ ts. get_elem? ts idx) ≡ some field_ty
+        → layout_of decls field_ty ≡ some fld.layout) [
+      zero ↦ λ hfs hft.
+        let eq_fs : RattleLanguage.Layout.Shapes.elements el_lay 0 count ≡ fields = grind_qf only hfs in
+        let fl_eq : fld.layout ≡ el_lay =
+          elements_layout el_lay 0 count idx fld (subst (λ l. get_elem? l idx ≡ some fld) (sym eq_fs) f_at) in
+        let ty_eq : field_ty ≡ elem = repeat_get count idx elem field_ty hft in
+        subst (λ t. layout_of decls t ≡ some fld.layout) (sym ty_eq)
+          (is_found_deeper decls decls.limits.max_type_depth elem el_lay h_el ∙ ap some (sym fl_eq))
+    | suc zero ↦ λ bad _. absurd (cc only bad)
+    | suc (suc _) ↦ λ bad _. absurd (cc only bad)
+    ] fs_at' ft_at'
+field_layout_from_shape {ty = scalar _} h_sh _ _ _ _ = absurd (cc only h_sh)
+field_layout_from_shape {ty = RattleLanguage.Types.maybe_uninit_of _} h_sh _ _ _ _ = absurd (cc only h_sh)
+field_layout_from_shape {ty = RattleLanguage.Types.a_const _} h_sh _ _ _ _ = absurd (cc only h_sh)
+field_layout_from_shape {ty = RattleLanguage.Types.witness_of _ _} h_sh _ _ _ _ = absurd (cc only h_sh)
+
+pub field_of_matches : {m : Meaning} {ty : Concrete} {own_sh : OwnShape} {sh : Shape}
+    {v idx off : ℕ} {fty_h : LayoutConcrete}
+    → shape_of m.program ty ≡ some sh
+    → Matches own_sh sh
+    → variants_of m.program ty ≡ some (map (map (value_of m)) (types_in own_sh.parts))
+    → at_field (offsets_in own_sh.parts) v idx ≡ some off
+    → at_field (types_in own_sh.parts) v idx ≡ some fty_h
+    → (fields : List Field)
+      × (fld : Field)
+      × (get_elem? sh.variants v ≡ some fields)
+      × (get_elem? fields idx ≡ some fld)
+      × (fld.offset ≡ off)
+      × (layout_of m.program (value_of m fty_h) ≡ some fld.layout)
+      × (bind (get_elem? (map (map (value_of m)) (types_in own_sh.parts)) v) (λ ts. get_elem? ts idx) ≡ some (value_of m fty_h))
+field_of_matches {m} {ty} {own_sh} {sh} {v} {idx} {off} {fty_h} h_sh mt h_vars at_off at_ty =
+    let at_off' : at_field (Rattle.layout.specs.Shape.offsets_of sh) v idx ≡ some off =
+      subst (λ o. at_field o v idx ≡ some off) mt.offsets at_off in
+    let (offs_v, ov_at, o_at) = bind_found (get_elem? (map (map (λ (f : Field). f.offset)) sh.variants) v) _ at_off' in
+    let (fields, fs_at, eq_ov) = get_elem?_map_some (map (λ (f : Field). f.offset)) sh.variants v offs_v ov_at in
+    let o_at' : get_elem? (map (λ (f : Field). f.offset) fields) idx ≡ some off =
+      subst (λ xs. get_elem? xs idx ≡ some off) (sym eq_ov) o_at in
+    let (fld, f_at, eq_off) = get_elem?_map_some (λ (f : Field). f.offset) fields idx off o_at' in
+    let (tys_v, tv_at, t_at) = bind_found (get_elem? (types_in own_sh.parts) v) _ at_ty in
+    let mv_at = get_elem?_map_to (map (value_of m)) (types_in own_sh.parts) v tys_v tv_at in
+    let mt_at = get_elem?_map_to (value_of m) tys_v idx fty_h t_at in
+    let ft_at : bind (get_elem? (map (map (value_of m)) (types_in own_sh.parts)) v) (λ ts. get_elem? ts idx) ≡ some (value_of m fty_h) =
+      rw (mv_at, mt_at) refl in
+    let fl_lay = field_layout_from_shape {decls = m.program} h_sh h_vars fs_at f_at ft_at in
+    (fields, fld, fs_at, f_at, eq_off, fl_lay, ft_at)
+
+pub type_of_offset_hit : (parts : Rattle.layout.specs.Types.ShapeParts.Parts) (v k off : ℕ)
+    → at_field (offsets_in parts) v k ≡ some off
+    → (fty : LayoutConcrete) × (at_field (types_in parts) v k ≡ some fty)
+type_of_offset_hit (Rattle.layout.types.shape-Parts.Elements it) zero k off h =
+    let lt_c : k < it.count = multiples_lt it.size 0 it.count k off h in
+    (it.ty, repeat_at it.count it.ty k lt_c)
+  where
+    multiples_lt : (step start count idx x : ℕ)
+        → get_elem? (Rattle.layout.specs.Shape.multiples step start count) idx ≡ some x
+        → idx < count
+    multiples_lt _ _ zero zero _ bad = absurd (cc only bad)
+    multiples_lt _ _ zero (suc _) _ bad = absurd (cc only bad)
+    multiples_lt _ _ (suc _) zero _ _ = omega
+    multiples_lt step start (suc count) (suc idx) x hit =
+        omega (multiples_lt step (start + step) count idx x hit)
+    repeat_at : {A : Type 0} (n : ℕ) (a : A) (idx : ℕ) → idx < n
+        → get_elem? (RattleLanguage.Options.repeat n a) idx ≡ some a
+    repeat_at zero _ _ bad = absurd (omega bad)
+    repeat_at (suc _) _ zero _ = refl
+    repeat_at (suc n) a (suc idx) lt = repeat_at n a idx (omega lt)
+type_of_offset_hit (Rattle.layout.types.shape-Parts.Elements _) (suc zero) _ _ bad = absurd (cc only bad)
+type_of_offset_hit (Rattle.layout.types.shape-Parts.Elements _) (suc (suc _)) _ _ bad = absurd (cc only bad)
+type_of_offset_hit (Rattle.layout.types.shape-Parts.Variants vs) v k off h =
+    let (ov, ov_at, o_at) = bind_found (get_elem? (map (λ (vt : Rattle.layout.types.variant-Variant). map (λ (f : Rattle.layout.types.variant-Field). f.offset) vt.fields) vs) v) _ h in
+    let (vt, vt_at, eq_ov) = get_elem?_map_some (λ (vt : Rattle.layout.types.variant-Variant). map (λ (f : Rattle.layout.types.variant-Field). f.offset) vt.fields) vs v ov ov_at in
+    let o_at' : get_elem? (map (λ (f : Rattle.layout.types.variant-Field). f.offset) vt.fields) k ≡ some off =
+      subst (λ xs. get_elem? xs k ≡ some off) (sym eq_ov) o_at in
+    let (fld, fl_at, _) = get_elem?_map_some (λ (f : Rattle.layout.types.variant-Field). f.offset) vt.fields k off o_at' in
+    let tv_at = get_elem?_map_to (λ (vt0 : Rattle.layout.types.variant-Variant). map (λ (f : Rattle.layout.types.variant-Field). f.ty) vt0.fields) vs v vt vt_at in
+    let ft_at = get_elem?_map_to (λ (f : Rattle.layout.types.variant-Field). f.ty) vt.fields k fld fl_at in
+    (fld.ty, rw (tv_at, ft_at) refl)
+
+-- =============================================================================
+-- 4. `NoNanLayout` lemmas (non-float scalars and non-float aggregates)
+-- =============================================================================
+
+pub no_nan_scalar : {ty : Ty} {lay : Layout}
+    → RattleLanguage.Layout.Scalars.scalar_layout wasm32 ty ≡ some lay
+    → ((f : RattleIeee.Float.Format) → ty ≢ Ty.float f)
+    → ((f : RattleIeee.Float.Format) → ty ≢ Ty.maybe_nan f)
+    → NoNanLayout lay
+no_nan_scalar {ty = Ty.unit} {lay} h _ _ =
+    let eq : RattleLanguage.Layout.Scalars.unit_layout ≡ lay = grind_qf only h in
+    subst NoNanLayout eq (λ _ _ _. refl)
+no_nan_scalar {ty = Ty.bool} {lay} h _ _ =
+    let eq : RattleLanguage.Layout.Scalars.bool_layout wasm32 ≡ lay = grind_qf only h in
+    subst NoNanLayout eq (λ _ _ _. refl)
+no_nan_scalar {ty = Ty.int it} {lay} h _ _ =
+    let eq : RattleLanguage.Layout.Scalars.int_layout wasm32 it ≡ lay = grind_qf only h in
+    subst NoNanLayout eq (λ _ _ _. refl)
+no_nan_scalar {ty = Ty.raw_pointer} {lay} h _ _ =
+    let eq : RattleLanguage.Layout.Scalars.pointer_layout wasm32 0 ≡ lay = grind_qf only h in
+    subst NoNanLayout eq (λ _ _ _. refl)
+no_nan_scalar {ty = Ty.non_null} {lay} h _ _ =
+    let eq : RattleLanguage.Layout.Scalars.pointer_layout wasm32 1 ≡ lay = grind_qf only h in
+    subst NoNanLayout eq (λ _ _ _. refl)
+no_nan_scalar {ty = Ty.usize} {lay} h _ _ =
+    let eq : RattleLanguage.Layout.Scalars.int_layout wasm32 u32 ≡ lay = grind_qf only h in
+    subst NoNanLayout eq (λ _ _ _. refl)
+no_nan_scalar {ty = Ty.isize} {lay} h _ _ =
+    let eq : RattleLanguage.Layout.Scalars.int_layout wasm32 i32 ≡ lay = grind_qf only h in
+    subst NoNanLayout eq (λ _ _ _. refl)
+no_nan_scalar {ty = Ty.float f} _ nf _ = absurd (nf f refl)
+no_nan_scalar {ty = Ty.maybe_nan f} _ _ nm = absurd (nm f refl)
+no_nan_scalar {ty = Ty.array _ _} bad _ _ = absurd (cc only bad)
+no_nan_scalar {ty = Ty.simd _ _} bad _ _ = absurd (cc only bad)
+no_nan_scalar {ty = Ty.named _} bad _ _ = absurd (cc only bad)
+no_nan_scalar {ty = Ty.generic _} bad _ _ = absurd (cc only bad)
+no_nan_scalar {ty = Ty.maybe_uninit _} bad _ _ = absurd (cc only bad)
+
+no_nan_encode_fields : (fields : List Field) (n m : ℕ) (vs : RattleLanguage.Value.Values)
+    → ((k : ℕ) (f : Field) → get_elem? fields k ≡ some f → NoNanLayout f.layout)
+    → RattleLanguage.Layout.Shapes.encode_fields n fields vs
+      ≡ RattleLanguage.Layout.Shapes.encode_fields m fields vs
+no_nan_encode_fields [] _ _ RattleLanguage.Value.no_values _ = refl
+no_nan_encode_fields [] _ _ (RattleLanguage.Value.next_value _ _) _ = refl
+no_nan_encode_fields (_ ∷ _) _ _ RattleLanguage.Value.no_values _ = refl
+no_nan_encode_fields (f ∷ fs) n m (RattleLanguage.Value.next_value v vs) ok =
+    let hf : f.layout.encode (n / Prim.Native.Nat.◌^◌ 256 f.offset) v
+           ≡ f.layout.encode (m / Prim.Native.Nat.◌^◌ 256 f.offset) v =
+      ok 0 f refl (n / Prim.Native.Nat.◌^◌ 256 f.offset) (m / Prim.Native.Nat.◌^◌ 256 f.offset) v in
+    let hfs = no_nan_encode_fields fs n m vs (λ k. ok (suc k)) in
+    λ i. bind (hf i) λ bs. bind (hfs i) λ rest. some (RattleLanguage.Bytes.overwrite (RattleLanguage.Layout.Shapes.field_range f) bs rest)
+
+pub no_nan_aggregate : (ty : Concrete) (sh : Shape)
+    → ((v k : ℕ) (fs : List Field) (f : Field)
+        → get_elem? sh.variants v ≡ some fs
+        → get_elem? fs k ≡ some f
+        → NoNanLayout f.layout)
+    → NoNanLayout (aggregate_layout wasm32 ty sh)
+no_nan_aggregate ty sh ok n m (RattleLanguage.Value.aggregate own v vs) =
+    elim (RattleLanguage.Types.same_type own ty)
+      as (λ b. cond b (RattleLanguage.Layout.Shapes.encode_variant wasm32 ty sh n v vs) none
+             ≡ cond b (RattleLanguage.Layout.Shapes.encode_variant wasm32 ty sh m v vs) none) [
+      false ↦ refl
+    | true ↦
+        elim (get_elem? sh.variants v)
+          as (λ ofs. get_elem? sh.variants v ≡ ofs
+              → bind ofs (λ fs. bind (RattleLanguage.Layout.Shapes.encode_fields n fs vs) (λ pl. RattleLanguage.Layout.Shapes.with_tag wasm32 ty sh v pl (RattleLanguage.Layout.Shapes.tag_of_variant sh v)))
+              ≡ bind ofs (λ fs. bind (RattleLanguage.Layout.Shapes.encode_fields m fs vs) (λ pl. RattleLanguage.Layout.Shapes.with_tag wasm32 ty sh v pl (RattleLanguage.Layout.Shapes.tag_of_variant sh v)))) [
+          none ↦ λ _. refl
+        | some fs ↦ λ eq_fs.
+            let ef = no_nan_encode_fields fs n m vs (λ k f fk. ok v k fs f eq_fs fk) in
+            λ i. bind (ef i) (λ pl. RattleLanguage.Layout.Shapes.with_tag wasm32 ty sh v pl (RattleLanguage.Layout.Shapes.tag_of_variant sh v))
+        ] refl
+    ]
+no_nan_aggregate _ _ _ _ _ RattleLanguage.Value.unit = refl
+no_nan_aggregate _ _ _ _ _ (RattleLanguage.Value.bool _) = refl
+no_nan_aggregate _ _ _ _ _ (RattleLanguage.Value.int _ _) = refl
+no_nan_aggregate _ _ _ _ _ (RattleLanguage.Value.float _ _) = refl
+no_nan_aggregate _ _ _ _ _ (RattleLanguage.Value.maybe_nan _ _) = refl
+no_nan_aggregate _ _ _ _ _ (RattleLanguage.Value.ptr _) = refl
+no_nan_aggregate _ _ _ _ _ (RattleLanguage.Value.any_bytes _ _) = refl
+
+-- =============================================================================
+-- 5. `method_of` append lemma for `FunctionRef::Method` with extra generic args
+-- =============================================================================
+
+pub method_of_append : (decls : Declarations) (wit : Concrete) (trait idx : ℕ)
+    (id : FunctionId) (own more : List Concrete)
+    → RattleDenotation.Expressions.method_of decls wit trait idx []
+      ≡ some (record { id = id; generic_args = own })
+    → RattleDenotation.Expressions.method_of decls wit trait idx more
+      ≡ some (record { id = id; generic_args = own ++ more })
+method_of_append decls (RattleLanguage.Types.witness_of wid wargs) trait idx id own more h =
+    let (im, h_im, r1) = bind_found (decls.impls wid) _ h in
+    let (ev, h_ev, r2) = bind_found (instantiate decls im.generics (RattleLanguage.Types.from_args wargs)) _ r1 in
+    let (en, h_en, r3) = bind_found (get_elem? im.methods idx) _ r2 in
+    let (ow, h_ow, r4) = bind_found (traverse (RattleLanguage.Types.lookup ev) en.1) _ r3 in
+    let (tr_ok, eq_c) = only_if_found (eqb im.trait trait) _ r4 in
+    let eq_id : en.0 ≡ id = ap (λ (c : Callee). c.id) eq_c in
+    let eq_own : ow ≡ own = sym (std.List.append-nil ow) ∙ ap (λ (c : Callee). c.generic_args) eq_c in
+    rw (h_im, h_ev, h_en, h_ow, tr_ok)
+      (ap some (λ i. record { id = eq_id i; generic_args = eq_own i ++ more }))
+method_of_append _ (scalar _) _ _ _ _ _ bad = absurd (cc only bad)
+method_of_append _ (array_of _ _) _ _ _ _ _ bad = absurd (cc only bad)
+method_of_append _ (RattleLanguage.Types.simd_of _ _) _ _ _ _ _ bad = absurd (cc only bad)
+method_of_append _ (RattleLanguage.Types.maybe_uninit_of _) _ _ _ _ _ bad = absurd (cc only bad)
+method_of_append _ (instance_of _ _) _ _ _ _ _ bad = absurd (cc only bad)
+method_of_append _ (RattleLanguage.Types.a_const _) _ _ _ _ _ bad = absurd (cc only bad)
+
+-- =============================================================================
+-- 6. Static constant byte-encoding & overwrite helpers
+-- =============================================================================
+
+pub div_256_pow_suc : (v i : ℕ) → (v / 256 ^ i) / 256 ≡ v / 256 ^ suc i
+div_256_pow_suc v i =
+    let p_eq : 256 ^ i * 256 ≡ 256 ^ suc i =
+      sym (native.Nat.pow-suc 256 i) in
+    native.Nat.div-div-eq-div-mul v (256 ^ i) 256 ∙ ap (λ d. v / d) p_eq
+
+pub static_byte_ok_overwrite : {n : ℕ} {r : Range} {a b : RattleLanguage.Bytes.Bytes} {i t : ℕ}
+    → (RattleLanguage.Bytes.in_range r i ≡ true
+        → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n (a (i - r.start)) t)
+    → (RattleLanguage.Bytes.in_range r i ≡ false
+        → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n (b i) t)
+    → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n (RattleLanguage.Bytes.overwrite r a b i) t
+static_byte_ok_overwrite {n} {r} {a} {b} {i} {t} h_in h_out =
+    elim (RattleLanguage.Bytes.in_range r i)
+      as (λ c. RattleLanguage.Bytes.in_range r i ≡ c
+          → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n (RattleLanguage.Bytes.overwrite r a b i) t) [
+      true ↦ λ hi.
+        let eq_i : r.start + (i - r.start) ≡ i = grind_qf only hi in
+        let eq_ow : RattleLanguage.Bytes.overwrite r a b i ≡ a (i - r.start) =
+          ap (RattleLanguage.Bytes.overwrite r a b) (sym eq_i)
+          ∙ RattleLanguage.Proofs.Bytes.overwrite_inside r a b (i - r.start) (grind_qf only hi) in
+        subst (λ by. RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n by t)
+          (sym eq_ow) (h_in hi)
+    | false ↦ λ ho.
+        subst (λ by. RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n by t)
+          (sym (RattleLanguage.Proofs.Bytes.overwrite_outside r a b i ho)) (h_out ho)
+    ] refl
+
+pub digits_eq : (i val : ℕ) (prov : RattleLanguage.Value.Provenance)
+    → RattleLanguage.Bytes.digits val prov i ≡ RattleLanguage.Value.byte ((val / 256 ^ i) % 256) prov
+digits_eq zero val prov = ap (λ x. RattleLanguage.Value.byte (x % 256) prov) omega
+digits_eq (suc i) val prov =
+    let p_eq : 256 * 256 ^ i ≡ 256 ^ suc i =
+      native.Nat.mul_comm 256 (256 ^ i) ∙ sym (native.Nat.pow-suc 256 i) in
+    let d_eq : (val / 256) / 256 ^ i ≡ val / 256 ^ suc i =
+      native.Nat.div-div-eq-div-mul val 256 (256 ^ i) ∙ ap (λ d. val / d) p_eq in
+    digits_eq i (val / 256) prov ∙ ap (λ x. RattleLanguage.Value.byte (x % 256) prov) d_eq
+
+pub static_byte_ok_number_bytes : {n k val i t : ℕ} {prov : RattleLanguage.Value.Provenance}
+    → RattleWasmRefinement.Lower.LinearStatics.StaticProvOk n prov
+    → t ≡ (val / 256 ^ i) % 256
+    → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n
+        (RattleLanguage.Bytes.number_bytes RattleLanguage.Target.little_endian k val prov i) t
+static_byte_ok_number_bytes {n} {val} {i} {t} {prov} prov_ok t_eq =
+    subst (λ by. RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n by t)
+      (sym (digits_eq i val prov)) (omega, t_eq, prov_ok)
+
+pub lookup_from_to_position : (base : ℕ) (addrs : List StaticAddrModel)
+    (plans : List StaticPlan) (sts : List Static)
+    → length addrs ≡ length plans
+    → length addrs ≡ length sts
+    → ((k : ℕ) (a : StaticAddrModel) (p : StaticPlan) (st : Static)
+        → get_elem? addrs k ≡ some a → get_elem? plans k ≡ some p → get_elem? sts k ≡ some st
+        → (a.id ≡ p.id) × (a.addr ≡ p.addr) × (a.id ≡ st.id))
+    → (sid : StaticId) (pos addr : ℕ)
+    → static_addr_lookup_from base addrs sid ≡ Some (pos, addr)
+    → (base ≤ pos) × (pos < base + length plans)
+      × (RattleMachine.Statics.position_of sid sts ≡ some (pos - base))
+      × (RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid ≡ addr)
+lookup_from_to_position _ [] [] [] _ _ _ _ _ _ bad = absurd (cc only bad)
+lookup_from_to_position _ [] (_ ∷ _) _ bad _ _ _ _ _ _ = absurd (omega only bad)
+lookup_from_to_position _ [] [] (_ ∷ _) _ bad _ _ _ _ _ = absurd (omega only bad)
+lookup_from_to_position _ (_ ∷ _) [] _ bad _ _ _ _ _ _ = absurd (omega only bad)
+lookup_from_to_position _ (_ ∷ _) (_ ∷ _) [] _ bad _ _ _ _ _ = absurd (omega only bad)
+lookup_from_to_position base (a ∷ ads) (p ∷ ps) (st ∷ sts) lp ls agree sid pos addr hit =
+    let (eq_ap, eq_addr, eq_as) = agree 0 a p st refl refl refl in
+    elim (eqb a.id sid)
+      as (λ b. eqb a.id sid ≡ b
+          → cond b (Some (base, a.addr)) (static_addr_lookup_from (suc base) ads sid) ≡ Some (pos, addr)
+          → (base ≤ pos) × (pos < base + suc (length ps))
+            × (RattleMachine.Statics.position_of sid (st ∷ sts) ≡ some (pos - base))
+            × (RattleWasmRefinement.Lower.LinearStatics.static_addr_of (p ∷ ps) sid ≡ addr)) [
+      true ↦ λ eq_b h_eq.
+        let eq_pair : (base, a.addr) ≡ (pos, addr) = grind_qf only h_eq in
+        let eq_pos : base ≡ pos = ap (λ (x : ℕ × ℕ). x.0) eq_pair in
+        let eq_ad : a.addr ≡ addr = ap (λ (x : ℕ × ℕ). x.1) eq_pair in
+        let eq_st : eqb st.id sid ≡ true = subst (λ x. eqb x sid ≡ true) eq_as eq_b in
+        let eq_pl : eqb p.id sid ≡ true = subst (λ x. eqb x sid ≡ true) eq_ap eq_b in
+        (omega eq_pos, omega eq_pos,
+         rw eq_st (ap some (omega eq_pos)),
+         rw eq_pl (sym eq_addr ∙ eq_ad))
+    | false ↦ λ ne_b h_tl.
+        let (ge_s, lt_s, pos_tl, ad_tl) =
+          lookup_from_to_position (suc base) ads ps sts (omega lp) (omega ls)
+            (λ k. agree (suc k)) sid pos addr h_tl in
+        let ne_st : eqb st.id sid ≡ false = subst (λ x. eqb x sid ≡ false) eq_as ne_b in
+        let ne_pl : eqb p.id sid ≡ false = subst (λ x. eqb x sid ≡ false) eq_ap ne_b in
+        (omega ge_s, omega lt_s,
+         rw (ne_st, pos_tl) (ap some (omega ge_s)),
+         rw ne_pl ad_tl)
+    ] refl hit
+
+pub static_addr_lookup_none_notin : (base : ℕ) (addrs : List StaticAddrModel) (sid : StaticId)
+    → static_addr_lookup_from base addrs sid ≡ None
+    → (k : ℕ) (a : StaticAddrModel) → get_elem? addrs k ≡ some a → a.id ≢ sid
+static_addr_lookup_none_notin _ [] _ _ zero _ bad = absurd (cc only bad)
+static_addr_lookup_none_notin _ [] _ _ (suc _) _ bad = absurd (cc only bad)
+static_addr_lookup_none_notin base (a ∷ ads) sid h k x x_at =
+    elim (eqb a.id sid)
+      as (λ b. eqb a.id sid ≡ b
+          → cond b (Some (base, a.addr)) (static_addr_lookup_from (suc base) ads sid) ≡ None
+          → x.id ≢ sid) [
+      true ↦ λ _ bad. absurd (cc only bad)
+    | false ↦ λ ne tl_none.
+        elim k as (λ j. get_elem? (a ∷ ads) j ≡ some x → x.id ≢ sid) [
+          zero ↦ λ hit eq.
+            let xa : a ≡ x = grind_qf only hit in
+            grind_qf only (ne, xa, eq)
+        | suc j ↦ λ hit. static_addr_lookup_none_notin (suc base) ads sid tl_none j x hit
+        ] x_at
+    ] refl h
+
+pub static_addr_of_lt : (plans : List StaticPlan) (bound : ℕ)
+    → 0 < bound
+    → ((k : ℕ) (p : StaticPlan) → get_elem? plans k ≡ some p → p.addr < bound)
+    → (sid : StaticId) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid < bound
+static_addr_of_lt [] _ pos _ _ = pos
+static_addr_of_lt (p ∷ ps) bound pos all_lt sid =
+    elim (eqb p.id sid)
+      as (λ b. cond b p.addr (RattleWasmRefinement.Lower.LinearStatics.static_addr_of ps sid) < bound) [
+      true ↦ all_lt 0 p refl
+    | false ↦ static_addr_of_lt ps bound pos (λ k. all_lt (suc k)) sid
+    ]
+
+pub field_count_matches : {own_sh : OwnShape} {sh : Shape} {v n : ℕ}
+    → Matches own_sh sh
+    → Rattle.layout.specs.Shape.field_count_of (offsets_in own_sh.parts) v ≡ some n
+    → (fs : List Field) × (get_elem? sh.variants v ≡ some fs) × (length fs ≡ n)
+field_count_matches {own_sh} {sh} {v} {n} mt fc =
+    let fc' : Rattle.layout.specs.Shape.field_count_of (Rattle.layout.specs.Shape.offsets_of sh) v ≡ some n =
+      subst (λ o. Rattle.layout.specs.Shape.field_count_of o v ≡ some n) mt.offsets fc in
+    let (offs, ov_at, eq_len) = bind_found (get_elem? (map (map (λ (f : Field). f.offset)) sh.variants) v) _ fc' in
+    let (fs, fs_at, eq_ov) = get_elem?_map_some (map (λ (f : Field). f.offset)) sh.variants v offs ov_at in
+    let len_fs : length fs ≡ n =
+      sym (native.List.length-map fs (λ (f : Field). f.offset))
+      ∙ ap length eq_ov
+      ∙ grind_qf only eq_len in
+    (fs, fs_at, len_fs)
+
+pub array_shape_of_shape : {decls : Declarations} {elem : Concrete} {count : ℕ} {sh : Shape} {elay : Layout}
+    → shape_of decls (array_of elem count) ≡ some sh
+    → layout_of decls elem ≡ some elay
+    → sh ≡ array_shape elay count
+array_shape_of_shape {decls} {elem} {count} {sh} {elay} h_sh h_el =
+    let (el0, lw, eq_sh) = bind_found (layout_within decls decls.limits.max_type_depth elem) _ h_sh in
+    let el_eq : el0 ≡ elay = grind_qf only (is_found_deeper decls decls.limits.max_type_depth elem el0 lw, h_el) in
+    sym (grind_qf only eq_sh) ∙ ap (λ l. array_shape l count) el_eq
+
+pub aligned_sum_32 : (sp off al : ℕ)
+    → 0 < al → 32 % al ≡ 0 → sp % 32 ≡ 0 → off % al ≡ 0
+    → (sp + off) % al ≡ 0
+aligned_sum_32 sp off al al_pos al_div sp32 off_al =
+    let k1 : 32 ≡ (32 / al) * al = omega (native.Nat.div-add-mod 32 al, al_div) in
+    let k2 : sp ≡ (sp / 32) * 32 = omega (native.Nat.div-add-mod sp 32, sp32) in
+    let sp_mul : sp ≡ ((sp / 32) * (32 / al)) * al =
+      k2 ∙ ap (λ x. (sp / 32) * x) k1 ∙ sym (native.Nat.mul_assoc (sp / 32) (32 / al) al) in
+    ap (λ x. (x + off) % al) sp_mul ∙ native.Nat.mul-add-mod_self_right ((sp / 32) * (32 / al)) al off ∙ off_al
+
+pub aligned_sp_32 : (sp al : ℕ) → 0 < al → 32 % al ≡ 0 → sp % 32 ≡ 0 → sp % al ≡ 0
+aligned_sp_32 sp al al_pos al_div sp32 =
+    let z0 : sp + 0 ≡ sp = omega in
+    subst (λ x. x % al ≡ 0) z0
+      (aligned_sum_32 sp 0 al al_pos al_div sp32 (omega al_pos))

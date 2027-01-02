@@ -74,14 +74,14 @@ bit_xor_lt_pow k a b ha hb =
       native.Bits.bit_xor-mod-two-pow k a b ∙ rw (ma, mb) refl in
     grind (sym eq_m, native.Bits.two-pow-pos k)
 
-get_elem?_set_same : {A : Type 0} (xs : List A) (i : ℕ) (v : A)
+pub get_elem?_set_same : {A : Type 0} (xs : List A) (i : ℕ) (v : A)
     → i < length xs → get_elem? (set xs i v) i ≡ some v
 get_elem?_set_same [] zero _ bad = absurd (omega bad)
 get_elem?_set_same [] (suc _) _ bad = absurd (omega bad)
 get_elem?_set_same (_ ∷ _) zero _ _ = refl
 get_elem?_set_same (_ ∷ xs) (suc i) v h_lt = get_elem?_set_same xs i v (omega h_lt)
 
-get_elem?_set_other : {A : Type 0} (xs : List A) (i j : ℕ) (v : A)
+pub get_elem?_set_other : {A : Type 0} (xs : List A) (i j : ℕ) (v : A)
     → ¬ (i ≡ j) → get_elem? (set xs i v) j ≡ get_elem? xs j
 get_elem?_set_other [] _ _ _ _ = refl
 get_elem?_set_other (_ ∷ _) zero zero _ neq = absurd (neq refl)
@@ -409,7 +409,7 @@ has_type_bool {v = Value.any_bytes _ _} tgt ht = absurd (grind only (tgt, ht))
 has_type_bool {v = Value.aggregate _ _ _} tgt ht = absurd (grind only (tgt, ht))
 
 -- Correctness of each supported `u32` binary op.
-u32_binop_ok : (wl : List WVal) (bop : BinaryOp) (ins : Instr) (a : ℕ) (vb : Value) (wvb : WVal) (res : Value)
+pub u32_binop_ok : (wl : List WVal) (bop : BinaryOp) (ins : Instr) (a : ℕ) (vb : Value) (wvb : WVal) (res : Value)
     → u32_binop_instr bop ≡ some ins
     → a < W32
     → ValRel vb wvb
@@ -582,11 +582,11 @@ u32_binop_ok _ _ _ _ (Value.aggregate _ _ _) _ _ _ _ bad _ = absurd bad
 u32_binop_ok _ _ _ _ _ _ _ h_ins _ _ _ = absurd (cc only h_ins)
 
 -- Correctness of each supported `u8` binary op (with optional `mask_u8` tail).
-u8_binop_tail : Instr → Bool → Instrs
+abbrev pub u8_binop_tail : Instr → Bool → Instrs
 u8_binop_tail ins false = icons ins inil
 u8_binop_tail ins true = icons ins mask_u8
 
-u8_binop_ok : (wl : List WVal) (bop : BinaryOp) (ins : Instr) (masked : Bool)
+pub u8_binop_ok : (wl : List WVal) (bop : BinaryOp) (ins : Instr) (masked : Bool)
     (a : ℕ) (vb : Value) (wvb : WVal) (res : Value)
     → u8_binop_instr bop ≡ some (ins, masked)
     → a < 256
@@ -780,7 +780,7 @@ bool_w_ne false true = refl
 bool_w_ne false false = refl
 
 -- Correctness of each supported `bool` binary op.
-bool_binop_ok : (wl : List WVal) (bop : BinaryOp) (ins : Instr) (a : Bool) (vb : Value) (wvb : WVal) (res : Value)
+pub bool_binop_ok : (wl : List WVal) (bop : BinaryOp) (ins : Instr) (a : Bool) (vb : Value) (wvb : WVal) (res : Value)
     → bool_binop_instr bop ≡ some ins
     → ValRel vb wvb
     → binary_value bop (Value.bool a) vb ≡ some res
@@ -822,11 +822,11 @@ bool_binop_ok _ _ _ _ (Value.any_bytes _ _) _ _ _ _ ev = absurd (cc only ev)
 bool_binop_ok _ _ _ _ (Value.aggregate _ _ _) _ _ _ _ ev = absurd (cc only ev)
 bool_binop_ok _ _ _ _ _ _ _ h_ins _ _ = absurd (cc only h_ins)
 
-bool_w_not : (b : Bool) → cond {A = ℕ} (eqb (cond b 1 0 % W32) 0) 1 0 ≡ cond (not b) 1 0
+pub bool_w_not : (b : Bool) → cond {A = ℕ} (eqb (cond b 1 0 % W32) 0) 1 0 ≡ cond (not b) 1 0
 bool_w_not true = refl
 bool_w_not false = refl
 
-not_any_nan_u32 : (bop : BinaryOp) → is_some (u32_binop_instr bop) ≡ true
+pub not_any_nan_u32 : (bop : BinaryOp) → is_some (u32_binop_instr bop) ≡ true
     → RattleLanguage.Operators.binary_mode bop ≢ RattleLanguage.Syntax.any_nan
 not_any_nan_u32 (add wrapping) _ = λ e. cc only e
 not_any_nan_u32 (sub wrapping) _ = λ e. cc only e
@@ -844,14 +844,14 @@ not_any_nan_u32 gt _ = λ e. cc only e
 not_any_nan_u32 ge _ = λ e. cc only e
 not_any_nan_u32 _ bad = absurd (cc only bad)
 
-gives_in_not_nan : (m : Mode) (v : Value) → m ≢ RattleLanguage.Syntax.any_nan
+pub gives_in_not_nan : (m : Mode) (v : Value) → m ≢ RattleLanguage.Syntax.any_nan
     → RattleDenotation.Expressions.gives_in m v ≡ some (ret v)
 gives_in_not_nan RattleLanguage.Syntax.strict _ _ = refl
 gives_in_not_nan wrapping _ _ = refl
 gives_in_not_nan RattleLanguage.Syntax.saturating _ _ = refl
 gives_in_not_nan RattleLanguage.Syntax.any_nan _ neq = absurd (neq refl)
 
-not_any_nan_u8 : (bop : BinaryOp) → is_some (u8_binop_instr bop) ≡ true
+pub not_any_nan_u8 : (bop : BinaryOp) → is_some (u8_binop_instr bop) ≡ true
     → RattleLanguage.Operators.binary_mode bop ≢ RattleLanguage.Syntax.any_nan
 not_any_nan_u8 (add wrapping) _ = λ e. cc only e
 not_any_nan_u8 (sub wrapping) _ = λ e. cc only e
@@ -867,7 +867,7 @@ not_any_nan_u8 gt _ = λ e. cc only e
 not_any_nan_u8 ge _ = λ e. cc only e
 not_any_nan_u8 _ bad = absurd (cc only bad)
 
-not_any_nan_bool : (bop : BinaryOp) → is_some (bool_binop_instr bop) ≡ true
+pub not_any_nan_bool : (bop : BinaryOp) → is_some (bool_binop_instr bop) ≡ true
     → RattleLanguage.Operators.binary_mode bop ≢ RattleLanguage.Syntax.any_nan
 not_any_nan_bool BinaryOp.bit_and _ = λ e. cc only e
 not_any_nan_bool BinaryOp.bit_or _ = λ e. cc only e

@@ -694,15 +694,15 @@ ctrl_may_run {m} {readable} {writable} {cpu} {fr} {rest} sr frs ctrl_ok prog =
 -- Execute an entire sequence of pure instructions `pcode : Instrs` inside `Reaches`!
 -- Eliminates any intermediate pure-eval invariant states.
 pub exec_pure_instrs : {program : Program} {specs : List SpecEntry}
-    {Goal : State (wasm_processor (lower_program_module specs) (baseline_abi specs)) → Type 0}
+    {Goal : State (wasm_processor (lower_program_module specs) (baseline_abi specs) none) → Type 0}
     (pcode tail_code : Instrs) (res_stk : List WVal)
-    {now : State (wasm_processor (lower_program_module specs) (baseline_abi specs))}
+    {now : State (wasm_processor (lower_program_module specs) (baseline_abi specs) none)}
     {fr : WFrame} {rest : List WFrame}
     → now.cpu.registers.status ≡ w_running
     → now.cpu.registers.frames ≡ fr ∷ rest
     → fr.code ≡ iappend pcode tail_code
     → run_pure fr.locals pcode fr.stack ≡ some res_stk
-    → ((now' : State (wasm_processor (lower_program_module specs) (baseline_abi specs)))
+    → ((now' : State (wasm_processor (lower_program_module specs) (baseline_abi specs) none))
         (fr' : WFrame)
         → now'.thread ≡ now.thread
         → now'.memory ≡ now.memory
@@ -722,15 +722,15 @@ pub exec_pure_instrs : {program : Program} {specs : List SpecEntry}
         → fr'.labels ≡ fr.labels
         → fr'.stack ≡ res_stk
         → fr'.code ≡ tail_code
-        → Reaches (wasm_processor (lower_program_module specs) (baseline_abi specs))
+        → Reaches (wasm_processor (lower_program_module specs) (baseline_abi specs) none)
             (wasm_setting program specs) Goal now')
-    → Reaches (wasm_processor (lower_program_module specs) (baseline_abi specs))
+    → Reaches (wasm_processor (lower_program_module specs) (baseline_abi specs) none)
         (wasm_setting program specs) Goal now
 exec_pure_instrs inil tail_code res_stk {now} {fr} sr frs fcode rp k =
     k now fr refl refl refl refl refl refl omega sr frs refl refl refl refl refl refl refl
       (grind_qf only rp) fcode
 exec_pure_instrs {program} {specs} {Goal} (icons ins rest_p) tail_code res_stk {now} {fr} {rest} sr frs fcode rp k =
-    let proc = wasm_processor (lower_program_module specs) (baseline_abi specs) in
+    let proc = wasm_processor (lower_program_module specs) (baseline_abi specs) none in
     let setting = wasm_setting program specs in
     elim (step_pure_instr fr.locals ins fr.stack)
       as (λ ms. step_pure_instr fr.locals ins fr.stack ≡ ms
@@ -804,7 +804,7 @@ val_rel_is_i32 (Value.aggregate _ _ _) (RattleWasmModel.Semantics.vf64 _) bad = 
 mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : List SpecEntry}
     (sup : SupportedProgram config program main specs)
     (site : CallSite)
-    (start : State (wasm_processor (lower_program_module specs) (baseline_abi specs)))
+    (start : State (wasm_processor (lower_program_module specs) (baseline_abi specs) none))
     (start_entry : WasmCallEntry (wasm_setting program specs) specs site.callee site.arguments start.cpu) where
 
   abbrev m_wasm : WasmModule
@@ -814,7 +814,7 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
   abi = baseline_abi specs
 
   abbrev proc : Processor
-  proc = wasm_processor m_wasm abi
+  proc = wasm_processor m_wasm abi none
 
   abbrev setting : Setting
   setting = wasm_setting program specs

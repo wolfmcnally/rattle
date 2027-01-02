@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linear-memory Wasm32 lowering data types, passing classification, and frame-plan validation.
+
+#![never_panics]
+
+ghost { from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌ };
+ghost { from Rattle.layout.specs.Handles use Meaning, value_of };
+ghost { from Rattle.layout.specs.Interpreting use IsMeaningOf, Known, Learns, Owns };
+ghost { from Rattle.layout.specs.Shape use Matches, as_extent, types_in };
+ghost { from Rattle.mir.specs.Items use function_of, static_of };
+ghost { from Rattle.mir.specs.Types.Items.ItemStatic use Static as MirItemStatic };
+ghost { from Rattle.mir.types use item-Declaration as DeclVariants };
+ghost {
+    from Rattle.wasm_linear_types.specs use
+        FramePlanModel, FramePlanValid, LinearSpecModel, StaticAddrModel, eqb_handles,
+        lookup_linear_spec, static_of_decl
+};
+ghost { from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of, shape_of };
+ghost { from RattleLanguage.Layout.Shapes use Shape as MirShape, aggregate_layout, tags_differ };
+ghost { from RattleLanguage.Proofs.Layout use GoodShape };
+ghost { from RattleLanguage.Syntax use Static as MirStatic };
+ghost { from RattleLanguage.Types use variants_of };
+ghost { from RattleLanguage.Wasm32 use wasm32 };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleWasmRefinement.Abi use WasmPassKind, align_up, wasm_passing_of_linear, wp_by_address, wp_i32, wp_none };
+ghost { from RattleWasmRefinement.Lower.LinearRvalue use NoNanLayout };
+ghost { from RattleWasmRefinement.Lower.LinearStep use LocalHome, lh_empty, lh_reg, lh_slot };
+ghost { from native.List use get_elem?, get_or, length };
+ghost { from std.Bool use true };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+use base::ItemId;
+use layout::{Concrete, Layout, Shape, Types, View};
+use mir::{Declaration, IntTy, PackedDeclaration, PackedFunction, Ty};
+use std::marker::Model;
+
+/// Error outcomes for proved linear-memory Wasm32 lowering foundation crates.
+#[derive(Clone, Copy)]
+pub enum LinearError {
+    UnsupportedBody,
+    UnsupportedStatic,
+    InvalidFramePlan,
+}
+
+/// Linear-memory Wasm32 parameter/result/local passing category.
+#[derive(Clone, Copy)]
+pub enum PassKind {
+    None,
+    I32,
+    ByAddress,
+}
+
+impl Model for PassKind {
+    ghost Value = { WasmPassKind };
+
+    ghost None = { wp_none };
+    ghost I32 = { wp_i32 };
+    ghost ByAddress = { wp_by_address };
+}
+
+/// Home of one MIR local in a linear-memory Wasm32 function frame.
+#[derive(Clone, Copy)]
+pub enum Home {
+    Empty,
+    Reg(u32),
+    Slot(u32, u32),
+}
+
+impl Model for Home {
+    ghost Value = { LocalHome };
+
+    ghost Empty = { lh_empty };
+    ghost Reg = { lh_reg };
+    ghost Slot = { lh_slot };
+}
+
+/// One specialized function entry for linear-memory lowering (entry 0 is `main`).
+#[derive(Drop)]
+pub struct LinearSpec<'a> {
+    id: ItemId,
+    generic_args: Vec<Concrete>,
+    func: &'a PackedFunction,
+}
+
+impl<'a> Model for LinearSpec<'a> {
+    ghost Value = { LinearSpecModel };
+
+    ghost LinearSpec = {
+        λ id generic_args func. record {
+          id = id;
+          generic_args = generic_args;
+          func = function_of func.now;
+        }
+    };
+}
+
+impl<'a> LinearSpec<'a> {
+    pub fn new(id: ItemId, generic_args: Vec<Concrete>, func: &'a PackedFunction) -> Self
+        ensures {
+            result ≡ record {
+              id = id;
+              generic_args = generic_args;
+              func = function_of func.now;
+            }
+        }
+    {
+        LinearSpec {
+            id,
+            generic_args,
+            func,
+        }
+    }
+
+    pub fn id(&self) -> ItemId
+        ensures { result ≡ self.now.id }
+    {
+        self.id
+    }
+
+    pub fn generic_args(&self) -> &[Concrete]
+        ensures { result.now ≡ self.now.generic_args }
+    {
+        self.generic_args.as_slice()
+    }
+
+    pub fn func(&self) -> &'a PackedFunction
+        ensures { function_of result.now ≡ self.now.func }
+    {
+        self.func
+    }
+}
+
+/// One MIR static declaration passed in `all_code` order from `wasm_build`.
+#[derive(Clone, Copy)]
+pub struct StaticEntry<'a> {
+    decl: &'a PackedDeclaration,
+    ghost invariant: {
+        (st : MirItemStatic)
+        × (decl.now ≡ DeclVariants.Static st)
+    },
+}
+
+impl<'a> Model for StaticEntry<'a> {
+    ghost Value = { MirStatic };
+
+    ghost StaticEntry = { λ decl. static_of_decl decl.now };
+}
+
+impl<'a> StaticEntry<'a> {
+    pub fn from_decl(decl: &'a PackedDeclaration) -> Option<Self>
+        ensures {
+            elim decl.now [
+              DeclVariants.Static st ↦ result ≡ Some (static_of st)
+            | _ ↦ result ≡ None
+            ]
+        }
+    {
+        if matches!(decl.get(), Declaration::Static(_)) {
+            Some(StaticEntry { decl })
+        } else {
+            None
+        }
+    }
+
+    pub fn get(&self) -> mir::Static<'a>
+        ensures { static_of result ≡ self.now }
+    {
+        match self.decl.get() {
+            Declaration::Static(st) => st,
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Assigned linear-memory address and size for one static item.
+#[derive(Clone, Copy)]
+pub struct StaticAddr {
+    pub id: ItemId,
+    pub addr: u32,
+    pub size: u32,
+}
+
+impl Model for StaticAddr {
+    ghost Value = { StaticAddrModel };
+
+    ghost StaticAddr = {
+        λ id addr size. record { id = id; addr = addr; size = size }
+    };
+}
+
+/// Concrete three-zone frame layout for one lowered linear-memory function.
+#[derive(Drop)]
+pub struct FramePlanRt {
+    pub frame_size: u32,
+    pub scratch_size: u32,
+    pub locals_end: u32,
+    pub tmp0: u32,
+    pub tmp1: u32,
+    pub num_wlocals: u32,
+    pub homes: Vec<Home>,
+}
+
+impl Model for FramePlanRt {
+    ghost Value = { FramePlanModel };
+
+    ghost FramePlanRt = {
+        λ frame_size scratch_size locals_end tmp0 tmp1 num_wlocals homes. record {
+          frame_size = frame_size;
+          scratch_size = scratch_size;
+          locals_end = locals_end;
+          tmp0 = tmp0;
+          tmp1 = tmp1;
+          num_wlocals = num_wlocals;
+          homes = homes;
+        }
+    };
+}
+
+pub fn eq_handles(xs: &[Concrete], ys: &[Concrete]) -> bool
+    ensures { result ≡ eqb_handles xs.now ys.now }
+{
+    if xs.len() != ys.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if xs[i] != ys[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn lookup_linear_spec_rt(
+    specs: &[LinearSpec<'_>],
+    fid: ItemId,
+    gargs: &[Concrete],
+) -> Option<usize>
+    ensures { result ≡ lookup_linear_spec specs.now fid gargs.now }
+{
+    let mut idx: usize = 0;
+    for entry in specs {
+        if entry.id().to_bits() == fid.to_bits() && eq_handles(entry.generic_args(), gargs) {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+pub fn align_up_u32(val: u32, align: u32) -> Option<u32>
+    ensures {
+        IfSome result λ out.
+            (out ≡ align_up val align)
+            × (val ≤ out)
+            × (0 < align → out % align ≡ 0)
+    }
+{
+    if align == 0 {
+        return Some(val);
+    }
+    let rem = val % align;
+    if rem == 0 {
+        Some(val)
+    } else {
+        val.checked_add(align - rem)
+    }
+}
+
+pub fn classify_passing(types: &Types<'_>, ty: Concrete, lay: Layout) -> Option<PassKind>
+    requires { Owns types.now ty }
+    ensures {
+        (m : Meaning) (l : MirLayout)
+        → IsMeaningOf m types.now
+        → layout_of m.program (value_of m ty) ≡ some l
+        → extent_of l ≡ as_extent lay
+        → IfSome result λ pk. wasm_passing_of_linear m.program (value_of m ty) ≡ some pk
+    }
+{
+    if lay.size() == 0 {
+        return Some(PassKind::None);
+    }
+    match types.view(ty) {
+        View::Scalar(
+            Ty::Bool
+            | Ty::Int(
+                IntTy::U8
+                | IntTy::I8
+                | IntTy::U16
+                | IntTy::I16
+                | IntTy::U32
+                | IntTy::I32,
+            )
+            | Ty::RawPointer
+            | Ty::NonNull
+            | Ty::Usize
+            | Ty::Isize,
+        ) => Some(PassKind::I32),
+        View::Array(_, _) | View::Instance(_) => Some(PassKind::ByAddress),
+        _ => None,
+    }
+}
+
+/// Checks that `ty` is a plain aggregate (`Array` or `Instance` without `repr.valid` or `hides_niche`)
+/// with a materialized `Shape`, returning that shape so `layout_of` equals `aggregate_layout`.
+pub fn plain_agg_shape<'a>(types: &'a Types<'_>, ty: Concrete) -> Option<&'a Shape>
+    requires { Owns types.now ty }
+    ensures {
+        (m : Meaning) (l : MirLayout)
+        → IsMeaningOf m types.now
+        → m.program.target ≡ wasm32
+        → layout_of m.program (value_of m ty) ≡ some l
+        → IfSome result λ own_sh.
+            (sh : MirShape)
+            × (shape_of m.program (value_of m ty) ≡ some sh)
+            × (layout_of m.program (value_of m ty) ≡ some (aggregate_layout wasm32 (value_of m ty) sh))
+            × Matches own_sh.now sh
+            × (variants_of m.program (value_of m ty) ≡ some (map (map (value_of m)) (types_in own_sh.now.parts)))
+            × (sh.size ≡ l.size) × (sh.align ≡ l.align)
+            × (tags_differ sh.tags ≡ true)
+            × GoodShape wasm32 sh
+    }
+{
+    let shape = types.try_shape(ty)?;
+    match types.view(ty) {
+        View::Array(_, _) => Some(shape),
+        View::Instance(id) => match types.declaration(id) {
+            Some(Declaration::Type(td)) => {
+                if td.repr.valid.is_none() && !td.hides_niche {
+                    Some(shape)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Structural check that `ty` contains no floating-point fields (`NoNanLayout`).
+pub fn check_no_nan(types: &Types<'_>, ty: Concrete, fuel: u32) -> bool
+    requires { Owns types.now ty }
+    ensures {
+        result ≡ true
+        → (m : Meaning) (l : MirLayout)
+        → IsMeaningOf m types.now
+        → m.program.target ≡ wasm32
+        → layout_of m.program (value_of m ty) ≡ some l
+        → NoNanLayout l
+    }
+{
+    if fuel == 0 {
+        return false;
+    }
+    match types.view(ty) {
+        View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)) => false,
+        View::Scalar(_) => true,
+        View::Array(_, _) | View::Instance(_) => {
+            let Some(shape) = plain_agg_shape(types, ty) else {
+                return false;
+            };
+            let vcount = shape.variant_count();
+            let mut v: u32 = 0;
+            while v < vcount {
+                let Some(fcount) = shape.field_count(v) else {
+                    return false;
+                };
+                let mut f: u64 = 0;
+                while f < fcount {
+                    let Some((_, fty)) = shape.field(v, f) else {
+                        return false;
+                    };
+                    if !types.owns(fty) {
+                        return false;
+                    }
+                    if !check_no_nan(types, fty, fuel - 1) {
+                        return false;
+                    }
+                    f += 1;
+                }
+                v += 1;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Validates all structural invariants (`FramePlanValid`) of a constructed `FramePlanRt`.
+pub fn validate_frame_plan(fp: &FramePlanRt) -> Result<(), LinearError>
+    ensures { IfOk result λ _. FramePlanValid fp.now }
+{
+    if (fp.frame_size % 32) != 0
+        || fp.frame_size > 65536
+        || fp.scratch_size > fp.locals_end
+        || fp.locals_end > fp.frame_size
+        || fp.tmp0 == 0
+        || fp.tmp0 >= fp.tmp1
+        || fp.tmp1 >= fp.num_wlocals
+    {
+        return Err(LinearError::InvalidFramePlan);
+    }
+    let n = fp.homes.len();
+    let mut i: usize = 0;
+    while i < n {
+        match fp.homes[i] {
+            Home::Empty => {}
+            Home::Reg(wloc) => {
+                if wloc == 0 || wloc >= fp.num_wlocals || wloc == fp.tmp0 || wloc == fp.tmp1 {
+                    return Err(LinearError::InvalidFramePlan);
+                }
+            }
+            Home::Slot(off, sz) => {
+                let Some(end) = off.checked_add(sz) else {
+                    return Err(LinearError::InvalidFramePlan);
+                };
+                if off < fp.scratch_size || end > fp.locals_end {
+                    return Err(LinearError::InvalidFramePlan);
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut a: usize = 0;
+    while a < n {
+        let ha = fp.homes[a];
+        let mut b: usize = a + 1;
+        while b < n {
+            let hb = fp.homes[b];
+            match ha {
+                Home::Empty => {}
+                Home::Reg(wa) => match hb {
+                    Home::Reg(wb) => {
+                        if wa == wb {
+                            return Err(LinearError::InvalidFramePlan);
+                        }
+                    }
+                    _ => {}
+                },
+                Home::Slot(oa, sa) => match hb {
+                    Home::Slot(ob, sb) => {
+                        let Some(ea) = oa.checked_add(sa) else {
+                            return Err(LinearError::InvalidFramePlan);
+                        };
+                        let Some(eb) = ob.checked_add(sb) else {
+                            return Err(LinearError::InvalidFramePlan);
+                        };
+                        if ea > ob && eb > oa {
+                            return Err(LinearError::InvalidFramePlan);
+                        }
+                    }
+                    _ => {}
+                },
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    Ok(())
+}

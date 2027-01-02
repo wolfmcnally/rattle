@@ -4,7 +4,7 @@
 -- `Rattle.x86_processor.specs.Processor`). The ABI supplies calling conventions,
 -- frame top (`$sp`), `$sp` transition rule, lent argument/result slots, and witness-table cache.
 
-from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
 from RattleDenotation.Program use Program
 from RattleFunction.Cache use Cache
 from RattleFunction.Processor use
@@ -14,13 +14,14 @@ from RattleLanguage.Bytes use Range, in_range, range
 from RattleLanguage.Value use Value
 from RattleLanguage.Wasm32 use wasm32
 from RattleWasmModel.Semantics use
-    WFrame, WState, WStatus, WStep, WVal, closed_host, step_load8_u, step_nop, step_store8,
+    W32, WFrame, WState, WStatus, WStep, WVal, closed_host, step_load8_u, step_nop, step_store8,
     vi32, w_overflowed, w_running, w_trapped
 from RattleWasmModel.Syntax use
-    Instr, Instrs, WasmModule, icons, inil, w_i32_load, w_i32_load16_s, w_i32_load16_u,
+    Instr, Instrs, WasmModule, icons, inil, w_call, w_i32_load, w_i32_load16_s, w_i32_load16_u,
     w_i32_load8_s, w_i32_load8_u, w_i32_store, w_i32_store16, w_i32_store8, w_i64_load,
-    w_i64_store, w_local_set, w_nop
-from std.Bool use Bool, false, true
+    w_i64_store, w_local_set, w_nop, w_unreachable
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌≡◌
@@ -48,11 +49,17 @@ pub record WasmRegisters : Type 0 where
   pub mem_pages : ℕ
   pub mem_max_pages : ℕ
 
-abbrev pub wasm_pc : WasmRegisters → ℕ
-wasm_pc record { status = w_trapped; .. } = PC_PANIC
-wasm_pc record { status = w_overflowed; .. } = PC_OVERFLOW
-wasm_pc record { status = w_running; frames = fr ∷ _; .. } = PC_FUNC_BASE + fr.fn_idx
-wasm_pc _ = 0
+abbrev pub is_overflow_code : ℕ → Instrs → Bool
+is_overflow_code ov (icons (w_call idx) (icons w_unreachable inil)) = eqb idx ov
+is_overflow_code _ _ = false
+
+abbrev pub wasm_pc : Option ℕ → WasmRegisters → ℕ
+wasm_pc _ record { status = w_trapped; .. } = PC_PANIC
+wasm_pc _ record { status = w_overflowed; .. } = PC_OVERFLOW
+wasm_pc (some ov) record { status = w_running; frames = fr ∷ _; .. } =
+    cond (eqb fr.fn_idx ov && is_overflow_code ov fr.code) PC_OVERFLOW (PC_FUNC_BASE + fr.fn_idx)
+wasm_pc none record { status = w_running; frames = fr ∷ _; .. } = PC_FUNC_BASE + fr.fn_idx
+wasm_pc _ _ = 0
 
 -- Translate between `Cpu WasmRegisters` and a closed-host `WState closed_host`.
 abbrev pub to_wstate : Cpu WasmRegisters → WState closed_host
@@ -112,21 +119,23 @@ is_writable_in (atomic (writes part)) addr = in_range part addr
 is_writable_in (atomic (updates part)) addr = in_range part addr
 
 -- Linear-memory byte footprint read by the next instruction (independent of whether any byte changes).
+-- Uses `base % W32 + off` to match `Semantics.antt` effective-address calculation exactly.
 abbrev pub instr_load_footprint : Instr → List WVal → Option Range
-instr_load_footprint (w_i32_load _ off) (vi32 base ∷ _) = some (range (base + off) 4)
-instr_load_footprint (w_i32_load8_u _ off) (vi32 base ∷ _) = some (range (base + off) 1)
-instr_load_footprint (w_i32_load8_s _ off) (vi32 base ∷ _) = some (range (base + off) 1)
-instr_load_footprint (w_i32_load16_u _ off) (vi32 base ∷ _) = some (range (base + off) 2)
-instr_load_footprint (w_i32_load16_s _ off) (vi32 base ∷ _) = some (range (base + off) 2)
-instr_load_footprint (w_i64_load _ off) (vi32 base ∷ _) = some (range (base + off) 8)
+instr_load_footprint (w_i32_load _ off) (vi32 base ∷ _) = some (range (base % W32 + off) 4)
+instr_load_footprint (w_i32_load8_u _ off) (vi32 base ∷ _) = some (range (base % W32 + off) 1)
+instr_load_footprint (w_i32_load8_s _ off) (vi32 base ∷ _) = some (range (base % W32 + off) 1)
+instr_load_footprint (w_i32_load16_u _ off) (vi32 base ∷ _) = some (range (base % W32 + off) 2)
+instr_load_footprint (w_i32_load16_s _ off) (vi32 base ∷ _) = some (range (base % W32 + off) 2)
+instr_load_footprint (w_i64_load _ off) (vi32 base ∷ _) = some (range (base % W32 + off) 8)
 instr_load_footprint _ _ = none
 
 -- Linear-memory byte footprint written by the next instruction (even when overwriting with the same byte).
+-- Uses `base % W32 + off` to match `Semantics.antt` effective-address calculation exactly.
 abbrev pub instr_store_footprint : Instr → List WVal → Option Range
-instr_store_footprint (w_i32_store _ off) (_ ∷ vi32 base ∷ _) = some (range (base + off) 4)
-instr_store_footprint (w_i32_store8 _ off) (_ ∷ vi32 base ∷ _) = some (range (base + off) 1)
-instr_store_footprint (w_i32_store16 _ off) (_ ∷ vi32 base ∷ _) = some (range (base + off) 2)
-instr_store_footprint (w_i64_store _ off) (_ ∷ vi32 base ∷ _) = some (range (base + off) 8)
+instr_store_footprint (w_i32_store _ off) (_ ∷ vi32 base ∷ _) = some (range (base % W32 + off) 4)
+instr_store_footprint (w_i32_store8 _ off) (_ ∷ vi32 base ∷ _) = some (range (base % W32 + off) 1)
+instr_store_footprint (w_i32_store16 _ off) (_ ∷ vi32 base ∷ _) = some (range (base % W32 + off) 2)
+instr_store_footprint (w_i64_store _ off) (_ ∷ vi32 base ∷ _) = some (range (base % W32 + off) 8)
 instr_store_footprint _ _ = none
 
 abbrev pub state_load_footprint : WState closed_host → Option Range
@@ -222,11 +231,11 @@ lift_wstep {m} {abi} {rights} {before} {w'} may_run wstep =
     ((step_lifted, rights_lifted, sp_eq), eq_w, tr_nil)
 
 -- The uniform `wasm32` `Processor` instance over `RattleWasmModel`.
-abbrev pub wasm_processor : WasmModule → WasmAbi → Processor
-wasm_processor m abi = record {
+abbrev pub wasm_processor : WasmModule → WasmAbi → Option ℕ → Processor
+wasm_processor m abi overflow_fn = record {
   target = wasm32;
   Registers = WasmRegisters;
-  program_counter = wasm_pc;
+  program_counter = wasm_pc overflow_fn;
   MayRun = WasmMayRun m;
   Step = WasmStep m abi;
   Passes = abi.Passes;

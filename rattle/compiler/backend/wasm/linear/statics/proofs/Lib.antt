@@ -1,0 +1,1776 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
+from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns
+from Rattle.layout.specs.Shape use Matches, at_field, offsets_in, types_in
+from Rattle.mir.specs.Constants use constant_of, constants_of, element_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.wasm_linear_statics.crate.needs {𝓁} as goal
+from Rattle.wasm_linear_types.specs use
+    array_shape_of_shape, div_256_pow_suc, field_count_matches, field_of_matches, learns_owns_all,
+    learns_refl, learns_trans, learns_weaken, static_byte_ok_number_bytes, static_byte_ok_overwrite,
+    type_of_offset_hit
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, in_range, number_bytes, overwrite, range
+from RattleLanguage.Layout use Layout as MirLayout, layout_of, shape_of
+from RattleLanguage.Layout.Scalars use bool_layout, int_layout, pointer_layout, scalar_layout, unit_layout
+from RattleLanguage.Layout.Shapes use
+    Field as MirField, Shape as MirShape, aggregate_layout, array_shape, elements as shape_elements,
+    encode_fields, field_range
+from RattleLanguage.Options use repeat
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl, fits-from_bits, to_bits-from_bits
+from RattleLanguage.Syntax use
+    Static as MirStatic, StaticId, Ty, aggregate_constant, i16, i32, i64, i8, repeat_constant,
+    scalar_constant, static_constant, u16, u32, u64, u8
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Types use Environment as MirEnv, array_of, scalar
+from RattleLanguage.Value use
+    Value, Values, aggregate, bool, from_bits, int, next_value, no_provenance, no_values, ptr,
+    to_bits, to_block, to_values, uninit, unit
+from RattleLanguage.Wasm32 use wasm32
+from RattleLemmas.Results use IfOk
+from RattleMachine.Statics use position_of, value_of_constant, values_of_constants
+from RattleMemory.Memory use pointer_into
+from RattleWasmModel.Semantics use W32
+from RattleWasmModel.Validate use PAGE_SIZE
+from RattleWasmRefinement.Lower.LinearStatics use
+    PlansOrdered, StaticByteOk, StaticIdFresh, StaticMatches, StaticPlan, StaticsMatch, sm_cons,
+    sm_nil, static_addr_of, static_placement_for, static_segs
+from native.List use drop, elements, get_elem?, get_or, length, lengths, set, take
+from std.Bool use cond, false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub get_elem?_none : {A : Type 0} (xs : List A) (k : ℕ) → length xs ≤ k → get_elem? xs k ≡ none
+get_elem?_none [] zero _ = refl
+get_elem?_none [] (suc _) _ = refl
+get_elem?_none (_ ∷ _) zero bad = absurd (omega only bad)
+get_elem?_none (_ ∷ xs) (suc k) le = get_elem?_none xs k (omega only le)
+
+pub drop_step : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x
+    → drop i xs ≡ x ∷ drop (suc i) xs
+drop_step [] zero _ bad = absurd (cc only bad)
+drop_step [] (suc _) _ bad = absurd (cc only bad)
+drop_step (a ∷ xs) zero x hit = ap (λ z. z ∷ xs) (grind_qf only hit)
+drop_step (_ ∷ xs) (suc i) x hit = drop_step xs i x hit
+
+pub drop_all : {A : Type 0} (xs : List A) (i : ℕ) → length xs ≤ i → drop i xs ≡ []
+drop_all [] zero _ = refl
+drop_all [] (suc _) _ = refl
+drop_all (_ ∷ _) zero bad = absurd (omega only bad)
+drop_all (_ ∷ xs) (suc i) le = drop_all xs i (omega only le)
+
+pub ruleset default_tactic =
+    (auto, append-nil, append_assoc, get_elem?_none, drop_step, drop_all)
+
+in_bounds_index : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (x : A) × (get_elem? xs i ≡ some x)
+in_bounds_index [] _ bad = absurd (omega only bad)
+in_bounds_index (a ∷ _) zero _ = (a, refl)
+in_bounds_index (_ ∷ xs) (suc i) lt = in_bounds_index xs i (omega only lt)
+
+le_mul_pos : (a b : ℕ) → 0 < a → b ≤ a * b
+le_mul_pos zero _ bad = absurd (omega only bad)
+le_mul_pos (suc k) b _ = omega
+
+at_back_one : {A : Type 0} (xs : List A) (x : A) → get_elem? (xs ++ [ x ]) (length xs) ≡ some x
+at_back_one [] _ = refl
+at_back_one (_ ∷ xs) x = at_back_one xs x
+
+at_front_one : {A : Type 0} (xs : List A) (x : A) (k : ℕ) → k < length xs
+    → get_elem? (xs ++ [ x ]) k ≡ get_elem? xs k
+at_front_one [] _ _ bad = absurd (omega only bad)
+at_front_one (_ ∷ _) _ zero _ = refl
+at_front_one (_ ∷ xs) x (suc k) lt = at_front_one xs x k (omega only lt)
+
+at_append_head : {A : Type 0} (xs ys : List A) (x : A)
+    → get_elem? (xs ++ (x ∷ ys)) (length xs) ≡ some x
+at_append_head [] _ _ = refl
+at_append_head (_ ∷ xs) ys x = at_append_head xs ys x
+
+take_suc : {A : Type 0} (xs : List A) (n : ℕ) (x : A)
+    → get_elem? xs n ≡ some x
+    → take (suc n) xs ≡ take n xs ++ [ x ]
+take_suc [] zero _ bad = absurd (cc only bad)
+take_suc [] (suc _) _ bad = absurd (cc only bad)
+take_suc (a ∷ _) zero x hit = ap (λ z. [ z ]) (grind_qf only hit)
+take_suc (a ∷ xs) (suc n) x hit = ap (λ tl. a ∷ tl) (take_suc xs n x hit)
+
+-- =============================================================================
+-- 1. `write_le_u64`
+-- =============================================================================
+
+pub write_le_u64-loop-i-preserved :
+    goal.write_le_u64-loop-i-preserved-goal
+write_le_u64-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let i0 = known.loop-i.i in
+    let off = known.args.off in
+    let b0 = known.loop-i.buf in
+    let b1 = set b0 (off + i0) (known.loop-i.val % 256) in
+    let le_c : known.i.result ≤ known.args.count = omega only (known.loop-i-test.is, known.i.is) in
+    let len_eq : length b1 ≡ length known.args.buf.old =
+      grind only (inv.1, lengths) in
+    let val_eq : known.val.result ≡ known.args.val / 256 ^ known.i.result =
+      known.val.is
+      ∙ ap (λ v. v / 256) inv.2
+      ∙ div_256_pow_suc known.args.val i0
+      ∙ ap (λ k. known.args.val / 256 ^ k) (omega only known.i.is) in
+    let at_lt : (j : ℕ) → j < known.i.result
+        → get_or b1 (off + j) 0 ≡ (known.args.val / 256 ^ j) % 256 =
+      λ j j_lt.
+        let cases : (j < i0) ⊎ (j ≡ i0) = omega only (j_lt, known.i.is) in
+        elim cases [
+          inl lt ↦
+            let same : get_or b1 (off + j) 0 ≡ get_or b0 (off + j) 0 =
+              grind only (lt, elements) in
+            same ∙ inv.3 j lt
+        | inr eq ↦
+            let idx_lt : off + i0 < length b0 =
+              grind_qf only (known.checked_add-end.ensures.value, known.in-Some.is, known.len.ensures.value,
+                             known.if-end-len.is, known.loop-i-test.is, inv.1) in
+            let hit : get_or b1 (off + i0) 0 ≡ known.loop-i.val % 256 =
+              grind only (idx_lt, elements) in
+            subst (λ k. get_or b1 (off + k) 0 ≡ (known.args.val / 256 ^ k) % 256) (sym eq)
+              (hit ∙ ap (λ v. v % 256) inv.2)
+        ] in
+    let at_out : (x : ℕ) → (x < off) ⊎ (off + known.i.result ≤ x)
+        → get_or b1 x 0 ≡ get_or known.args.buf.old x 0 =
+      λ x x_out.
+        let neq : ¬ (x ≡ off + i0) = omega only (x_out, known.i.is) in
+        let same : get_or b1 x 0 ≡ get_or b0 x 0 = grind only (neq, elements) in
+        let x_out0 : (x < off) ⊎ (off + i0 ≤ x) = omega only (x_out, known.i.is) in
+        same ∙ inv.4 x x_out0 in
+    (le_c, len_eq, val_eq, at_lt, at_out)
+
+-- =============================================================================
+-- 2. `encode_static_ptr`
+-- =============================================================================
+
+pub encode_static_ptr-returns-2 :
+    goal.encode_static_ptr-returns-2-goal
+encode_static_ptr-returns-2 known =
+    elim known.write_le_u64.result
+      as (λ r. known.write_le_u64.result ≡ r
+          → IfOk r λ _.
+              (length known.args.buf.new ≡ length known.args.buf.old)
+              × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
+                  → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
+              × ((m : Meaning) (program : Program) (tgt : program.declarations.target ≡ wasm32)
+                  (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (inside : StaticId)
+                  → IsMeaningOf m known.args.types.now
+                  → program.declarations ≡ m.program
+                  → layout_of m.program (value_of m known.args.expected_ty) ≡ some lay
+                  → lay.size ≡ known.args.size
+                  → length plans ≡ length known.args.addrs.now
+                  → ((sid : StaticId) (pos addr : ℕ)
+                      → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.addrs.now sid ≡ some (pos, addr)
+                      → (position_of sid program.statics ≡ some pos)
+                        × (static_addr_of plans sid ≡ addr)
+                        × (pos < length plans))
+                  → (v : Value) × (enc : Bytes)
+                    × (value_of_constant program (static_placement_for tgt plans) inside
+                         (record { declarations = program.declarations; environment = me })
+                         (static_constant known.args.target_id known.args.delta) ≡ some v)
+                    × (lay.encode 0 v ≡ some enc)
+                    × ((i : ℕ) → i < known.args.size
+                        → StaticByteOk (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0)))) [
+      RattleGenerated.Prelude.Err _ ↦ λ _. tt
+    | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
+        let (len_eq, _, at_in, at_out) = rw eq_ok at known.write_le_u64.ensures.value in
+        let sz4 = known.if-size-ne4.is in
+        let out_ok : (x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
+            → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0 =
+          λ x hx. ap (λ b. get_or b x 0) known.end-buf
+                  ∙ at_out x (subst (λ s. (x < known.args.off) ⊎ (known.args.off + s ≤ x)) sz4 hx) in
+        (ap length known.end-buf ∙ len_eq, out_ok,
+         λ m program tgt plans me lay inside hm eq_decls hl _ _ map_ok.
+           let lk_hit : Rattle.wasm_linear_types.specs.static_addr_lookup known.args.addrs.now known.args.target_id
+                        ≡ some (known.in-Some.field-0.0, known.in-Some.field-0.1) =
+             sym known.lookup_static_addr-base_addr.ensures.value ∙ known.in-Some.is in
+           let (pos_ok, addr_ok, pos_lt) = map_ok known.args.target_id known.in-Some.field-0.0 known.in-Some.field-0.1 lk_hit in
+           let sum_eq : known.in-Some.field-0.1 + known.args.delta ≡ known.in-Some-checked_add.field-0 =
+             grind_qf only (known.checked_add-addr.ensures.value, known.in-Some-checked_add.is, known.if-delta-ge4294967296.is) in
+           let addr_lt : known.in-Some-checked_add.field-0 < 2 ^ 32 =
+             grind_qf only (known.checked_add-addr.ensures.value, known.in-Some-checked_add.is, known.if-delta-ge4294967296.is) in
+           let p_val = pointer_into known.in-Some.field-0.0 known.in-Some-checked_add.field-0 in
+           let v_eq : value_of_constant program (static_placement_for tgt plans) inside
+                        (record { declarations = program.declarations; environment = me })
+                        (static_constant known.args.target_id known.args.delta) ≡ some (ptr p_val) =
+             rw (pos_ok, addr_ok, sum_eq) refl in
+           let enc = number_bytes little_endian 4 known.in-Some-checked_add.field-0 (to_block known.in-Some.field-0.0) in
+           let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
+           let enc_ok : lay.encode 0 (ptr p_val) ≡ some enc =
+             elim known.after-match-view.branch [
+               inl way ↦
+                 let is_sc : value_of m known.args.expected_ty ≡ scalar Ty.raw_pointer =
+                   rw (known.in-Scalar.is, way.in-RawPointer.is) at known.view.ensures.value m hm in
+                 let lay_eq : pointer_layout wasm32 0 ≡ lay =
+                   grind_qf only (m_tgt, subst (λ t. layout_of m.program t ≡ some lay) is_sc hl) in
+                 subst (λ (l : MirLayout). l.encode 0 (ptr p_val) ≡ some enc) lay_eq
+                   (grind_qf only addr_lt)
+             | inr way ↦
+                 let is_sc : value_of m known.args.expected_ty ≡ scalar Ty.non_null =
+                   rw (known.in-Scalar.is, way.in-NonNull.is) at known.view.ensures.value m hm in
+                 let lay_eq : pointer_layout wasm32 1 ≡ lay =
+                   grind_qf only (m_tgt, subst (λ t. layout_of m.program t ≡ some lay) is_sc hl) in
+                 let nz : ¬ (known.in-Some-checked_add.field-0 ≡ 0) =
+                   elim known.not-then-is_non_null.branch [
+                     inl bad ↦ absurd (cc only (sym way.is_non_null-is ∙ bad.if-is_non_null.is))
+                   | inr ok ↦ ok.if-addr-eq0.is
+                   ] in
+                 subst (λ (l : MirLayout). l.encode 0 (ptr p_val) ≡ some enc) lay_eq
+                   (grind_qf only (addr_lt, nz))
+             ] in
+           (ptr p_val, enc, v_eq, enc_ok,
+            λ i ilt. static_byte_ok_number_bytes {k = 4} pos_lt
+                       (ap (λ b. get_or b (known.args.off + i) 0) known.end-buf ∙ at_in i (omega only (ilt, sz4)))))
+    ] refl
+
+-- =============================================================================
+-- 3. `encode_agg_fields`
+-- =============================================================================
+
+pub encode_agg_fields-returns-then-idx-fcount :
+    goal.encode_agg_fields-returns-then-idx-fcount-goal
+encode_agg_fields-returns-then-idx-fcount known =
+    let is_nil : constants_of known.args.fields ≡ RattleLanguage.Syntax.no_constants =
+      (rw known.in-None.is at known.next-fc.ensures.value.lower).0 in
+    let Q : Meaning → Type 0 =
+      λ m. (length known.args.buf.new ≡ length known.args.buf.old)
+           × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
+               → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
+           × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+               (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (sh : MirShape)
+               (all_fs : List MirField) (inside : StaticId)
+               → program.declarations ≡ m.program
+               → Agrees m known.args.env.now me
+               → layout_of m.program (value_of m known.args.cty) ≡ some lay
+               → shape_of m.program (value_of m known.args.cty) ≡ some sh
+               → sh.size ≡ known.args.size
+               → get_elem? sh.variants known.args.variant ≡ some all_fs
+               → length all_fs ≡ known.args.fcount
+               → known.args.idx ≤ known.args.fcount
+               → length plans ≡ length known.args.addrs.now
+               → ((sid : StaticId) (pos addr : ℕ)
+                   → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.addrs.now sid ≡ some (pos, addr)
+                   → (position_of sid program.statics ≡ some pos)
+                     × (static_addr_of plans sid ≡ addr)
+                     × (pos < length plans))
+               → (vs : Values) × (enc : Bytes)
+                 × (values_of_constants program (static_placement_for tgt plans) inside
+                      (record { declarations = program.declarations; environment = me })
+                      (constants_of known.args.fields) ≡ some vs)
+                 × (encode_fields 0 (drop known.args.idx all_fs) vs ≡ some enc)
+                 × ((i : ℕ) → i < known.args.size → StaticByteOk (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
+    subst (λ k. Learns known.args.types.old k Q) (sym known.end-types)
+      (learns_weaken
+        (λ m _ _.
+          (ap length known.end-buf,
+           λ x _. ap (λ b. get_or b x 0) known.end-buf,
+           λ program tgt plans me lay sh all_fs inside _ _ _ _ _ _ len_fs _ _ _.
+             let drp : drop known.args.idx all_fs ≡ [] =
+               drop_all all_fs known.args.idx (omega only (len_fs, known.if-idx-fcount.is)) in
+             (no_values, (λ _. uninit),
+              rw is_nil refl,
+              rw drp refl,
+              λ _ _. tt)))
+        learns_refl)
+
+pub encode_agg_fields-encode_agg_fields-requires :
+    goal.encode_agg_fields-encode_agg_fields-requires-goal
+encode_agg_fields-encode_agg_fields-requires known =
+    let l_lay = known.layout-flay.ensures.value in
+    (l_lay.owns known.args.cty known.requires.0,
+     learns_owns_all l_lay known.requires.1,
+     known.requires.2)
+
+pub encode_agg_fields-encode_constant-requires :
+    goal.encode_agg_fields-encode_constant-requires-goal
+encode_agg_fields-encode_constant-requires known =
+    let l_lay = known.layout-flay.ensures.value in
+    let l_rec = rw known.in_ok-encode_agg_fields.is at known.encode_agg_fields.ensures.value in
+    let fty = known.in-Some-field.field-0.1 in
+    let owns_fty : Rattle.layout.specs.Interpreting.Owns known.args.types.old fty =
+      known.owns.ensures.owned known.if-not-owns.is in
+    let l_both = learns_trans l_lay l_rec in
+    (l_both.owns fty owns_fty,
+     learns_owns_all l_both known.requires.1,
+     grind_qf only (known.requires.2, known.in-Some-checked_add.is, known.checked_add-fend.ensures.value,
+                    known.if-fend-size.is, known.in-Some-checked_add-2.is, known.checked_add-abs_off.ensures.value,
+                    known.borrow-encode_agg_fields-2.length))
+
+pub encode_agg_fields-returns :
+    goal.encode_agg_fields-returns-goal
+encode_agg_fields-returns known =
+    let l_lay = known.layout-flay.ensures.value in
+    let l_rec = rw known.in_ok-encode_agg_fields.is at known.encode_agg_fields.ensures.value in
+    let is_cons : constants_of known.args.fields ≡ RattleLanguage.Syntax.next_constant (constant_of known.in-Some.field-0) (constants_of known.borrow-next.new) =
+      rw known.in-Some.is at known.next-fc.ensures.value.lower in
+    let Q : Meaning → Type 0 =
+      λ m. (length known.args.buf.new ≡ length known.args.buf.old)
+           × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
+               → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
+           × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+               (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (sh : MirShape)
+               (all_fs : List MirField) (inside : StaticId)
+               → program.declarations ≡ m.program
+               → Agrees m known.args.env.now me
+               → layout_of m.program (value_of m known.args.cty) ≡ some lay
+               → shape_of m.program (value_of m known.args.cty) ≡ some sh
+               → sh.size ≡ known.args.size
+               → get_elem? sh.variants known.args.variant ≡ some all_fs
+               → length all_fs ≡ known.args.fcount
+               → known.args.idx ≤ known.args.fcount
+               → length plans ≡ length known.args.addrs.now
+               → ((sid : StaticId) (pos addr : ℕ)
+                   → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.addrs.now sid ≡ some (pos, addr)
+                   → (position_of sid program.statics ≡ some pos)
+                     × (static_addr_of plans sid ≡ addr)
+                     × (pos < length plans))
+               → (vs : Values) × (enc : Bytes)
+                 × (values_of_constants program (static_placement_for tgt plans) inside
+                      (record { declarations = program.declarations; environment = me })
+                      (constants_of known.args.fields) ≡ some vs)
+                 × (encode_fields 0 (drop known.args.idx all_fs) vs ≡ some enc)
+                 × ((i : ℕ) → i < known.args.size → StaticByteOk (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
+    elim known.encode_constant.result
+      as (λ r. known.encode_constant.result ≡ r → IfOk r (λ _. Learns known.args.types.old known.args.types.new Q)) [
+      RattleGenerated.Prelude.Err _ ↦ λ _. tt
+    | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
+        let l_hd = rw eq_ok at known.encode_constant.ensures.value in
+        let l_all = learns_trans (learns_trans l_lay l_rec) l_hd in
+        learns_weaken
+          (λ m hm ((flay_ok, (len_r, out_r, sem_r)), (len_h, out_h, sem_h)).
+            let (hm1, _) = l_hd.at m hm in
+            let (hm0, _) = l_rec.at m hm1 in
+            let (hm_init, _) = l_lay.at m hm0 in
+            let foff = known.in-Some-field.field-0.0 in
+            let fty = known.in-Some-field.field-0.1 in
+            let fsz = known.size-fsz.result in
+            let abs_off = known.in-Some-checked_add-2.field-0 in
+            let abs_eq : abs_off ≡ known.args.off + foff =
+              grind_qf only (known.checked_add-abs_off.ensures.value, known.in-Some-checked_add-2.is) in
+            let fend_le : foff + fsz ≤ known.args.size =
+              grind_qf only (known.checked_add-fend.ensures.value, known.in-Some-checked_add.is, known.if-fend-size.is) in
+            let len_eq : length known.args.buf.new ≡ length known.args.buf.old =
+              ap length known.end-buf ∙ len_h ∙ len_r in
+            let out_ok : (x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
+                → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0 =
+              λ x hx.
+                ap (λ b. get_or b x 0) known.end-buf
+                ∙ out_h x (omega only (hx, abs_eq, fend_le))
+                ∙ out_r x hx in
+            (len_eq, out_ok,
+             λ program tgt plans me lay sh all_fs inside eq_decls ag h_lay h_sh sh_sz fs_at len_fs idx_lt lp map_ok.
+               let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
+               let (sh0, h_sh0, _, mt, h_vars, _, _, _, _) =
+                 rw known.in-Some-plain_agg_shape.is at known.plain_agg_shape-shape.ensures.value m lay hm_init m_tgt h_lay in
+               let sh_eq : sh0 ≡ sh = grind_qf only (h_sh0, h_sh) in
+               let mt' : Matches known.in-Some-plain_agg_shape.field-0.now sh = subst (Matches known.in-Some-plain_agg_shape.field-0.now) sh_eq mt in
+               let at_off : at_field (offsets_in known.in-Some-plain_agg_shape.field-0.now.parts) known.args.variant known.args.idx ≡ some foff =
+                 sym (rw known.in-Some-field.is at known.field-pair.ensures.offset) in
+               let at_ty : at_field (types_in known.in-Some-plain_agg_shape.field-0.now.parts) known.args.variant known.args.idx ≡ some fty =
+                 sym (rw known.in-Some-field.is at known.field-pair.ensures.ty) in
+               let (all_fs0, fld, fs0_at, fld_at, fld_off_eq, fl_lay, _) =
+                 field_of_matches {m = m} h_sh mt' h_vars at_off at_ty in
+               let eq_all_fs : all_fs0 ≡ all_fs = grind_qf only (fs0_at, fs_at) in
+               let fld_at' : get_elem? all_fs known.args.idx ≡ some fld =
+                 subst (λ xs. get_elem? xs known.args.idx ≡ some fld) eq_all_fs fld_at in
+               let fl_sz_eq : fld.layout.size ≡ fsz =
+                 let (l0, hl0, ex_eq) = rw known.in-Ok.is at flay_ok in
+                 let l_same : l0 ≡ fld.layout = grind_qf only (hl0, fl_lay) in
+                 let same_ex : RattleLanguage.Layout.extent_of fld.layout ≡ Rattle.layout.specs.Shape.as_extent known.in-Ok.field-0 =
+                   subst (λ l. RattleLanguage.Layout.extent_of l ≡ Rattle.layout.specs.Shape.as_extent known.in-Ok.field-0) l_same ex_eq in
+                 ap (λ (e : RattleLanguage.Layout.Rules.Extent). e.size) same_ex ∙ sym known.size-fsz.ensures.value in
+               let (vs_r, enc_r, vals_r, ef_r, bytes_r) =
+                 sem_r program tgt plans me lay sh all_fs inside eq_decls ag h_lay h_sh sh_sz fs_at len_fs (omega only known.if-idx-fcount-2.is) lp map_ok in
+               let (v_h, enc_h, val_h, lay_h, bytes_h) =
+                 sem_h program tgt plans me fld.layout inside eq_decls ag fl_lay fl_sz_eq lp map_ok in
+               let suc_eq : suc known.args.idx ≡ known.args.idx + 1 = omega in
+               let drp_eq : drop known.args.idx all_fs ≡ fld ∷ drop (known.args.idx + 1) all_fs =
+                 drop_step all_fs known.args.idx fld fld_at'
+                 ∙ ap (λ k. fld ∷ drop k all_fs) suc_eq in
+               let zero_div : 0 / 256 ^ fld.offset ≡ 0 = omega in
+               let lay_h0 : fld.layout.encode (0 / 256 ^ fld.offset) v_h ≡ some enc_h =
+                 subst (λ n. fld.layout.encode n v_h ≡ some enc_h) (sym zero_div) lay_h in
+               let enc_all = overwrite (field_range fld) enc_h enc_r in
+               let ef_all : encode_fields 0 (drop known.args.idx all_fs) (next_value v_h vs_r) ≡ some enc_all =
+                 rw (drp_eq, lay_h0, ef_r) refl in
+               let vals_all : values_of_constants program (static_placement_for tgt plans) inside
+                                (record { declarations = program.declarations; environment = me })
+                                (constants_of known.args.fields) ≡ some (next_value v_h vs_r) =
+                 rw (is_cons, val_h, vals_r) refl in
+               let bytes_all : (i : ℕ) → i < known.args.size
+                   → StaticByteOk (length plans) (enc_all i) (get_or known.args.buf.new (known.args.off + i) 0) =
+                 λ i ilt.
+                   static_byte_ok_overwrite {n = length plans} {r = field_range fld} {a = enc_h} {b = enc_r} {i = i} {t = get_or known.args.buf.new (known.args.off + i) 0}
+                     (λ hi.
+                       let j_lt : i - fld.offset < fsz = grind_qf only (hi, fl_sz_eq) in
+                       let idx_eq : known.args.off + i ≡ abs_off + (i - fld.offset) =
+                         grind_qf only (hi, abs_eq, fld_off_eq) in
+                       subst (λ b. StaticByteOk (length plans) (enc_h (i - fld.offset)) b)
+                         (sym (ap (λ buf. get_or buf (known.args.off + i) 0) known.end-buf
+                               ∙ ap (λ pos. get_or known.borrow-encode_constant-2.new pos 0) idx_eq))
+                         (bytes_h (i - fld.offset) j_lt))
+                     (λ ho.
+                       let out_pos : (known.args.off + i < abs_off) ⊎ (abs_off + fsz ≤ known.args.off + i) =
+                         grind_qf only (ho, abs_eq, fld_off_eq, fl_sz_eq) in
+                       let same_b : get_or known.args.buf.new (known.args.off + i) 0
+                                    ≡ get_or known.borrow-encode_agg_fields-2.new (known.args.off + i) 0 =
+                         ap (λ buf. get_or buf (known.args.off + i) 0) known.end-buf ∙ out_h (known.args.off + i) out_pos in
+                       subst (λ b. StaticByteOk (length plans) (enc_r i) b) (sym same_b) (bytes_r i ilt)) in
+               (next_value v_h vs_r, enc_all, vals_all, ef_all, bytes_all)))
+          l_all
+    ] refl
+
+-- =============================================================================
+-- 4. `encode_repeat_go`
+-- =============================================================================
+
+pub encode_repeat_go-returns-then-rem-eq1 :
+    goal.encode_repeat_go-returns-then-rem-eq1-goal
+encode_repeat_go-returns-then-rem-eq1 known =
+    let Q : Meaning → Type 0 =
+      λ m. (length known.args.buf.new ≡ length known.args.buf.old)
+           × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.total_size ≤ x)
+               → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
+           × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+               (plans : List StaticPlan) (me : MirEnv) (elay : MirLayout) (inside : StaticId)
+               → program.declarations ≡ m.program
+               → Agrees m known.args.env.now me
+               → layout_of m.program (value_of m known.args.elem_ty) ≡ some elay
+               → elay.size ≡ known.args.esz
+               → length plans ≡ length known.args.addrs.now
+               → ((sid : StaticId) (pos addr : ℕ)
+                   → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.addrs.now sid ≡ some (pos, addr)
+                   → (position_of sid program.statics ≡ some pos)
+                     × (static_addr_of plans sid ≡ addr)
+                     × (pos < length plans))
+               → (ev : Value) × (enc : Bytes)
+                 × (value_of_constant program (static_placement_for tgt plans) inside
+                      (record { declarations = program.declarations; environment = me })
+                      (element_of known.args.elem) ≡ some ev)
+                 × (encode_fields 0 (shape_elements elay known.args.start_off known.args.rem) (to_values (repeat known.args.rem ev)) ≡ some enc)
+                 × ((i : ℕ) → i < known.args.total_size → StaticByteOk (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
+    elim known.encode_constant.result
+      as (λ r. known.encode_constant.result ≡ r → IfOk r (λ _. Learns known.args.types.old known.args.types.new Q)) [
+      RattleGenerated.Prelude.Err _ ↦ λ _. tt
+    | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
+        let l_hd = rw eq_ok at known.encode_constant.ensures.value in
+        let abs_off = known.in-Some.field-0 in
+        let abs_eq : abs_off ≡ known.args.off + known.args.start_off =
+          grind_qf only (known.checked_add-abs_off.ensures.value, known.in-Some.is) in
+        let rem1 : known.args.rem ≡ 1 = known.if-rem-eq1.is in
+        let end_le : known.args.start_off + known.args.esz ≤ known.args.total_size =
+          let mul_ge = le_mul_pos known.args.rem known.args.esz known.requires.2 in
+          omega only (known.requires.4, mul_ge) in
+        learns_weaken
+          (λ m _ (len_h, out_h, sem_h).
+            let len_eq : length known.args.buf.new ≡ length known.args.buf.old =
+              ap length known.end-buf ∙ len_h in
+            let out_ok : (x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.total_size ≤ x)
+                → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0 =
+              λ x hx.
+                ap (λ b. get_or b x 0) known.end-buf ∙ out_h x (omega only (hx, abs_eq, end_le)) in
+            (len_eq, out_ok,
+             λ program tgt plans me elay inside eq_decls ag h_el el_sz lp map_ok.
+               let (ev, enc_h, val_h, lay_h, bytes_h) =
+                 sem_h program tgt plans me elay inside eq_decls ag h_el el_sz lp map_ok in
+               let val_e : value_of_constant program (static_placement_for tgt plans) inside
+                             (record { declarations = program.declarations; environment = me })
+                             (element_of known.args.elem) ≡ some ev =
+                 subst (λ c. value_of_constant program (static_placement_for tgt plans) inside
+                               (record { declarations = program.declarations; environment = me }) c ≡ some ev)
+                   known.get.ensures.value val_h in
+               let fld : MirField = record { offset = known.args.start_off; layout = elay } in
+               let zero_div : 0 / 256 ^ known.args.start_off ≡ 0 = omega in
+               let lay_h0 : elay.encode (0 / 256 ^ known.args.start_off) ev ≡ some enc_h =
+                 subst (λ n. elay.encode n ev ≡ some enc_h) (sym zero_div) lay_h in
+               let enc_all = overwrite (field_range fld) enc_h (λ _. uninit) in
+               let ef_all : encode_fields 0 (shape_elements elay known.args.start_off known.args.rem)
+                              (to_values (repeat known.args.rem ev)) ≡ some enc_all =
+                 rw (rem1, lay_h0) refl in
+               let bytes_all : (i : ℕ) → i < known.args.total_size
+                   → StaticByteOk (length plans) (enc_all i) (get_or known.args.buf.new (known.args.off + i) 0) =
+                 λ i _.
+                   static_byte_ok_overwrite {n = length plans} {r = field_range fld} {a = enc_h} {b = λ _. uninit} {i = i} {t = get_or known.args.buf.new (known.args.off + i) 0}
+                     (λ hi.
+                       let j_lt : i - known.args.start_off < known.args.esz = grind_qf only (hi, el_sz) in
+                       let idx_eq : known.args.off + i ≡ abs_off + (i - known.args.start_off) =
+                         grind_qf only (hi, abs_eq) in
+                       subst (λ b. StaticByteOk (length plans) (enc_h (i - known.args.start_off)) b)
+                         (sym (ap (λ buf. get_or buf (known.args.off + i) 0) known.end-buf
+                               ∙ ap (λ pos. get_or known.borrow-encode_constant-then-rem-eq1.new pos 0) idx_eq))
+                         (bytes_h (i - known.args.start_off) j_lt))
+                     (λ _. tt) in
+               (ev, enc_all, val_e, ef_all, bytes_all)))
+          l_hd
+    ] refl
+
+pub encode_repeat_go-encode_constant-2-requires :
+    goal.encode_repeat_go-encode_constant-2-requires-goal
+encode_repeat_go-encode_constant-2-requires known =
+    let l_rec = rw known.in_ok-encode_repeat_go.is at known.encode_repeat_go.ensures.value in
+    let mul_ge = le_mul_pos known.args.rem known.args.esz known.requires.2 in
+    let abs_eq : known.in-Some.field-0 ≡ known.args.off + known.args.start_off =
+      grind_qf only (known.in-Some.is, known.checked_add-abs_off.ensures.value) in
+    (l_rec.owns known.args.elem_ty known.requires.0,
+     learns_owns_all l_rec known.requires.1,
+     omega only (known.requires.3, known.requires.4, mul_ge, abs_eq, known.borrow-encode_repeat_go-2.length))
+
+pub encode_repeat_go-returns :
+    goal.encode_repeat_go-returns-goal
+encode_repeat_go-returns known =
+    let l_rec = rw known.in_ok-encode_repeat_go.is at known.encode_repeat_go.ensures.value in
+    let Q : Meaning → Type 0 =
+      λ m. (length known.args.buf.new ≡ length known.args.buf.old)
+           × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.total_size ≤ x)
+               → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
+           × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+               (plans : List StaticPlan) (me : MirEnv) (elay : MirLayout) (inside : StaticId)
+               → program.declarations ≡ m.program
+               → Agrees m known.args.env.now me
+               → layout_of m.program (value_of m known.args.elem_ty) ≡ some elay
+               → elay.size ≡ known.args.esz
+               → length plans ≡ length known.args.addrs.now
+               → ((sid : StaticId) (pos addr : ℕ)
+                   → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.addrs.now sid ≡ some (pos, addr)
+                   → (position_of sid program.statics ≡ some pos)
+                     × (static_addr_of plans sid ≡ addr)
+                     × (pos < length plans))
+               → (ev : Value) × (enc : Bytes)
+                 × (value_of_constant program (static_placement_for tgt plans) inside
+                      (record { declarations = program.declarations; environment = me })
+                      (element_of known.args.elem) ≡ some ev)
+                 × (encode_fields 0 (shape_elements elay known.args.start_off known.args.rem) (to_values (repeat known.args.rem ev)) ≡ some enc)
+                 × ((i : ℕ) → i < known.args.total_size → StaticByteOk (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
+    elim known.encode_constant-2.result
+      as (λ r. known.encode_constant-2.result ≡ r → IfOk r (λ _. Learns known.args.types.old known.args.types.new Q)) [
+      RattleGenerated.Prelude.Err _ ↦ λ _. tt
+    | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
+        let l_hd = rw eq_ok at known.encode_constant-2.ensures.value in
+        let l_all = learns_trans l_rec l_hd in
+        let abs_off = known.in-Some.field-0 in
+        let abs_eq : abs_off ≡ known.args.off + known.args.start_off =
+          grind_qf only (known.checked_add-abs_off.ensures.value, known.in-Some.is) in
+        let next_st = known.in-Some-checked_add.field-0 in
+        let next_eq : next_st ≡ known.args.start_off + known.args.esz =
+          grind_qf only (known.checked_add-next_start.ensures.value, known.in-Some-checked_add.is) in
+        let end_le : known.args.start_off + known.args.esz ≤ known.args.total_size =
+          let mul_ge = le_mul_pos known.args.rem known.args.esz known.requires.2 in
+          omega only (known.requires.4, mul_ge) in
+        learns_weaken
+          (λ m _ ((len_r, out_r, sem_r), (len_h, out_h, sem_h)).
+            let len_eq : length known.args.buf.new ≡ length known.args.buf.old =
+              ap length known.end-buf ∙ len_h ∙ len_r in
+            let out_ok : (x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.total_size ≤ x)
+                → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0 =
+              λ x hx.
+                ap (λ b. get_or b x 0) known.end-buf
+                ∙ out_h x (omega only (hx, abs_eq, end_le))
+                ∙ out_r x hx in
+            (len_eq, out_ok,
+             λ program tgt plans me elay inside eq_decls ag h_el el_sz lp map_ok.
+               let (ev_r, enc_r, val_r, ef_r, bytes_r) =
+                 sem_r program tgt plans me elay inside eq_decls ag h_el el_sz lp map_ok in
+               let (ev_h, enc_h, val_h, lay_h, bytes_h) =
+                 sem_h program tgt plans me elay inside eq_decls ag h_el el_sz lp map_ok in
+               let val_h' : value_of_constant program (static_placement_for tgt plans) inside
+                              (record { declarations = program.declarations; environment = me })
+                              (element_of known.args.elem) ≡ some ev_h =
+                 subst (λ c. value_of_constant program (static_placement_for tgt plans) inside
+                               (record { declarations = program.declarations; environment = me }) c ≡ some ev_h)
+                   known.get-2.ensures.value val_h in
+               let val_r' : value_of_constant program (static_placement_for tgt plans) inside
+                              (record { declarations = program.declarations; environment = me })
+                              (element_of known.args.elem) ≡ some ev_r =
+                 subst (λ e. value_of_constant program (static_placement_for tgt plans) inside
+                               (record { declarations = program.declarations; environment = me }) (element_of e) ≡ some ev_r)
+                   known.copy.ensures.value val_r in
+               let ev_eq : ev_h ≡ ev_r = grind_qf only (val_h', val_r') in
+               let zero_div : 0 / 256 ^ known.args.start_off ≡ 0 = omega in
+               let lay_h0 : elay.encode (0 / 256 ^ known.args.start_off) ev_r ≡ some enc_h =
+                 subst (λ v. elay.encode (0 / 256 ^ known.args.start_off) v ≡ some enc_h) ev_eq
+                   (subst (λ n. elay.encode n ev_h ≡ some enc_h) (sym zero_div) lay_h) in
+               let rem_suc : known.args.rem ≡ suc (known.args.rem - 1) =
+                 omega only (known.requires.2, known.if-rem-eq1.is) in
+               let fld : MirField = record { offset = known.args.start_off; layout = elay } in
+               let enc_all = overwrite (field_range fld) enc_h enc_r in
+               let ef_r' : encode_fields 0 (shape_elements elay (known.args.start_off + elay.size) (known.args.rem - 1))
+                             (to_values (repeat (known.args.rem - 1) ev_r)) ≡ some enc_r =
+                 subst (λ s. encode_fields 0 (shape_elements elay s (known.args.rem - 1))
+                               (to_values (repeat (known.args.rem - 1) ev_r)) ≡ some enc_r)
+                   (next_eq ∙ ap (λ sz. known.args.start_off + sz) (sym el_sz)) ef_r in
+               let ef_all : encode_fields 0 (shape_elements elay known.args.start_off known.args.rem)
+                              (to_values (repeat known.args.rem ev_r)) ≡ some enc_all =
+                 rw (rem_suc, lay_h0, ef_r') refl in
+               let bytes_all : (i : ℕ) → i < known.args.total_size
+                   → StaticByteOk (length plans) (enc_all i) (get_or known.args.buf.new (known.args.off + i) 0) =
+                 λ i ilt.
+                   static_byte_ok_overwrite {n = length plans} {r = field_range fld} {a = enc_h} {b = enc_r} {i = i} {t = get_or known.args.buf.new (known.args.off + i) 0}
+                     (λ hi.
+                       let j_lt : i - known.args.start_off < known.args.esz = grind_qf only (hi, el_sz) in
+                       let idx_eq : known.args.off + i ≡ abs_off + (i - known.args.start_off) =
+                         grind_qf only (hi, abs_eq) in
+                       subst (λ b. StaticByteOk (length plans) (enc_h (i - known.args.start_off)) b)
+                         (sym (ap (λ buf. get_or buf (known.args.off + i) 0) known.end-buf
+                               ∙ ap (λ pos. get_or known.borrow-encode_constant-3.new pos 0) idx_eq))
+                         (bytes_h (i - known.args.start_off) j_lt))
+                     (λ ho.
+                       let out_pos : (known.args.off + i < abs_off) ⊎ (abs_off + known.args.esz ≤ known.args.off + i) =
+                         grind_qf only (ho, abs_eq, el_sz) in
+                       let same_b : get_or known.args.buf.new (known.args.off + i) 0
+                                    ≡ get_or known.borrow-encode_repeat_go-2.new (known.args.off + i) 0 =
+                         ap (λ buf. get_or buf (known.args.off + i) 0) known.end-buf ∙ out_h (known.args.off + i) out_pos in
+                       subst (λ b. StaticByteOk (length plans) (enc_r i) b) (sym same_b) (bytes_r i ilt)) in
+               (ev_r, enc_all, val_r', ef_all, bytes_all)))
+          l_all
+    ] refl
+
+-- =============================================================================
+-- 5. `encode_constant`
+-- =============================================================================
+
+pub encode_constant-encode_agg_fields-requires :
+    goal.encode_constant-encode_agg_fields-requires-goal
+encode_constant-encode_agg_fields-requires known =
+    let l_lay = known.layout-agg_lay.ensures.value in
+    let cty_eq : known.in-Ok.field-0 ≡ known.args.expected_ty =
+      grind_qf only (known.eq.ensures.value, known.if-not-eq.is) in
+    (subst (Rattle.layout.specs.Interpreting.Owns known.borrow-layout.new) (sym cty_eq)
+       (l_lay.owns known.args.expected_ty known.requires.0),
+     learns_owns_all l_lay known.requires.1,
+     known.requires.2)
+
+pub encode_constant-encode_constant-requires :
+    goal.encode_constant-encode_constant-requires-goal
+encode_constant-encode_constant-requires known =
+    let l1 = known.layout-arr_lay.ensures.value in
+    let l2 = known.layout-elay.ensures.value in
+    let l12 = learns_trans l1 l2 in
+    let owns_el : Rattle.layout.specs.Interpreting.Owns known.borrow-layout-in-Repeat.new known.in-Array.field-0 =
+      known.owns.ensures.owned known.if-not-owns.is in
+    (l2.owns known.in-Array.field-0 owns_el,
+     learns_owns_all l12 known.requires.1,
+     omega only (known.loop-z.invariant, known.loop-z-test.is, ap length known.as_mut_slice.ensures.before))
+
+pub encode_constant-encode_repeat_go-requires :
+    goal.encode_constant-encode_repeat_go-requires-goal
+encode_constant-encode_repeat_go-requires known =
+    let l1 = known.layout-arr_lay.ensures.value in
+    let l2 = known.layout-elay.ensures.value in
+    let l12 = learns_trans l1 l2 in
+    let owns_el : Rattle.layout.specs.Interpreting.Owns known.borrow-layout-in-Repeat.new known.in-Array.field-0 =
+      known.owns.ensures.owned known.if-not-owns.is in
+    (l2.owns known.in-Array.field-0 owns_el,
+     learns_owns_all l12 known.requires.1,
+     omega only known.if-count-eq0.is,
+     known.requires.2,
+     grind_qf only (known.checked_mul-total.ensures.value, known.in-Some-checked_mul.is, known.if-total-size.is))
+
+pub encode_constant-returns-then-count-eq0 :
+    goal.encode_constant-returns-then-count-eq0-goal
+encode_constant-returns-then-count-eq0 known =
+    let l1 = known.layout-arr_lay.ensures.value in
+    let l2 = known.layout-elay.ensures.value in
+    let l3 = rw known.in_ok-encode_constant.is at known.encode_constant.ensures.value in
+    let l_all = learns_trans (learns_trans l1 l2) l3 in
+    let cty_eq : known.in-Ok-resolve_wasm32.field-0 ≡ known.args.expected_ty =
+      grind_qf only (known.eq-in-Repeat.ensures.value, known.if-not-eq-in-Repeat.is) in
+    let is_arr_len : known.in-Array.field-1 ≡ 0 =
+      known.if-arr_len-count.is ∙ known.if-count-eq0.is in
+    learns_weaken
+        (λ m hm ((_, elay_ok), (_, _, sem_el)).
+          let (hm2, _) = l3.at m hm in
+          let (hm1, _) = l2.at m hm2 in
+          (ap length known.end-buf,
+           λ x _. ap (λ b. get_or b x 0) known.end-buf,
+           λ program tgt plans me lay inside eq_decls ag h_lay lay_sz lp map_ok.
+             let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
+             let conc_eq : RattleDenotation.Context.concrete (record { declarations = program.declarations; environment = me }) (ty_of known.in-Repeat.field-0)
+                           ≡ some (value_of m known.args.expected_ty) =
+               let h_res = rw known.in-Ok-resolve_wasm32.is at known.resolve_wasm32-cty-in-Repeat.ensures.agrees m me ag in
+               subst (λ d. RattleDenotation.Context.concrete (record { declarations = d; environment = me }) (ty_of known.in-Repeat.field-0) ≡ some (value_of m known.args.expected_ty))
+                 (sym eq_decls) (subst (λ tg. RattleDenotation.Context.concrete (record { declarations = record m.program { target = tg }; environment = me }) (ty_of known.in-Repeat.field-0) ≡ some (value_of m known.args.expected_ty))
+                   (sym m_tgt) (h_res ∙ ap (λ h. some (value_of m h)) cty_eq)) in
+             let is_arr : value_of m known.args.expected_ty ≡ array_of (value_of m known.in-Array.field-0) 0 =
+               subst (λ h. value_of m h ≡ array_of (value_of m known.in-Array.field-0) 0) cty_eq
+                 (rw (known.in-Array.is, is_arr_len) at known.view-elem_ty.ensures.value m hm1) in
+             let (sh0, h_sh0, h_agg, _, _, _, _, _, _) =
+               let ok_s : (s : RattleOwnership.References.RefValue Rattle.layout.specs.Types.Shape.Shape)
+                          × (known.plain_agg_shape.result ≡ some s) =
+                 elim known.plain_agg_shape.result as (λ o. elim o [ none ↦ true | some _ ↦ false ] ≡ false → (s : RattleOwnership.References.RefValue Rattle.layout.specs.Types.Shape.Shape) × (o ≡ some s)) [
+                   none ↦ λ bad. absurd (cc only bad)
+                 | some s ↦ λ _. (s, refl)
+                 ] (sym known.is_none.ensures.value ∙ known.if-is_none.is) in
+               let h_lay_c = subst (λ h. layout_of m.program (value_of m h) ≡ some lay) (sym cty_eq) h_lay in
+               rw ok_s.1 at known.plain_agg_shape.ensures.value m lay hm1 m_tgt h_lay_c in
+             let (elay, h_el, el_sz) : (el : MirLayout) × (layout_of m.program (value_of m known.in-Array.field-0) ≡ some el) × (el.size ≡ known.size-esz.result) =
+               let (el, h_el0, eq_ex) = rw known.in-Ok-layout-3.is at elay_ok in
+               (el, h_el0, ap (λ (e : RattleLanguage.Layout.Rules.Extent). e.size) eq_ex ∙ sym known.size-esz.ensures.value) in
+             let (ev, _, val_el, _, _) = sem_el program tgt plans me elay inside eq_decls ag h_el el_sz lp map_ok in
+             let val_e : value_of_constant program (static_placement_for tgt plans) inside
+                           (record { declarations = program.declarations; environment = me })
+                           (element_of known.in-Repeat.field-2) ≡ some ev =
+               subst (λ c. value_of_constant program (static_placement_for tgt plans) inside
+                             (record { declarations = program.declarations; environment = me }) c ≡ some ev)
+                 known.get.ensures.value val_el in
+             let sh_eq : sh0 ≡ array_shape elay 0 =
+               array_shape_of_shape {decls = m.program} {elem = value_of m known.in-Array.field-0} {count = 0}
+                 (subst (λ t. shape_of m.program t ≡ some sh0) is_arr
+                   (subst (λ h. shape_of m.program (value_of m h) ≡ some sh0) cty_eq h_sh0))
+                 h_el in
+             let lay_eq : aggregate_layout wasm32 (value_of m known.args.expected_ty) (array_shape elay 0) ≡ lay =
+               ap (aggregate_layout wasm32 (value_of m known.args.expected_ty)) (sym sh_eq)
+               ∙ grind_qf only (subst (λ h. layout_of m.program (value_of m h) ≡ some (aggregate_layout wasm32 (value_of m h) sh0)) cty_eq h_agg, h_lay) in
+             let v_agg = aggregate (value_of m known.args.expected_ty) 0 no_values in
+             let val_ok : value_of_constant program (static_placement_for tgt plans) inside
+                            (record { declarations = program.declarations; environment = me })
+                            (constant_of known.args.c) ≡ some v_agg =
+               rw (known.in-Repeat.is, known.if-count-eq0.is, conc_eq, val_e) refl in
+             let st_refl = (same_type_iff (value_of m known.args.expected_ty) (value_of m known.args.expected_ty)).1 refl in
+             let enc_ok : lay.encode 0 v_agg ≡ some (λ _. uninit) =
+               subst (λ (l : MirLayout). l.encode 0 v_agg ≡ some (λ _. uninit)) lay_eq (rw st_refl refl) in
+             (v_agg, (λ _. uninit), val_ok, enc_ok, λ _ _. tt)))
+        l_all
+
+pub encode_constant-returns :
+    goal.encode_constant-returns-goal
+encode_constant-returns known =
+    let Q : Meaning → Type 0 =
+      λ m. (length known.args.buf.new ≡ length known.args.buf.old)
+           × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
+               → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
+           × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+               (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (inside : StaticId)
+               → program.declarations ≡ m.program
+               → Agrees m known.args.env.now me
+               → layout_of m.program (value_of m known.args.expected_ty) ≡ some lay
+               → lay.size ≡ known.args.size
+               → length plans ≡ length known.args.addrs.now
+               → ((sid : StaticId) (pos addr : ℕ)
+                   → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.addrs.now sid ≡ some (pos, addr)
+                   → (position_of sid program.statics ≡ some pos)
+                     × (static_addr_of plans sid ≡ addr)
+                     × (pos < length plans))
+               → (v : Value) × (enc : Bytes)
+                 × (value_of_constant program (static_placement_for tgt plans) inside
+                      (record { declarations = program.declarations; environment = me })
+                      (constant_of known.args.c) ≡ some v)
+                 × (lay.encode 0 v ≡ some enc)
+                 × ((i : ℕ) → i < known.args.size → StaticByteOk (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
+    let P : RattleGenerated.Prelude.⊤ → Type 0 = λ _. Learns known.args.types.old known.args.types.new Q in
+    elim known.match-c.branch [
+      inl way ↦
+        subst (λ r. IfOk r P) (sym way.value-is)
+          (elim way.encode_scalar.result
+            as (λ r. way.encode_scalar.result ≡ r → IfOk r P) [
+            RattleGenerated.Prelude.Err _ ↦ λ _. tt
+          | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
+              let (len_s, out_s, sem_s) = rw eq_ok at way.encode_scalar.ensures.value in
+              subst (λ k. Learns known.args.types.old k Q) (sym way.end-types)
+                (learns_weaken
+                  (λ m hm _.
+                    (ap length (known.end-buf ∙ way.buf-is) ∙ len_s,
+                     λ x hx. ap (λ b. get_or b x 0) (known.end-buf ∙ way.buf-is) ∙ out_s x hx,
+                     λ program tgt plans me lay inside eq_decls ag h_lay lay_sz _ _.
+                       let (v, enc, vo, eo, bo) = sem_s m program tgt plans me lay inside hm eq_decls ag h_lay lay_sz in
+                       (v, enc,
+                        subst (λ c. value_of_constant program (static_placement_for tgt plans) inside
+                                      (record { declarations = program.declarations; environment = me }) (constant_of c) ≡ some v)
+                          (sym way.in-Scalar.is) vo,
+                        eo,
+                        λ i ilt. subst (λ b. StaticByteOk (length plans) (enc i) b)
+                                   (sym (ap (λ buf. get_or buf (known.args.off + i) 0) (known.end-buf ∙ way.buf-is))) (bo i ilt))))
+                  learns_refl)
+          ] refl)
+    | inr (inl way) ↦
+        subst (λ r. IfOk r P) (sym way.value-is)
+          (elim way.encode_static_ptr.result
+            as (λ r. way.encode_static_ptr.result ≡ r → IfOk r P) [
+            RattleGenerated.Prelude.Err _ ↦ λ _. tt
+          | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
+              let (len_s, out_s, sem_s) = rw eq_ok at way.encode_static_ptr.ensures.value in
+              subst (λ k. Learns known.args.types.old k Q) (sym way.end-types)
+                (learns_weaken
+                  (λ m hm _.
+                    (ap length (known.end-buf ∙ way.buf-is) ∙ len_s,
+                     λ x hx. ap (λ b. get_or b x 0) (known.end-buf ∙ way.buf-is) ∙ out_s x hx,
+                     λ program tgt plans me lay inside eq_decls _ h_lay lay_sz lp map_ok.
+                       let (v, enc, vo, eo, bo) = sem_s m program tgt plans me lay inside hm eq_decls h_lay lay_sz lp map_ok in
+                       (v, enc,
+                        subst (λ c. value_of_constant program (static_placement_for tgt plans) inside
+                                      (record { declarations = program.declarations; environment = me }) (constant_of c) ≡ some v)
+                          (sym way.in-Static.is) vo,
+                        eo,
+                        λ i ilt. subst (λ b. StaticByteOk (length plans) (enc i) b)
+                                   (sym (ap (λ buf. get_or buf (known.args.off + i) 0) (known.end-buf ∙ way.buf-is))) (bo i ilt))))
+                  learns_refl)
+          ] refl)
+    | inr (inr (inl way)) ↦
+        subst (λ r. IfOk r P) (sym way.value-is)
+          (let l_lay = way.layout-agg_lay.ensures.value in
+           let l_fs = rw way.in_ok-encode_agg_fields.is at way.encode_agg_fields.ensures.value in
+           let l_all = learns_trans l_lay l_fs in
+           let cty_eq : way.in-Ok.field-0 ≡ known.args.expected_ty =
+             grind_qf only (way.eq.ensures.value, way.if-not-eq.is) in
+           let variant = way.in-Aggregate.field-1 in
+           learns_weaken
+             (λ m hm (_, (len_f, out_f, sem_f)).
+               let (hm1, _) = l_fs.at m hm in
+               let buf_eq_all : known.args.buf.new ≡ way.match-tag_opt.buf = known.end-buf ∙ way.buf-is in
+               let (len_all, out_all) : (length known.args.buf.new ≡ length known.args.buf.old)
+                   × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
+                       → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0) =
+                 elim way.match-tag_opt.branch [
+                   inl tway ↦
+                     let (len_t, _, _, out_t) = rw tway.in_ok-write_le_u64.is at tway.write_le_u64.ensures.value in
+                     let abs_t_eq : tway.in-Some-checked_add-2.field-0 ≡ known.args.off + way.offset.result =
+                       grind_qf only (tway.checked_add-abs_tag_off.ensures.value, tway.in-Some-checked_add-2.is) in
+                     let tend_le : way.offset.result + way.size-in-Aggregate.result ≤ known.args.size =
+                       grind_qf only (tway.checked_add-tend.ensures.value, tway.in-Some-checked_add.is, tway.if-tend-size.is) in
+                     (ap length (buf_eq_all ∙ tway.buf-is) ∙ len_t ∙ len_f,
+                      λ x hx. ap (λ b. get_or b x 0) (buf_eq_all ∙ tway.buf-is)
+                              ∙ out_t x (omega only (hx, abs_t_eq, tend_le))
+                              ∙ out_f x hx)
+                 | inr tway ↦
+                     (ap length (buf_eq_all ∙ tway.buf-is) ∙ len_f,
+                      λ x hx. ap (λ b. get_or b x 0) (buf_eq_all ∙ tway.buf-is) ∙ out_f x hx)
+                 ] in
+               (len_all, out_all,
+                λ program tgt plans me lay inside eq_decls ag h_lay lay_sz lp map_ok.
+                  let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
+                  let conc_eq : RattleDenotation.Context.concrete (record { declarations = program.declarations; environment = me }) (ty_of way.in-Aggregate.field-0)
+                                ≡ some (value_of m known.args.expected_ty) =
+                    let h_res = rw way.in-Ok.is at way.resolve_wasm32-cty.ensures.agrees m me ag in
+                    subst (λ d. RattleDenotation.Context.concrete (record { declarations = d; environment = me }) (ty_of way.in-Aggregate.field-0) ≡ some (value_of m known.args.expected_ty))
+                      (sym eq_decls) (subst (λ tg. RattleDenotation.Context.concrete (record { declarations = record m.program { target = tg }; environment = me }) (ty_of way.in-Aggregate.field-0) ≡ some (value_of m known.args.expected_ty))
+                        (sym m_tgt) (h_res ∙ ap (λ h. some (value_of m h)) cty_eq)) in
+                  let h_lay_c = subst (λ h. layout_of m.program (value_of m h) ≡ some lay) (sym cty_eq) h_lay in
+                  let (sh, h_sh, h_agg, mt, _, sz_eq, _, _, _) =
+                    rw way.in-Some.is at way.plain_agg_shape-shape.ensures.value m lay hm1 m_tgt h_lay_c in
+                  let fc_hit : Rattle.layout.specs.Shape.field_count_of (offsets_in way.in-Some.field-0.now.parts) variant ≡ some way.in-Some-field_count.field-0 =
+                    sym (rw way.in-Some-field_count.is at way.field_count-fcount.ensures.value) in
+                  let (all_fs, fs_at, len_fs) = field_count_matches mt fc_hit in
+                  let (vs, enc_fs, vals_ok, ef_ok, bytes_f) =
+                    sem_f program tgt plans me lay sh all_fs inside eq_decls ag h_lay_c h_sh (sz_eq ∙ lay_sz) fs_at len_fs omega lp map_ok in
+                  let lay_eq : aggregate_layout wasm32 (value_of m known.args.expected_ty) sh ≡ lay =
+                    grind_qf only (subst (λ h. layout_of m.program (value_of m h) ≡ some (aggregate_layout wasm32 (value_of m h) sh)) cty_eq h_agg, h_lay) in
+                  let st_refl = (same_type_iff (value_of m known.args.expected_ty) (value_of m known.args.expected_ty)).1 refl in
+                  let v_agg = aggregate (value_of m known.args.expected_ty) variant vs in
+                  let val_ok : value_of_constant program (static_placement_for tgt plans) inside
+                                 (record { declarations = program.declarations; environment = me })
+                                 (constant_of known.args.c) ≡ some v_agg =
+                    rw (way.in-Aggregate.is, conc_eq, vals_ok) refl in
+                  let tag_eq : RattleLanguage.Layout.Shapes.tag_of_variant sh variant ≡ Rattle.layout.specs.Errors.to_maybe way.tag_of_variant.result =
+                    subst (λ ts. RattleLanguage.Options.bind (get_elem? ts variant) (λ t. t) ≡ Rattle.layout.specs.Errors.to_maybe way.tag_of_variant.result) mt.tags (sym way.tag_of_variant.ensures.value) in
+                  let tag_rng : sh.tag ≡ range way.offset.result way.size-in-Aggregate.result =
+                    sym mt.tag ∙ ap Rattle.layout.specs.Shape.bytes_of (sym way.tag-tag.ensures.value)
+                    ∙ ap (λ o. range o (Rattle.layout.specs.Shape.bytes_of way.tag-tag.result).size) (sym way.offset.ensures.value)
+                    ∙ ap (range way.offset.result) (sym way.size-in-Aggregate.ensures.value) in
+                  elim way.match-tag_opt.branch [
+                    inl tway ↦
+                      let (_, _, at_in_t, out_t) = rw tway.in_ok-write_le_u64.is at tway.write_le_u64.ensures.value in
+                      let tag_val = tway.in-Some-tag_opt.field-0 in
+                      let tv_eq : RattleLanguage.Layout.Shapes.tag_of_variant sh variant ≡ some tag_val =
+                        tag_eq ∙ ap Rattle.layout.specs.Errors.to_maybe tway.in-Some-tag_opt.is in
+                      let enc_all = overwrite sh.tag (number_bytes little_endian sh.tag.size tag_val no_provenance) enc_fs in
+                      let enc_ok : lay.encode 0 v_agg ≡ some enc_all =
+                        subst (λ (l : MirLayout). l.encode 0 v_agg ≡ some enc_all) lay_eq
+                          (rw (st_refl, fs_at, ef_ok, tv_eq) refl) in
+                      let abs_t_eq : tway.in-Some-checked_add-2.field-0 ≡ known.args.off + way.offset.result =
+                        grind_qf only (tway.checked_add-abs_tag_off.ensures.value, tway.in-Some-checked_add-2.is) in
+                      let bytes_all : (i : ℕ) → i < known.args.size
+                          → StaticByteOk (length plans) (enc_all i) (get_or known.args.buf.new (known.args.off + i) 0) =
+                        λ i ilt.
+                          static_byte_ok_overwrite {n = length plans} {r = sh.tag}
+                            {a = number_bytes little_endian sh.tag.size tag_val no_provenance} {b = enc_fs}
+                            {i = i} {t = get_or known.args.buf.new (known.args.off + i) 0}
+                            (λ hi.
+                              let hi' : in_range (range way.offset.result way.size-in-Aggregate.result) i ≡ true =
+                                subst (λ r. in_range r i ≡ true) tag_rng hi in
+                              let j_lt : i - sh.tag.start < way.size-in-Aggregate.result =
+                                grind_qf only (hi', ap (λ (r : RattleLanguage.Bytes.Range). r.start) tag_rng) in
+                              let idx_eq : known.args.off + i ≡ tway.in-Some-checked_add-2.field-0 + (i - sh.tag.start) =
+                                grind_qf only (hi', abs_t_eq, ap (λ (r : RattleLanguage.Bytes.Range). r.start) tag_rng) in
+                              let b_eq : get_or known.args.buf.new (known.args.off + i) 0
+                                         ≡ (tag_val / 256 ^ (i - sh.tag.start)) % 256 =
+                                ap (λ buf. get_or buf (known.args.off + i) 0) (buf_eq_all ∙ tway.buf-is)
+                                ∙ ap (λ pos. get_or tway.borrow-write_le_u64.new pos 0) idx_eq
+                                ∙ at_in_t (i - sh.tag.start) j_lt in
+                              static_byte_ok_number_bytes {k = sh.tag.size} tt b_eq)
+                            (λ ho.
+                              let ho' : in_range (range way.offset.result way.size-in-Aggregate.result) i ≡ false =
+                                subst (λ r. in_range r i ≡ false) tag_rng ho in
+                              let out_pos : (known.args.off + i < tway.in-Some-checked_add-2.field-0)
+                                            ⊎ (tway.in-Some-checked_add-2.field-0 + way.size-in-Aggregate.result ≤ known.args.off + i) =
+                                grind_qf only (ho', abs_t_eq) in
+                              let same_b : get_or known.args.buf.new (known.args.off + i) 0
+                                           ≡ get_or way.borrow-encode_agg_fields.new (known.args.off + i) 0 =
+                                ap (λ buf. get_or buf (known.args.off + i) 0) (buf_eq_all ∙ tway.buf-is)
+                                ∙ out_t (known.args.off + i) out_pos in
+                              subst (λ b. StaticByteOk (length plans) (enc_fs i) b) (sym same_b) (bytes_f i ilt)) in
+                      (v_agg, enc_all, val_ok, enc_ok, bytes_all)
+                  | inr tway ↦
+                      let tv_none : RattleLanguage.Layout.Shapes.tag_of_variant sh variant ≡ none =
+                        tag_eq ∙ ap Rattle.layout.specs.Errors.to_maybe tway.in-None-tag_opt.is in
+                      let unt_eq : sh.untagged ≡ some variant =
+                        sym mt.untagged
+                        ∙ ap Rattle.layout.specs.Errors.to_maybe (sym way.untagged.ensures.value)
+                        ∙ grind_qf only (tway.eq-in-None.ensures.value, tway.if-not-eq-in-None.is) in
+                      let enc_ok : lay.encode 0 v_agg ≡ some enc_fs =
+                        subst (λ (l : MirLayout). l.encode 0 v_agg ≡ some enc_fs) lay_eq
+                          (rw (st_refl, fs_at, ef_ok, tv_none, unt_eq) (grind_qf)) in
+                      (v_agg, enc_fs, val_ok, enc_ok,
+                       λ i ilt. subst (λ b. StaticByteOk (length plans) (enc_fs i) b)
+                                  (sym (ap (λ buf. get_or buf (known.args.off + i) 0) (buf_eq_all ∙ tway.buf-is))) (bytes_f i ilt))
+                  ]))
+             l_all)
+    | inr (inr (inr (inl way))) ↦
+        subst (λ r. IfOk r P) (sym way.value-is)
+          (elim way.encode_repeat_go.result
+            as (λ r. way.encode_repeat_go.result ≡ r → IfOk r P) [
+            RattleGenerated.Prelude.Err _ ↦ λ _. tt
+          | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
+              let l1 = way.layout-arr_lay.ensures.value in
+              let l2 = way.layout-elay.ensures.value in
+              let l3 = rw eq_ok at way.encode_repeat_go.ensures.value in
+              let l_all = learns_trans (learns_trans l1 l2) l3 in
+              let cty_eq : way.in-Ok-resolve_wasm32.field-0 ≡ known.args.expected_ty =
+                grind_qf only (way.eq-in-Repeat.ensures.value, way.if-not-eq-in-Repeat.is) in
+              learns_weaken
+                (λ m hm ((_, elay_ok), (len_r, out_r, sem_r)).
+                  let (hm2, _) = l3.at m hm in
+                  let (hm1, _) = l2.at m hm2 in
+                  (ap length (known.end-buf ∙ way.buf-is) ∙ len_r,
+                   λ x hx. ap (λ b. get_or b x 0) (known.end-buf ∙ way.buf-is) ∙ out_r x hx,
+                   λ program tgt plans me lay inside eq_decls ag h_lay lay_sz lp map_ok.
+                     let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
+                     let conc_eq : RattleDenotation.Context.concrete (record { declarations = program.declarations; environment = me }) (ty_of way.in-Repeat.field-0)
+                                   ≡ some (value_of m known.args.expected_ty) =
+                       let h_res = rw way.in-Ok-resolve_wasm32.is at way.resolve_wasm32-cty-in-Repeat.ensures.agrees m me ag in
+                       subst (λ d. RattleDenotation.Context.concrete (record { declarations = d; environment = me }) (ty_of way.in-Repeat.field-0) ≡ some (value_of m known.args.expected_ty))
+                         (sym eq_decls) (subst (λ tg. RattleDenotation.Context.concrete (record { declarations = record m.program { target = tg }; environment = me }) (ty_of way.in-Repeat.field-0) ≡ some (value_of m known.args.expected_ty))
+                           (sym m_tgt) (h_res ∙ ap (λ h. some (value_of m h)) cty_eq)) in
+                     let is_arr : value_of m known.args.expected_ty ≡ array_of (value_of m way.in-Array.field-0) way.in-Repeat.field-1 =
+                       subst (λ h. value_of m h ≡ array_of (value_of m way.in-Array.field-0) way.in-Repeat.field-1) cty_eq
+                         (rw (way.in-Array.is, way.if-arr_len-count.is) at way.view-elem_ty.ensures.value m hm1) in
+                     let (sh0, h_sh0, h_agg, _, _, _, _, _, _) =
+                       let ok_s : (s : RattleOwnership.References.RefValue Rattle.layout.specs.Types.Shape.Shape)
+                                  × (way.plain_agg_shape.result ≡ some s) =
+                         elim way.plain_agg_shape.result as (λ o. elim o [ none ↦ true | some _ ↦ false ] ≡ false → (s : RattleOwnership.References.RefValue Rattle.layout.specs.Types.Shape.Shape) × (o ≡ some s)) [
+                           none ↦ λ bad. absurd (cc only bad)
+                         | some s ↦ λ _. (s, refl)
+                         ] (sym way.is_none.ensures.value ∙ way.if-is_none.is) in
+                       let h_lay_c = subst (λ h. layout_of m.program (value_of m h) ≡ some lay) (sym cty_eq) h_lay in
+                       rw ok_s.1 at way.plain_agg_shape.ensures.value m lay hm1 m_tgt h_lay_c in
+                     let (elay, h_el, el_sz) : (el : MirLayout) × (layout_of m.program (value_of m way.in-Array.field-0) ≡ some el) × (el.size ≡ way.size-esz.result) =
+                       let (el, h_el0, eq_ex) = rw way.in-Ok-layout-3.is at elay_ok in
+                       (el, h_el0, ap (λ (e : RattleLanguage.Layout.Rules.Extent). e.size) eq_ex ∙ sym way.size-esz.ensures.value) in
+                     let (ev, enc_r, val_el, ef_r, bytes_r) =
+                       sem_r program tgt plans me elay inside eq_decls ag h_el el_sz lp map_ok in
+                     let sh_eq : sh0 ≡ array_shape elay way.in-Repeat.field-1 =
+                       array_shape_of_shape {decls = m.program} {elem = value_of m way.in-Array.field-0} {count = way.in-Repeat.field-1}
+                         (subst (λ t. shape_of m.program t ≡ some sh0) is_arr
+                           (subst (λ h. shape_of m.program (value_of m h) ≡ some sh0) cty_eq h_sh0))
+                         h_el in
+                     let lay_eq : aggregate_layout wasm32 (value_of m known.args.expected_ty) (array_shape elay way.in-Repeat.field-1) ≡ lay =
+                       ap (aggregate_layout wasm32 (value_of m known.args.expected_ty)) (sym sh_eq)
+                       ∙ grind_qf only (subst (λ h. layout_of m.program (value_of m h) ≡ some (aggregate_layout wasm32 (value_of m h) sh0)) cty_eq h_agg, h_lay) in
+                     let v_agg = aggregate (value_of m known.args.expected_ty) 0 (to_values (repeat way.in-Repeat.field-1 ev)) in
+                     let val_ok : value_of_constant program (static_placement_for tgt plans) inside
+                                    (record { declarations = program.declarations; environment = me })
+                                    (constant_of known.args.c) ≡ some v_agg =
+                       rw (way.in-Repeat.is, conc_eq, val_el) refl in
+                     let st_refl = (same_type_iff (value_of m known.args.expected_ty) (value_of m known.args.expected_ty)).1 refl in
+                     let enc_ok : lay.encode 0 v_agg ≡ some enc_r =
+                       subst (λ (l : MirLayout). l.encode 0 v_agg ≡ some enc_r) lay_eq
+                         (rw (st_refl, ef_r) refl) in
+                     (v_agg, enc_r, val_ok, enc_ok,
+                      λ i ilt. subst (λ b. StaticByteOk (length plans) (enc_r i) b)
+                                 (sym (ap (λ buf. get_or buf (known.args.off + i) 0) (known.end-buf ∙ way.buf-is))) (bytes_r i ilt))))
+                l_all
+          ] refl)
+    | inr (inr (inr (inr way))) ↦ subst (λ r. IfOk r P) (sym way.value-is) tt
+    ]
+
+-- =============================================================================
+-- 6. `encode_scalar`
+-- =============================================================================
+
+pub encode_scalar-returns :
+    goal.encode_scalar-returns-goal
+encode_scalar-returns known =
+    let P : RattleGenerated.Prelude.⊤ → Type 0 =
+      λ _. (length known.args.buf.new ≡ length known.args.buf.old)
+           × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
+               → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
+           × ((m : Meaning) (program : Program) (tgt : program.declarations.target ≡ wasm32)
+               (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (inside : StaticId)
+               → IsMeaningOf m known.args.types.now
+               → program.declarations ≡ m.program
+               → Agrees m known.args.env.now me
+               → layout_of m.program (value_of m known.args.expected_ty) ≡ some lay
+               → lay.size ≡ known.args.size
+               → (v : Value) × (enc : Bytes)
+                 × (value_of_constant program (static_placement_for tgt plans) inside
+                      (record { declarations = program.declarations; environment = me })
+                      (scalar_constant (ty_of known.args.raw_ty) known.args.bits) ≡ some v)
+                 × (lay.encode 0 v ≡ some enc)
+                 × ((i : ℕ) → i < known.args.size → StaticByteOk (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
+    let cty_eq : known.in-Ok.field-0 ≡ known.args.expected_ty =
+      grind_qf only (known.eq.ensures.value, known.if-not-eq.is) in
+    let mk_conc : (m : Meaning) (program : Program) (tgt : program.declarations.target ≡ wasm32)
+        (me : MirEnv) → program.declarations ≡ m.program → Agrees m known.args.env.now me
+        → RattleDenotation.Context.concrete (record { declarations = program.declarations; environment = me }) (ty_of known.args.raw_ty)
+          ≡ some (value_of m known.args.expected_ty) =
+      λ m program tgt me eq_decls ag.
+        let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
+        let h_res = rw known.in-Ok.is at known.resolve_wasm32-cty.ensures.agrees m me ag in
+        subst (λ d. RattleDenotation.Context.concrete (record { declarations = d; environment = me }) (ty_of known.args.raw_ty) ≡ some (value_of m known.args.expected_ty))
+          (sym eq_decls)
+          (subst (λ tg. RattleDenotation.Context.concrete (record { declarations = record m.program { target = tg }; environment = me }) (ty_of known.args.raw_ty) ≡ some (value_of m known.args.expected_ty))
+            (sym m_tgt) (h_res ∙ ap (λ h. some (value_of m h)) cty_eq)) in
+    elim known.after-match-view.branch [
+      inl way ↦
+        subst (λ r. IfOk r P) (sym way.value-is)
+          (ap length (known.end-buf ∙ way.buf-is),
+           λ x _. ap (λ b. get_or b x 0) (known.end-buf ∙ way.buf-is),
+           λ m program tgt plans me lay inside hm eq_decls ag h_lay _.
+             let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
+             let is_sc : value_of m known.args.expected_ty ≡ scalar Ty.unit =
+               subst (λ h. value_of m h ≡ scalar Ty.unit) cty_eq
+                 (rw (way.in-Scalar.is, way.in-Unit.is) at known.view.ensures.value m hm) in
+             let conc_u : RattleDenotation.Context.concrete (record { declarations = program.declarations; environment = me }) (ty_of known.args.raw_ty) ≡ some (scalar Ty.unit) =
+               mk_conc m program tgt me eq_decls ag ∙ ap some is_sc in
+             let lay_eq : unit_layout ≡ lay =
+               grind_qf only (m_tgt, subst (λ t. layout_of m.program t ≡ some lay) is_sc h_lay) in
+             let val_ok : value_of_constant program (static_placement_for tgt plans) inside
+                            (record { declarations = program.declarations; environment = me })
+                            (scalar_constant (ty_of known.args.raw_ty) known.args.bits) ≡ some unit =
+               rw (conc_u, way.if-bits-ne0.is) refl in
+             let enc_ok : lay.encode 0 unit ≡ some (λ _. uninit) =
+               subst (λ (l : MirLayout). l.encode 0 unit ≡ some (λ _. uninit)) lay_eq refl in
+             (unit, (λ _. uninit), val_ok, enc_ok, λ _ _. tt))
+    | inr (inl way) ↦
+        subst (λ r. IfOk r P) (sym way.value-is)
+          (elim way.write_le_u64.result
+            as (λ r. way.write_le_u64.result ≡ r → IfOk r P) [
+            RattleGenerated.Prelude.Err _ ↦ λ _. tt
+          | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
+              let (len_w, _, at_in, at_out) = rw eq_ok at way.write_le_u64.ensures.value in
+              let buf_eq = known.end-buf ∙ way.buf-is in
+              let sz1 = way.if-size-ne1.is in
+              (ap length buf_eq ∙ len_w,
+               λ x hx. ap (λ b. get_or b x 0) buf_eq ∙ at_out x (subst (λ s. (x < known.args.off) ⊎ (known.args.off + s ≤ x)) sz1 hx),
+               λ m program tgt plans me lay inside hm eq_decls ag h_lay _.
+                 let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
+                 let is_sc : value_of m known.args.expected_ty ≡ scalar Ty.bool =
+                   subst (λ h. value_of m h ≡ scalar Ty.bool) cty_eq
+                     (rw (way.in-Scalar.is, way.in-Bool.is) at known.view.ensures.value m hm) in
+                 let conc_b : RattleDenotation.Context.concrete (record { declarations = program.declarations; environment = me }) (ty_of known.args.raw_ty) ≡ some (scalar Ty.bool) =
+                   mk_conc m program tgt me eq_decls ag ∙ ap some is_sc in
+                 let lay_eq : bool_layout wasm32 ≡ lay =
+                   grind_qf only (m_tgt, subst (λ t. layout_of m.program t ≡ some lay) is_sc h_lay) in
+                 let bv = bool (native.Bool.eqb known.args.bits 1) in
+                 let val_ok : value_of_constant program (static_placement_for tgt plans) inside
+                                (record { declarations = program.declarations; environment = me })
+                                (scalar_constant (ty_of known.args.raw_ty) known.args.bits) ≡ some bv =
+                   rw conc_b (grind_qf only way.if-bits-ge2.is) in
+                 let bits_same : cond (native.Bool.eqb known.args.bits 1) 1 0 ≡ known.args.bits =
+                   grind_qf only way.if-bits-ge2.is in
+                 let enc = number_bytes little_endian 1 known.args.bits no_provenance in
+                 let enc_ok : lay.encode 0 bv ≡ some enc =
+                   subst (λ (l : MirLayout). l.encode 0 bv ≡ some enc) lay_eq
+                     (ap (λ n. some (number_bytes little_endian 1 n no_provenance)) bits_same) in
+                 (bv, enc, val_ok, enc_ok,
+                  λ i ilt. static_byte_ok_number_bytes {k = 1} tt
+                             (ap (λ b. get_or b (known.args.off + i) 0) buf_eq ∙ at_in i (omega only (ilt, sz1)))))
+          ] refl)
+    | inr (inr (inl way)) ↦
+        subst (λ r. IfOk r P) (sym way.value-is)
+          (elim way.write_le_u64-in-RawPointer.result
+            as (λ r. way.write_le_u64-in-RawPointer.result ≡ r → IfOk r P) [
+            RattleGenerated.Prelude.Err _ ↦ λ _. tt
+          | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
+              let (len_w, _, at_in, at_out) = rw eq_ok at way.write_le_u64-in-RawPointer.ensures.value in
+              let buf_eq = known.end-buf ∙ way.buf-is in
+              let sz4 = way.if-size-ne4.is in
+              (ap length buf_eq ∙ len_w,
+               λ x hx. ap (λ b. get_or b x 0) buf_eq ∙ at_out x (subst (λ s. (x < known.args.off) ⊎ (known.args.off + s ≤ x)) sz4 hx),
+               λ m program tgt plans me lay inside hm eq_decls ag h_lay _.
+                 let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
+                 let is_sc : value_of m known.args.expected_ty ≡ scalar Ty.raw_pointer =
+                   subst (λ h. value_of m h ≡ scalar Ty.raw_pointer) cty_eq
+                     (rw (way.in-Scalar.is, way.in-RawPointer.is) at known.view.ensures.value m hm) in
+                 let conc_p : RattleDenotation.Context.concrete (record { declarations = program.declarations; environment = me }) (ty_of known.args.raw_ty) ≡ some (scalar Ty.raw_pointer) =
+                   mk_conc m program tgt me eq_decls ag ∙ ap some is_sc in
+                 let lay_eq : pointer_layout wasm32 0 ≡ lay =
+                   grind_qf only (m_tgt, subst (λ t. layout_of m.program t ≡ some lay) is_sc h_lay) in
+                 let pv = ptr (record { address = known.args.bits; provenance = no_provenance }) in
+                 let val_ok : value_of_constant program (static_placement_for tgt plans) inside
+                                (record { declarations = program.declarations; environment = me })
+                                (scalar_constant (ty_of known.args.raw_ty) known.args.bits) ≡ some pv =
+                   rw (conc_p, tgt) (grind_qf only way.if-bits-ge4294967296.is) in
+                 let enc = number_bytes little_endian 4 known.args.bits no_provenance in
+                 let enc_ok : lay.encode 0 pv ≡ some enc =
+                   subst (λ (l : MirLayout). l.encode 0 pv ≡ some enc) lay_eq
+                     (grind_qf only way.if-bits-ge4294967296.is) in
+                 (pv, enc, val_ok, enc_ok,
+                  λ i ilt. static_byte_ok_number_bytes {k = 4} tt
+                             (ap (λ b. get_or b (known.args.off + i) 0) buf_eq ∙ at_in i (omega only (ilt, sz4)))))
+          ] refl)
+    | inr (inr (inr (inl way))) ↦
+        subst (λ r. IfOk r P) (sym way.value-is)
+          (elim way.write_le_u64-in-Int.result
+            as (λ r. way.write_le_u64-in-Int.result ≡ r → IfOk r P) [
+            RattleGenerated.Prelude.Err _ ↦ λ _. tt
+          | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
+              let (len_w, _, at_in, at_out) = rw eq_ok at way.write_le_u64-in-Int.ensures.value in
+              let buf_eq = known.end-buf ∙ way.buf-is in
+              let sz_eq = way.if-size-sz.is in
+              let it_m = Rattle.mir.specs.Meaning.int_ty_of way.in-Int.field-0 in
+              let (w_sz, bits_lt) : (RattleLanguage.Value.width it_m / 8 ≡ way.match-it.value-field-0)
+                  × (known.args.bits < 2 ^ RattleLanguage.Value.width it_m) =
+                elim way.match-it.branch [
+                  inl mw ↦
+                    elim mw.in-U8.is [
+                      inl h ↦ (rw (h.is, mw.value-field-0-is) refl, rw h.is (omega only (way.if-bits-max_bits.is, mw.value-field-1-is)))
+                    | inr h ↦ (rw (h.is, mw.value-field-0-is) refl, rw h.is (omega only (way.if-bits-max_bits.is, mw.value-field-1-is)))
+                    ]
+                | inr (inl mw) ↦
+                    elim mw.in-U16.is [
+                      inl h ↦ (rw (h.is, mw.value-field-0-is) refl, rw h.is (omega only (way.if-bits-max_bits.is, mw.value-field-1-is)))
+                    | inr h ↦ (rw (h.is, mw.value-field-0-is) refl, rw h.is (omega only (way.if-bits-max_bits.is, mw.value-field-1-is)))
+                    ]
+                | inr (inr (inl mw)) ↦
+                    elim mw.in-U32.is [
+                      inl h ↦ (rw (h.is, mw.value-field-0-is) refl, rw h.is (omega only (way.if-bits-max_bits.is, mw.value-field-1-is)))
+                    | inr h ↦ (rw (h.is, mw.value-field-0-is) refl, rw h.is (omega only (way.if-bits-max_bits.is, mw.value-field-1-is)))
+                    ]
+                | inr (inr (inr mw)) ↦
+                    elim mw.in-U64.is [
+                      inl h ↦ (rw (h.is, mw.value-field-0-is) refl, rw h.is (omega only (way.if-bits-max_bits.is, mw.value-field-1-is)))
+                    | inr h ↦ (rw (h.is, mw.value-field-0-is) refl, rw h.is (omega only (way.if-bits-max_bits.is, mw.value-field-1-is)))
+                    ]
+                ] in
+              (ap length buf_eq ∙ len_w,
+               λ x hx. ap (λ b. get_or b x 0) buf_eq ∙ at_out x (subst (λ s. (x < known.args.off) ⊎ (known.args.off + s ≤ x)) sz_eq hx),
+               λ m program tgt plans me lay inside hm eq_decls ag h_lay _.
+                 let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
+                 let is_sc : value_of m known.args.expected_ty ≡ scalar (Ty.int it_m) =
+                   subst (λ h. value_of m h ≡ scalar (Ty.int it_m)) cty_eq
+                     (rw (way.in-Scalar.is, way.in-Int.is) at known.view.ensures.value m hm) in
+                 let conc_i : RattleDenotation.Context.concrete (record { declarations = program.declarations; environment = me }) (ty_of known.args.raw_ty) ≡ some (scalar (Ty.int it_m)) =
+                   mk_conc m program tgt me eq_decls ag ∙ ap some is_sc in
+                 let lay_eq : int_layout wasm32 it_m ≡ lay =
+                   grind_qf only (m_tgt, subst (λ t. layout_of m.program t ≡ some lay) is_sc h_lay) in
+                 let iv = int it_m (from_bits it_m known.args.bits) in
+                 let eq_it = eqb_IntTy_refl it_m in
+                 let fits_ok = fits-from_bits it_m known.args.bits bits_lt in
+                 let tb_ok = to_bits-from_bits it_m known.args.bits bits_lt in
+                 let lt_b : native.Bool.ltb known.args.bits (2 ^ RattleLanguage.Value.width it_m) ≡ true =
+                   grind_qf only bits_lt in
+                 let val_ok : value_of_constant program (static_placement_for tgt plans) inside
+                                (record { declarations = program.declarations; environment = me })
+                                (scalar_constant (ty_of known.args.raw_ty) known.args.bits) ≡ some iv =
+                   rw (conc_i, lt_b, eq_it, fits_ok) refl in
+                 let enc = number_bytes little_endian (RattleLanguage.Value.width it_m / 8) known.args.bits no_provenance in
+                 let enc_ok : lay.encode 0 iv ≡ some enc =
+                   subst (λ (l : MirLayout). l.encode 0 iv ≡ some enc) lay_eq
+                     (rw (eq_it, fits_ok, tb_ok) refl) in
+                 (iv, enc, val_ok, enc_ok,
+                  λ i ilt. static_byte_ok_number_bytes {k = RattleLanguage.Value.width it_m / 8} tt
+                             (ap (λ b. get_or b (known.args.off + i) 0) buf_eq ∙ at_in i (omega only (ilt, sz_eq)))))
+          ] refl)
+    | inr (inr (inr (inr way))) ↦ subst (λ r. IfOk r P) (sym way.value-is) tt
+    ]
+
+-- =============================================================================
+-- 7. `plan_statics`
+-- =============================================================================
+
+abbrev plan_of_pair : Rattle.wasm_linear_statics.types.StaticMeta
+    → Rattle.wasm_binary.types.DataSeg → StaticPlan
+plan_of_pair mt seg = record {
+  id = mt.id;
+  addr = mt.addr;
+  size = mt.size;
+  align = mt.align;
+  writable = mt.writable;
+  bytes = seg.bytes;
+}
+
+abbrev plans_from : List Rattle.wasm_linear_statics.types.StaticMeta
+    → List Rattle.wasm_binary.types.DataSeg → List StaticPlan
+plans_from [] _ = []
+plans_from _ [] = []
+plans_from (mt ∷ mts) (seg ∷ segs) = plan_of_pair mt seg ∷ plans_from mts segs
+
+plans_from_len : (mts : List Rattle.wasm_linear_statics.types.StaticMeta)
+    (segs : List Rattle.wasm_binary.types.DataSeg)
+    → length mts ≡ length segs
+    → length (plans_from mts segs) ≡ length mts
+plans_from_len [] [] _ = refl
+plans_from_len [] (_ ∷ _) bad = absurd (omega only bad)
+plans_from_len (_ ∷ _) [] bad = absurd (omega only bad)
+plans_from_len (_ ∷ mts) (_ ∷ segs) eq = ap suc (plans_from_len mts segs (omega only eq))
+
+plans_from_at : (mts : List Rattle.wasm_linear_statics.types.StaticMeta)
+    (segs : List Rattle.wasm_binary.types.DataSeg) (k : ℕ)
+    (mt : Rattle.wasm_linear_statics.types.StaticMeta)
+    (seg : Rattle.wasm_binary.types.DataSeg)
+    → get_elem? mts k ≡ some mt
+    → get_elem? segs k ≡ some seg
+    → get_elem? (plans_from mts segs) k ≡ some (plan_of_pair mt seg)
+plans_from_at [] _ zero _ _ bad _ = absurd (cc only bad)
+plans_from_at [] _ (suc _) _ _ bad _ = absurd (cc only bad)
+plans_from_at (_ ∷ _) [] zero _ _ _ bad = absurd (cc only bad)
+plans_from_at (_ ∷ _) [] (suc _) _ _ _ bad = absurd (cc only bad)
+plans_from_at (m0 ∷ _) (s0 ∷ _) zero mt seg hm hs =
+    let em : m0 ≡ mt = grind_qf only hm in
+    let es : s0 ≡ seg = grind_qf only hs in
+    λ i. some (plan_of_pair (em i) (es i))
+plans_from_at (_ ∷ mts) (_ ∷ segs) (suc k) mt seg hm hs = plans_from_at mts segs k mt seg hm hs
+
+plans_from_segs : (mts : List Rattle.wasm_linear_statics.types.StaticMeta)
+    (segs : List Rattle.wasm_binary.types.DataSeg)
+    → length mts ≡ length segs
+    → ((k : ℕ) (mt : Rattle.wasm_linear_statics.types.StaticMeta) (seg : Rattle.wasm_binary.types.DataSeg)
+        → get_elem? mts k ≡ some mt → get_elem? segs k ≡ some seg → seg.offset ≡ mt.addr)
+    → map Rattle.wasm_binary.specs.dataseg_of segs ≡ static_segs (plans_from mts segs)
+plans_from_segs [] [] _ _ = refl
+plans_from_segs [] (_ ∷ _) bad _ = absurd (omega only bad)
+plans_from_segs (_ ∷ _) [] bad _ = absurd (omega only bad)
+plans_from_segs (mt ∷ mts) (seg ∷ segs) leq ok =
+    let h0 : seg.offset ≡ mt.addr = ok 0 mt seg refl refl in
+    let tl = plans_from_segs mts segs (omega only leq) (λ k. ok (suc k)) in
+    λ i. record { offset = h0 i; bytes = seg.bytes } ∷ tl i
+
+plans_from_fresh : (sid : StaticId) (mts : List Rattle.wasm_linear_statics.types.StaticMeta)
+    (segs : List Rattle.wasm_binary.types.DataSeg)
+    → length mts ≡ length segs
+    → ((k : ℕ) (mt : Rattle.wasm_linear_statics.types.StaticMeta) → get_elem? mts k ≡ some mt → sid ≢ mt.id)
+    → StaticIdFresh sid (plans_from mts segs)
+plans_from_fresh _ [] [] _ _ = tt
+plans_from_fresh _ [] (_ ∷ _) bad _ = absurd (omega only bad)
+plans_from_fresh _ (_ ∷ _) [] bad _ = absurd (omega only bad)
+plans_from_fresh sid (mt ∷ mts) (_ ∷ segs) leq neq =
+    (neq 0 mt refl, plans_from_fresh sid mts segs (omega only leq) (λ k. neq (suc k)))
+
+plans_from_ordered : (cur end_b : ℕ)
+    (mts : List Rattle.wasm_linear_statics.types.StaticMeta)
+    (segs : List Rattle.wasm_binary.types.DataSeg)
+    → cur ≤ end_b
+    → length mts ≡ length segs
+    → ((mt : Rattle.wasm_linear_statics.types.StaticMeta) → get_elem? mts 0 ≡ some mt → cur ≤ mt.addr)
+    → ((k : ℕ) (mt : Rattle.wasm_linear_statics.types.StaticMeta) (seg : Rattle.wasm_binary.types.DataSeg)
+        → get_elem? mts k ≡ some mt → get_elem? segs k ≡ some seg
+        → (0 < mt.align) × (mt.addr % mt.align ≡ 0) × (mt.addr + mt.size ≤ end_b)
+          × (length seg.bytes ≡ mt.size)
+          × ((j : ℕ) → j < mt.size → get_or seg.bytes j 0 < 256))
+    → ((k : ℕ) (m1 m2 : Rattle.wasm_linear_statics.types.StaticMeta)
+        → get_elem? mts k ≡ some m1 → get_elem? mts (suc k) ≡ some m2 → m1.addr + m1.size ≤ m2.addr)
+    → ((j k : ℕ) (m1 m2 : Rattle.wasm_linear_statics.types.StaticMeta)
+        → j < k → get_elem? mts j ≡ some m1 → get_elem? mts k ≡ some m2 → m1.id ≢ m2.id)
+    → PlansOrdered cur end_b (plans_from mts segs)
+plans_from_ordered _ _ [] [] cur_le _ _ _ _ _ = cur_le
+plans_from_ordered _ _ [] (_ ∷ _) _ bad _ _ _ _ = absurd (omega only bad)
+plans_from_ordered _ _ (_ ∷ _) [] _ bad _ _ _ _ = absurd (omega only bad)
+plans_from_ordered cur end_b (mt ∷ mts) (seg ∷ segs) _ leq hd_ge each_ok adj_ok uniq_ok =
+    let (al_pos, al_mod, end_le, len_b, lt256) = each_ok 0 mt seg refl refl in
+    let fr = plans_from_fresh mt.id mts segs (omega only leq) (λ k m2 hm2. uniq_ok 0 (suc k) mt m2 omega refl hm2) in
+    let rest = plans_from_ordered (mt.addr + mt.size) end_b mts segs end_le (omega only leq)
+                 (λ m2 hm2. adj_ok 0 mt m2 refl hm2)
+                 (λ k. each_ok (suc k))
+                 (λ k. adj_ok (suc k))
+                 (λ j k m1 m2 lt. uniq_ok (suc j) (suc k) m1 m2 (omega only lt)) in
+    (hd_ge mt refl, al_pos, al_mod, end_le, len_b, lt256, fr, rest)
+
+plans_from_match : (program : Program) (tgt : program.declarations.target ≡ wasm32)
+    (all_plans : List StaticPlan)
+    (mts : List Rattle.wasm_linear_statics.types.StaticMeta)
+    (segs : List Rattle.wasm_binary.types.DataSeg)
+    (sts : List MirStatic)
+    → length mts ≡ length segs
+    → length mts ≡ length sts
+    → ((k : ℕ) (mt : Rattle.wasm_linear_statics.types.StaticMeta)
+        (seg : Rattle.wasm_binary.types.DataSeg) (st : MirStatic)
+        → get_elem? mts k ≡ some mt → get_elem? segs k ≡ some seg → get_elem? sts k ≡ some st
+        → StaticMatches program tgt all_plans (plan_of_pair mt seg) st)
+    → StaticsMatch program tgt all_plans (plans_from mts segs) sts
+plans_from_match _ _ _ [] [] [] _ _ _ = sm_nil
+plans_from_match _ _ _ [] (_ ∷ _) _ bad _ _ = absurd (omega only bad)
+plans_from_match _ _ _ [] [] (_ ∷ _) _ bad _ = absurd (omega only bad)
+plans_from_match _ _ _ (_ ∷ _) [] _ bad _ _ = absurd (omega only bad)
+plans_from_match _ _ _ (_ ∷ _) (_ ∷ _) [] _ bad _ = absurd (omega only bad)
+plans_from_match program tgt all_plans (mt ∷ mts) (seg ∷ segs) (st ∷ sts) l1 l2 mk =
+    sm_cons (mk 0 mt seg st refl refl refl)
+      (plans_from_match program tgt all_plans mts segs sts (omega only l1) (omega only l2) (λ k. mk (suc k)))
+
+pub plan_statics-loop-entry-preserved :
+    goal.plan_statics-loop-entry-preserved-goal
+plan_statics-loop-entry-preserved known =
+    let inv = known.loop-entry.invariant in
+    let n = length known.loop-entry.addrs in
+    let st_val = Rattle.mir.specs.Items.static_of known.get-st.result in
+    let ads1 = known.borrow-push.new in
+    let mts1 = known.borrow-push-2.new in
+    let ads1_eq : ads1 ≡ known.loop-entry.addrs ++ [ record { id = known.get-st.result.id; addr = known.in-Some-align_up_u32.field-0; size = known.size-sz.result } ] =
+      known.push.ensures.value in
+    let mts1_eq : mts1 ≡ known.loop-entry.metas ++ [ record { id = known.get-st.result.id; env = known.in-Ok.field-0; ty = known.in-Ok-resolve_wasm32.field-0; lay = known.in-Ok-layout.field-0; addr = known.in-Some-align_up_u32.field-0; size = known.size-sz.result; align = known.align-al.result; writable = known.get-st.result.writable } ] =
+      known.push-2.ensures.value in
+    let iter_eq : known.loop-entry.entry-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+      rw known.in-Some.is at known.next.ensures.value.lower in
+    let st_at_n : get_elem? known.args.statics.now n ≡ some st_val =
+      let st_eq : known.in-Some.field-0.now ≡ st_val = sym known.get-st.ensures.value in
+      let h_app : take n known.args.statics.now ++ (st_val ∷ known.borrow-next.new) ≡ known.args.statics.now =
+        subst (λ it. take n known.args.statics.now ++ it ≡ known.args.statics.now) (iter_eq ∙ ap (λ s. s ∷ known.borrow-next.new) st_eq) inv.2 in
+      let len_tk : length (take n known.args.statics.now) ≡ n = grind only (inv.1, lengths) in
+      subst (λ xs. get_elem? xs n ≡ some st_val) h_app
+        (subst (λ k. get_elem? (take n known.args.statics.now ++ (st_val ∷ known.borrow-next.new)) k ≡ some st_val) len_tk
+          (at_append_head (take n known.args.statics.now) known.borrow-next.new st_val)) in
+    let len_ads1 : length ads1 ≡ suc n = grind only (ads1_eq, lengths) in
+    let len_mts1 : length mts1 ≡ suc n = grind only (mts1_eq, inv.0, lengths) in
+    let len_eq : length ads1 ≡ length mts1 = len_ads1 ∙ sym len_mts1 in
+    let len_le : length ads1 ≤ length known.args.statics.now =
+      let tot : length (take n known.args.statics.now ++ (known.in-Some.field-0.now ∷ known.borrow-next.new)) ≡ length known.args.statics.now =
+        ap length (subst (λ it. take n known.args.statics.now ++ it ≡ known.args.statics.now) iter_eq inv.2) in
+      grind only (tot, len_ads1, inv.1, lengths) in
+    let tk_eq : take (length ads1) known.args.statics.now ++ known.borrow-next.new ≡ known.args.statics.now =
+      let tk_step : take (suc n) known.args.statics.now ≡ take n known.args.statics.now ++ [ known.in-Some.field-0.now ] =
+        take_suc known.args.statics.now n known.in-Some.field-0.now
+          (subst (λ s. get_elem? known.args.statics.now n ≡ some s) known.get-st.ensures.value st_at_n) in
+      subst (λ k. take k known.args.statics.now ++ known.borrow-next.new ≡ known.args.statics.now) (sym len_ads1)
+        (ap (λ xs. xs ++ known.borrow-next.new) tk_step
+         ∙ std.List.append_assoc (take n known.args.statics.now) [ known.in-Some.field-0.now ] known.borrow-next.new
+         ∙ subst (λ it. take n known.args.statics.now ++ it ≡ known.args.statics.now) iter_eq inv.2) in
+    let (addr_ge, addr_mod) : (known.loop-entry.cursor ≤ known.in-Some-align_up_u32.field-0)
+        × (known.in-Some-align_up_u32.field-0 % known.align-al.result ≡ 0) =
+      let au = rw known.in-Some-align_up_u32.is at known.align_up_u32-addr.ensures.value in
+      (au.1, au.2 (omega only known.if-al-eq0.is)) in
+    let next_eq : known.in-Some-checked_add.field-0 ≡ known.in-Some-align_up_u32.field-0 + known.size-sz.result =
+      grind_qf only (known.checked_add-next_cursor.ensures.value, known.in-Some-checked_add.is) in
+    let cur_ge : 131072 ≤ known.in-Some-checked_add.field-0 = omega only (inv.3, addr_ge, next_eq) in
+    let l_prev = inv.6 in
+    let l_inst = known.instantiate-env.ensures.value in
+    let l_lay = known.layout-lay.ensures.value in
+    let l_step = learns_trans l_inst l_lay in
+    let l_all = learns_trans l_prev l_step in
+    let owns_env0 : Rattle.layout.specs.Interpreting.OwnsAll known.borrow-instantiate.new known.in-Ok.field-0 =
+      rw known.in-Ok.is at known.instantiate-env.ensures.owned in
+    let owns_ty0 : Rattle.layout.specs.Interpreting.Owns known.borrow-instantiate.new known.in-Ok-resolve_wasm32.field-0 =
+      known.owns.ensures.owned known.if-not-owns.is in
+    let a_new : Rattle.wasm_linear_types.specs.StaticAddrModel =
+      record { id = known.get-st.result.id; addr = known.in-Some-align_up_u32.field-0; size = known.size-sz.result } in
+    let mt_new : Rattle.wasm_linear_statics.types.StaticMeta =
+      record { id = known.get-st.result.id; env = known.in-Ok.field-0; ty = known.in-Ok-resolve_wasm32.field-0; lay = known.in-Ok-layout.field-0; addr = known.in-Some-align_up_u32.field-0; size = known.size-sz.result; align = known.align-al.result; writable = known.get-st.result.writable } in
+    let get_ads_lt : (k : ℕ) (a : Rattle.wasm_linear_types.specs.StaticAddrModel)
+        → k < n → get_elem? ads1 k ≡ some a → get_elem? known.loop-entry.addrs k ≡ some a =
+      λ k a klt ha. sym (at_front_one known.loop-entry.addrs a_new k klt) ∙ subst (λ xs. get_elem? xs k ≡ some a) ads1_eq ha in
+    let get_ads_n : (a : Rattle.wasm_linear_types.specs.StaticAddrModel)
+        → get_elem? ads1 n ≡ some a → a_new ≡ a =
+      λ a ha. grind_qf only (at_back_one known.loop-entry.addrs a_new, subst (λ xs. get_elem? xs n ≡ some a) ads1_eq ha) in
+    let get_mts_lt : (k : ℕ) (mt : Rattle.wasm_linear_statics.types.StaticMeta)
+        → k < n → get_elem? mts1 k ≡ some mt → get_elem? known.loop-entry.metas k ≡ some mt =
+      λ k mt klt hm. sym (at_front_one known.loop-entry.metas mt_new k (subst (λ l. k < l) inv.0 klt)) ∙ subst (λ xs. get_elem? xs k ≡ some mt) mts1_eq hm in
+    let get_mts_n : (mt : Rattle.wasm_linear_statics.types.StaticMeta)
+        → get_elem? mts1 n ≡ some mt → mt_new ≡ mt =
+      λ mt hm. grind_qf only (subst (λ k. get_elem? (known.loop-entry.metas ++ [ mt_new ]) k ≡ some mt_new) (sym inv.0) (at_back_one known.loop-entry.metas mt_new), subst (λ xs. get_elem? xs n ≡ some mt) mts1_eq hm) in
+    let new_owns : (k : ℕ) (mt : Rattle.wasm_linear_statics.types.StaticMeta)
+        → get_elem? mts1 k ≡ some mt
+        → Rattle.layout.specs.Interpreting.OwnsAll known.borrow-layout.new mt.env
+          × Rattle.layout.specs.Interpreting.Owns known.borrow-layout.new mt.ty =
+      λ k mt hm_k.
+        let k_lt : k < suc n =
+          subst (λ l. k < l) len_mts1 (RattleLanguage.Proofs.Options.index_in_bounds mts1 k mt hm_k) in
+        let cases : (k < n) ⊎ (k ≡ n) = omega only k_lt in
+        elim cases [
+          inl lt ↦
+            let hm0 = get_mts_lt k mt lt hm_k in
+            let (oe, ot) = inv.5 k mt hm0 in
+            (learns_owns_all l_step oe, l_step.owns mt.ty ot)
+        | inr eq_n ↦
+            let eq_mt = get_mts_n mt (subst (λ i. get_elem? mts1 i ≡ some mt) eq_n hm_k) in
+            subst (λ mt'. Rattle.layout.specs.Interpreting.OwnsAll known.borrow-layout.new mt'.env × Rattle.layout.specs.Interpreting.Owns known.borrow-layout.new mt'.ty) eq_mt
+              (learns_owns_all l_lay owns_env0, l_lay.owns known.in-Ok-resolve_wasm32.field-0 owns_ty0)
+        ] in
+    let lk_none : Rattle.wasm_linear_types.specs.static_addr_lookup known.loop-entry.addrs known.get-st.result.id ≡ none =
+      elim known.lookup_static_addr.result
+        as (λ o. known.lookup_static_addr.result ≡ o → elim o [ none ↦ false | some _ ↦ true ] ≡ false → Rattle.wasm_linear_types.specs.static_addr_lookup known.loop-entry.addrs known.get-st.result.id ≡ none) [
+        none ↦ λ eq_n _.
+          subst (λ xs. Rattle.wasm_linear_types.specs.static_addr_lookup xs known.get-st.result.id ≡ none)
+            known.as_slice.ensures.value (sym known.lookup_static_addr.ensures.value ∙ eq_n)
+      | some _ ↦ λ _ bad. absurd (cc only bad)
+      ] refl (sym known.is_some.ensures.value ∙ known.if-is_some.is) in
+    let fresh_new : (j : ℕ) (a : Rattle.wasm_linear_types.specs.StaticAddrModel)
+        → get_elem? known.loop-entry.addrs j ≡ some a → a.id ≢ known.get-st.result.id =
+      Rattle.wasm_linear_types.specs.static_addr_lookup_none_notin 0 known.loop-entry.addrs known.get-st.result.id lk_none in
+    let body_learns = learns_weaken
+      (λ m hm ((prev_entries, prev_adj, prev_uniq), (inst_ok, lay_ok)).
+        let new_entries : (k : ℕ) (a : Rattle.wasm_linear_types.specs.StaticAddrModel)
+            (mt : Rattle.wasm_linear_statics.types.StaticMeta) (st : MirStatic)
+            → get_elem? ads1 k ≡ some a → get_elem? mts1 k ≡ some mt → get_elem? known.args.statics.now k ≡ some st
+            → Rattle.wasm_linear_statics.crate.invariants.Pass1Entry {𝓁} m a mt st
+              × (131072 ≤ mt.addr) × (mt.addr + mt.size ≤ known.in-Some-checked_add.field-0) =
+          λ k a mt st ha hm_k hst.
+            let k_lt : k < suc n =
+              subst (λ l. k < l) len_ads1 (RattleLanguage.Proofs.Options.index_in_bounds ads1 k a ha) in
+            let cases : (k < n) ⊎ (k ≡ n) = omega only k_lt in
+            elim cases [
+              inl lt ↦
+                let ha0 = get_ads_lt k a lt ha in
+                let hm0 = get_mts_lt k mt lt hm_k in
+                let (pe, ge131, le_cur) = prev_entries k a mt st ha0 hm0 hst in
+                (pe, ge131, omega only (le_cur, addr_ge, next_eq))
+            | inr eq_n ↦
+                let hst_n = subst (λ i. get_elem? known.args.statics.now i ≡ some st) eq_n hst in
+                let eq_st : st_val ≡ st = grind_qf only (st_at_n, hst_n) in
+                let eq_a = get_ads_n a (subst (λ i. get_elem? ads1 i ≡ some a) eq_n ha) in
+                let eq_mt = get_mts_n mt (subst (λ i. get_elem? mts1 i ≡ some mt) eq_n hm_k) in
+                let (me, h_inst, ag_me) : (me : MirEnv)
+                    × (RattleLanguage.Types.instantiate m.program (record { parameter_count = 0; terms = st_val.terms }) [] ≡ some me)
+                    × Agrees m known.in-Ok.field-0 me =
+                  let (me0, hi0, ag0) = rw known.in-Ok.is at inst_ok in
+                  (me0, hi0, ag0) in
+                let h_conc : m.program.target ≡ wasm32 → RattleDenotation.Context.concrete (record { declarations = m.program; environment = me }) st_val.type
+                             ≡ some (value_of m known.in-Ok-resolve_wasm32.field-0) =
+                  λ m_tgt.
+                    subst (λ tg. RattleDenotation.Context.concrete (record { declarations = record m.program { target = tg }; environment = me }) st_val.type ≡ some (value_of m known.in-Ok-resolve_wasm32.field-0))
+                      (sym m_tgt)
+                      (rw known.in-Ok-resolve_wasm32.is at known.resolve_wasm32-ty.ensures.agrees m me ag_me) in
+                let (lay_m, h_lay_m, sz_m, al_m) : (l : MirLayout)
+                    × (layout_of m.program (value_of m known.in-Ok-resolve_wasm32.field-0) ≡ some l)
+                    × (l.size ≡ known.size-sz.result) × (l.align ≡ known.align-al.result) =
+                  let (l0, hl0, eq_ex) = rw known.in-Ok-layout.is at lay_ok in
+                  (l0, hl0,
+                   ap (λ (e : RattleLanguage.Layout.Rules.Extent). e.size) eq_ex ∙ sym known.size-sz.ensures.value,
+                   ap (λ (e : RattleLanguage.Layout.Rules.Extent). e.align) eq_ex ∙ sym known.align-al.ensures.value) in
+                subst (λ st'. Rattle.wasm_linear_statics.crate.invariants.Pass1Entry {𝓁} m a mt st' × (131072 ≤ mt.addr) × (mt.addr + mt.size ≤ known.in-Some-checked_add.field-0)) eq_st
+                  (subst (λ a'. Rattle.wasm_linear_statics.crate.invariants.Pass1Entry {𝓁} m a' mt st_val × (131072 ≤ mt.addr) × (mt.addr + mt.size ≤ known.in-Some-checked_add.field-0)) eq_a
+                    (subst (λ mt'. Rattle.wasm_linear_statics.crate.invariants.Pass1Entry {𝓁} m _ mt' st_val × (131072 ≤ mt'.addr) × (mt'.addr + mt'.size ≤ known.in-Some-checked_add.field-0)) eq_mt
+                      ((refl, refl, refl, refl, refl, omega only known.if-al-eq0.is, addr_mod,
+                        (me, lay_m, h_inst, ag_me, h_conc, h_lay_m, sz_m, al_m)),
+                       omega only (inv.3, addr_ge), omega only next_eq)))
+            ] in
+        let new_adj : (k : ℕ) (m1 m2 : Rattle.wasm_linear_statics.types.StaticMeta)
+            → get_elem? mts1 k ≡ some m1 → get_elem? mts1 (suc k) ≡ some m2 → m1.addr + m1.size ≤ m2.addr =
+          λ k m1 m2 hm1 hm2.
+            let sk_lt : suc k < suc n =
+              subst (λ l. suc k < l) len_mts1 (RattleLanguage.Proofs.Options.index_in_bounds mts1 (suc k) m2 hm2) in
+            let cases : (suc k < n) ⊎ (suc k ≡ n) = omega only sk_lt in
+            elim cases [
+              inl lt ↦
+                prev_adj k m1 m2 (get_mts_lt k m1 (omega only lt) hm1) (get_mts_lt (suc k) m2 lt hm2)
+            | inr eq_n ↦
+                let h1 = get_mts_lt k m1 (omega only eq_n) hm1 in
+                let eq_m2 : m2.addr ≡ known.in-Some-align_up_u32.field-0 =
+                  sym (ap (λ (x : Rattle.wasm_linear_statics.types.StaticMeta). x.addr)
+                         (get_mts_n m2 (subst (λ i. get_elem? mts1 i ≡ some m2) eq_n hm2))) in
+                let (a1, ha1) = in_bounds_index known.loop-entry.addrs k (omega only eq_n) in
+                let (st1, hst1) = in_bounds_index known.args.statics.now k (omega only (eq_n, inv.1)) in
+                let (_, _, le_cur) = prev_entries k a1 m1 st1 ha1 h1 hst1 in
+                omega only (le_cur, addr_ge, eq_m2)
+            ] in
+        let new_uniq : (j k : ℕ) (a1 a2 : Rattle.wasm_linear_types.specs.StaticAddrModel)
+            → j < k → get_elem? ads1 j ≡ some a1 → get_elem? ads1 k ≡ some a2 → a1.id ≢ a2.id =
+          λ j k a1 a2 jlt ha1 ha2.
+            let k_lt : k < suc n =
+              subst (λ l. k < l) len_ads1 (RattleLanguage.Proofs.Options.index_in_bounds ads1 k a2 ha2) in
+            let cases : (k < n) ⊎ (k ≡ n) = omega only k_lt in
+            elim cases [
+              inl lt ↦
+                prev_uniq j k a1 a2 jlt (get_ads_lt j a1 (omega only (jlt, lt)) ha1) (get_ads_lt k a2 lt ha2)
+            | inr eq_n ↦
+                let h1 = get_ads_lt j a1 (omega only (jlt, eq_n)) ha1 in
+                let eq_a2 : a2.id ≡ known.get-st.result.id =
+                  sym (ap (λ (x : Rattle.wasm_linear_types.specs.StaticAddrModel). x.id)
+                         (get_ads_n a2 (subst (λ i. get_elem? ads1 i ≡ some a2) eq_n ha2))) in
+                λ eq_id. fresh_new j a1 h1 (eq_id ∙ eq_a2)
+            ] in
+        (new_entries, new_adj, new_uniq))
+      l_all in
+    (len_eq, len_le, tk_eq, cur_ge, known.if-next_cursor.is, new_owns, body_learns)
+
+pub plan_statics-encode_constant-requires :
+    goal.plan_statics-encode_constant-requires-goal
+plan_statics-encode_constant-requires known =
+    let inv1 = known.loop-entry.invariant in
+    let inv2 = known.loop-i.invariant in
+    let hm : get_elem? known.loop-entry.metas known.loop-i.i ≡ some known.in-Some-get-2.field-0.now =
+      grind only (known.get-meta.ensures.value, known.in-Some-get-2.is, known.deref.ensures.value) in
+    let (oe0, ot0) = inv1.5 known.loop-i.i known.in-Some-get-2.field-0.now hm in
+    (inv2.2.owns known.in-Some-get-2.field-0.now.ty ot0,
+     learns_owns_all inv2.2 oe0,
+     omega only (known.loop-z.invariant, known.loop-z-test.is, ap length known.as_mut_slice.ensures.before, known.sz.is))
+
+pub plan_statics-loop-i-preserved :
+    goal.plan_statics-loop-i-preserved-goal
+plan_statics-loop-i-preserved known =
+    let inv2 = known.loop-i.invariant in
+    let i0 = known.loop-i.i in
+    let segs1 = known.borrow-push-4.new in
+    let seg_new : Rattle.wasm_binary.types.DataSeg =
+      record { offset = known.in-Some-get-2.field-0.now.addr; bytes = known.borrow-as_mut_slice.new } in
+    let segs1_eq : segs1 ≡ known.loop-i.segs ++ [ seg_new ] = known.push-4.ensures.value in
+    let le_next : known.i.result ≤ length known.args.statics.now =
+      omega only (known.loop-i-test.is, known.len.ensures.value, known.i.is) in
+    let len_segs1 : length segs1 ≡ known.i.result =
+      grind only (segs1_eq, inv2.1, known.i.is, lengths) in
+    let l_ec = rw known.in_ok-encode_constant.is at known.encode_constant.ensures.value in
+    let l_all = learns_trans inv2.2 l_ec in
+    let st_hit : get_elem? known.args.statics.now i0 ≡ some (Rattle.mir.specs.Items.static_of known.get-st-2.result) =
+      subst (λ e. get_elem? known.args.statics.now i0 ≡ some e) (sym known.get-st-2.ensures.value)
+        (grind only (known.get-entry.ensures.value, known.in-Some-get.is)) in
+    let mt_hit : get_elem? known.loop-entry.metas i0 ≡ some known.in-Some-get-2.field-0.now =
+      grind only (known.get-meta.ensures.value, known.in-Some-get-2.is, known.deref.ensures.value) in
+    let buf_eq : known.borrow-as_mut_slice.new ≡ known.borrow.new =
+      known.as_mut_slice.ensures.after ∙ known.end-value in
+    let body_learns = learns_weaken
+      (λ m _ (prev_k, (len_b, _, sem_b)).
+        λ k seg mt st k_lt hs hm hst.
+          let cases : (k < i0) ⊎ (k ≡ i0) = omega only (k_lt, known.i.is) in
+          elim cases [
+            inl lt ↦
+              let hs0 : get_elem? known.loop-i.segs k ≡ some seg =
+                sym (at_front_one known.loop-i.segs seg_new k (subst (λ l. k < l) (sym inv2.1) lt))
+                ∙ subst (λ xs. get_elem? xs k ≡ some seg) segs1_eq hs in
+              prev_k k seg mt st lt hs0 hm hst
+          | inr eq_i ↦
+              let hs_i = subst (λ x. get_elem? segs1 x ≡ some seg) eq_i hs in
+              let hm_i = subst (λ x. get_elem? known.loop-entry.metas x ≡ some mt) eq_i hm in
+              let hst_i = subst (λ x. get_elem? known.args.statics.now x ≡ some st) eq_i hst in
+              let hit_new : get_elem? segs1 i0 ≡ some seg_new =
+                subst (λ xs. get_elem? xs i0 ≡ some seg_new) (sym segs1_eq)
+                  (subst (λ k. get_elem? (known.loop-i.segs ++ [ seg_new ]) k ≡ some seg_new) inv2.1
+                    (at_back_one known.loop-i.segs seg_new)) in
+              let eq_seg : seg_new ≡ seg = grind_qf only (hit_new, hs_i) in
+              let eq_mt : known.in-Some-get-2.field-0.now ≡ mt = grind_qf only (mt_hit, hm_i) in
+              let eq_st : Rattle.mir.specs.Items.static_of known.get-st-2.result ≡ st = grind_qf only (st_hit, hst_i) in
+              let len_eq_mt : length seg_new.bytes ≡ known.in-Some-get-2.field-0.now.size =
+                ap length buf_eq ∙ len_b ∙ ap length known.as_mut_slice.ensures.before
+                ∙ omega only (known.loop-z.invariant, known.loop-z-test.is, known.sz.is) in
+              let b_lt256 : (j : ℕ) → j < known.in-Some-get-2.field-0.now.size → get_or seg_new.bytes j 0 < 256 =
+                λ j jlt.
+                  let j_in : j < length seg_new.bytes = subst (λ n. j < n) (sym len_eq_mt) jlt in
+                  let (bv, hit_b) = in_bounds_index seg_new.bytes j j_in in
+                  let bv_lt : bv < 256 =
+                    known.ranges-returned-value.value-items j bv (subst (λ xs. get_elem? xs j ≡ some bv) buf_eq hit_b) in
+                  let eq_g : get_or seg_new.bytes j 0 ≡ bv =
+                    grind only (hit_b, j_in, native.List.get_elem?-eq-get_or) in
+                  subst (λ x. x < 256) (sym eq_g) bv_lt in
+              let SegInv : Rattle.wasm_binary.types.DataSeg → Rattle.wasm_linear_statics.types.StaticMeta → MirStatic → Type 0 =
+                λ s' mt' st'.
+                  (s'.offset ≡ mt'.addr) × (length s'.bytes ≡ mt'.size)
+                  × ((j : ℕ) → j < mt'.size → get_or s'.bytes j 0 < 256)
+                  × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+                      (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout)
+                      → program.declarations ≡ m.program
+                      → Agrees m mt'.env me
+                      → layout_of m.program (value_of m mt'.ty) ≡ some lay
+                      → lay.size ≡ mt'.size
+                      → length plans ≡ length known.loop-entry.addrs
+                      → ((sid : StaticId) (pos addr : ℕ)
+                          → Rattle.wasm_linear_types.specs.static_addr_lookup known.loop-entry.addrs sid ≡ some (pos, addr)
+                          → (position_of sid program.statics ≡ some pos)
+                            × (static_addr_of plans sid ≡ addr)
+                            × (pos < length plans))
+                      → (v : Value) × (enc : Bytes)
+                        × (value_of_constant program (static_placement_for tgt plans) st'.id
+                             (record { declarations = program.declarations; environment = me }) st'.initial ≡ some v)
+                        × (lay.encode 0 v ≡ some enc)
+                        × ((j : ℕ) → j < mt'.size → StaticByteOk (length plans) (enc j) (get_or s'.bytes j 0))) in
+              subst (λ s'. SegInv s' mt st) eq_seg
+                (subst (λ mt'. SegInv seg_new mt' st) eq_mt
+                  (subst (λ st'. SegInv seg_new known.in-Some-get-2.field-0.now st') eq_st
+                    (refl, len_eq_mt, b_lt256,
+                     λ program tgt plans me lay eq_decls ag h_lay lay_sz lp map_ok.
+                       let lp' : length plans ≡ length known.as_slice-2.result.now =
+                         subst (λ xs. length plans ≡ length xs) (sym known.as_slice-2.ensures.value) lp in
+                       let map_ok' : (sid : StaticId) (pos addr : ℕ)
+                           → Rattle.wasm_linear_types.specs.static_addr_lookup known.as_slice-2.result.now sid ≡ some (pos, addr)
+                           → (position_of sid program.statics ≡ some pos) × (static_addr_of plans sid ≡ addr) × (pos < length plans) =
+                         subst (λ xs. (sid : StaticId) (pos addr : ℕ) → Rattle.wasm_linear_types.specs.static_addr_lookup xs sid ≡ some (pos, addr) → (position_of sid program.statics ≡ some pos) × (static_addr_of plans sid ≡ addr) × (pos < length plans)) (sym known.as_slice-2.ensures.value) map_ok in
+                       let (v, enc, vo, eo, bo) = sem_b program tgt plans me lay known.get-st-2.result.id eq_decls ag h_lay (lay_sz ∙ sym known.sz.is) lp' map_ok' in
+                       (v, enc, vo, eo,
+                        λ j jlt.
+                          let zj : 0 + j ≡ j = omega in
+                          subst (λ b. StaticByteOk (length plans) (enc j) b)
+                            (ap (λ p. get_or known.borrow.new p 0) zj ∙ sym (ap (λ xs. get_or xs j 0) buf_eq))
+                            (bo j (omega only (jlt, known.sz.is)))))))
+          ])
+      l_all in
+    (le_next, len_segs1, body_learns)
+
+pub plan_statics-returns :
+    goal.plan_statics-returns-goal
+plan_statics-returns known =
+    let inv1 = known.loop-entry.invariant in
+    let inv2 = known.loop-i.invariant in
+    let n_eq_len : length known.loop-entry.addrs ≡ length known.args.statics.now =
+      let nil_it : known.loop-entry.entry-iterator ≡ [] =
+        (rw known.in-None-next.is at known.next.ensures.value.lower).0 in
+      let tk_all : take (length known.loop-entry.addrs) known.args.statics.now ≡ known.args.statics.now =
+        sym (std.List.append-nil _) ∙ subst (λ it. take (length known.loop-entry.addrs) known.args.statics.now ++ it ≡ known.args.statics.now) nil_it inv1.2 in
+      grind only (inv1.1, ap length tk_all, lengths) in
+    let len_mts : length known.loop-entry.metas ≡ length known.args.statics.now =
+      sym inv1.0 ∙ n_eq_len in
+    let len_segs : length known.loop-i.segs ≡ length known.args.statics.now =
+      inv2.1 ∙ omega only (inv2.0, known.loop-i-test.is, known.len.ensures.value) in
+    let len_ms : length known.loop-entry.metas ≡ length known.loop-i.segs =
+      len_mts ∙ sym len_segs in
+    let mp = known.if-raw_pages-lt2.min_pages in
+    let ge2 : 2 ≤ mp =
+      elim known.if-raw_pages-lt2.branch [
+        inl w ↦ omega only w.min_pages-is
+      | inr w ↦ omega only (w.if-raw_pages-lt2.is, w.min_pages-is)
+      ] in
+    let le_max : mp ≤ 65534 = known.if-min_pages-gt65534.is in
+    let cur_le_mp : known.loop-entry.cursor ≤ mp * PAGE_SIZE =
+      let au = rw known.in-Some-align_up_u32-2.is at known.align_up_u32-aligned_end.ensures.value in
+      let cur_le_ae : known.loop-entry.cursor ≤ known.in-Some-align_up_u32-2.field-0 = au.1 in
+      let ae_mod : known.in-Some-align_up_u32-2.field-0 % 65536 ≡ 0 = au.2 omega in
+      let rp_le_mp : known.raw_pages.result ≤ mp =
+        elim known.if-raw_pages-lt2.branch [
+          inl w ↦ omega only (w.if-raw_pages-lt2.is, w.min_pages-is)
+        | inr w ↦ omega only w.min_pages-is
+        ] in
+      omega only (cur_le_ae, ae_mod, known.raw_pages.is, rp_le_mp) in
+    let l_all = learns_trans inv1.6 inv2.2 in
+    let Q : Meaning → Type 0 =
+      λ m. (2 ≤ mp) × (mp ≤ 65534)
+           × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+               → program.declarations ≡ m.program
+               → program.statics ≡ known.args.statics.now
+               → (plans : List StaticPlan)
+                 × PlansOrdered 131072 (mp * PAGE_SIZE) plans
+                 × StaticsMatch program tgt plans plans program.statics
+                 × (map Rattle.wasm_binary.specs.dataseg_of known.loop-i.segs ≡ static_segs plans)
+                 × ((sid : StaticId) (pos addr : ℕ)
+                     → Rattle.wasm_linear_types.specs.static_addr_lookup known.loop-entry.addrs sid ≡ some (pos, addr)
+                     → static_addr_of plans sid ≡ addr)
+                 × ((sid : StaticId) → static_addr_of plans sid < W32)) in
+    subst (λ k. Learns known.args.types.old k Q) (sym known.end-types)
+      (learns_weaken
+        (λ m _ ((entries_ok, adj_ok, uniq_ok), segs_ok).
+          (ge2, le_max,
+           λ program tgt eq_decls eq_sts.
+             let all_plans = plans_from known.loop-entry.metas known.loop-i.segs in
+             let len_ap : length all_plans ≡ length known.loop-entry.addrs =
+               plans_from_len known.loop-entry.metas known.loop-i.segs len_ms ∙ sym inv1.0 in
+             let agree_ap : (k : ℕ) (a : Rattle.wasm_linear_types.specs.StaticAddrModel)
+                 (p : StaticPlan) (st : MirStatic)
+                 → get_elem? known.loop-entry.addrs k ≡ some a
+                 → get_elem? all_plans k ≡ some p
+                 → get_elem? program.statics k ≡ some st
+                 → (a.id ≡ p.id) × (a.addr ≡ p.addr) × (a.id ≡ st.id) =
+               λ k a p st ha hp hst.
+                 let k_lt : k < length known.loop-entry.addrs =
+                   RattleLanguage.Proofs.Options.index_in_bounds known.loop-entry.addrs k a ha in
+                 let (mt, hm) = in_bounds_index known.loop-entry.metas k (subst (λ l. k < l) inv1.0 k_lt) in
+                 let (seg, hs) = in_bounds_index known.loop-i.segs k (subst (λ l. k < l) (inv1.0 ∙ len_ms) k_lt) in
+                 let p_eq : plan_of_pair mt seg ≡ p = grind_qf only (plans_from_at known.loop-entry.metas known.loop-i.segs k mt seg hm hs, hp) in
+                 let hst' : get_elem? known.args.statics.now k ≡ some st = subst (λ xs. get_elem? xs k ≡ some st) eq_sts hst in
+                 let (pe, _, _) = entries_ok k a mt st ha hm hst' in
+                 let id_eq = ap (λ (x : StaticPlan). x.id) p_eq in
+                 let ad_eq = ap (λ (x : StaticPlan). x.addr) p_eq in
+                 (pe.0 ∙ sym pe.3 ∙ id_eq, pe.1 ∙ ad_eq, pe.0) in
+             let map_ok : (sid : StaticId) (pos addr : ℕ)
+                 → Rattle.wasm_linear_types.specs.static_addr_lookup known.loop-entry.addrs sid ≡ some (pos, addr)
+                 → (position_of sid program.statics ≡ some pos) × (static_addr_of all_plans sid ≡ addr) × (pos < length all_plans) =
+               λ sid pos addr hit.
+                 let (_, pos_lt, pos_eq, ad_eq) =
+                   Rattle.wasm_linear_types.specs.lookup_from_to_position 0 known.loop-entry.addrs all_plans program.statics
+                     (sym len_ap) (n_eq_len ∙ sym (ap length eq_sts)) agree_ap sid pos addr hit in
+                 (subst (λ p. position_of sid program.statics ≡ some p) omega pos_eq, ad_eq, omega only pos_lt) in
+             let seg_off_eq : (k : ℕ) (mt : Rattle.wasm_linear_statics.types.StaticMeta)
+                 (seg : Rattle.wasm_binary.types.DataSeg)
+                 → get_elem? known.loop-entry.metas k ≡ some mt
+                 → get_elem? known.loop-i.segs k ≡ some seg → seg.offset ≡ mt.addr =
+               λ k mt seg hm hs.
+                 let k_lt_i : k < known.loop-i.i =
+                   subst (λ l. k < l) inv2.1 (RattleLanguage.Proofs.Options.index_in_bounds known.loop-i.segs k seg hs) in
+                 let (st, hst) = in_bounds_index known.args.statics.now k (omega only (k_lt_i, inv2.0)) in
+                 (segs_ok k seg mt st k_lt_i hs hm hst).0 in
+             let segs_eq = plans_from_segs known.loop-entry.metas known.loop-i.segs len_ms seg_off_eq in
+             let ord_ok = plans_from_ordered 131072 (mp * PAGE_SIZE) known.loop-entry.metas known.loop-i.segs
+               (omega only ge2) len_ms
+               (λ mt hm.
+                 let z_lt : 0 < length known.loop-entry.metas = RattleLanguage.Proofs.Options.index_in_bounds known.loop-entry.metas 0 mt hm in
+                 let (a, ha) = in_bounds_index known.loop-entry.addrs 0 (subst (λ l. 0 < l) (sym inv1.0) z_lt) in
+                 let (st, hst) = in_bounds_index known.args.statics.now 0 (subst (λ l. 0 < l) len_mts z_lt) in
+                 (entries_ok 0 a mt st ha hm hst).1)
+               (λ k mt seg hm hs.
+                 let k_lt_m : k < length known.loop-entry.metas = RattleLanguage.Proofs.Options.index_in_bounds known.loop-entry.metas k mt hm in
+                 let (a, ha) = in_bounds_index known.loop-entry.addrs k (subst (λ l. k < l) (sym inv1.0) k_lt_m) in
+                 let (st, hst) = in_bounds_index known.args.statics.now k (subst (λ l. k < l) len_mts k_lt_m) in
+                 let (pe, _, le_cur) = entries_ok k a mt st ha hm hst in
+                 let k_lt_i : k < known.loop-i.i = subst (λ l. k < l) (len_ms ∙ inv2.1) k_lt_m in
+                 let (_, len_b, lt256, _) = segs_ok k seg mt st k_lt_i hs hm hst in
+                 (pe.5, pe.6, omega only (le_cur, cur_le_mp), len_b, lt256))
+               adj_ok
+               (λ j k m1 m2 jlt hm1 hm2.
+                 let j_lt : j < length known.loop-entry.addrs = subst (λ l. j < l) (sym inv1.0) (RattleLanguage.Proofs.Options.index_in_bounds known.loop-entry.metas j m1 hm1) in
+                 let k_lt : k < length known.loop-entry.addrs = subst (λ l. k < l) (sym inv1.0) (RattleLanguage.Proofs.Options.index_in_bounds known.loop-entry.metas k m2 hm2) in
+                 let (a1, ha1) = in_bounds_index known.loop-entry.addrs j j_lt in
+                 let (a2, ha2) = in_bounds_index known.loop-entry.addrs k k_lt in
+                 let (st1, hst1) = in_bounds_index known.args.statics.now j (subst (λ l. j < l) n_eq_len j_lt) in
+                 let (st2, hst2) = in_bounds_index known.args.statics.now k (subst (λ l. k < l) n_eq_len k_lt) in
+                 let (pe1, _, _) = entries_ok j a1 m1 st1 ha1 hm1 hst1 in
+                 let (pe2, _, _) = entries_ok k a2 m2 st2 ha2 hm2 hst2 in
+                 λ eq_id. uniq_ok j k a1 a2 jlt ha1 ha2 (pe1.0 ∙ sym pe1.3 ∙ eq_id ∙ pe2.3 ∙ sym pe2.0)) in
+             let sm_ok : StaticsMatch program tgt all_plans all_plans program.statics =
+               plans_from_match program tgt all_plans known.loop-entry.metas known.loop-i.segs program.statics
+                 len_ms (len_mts ∙ sym (ap length eq_sts))
+                 (λ k mt seg st hm hs hst.
+                   let k_lt_m : k < length known.loop-entry.metas = RattleLanguage.Proofs.Options.index_in_bounds known.loop-entry.metas k mt hm in
+                   let (a, ha) = in_bounds_index known.loop-entry.addrs k (subst (λ l. k < l) (sym inv1.0) k_lt_m) in
+                   let hst' : get_elem? known.args.statics.now k ≡ some st = subst (λ xs. get_elem? xs k ≡ some st) eq_sts hst in
+                   let (pe, _, _) = entries_ok k a mt st ha hm hst' in
+                   let (me, lay, h_inst, ag_me, h_conc, h_lay, sz_eq, al_eq) = pe.7 in
+                   let k_lt_i : k < known.loop-i.i = subst (λ l. k < l) (len_ms ∙ inv2.1) k_lt_m in
+                   let (_, _, _, sem_k) = segs_ok k seg mt st k_lt_i hs hm hst' in
+                   let (v, enc, vo, eo, bo) = sem_k program tgt all_plans me lay eq_decls ag_me h_lay sz_eq len_ap map_ok in
+                   let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
+                   let lay_ctx : RattleDenotation.Context.type_layout (record { declarations = program.declarations; environment = me }) st.type ≡ some lay =
+                     subst (λ d. RattleDenotation.Context.type_layout (record { declarations = d; environment = me }) st.type ≡ some lay) (sym eq_decls)
+                       (rw (h_conc m_tgt, h_lay) refl) in
+                   record {
+                     id_eq = pe.3;
+                     writable_eq = pe.4;
+                     env = me;
+                     inst_ok = subst (λ d. RattleLanguage.Types.instantiate d (record { parameter_count = 0; terms = st.terms }) [] ≡ some me) (sym eq_decls) h_inst;
+                     layout = lay;
+                     lay_ok = lay_ctx;
+                     size_eq = sz_eq;
+                     align_eq = al_eq;
+                     init_val = v;
+                     val_ok = vo;
+                     encoded = enc;
+                     enc_ok = eo;
+                     bytes_ok = bo;
+                   }) in
+             let all_lt_w32 : (sid : StaticId) → static_addr_of all_plans sid < W32 =
+               Rattle.wasm_linear_types.specs.static_addr_of_lt all_plans W32 omega
+                 (λ k p hp.
+                   let k_lt : k < length all_plans = RattleLanguage.Proofs.Options.index_in_bounds all_plans k p hp in
+                   let (mt, hm) = in_bounds_index known.loop-entry.metas k (subst (λ l. k < l) (len_ap ∙ inv1.0) k_lt) in
+                   let (seg, hs) = in_bounds_index known.loop-i.segs k (subst (λ l. k < l) (len_ap ∙ inv1.0 ∙ len_ms) k_lt) in
+                   let p_eq : plan_of_pair mt seg ≡ p = grind_qf only (plans_from_at known.loop-entry.metas known.loop-i.segs k mt seg hm hs, hp) in
+                   let (a, ha) = in_bounds_index known.loop-entry.addrs k (subst (λ l. k < l) len_ap k_lt) in
+                   let (st, hst) = in_bounds_index known.args.statics.now k (subst (λ l. k < l) (len_ap ∙ n_eq_len) k_lt) in
+                   let (_, _, le_cur) = entries_ok k a mt st ha hm hst in
+                   let ad_eq : mt.addr ≡ p.addr = ap (λ (x : StaticPlan). x.addr) p_eq in
+                   omega only (le_cur, cur_le_mp, le_max, ad_eq)) in
+             (all_plans, ord_ok, sm_ok, segs_eq, λ sid pos addr hit. (map_ok sid pos addr hit).1, all_lt_w32)))
+        l_all)
+

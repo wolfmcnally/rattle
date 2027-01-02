@@ -11,29 +11,33 @@
 --   * closed scalar modules with `memory = none` use a zero-footprint stack `range 65536 0`
 --     (`sp = 65536`) so every usable stack byte vacuously fits `mem_size st.mem = 0`.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌%◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleDenotation.Program use Program
 from RattleFunction.Cache use Cache
 from RattleFunction.Processor use
-    Cpu, Image, Routine, Setting, function, map_pages, overflow, panic
+    Cpu, Encoding, Image, Processor, Routine, Setting, function, map_pages, overflow, panic
 from RattleInstances.Program use no_instances
 from RattleLanguage.Bytes use Range, end_of, in_range, range
-from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout use Layout, layout_of
 from RattleLanguage.Options use all, bind
-from RattleLanguage.Syntax use Ty, i16, i32, i64, i8, u16, u32, u64, u8
-from RattleLanguage.Types use Concrete, Declarations, instance_of, no_args, scalar
+from RattleLanguage.Syntax use StaticId, Ty, i16, i32, i64, i8, u16, u32, u64, u8
+from RattleLanguage.Types use Concrete, Declarations, instance_of, maybe_uninit_of, no_args, scalar
 from RattleLanguage.Value use
-    Callee, Value, aggregate, any_bytes, bool, float, int, maybe_nan, ptr, unit
+    Callee, Value, aggregate, any_bytes, bool, byte, fits, float, int, maybe_nan, ptr, to_bits,
+    unit
 from RattleWasmModel.Semantics use
-    WFrame, WVal, vi32, w_exited, w_overflowed, w_running, w_trapped
+    W32, WFrame, WMemInBounds, WState, WVal, closed_host, expand_locals, mem_size, sign_extend,
+    vi32, w_exited, w_overflowed, w_running, w_trapped
+from RattleWasmModel.Syntax use FuncBody, FuncType, ValType, WasmModule
+from RattleWasmModel.Validate use MAX_WASM_PAGES
 from RattleWasmRefinement.Lower.Codegen use lower_spec_body
 from RattleWasmRefinement.Lower.Types use SpecEntry, is_norm_ty, lookup_spec, to_concrete
 from RattleWasmRefinement.Lower.Values use ValRel, ValsRel
 from RattleWasmRefinement.Processor use
-    PC_FUNC_BASE, PC_MAP_PAGES, PC_OVERFLOW, PC_PANIC, WasmAbi, WasmRegisters
-from native.Bool use eqb
+    PC_FUNC_BASE, PC_MAP_PAGES, PC_OVERFLOW, PC_PANIC, WasmAbi, WasmRegisters, to_wstate
+from native.Bool use eqb, leb
 from native.List use get_elem?, length, replicate
-from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
@@ -52,8 +56,13 @@ value_concrete_type (int ty _) = scalar (Ty.int ty)
 value_concrete_type (float format _) = scalar (Ty.float format)
 value_concrete_type (maybe_nan format _) = scalar (Ty.maybe_nan format)
 value_concrete_type (ptr _) = scalar Ty.raw_pointer
-value_concrete_type (any_bytes ty _) = ty
+value_concrete_type (any_bytes ty _) = maybe_uninit_of ty
 value_concrete_type (aggregate ty _ _) = ty
+
+abbrev pub align_up : ℕ → ℕ → ℕ
+align_up addr align =
+    cond (eqb align 0) addr
+      (let rem = addr % align in cond (eqb rem 0) addr (addr + (align - rem)))
 
 abbrev pub wasm_type_size : Declarations → Concrete → ℕ
 wasm_type_size decls ty = elim (layout_of decls ty) [
@@ -61,7 +70,15 @@ wasm_type_size decls ty = elim (layout_of decls ty) [
   | none ↦ 0
   ]
 
+abbrev pub wasm_type_align : Declarations → Concrete → ℕ
+wasm_type_align decls ty = elim (layout_of decls ty) [
+    some layout ↦ layout.align
+  | none ↦ 1
+  ]
+
 -- Uniform Wasm32 passing classification parameterized by `RattleLanguage.Layout.layout_of`.
+-- Scalar fast path uses `wp_i32` for `unit`; linear-memory mode uses `wasm_passing_of_linear`
+-- which distinguishes absent layout (`none`) from zero-sized types (`some wp_none`).
 abbrev pub wasm_passing_of : Declarations → Concrete → WasmPassKind
 wasm_passing_of _ (scalar Ty.unit) = wp_i32
 wasm_passing_of _ (scalar Ty.bool) = wp_i32
@@ -81,11 +98,33 @@ wasm_passing_of decls (scalar (Ty.maybe_nan fmt)) =
     cond (eqb (wasm_type_size decls (scalar (Ty.maybe_nan fmt))) 4) wp_f32 wp_f64
 wasm_passing_of decls ty = cond (eqb (wasm_type_size decls ty) 0) wp_none wp_by_address
 
--- Lent range for a by-address argument or return slot above `$sp`.
--- Scalar passing kinds lend no memory bytes.
+abbrev pub wasm_passing_of_linear : Declarations → Concrete → Option WasmPassKind
+wasm_passing_of_linear decls ty = bind (layout_of decls ty) λ layout.
+    cond (eqb layout.size 0) (some wp_none)
+      (elim ty [
+        scalar Ty.bool ↦ some wp_i32
+      | scalar (Ty.int u8) ↦ some wp_i32
+      | scalar (Ty.int i8) ↦ some wp_i32
+      | scalar (Ty.int u16) ↦ some wp_i32
+      | scalar (Ty.int i16) ↦ some wp_i32
+      | scalar (Ty.int u32) ↦ some wp_i32
+      | scalar (Ty.int i32) ↦ some wp_i32
+      | scalar Ty.raw_pointer ↦ some wp_i32
+      | scalar Ty.non_null ↦ some wp_i32
+      | scalar Ty.usize ↦ some wp_i32
+      | scalar Ty.isize ↦ some wp_i32
+      | scalar (Ty.int u64) ↦ some wp_i64
+      | scalar (Ty.int i64) ↦ some wp_i64
+      | scalar (Ty.float _) ↦ some (cond (eqb layout.size 4) wp_f32 wp_f64)
+      | scalar (Ty.maybe_nan _) ↦ some (cond (eqb layout.size 4) wp_f32 wp_f64)
+      | _ ↦ some wp_by_address
+      ])
+
+-- Unified aligned lent-slot range for a by-address argument or return slot above `$sp`.
+-- Scalar and zero-sized passing kinds lend no memory bytes.
 abbrev pub lent_slot_range : Declarations → Concrete → (base : ℕ) → Range
 lent_slot_range decls ty base = elim (wasm_passing_of decls ty) [
-    wp_by_address ↦ range base (wasm_type_size decls ty)
+    wp_by_address ↦ range (align_up base (wasm_type_align decls ty)) (wasm_type_size decls ty)
   | _ ↦ range base 0
   ]
 
@@ -95,12 +134,87 @@ arg_lent_ranges decls (v ∷ rest) cursor addr =
     let r = lent_slot_range decls (value_concrete_type v) cursor in
     in_range r addr || arg_lent_ranges decls rest (end_of r) addr
 
+abbrev pub arg_lent_end : Declarations → List Value → (cursor : ℕ) → ℕ
+arg_lent_end _ [] cursor = cursor
+arg_lent_end decls (v ∷ rest) cursor =
+    let r = lent_slot_range decls (value_concrete_type v) cursor in
+    arg_lent_end decls rest (end_of r)
+
+abbrev pub call_lent_end : Declarations → Concrete → List Value → (base : ℕ) → ℕ
+call_lent_end decls res args base =
+    let ret_r = lent_slot_range decls res base in
+    arg_lent_end decls args (end_of ret_r)
+
 abbrev pub wasm_is_lent :
     Setting → Routine → (arguments : List Value) (start : Cpu WasmRegisters) (address : ℕ) → Bool
 wasm_is_lent setting (function _ res zero) args start addr =
     let ret_r = lent_slot_range setting.program.declarations res start.registers.sp in
     in_range ret_r addr || arg_lent_ranges setting.program.declarations args (end_of ret_r) addr
 wasm_is_lent _ _ _ _ _ = false
+
+-- =============================================================================
+-- 1b. Wasm-native `Holds` and linear-memory scalar/pointer `LinearValRel`
+-- =============================================================================
+
+-- Memory-resident representation of any value `v` of concrete type `ty` at `addr`
+-- under `RattleFunction.Processor.Encoding` (zero x86 imports).
+pub record Holds (decls : Declarations) (enc : Encoding) (ty : Concrete) (v : Value)
+    (bytes : ℕ → ℕ) (addr : ℕ) : Type 0 where
+  pub layout : Layout
+  pub has_layout : layout_of decls ty ≡ some layout
+  pub nans : ℕ
+  pub encoded : RattleLanguage.Bytes.Bytes
+  pub encodes : layout.encode nans v ≡ some encoded
+  pub aligned : addr % layout.align ≡ 0
+  pub fits_bytes : (i : ℕ) → i < layout.size → enc (encoded i) (bytes (addr + i))
+
+abbrev pub holds_copy : {decls : Declarations} {enc : Encoding} {ty : Concrete} {v : Value}
+    {bytes bytes' : ℕ → ℕ} {src dst : ℕ}
+    → (h : Holds decls enc ty v bytes src)
+    → dst % h.layout.align ≡ 0
+    → ((i : ℕ) → i < h.layout.size → bytes' (dst + i) ≡ bytes (src + i))
+    → Holds decls enc ty v bytes' dst
+holds_copy {enc} h dst_al same = record {
+  layout = h.layout;
+  has_layout = h.has_layout;
+  nans = h.nans;
+  encoded = h.encoded;
+  encodes = h.encodes;
+  aligned = dst_al;
+  fits_bytes = λ i lt.
+      std.Path.subst (enc (h.encoded i)) (std.Path.sym (same i lt)) (h.fits_bytes i lt);
+}
+
+-- Linear-memory scalar/pointer value relation in an `i32` Wasm register.
+-- For pointers, `enc (byte 0 p.provenance) 0` carries `IsPublic` directly through `Encoding`.
+abbrev pub LinearValRel : Encoding → Value → WVal → Type 0
+LinearValRel _ (bool b) (vi32 w) = w ≡ cond b 1 0
+LinearValRel _ (int u8 z) (vi32 w) = (fits u8 z ≡ true) × (w ≡ to_bits u8 z)
+LinearValRel _ (int i8 z) (vi32 w) = (fits i8 z ≡ true) × (w ≡ sign_extend 8 32 (to_bits i8 z))
+LinearValRel _ (int u16 z) (vi32 w) = (fits u16 z ≡ true) × (w ≡ to_bits u16 z)
+LinearValRel _ (int i16 z) (vi32 w) = (fits i16 z ≡ true) × (w ≡ sign_extend 16 32 (to_bits i16 z))
+LinearValRel _ (int u32 z) (vi32 w) = (fits u32 z ≡ true) × (w ≡ to_bits u32 z)
+LinearValRel _ (int i32 z) (vi32 w) = (fits i32 z ≡ true) × (w ≡ to_bits i32 z)
+LinearValRel enc (ptr p) (vi32 w) = (p.address < W32) × (w ≡ p.address) × enc (byte 0 p.provenance) 0
+LinearValRel _ _ _ = ⊥
+
+-- Linear-memory shadow-stack pointer transition (`local 0` holds `$sp` in every function).
+-- On `main` return (`frames = []`), restores `131072 = end_of setting.stack`.
+abbrev pub wasm_next_sp : Bool → WState closed_host → WState closed_host → ℕ → ℕ
+wasm_next_sp false _ _ sp = sp
+wasm_next_sp true _ after sp = elim after.frames [
+    [] ↦ 131072
+  | fr ∷ _ ↦ elim fr.fn_idx [
+      zero ↦ elim (get_elem? fr.locals 0) [
+        some (vi32 v) ↦ cond (eqb v 0) 131072 v
+      | _ ↦ sp
+      ]
+    | suc _ ↦ elim (get_elem? fr.locals 0) [
+        some (vi32 v) ↦ v
+      | _ ↦ sp
+      ]
+    ]
+  ]
 
 -- =============================================================================
 -- 2. Empty witness-table cache and specialization lookup
@@ -258,6 +372,202 @@ baseline_abi specs = record {
   cache = empty_cache;
 }
 
+-- =============================================================================
+-- 4. Linear-memory ABI (`linear_image`, `linear_setting`, `LinearCallEntry`,
+--    `LinearCallReturn`, `linear_abi`)
+-- =============================================================================
+
+pub record LinearCalleeTable : Type 0 where
+  pub lookup : Callee → Option ℕ
+  pub func_type : ℕ → Option FuncType
+  pub func_body : ℕ → Option FuncBody
+  pub param_types : ℕ → List Concrete
+  pub result_type : ℕ → Option Concrete
+
+abbrev pub is_by_address_pass : Option WasmPassKind → Bool
+is_by_address_pass (some wp_by_address) = true
+is_by_address_pass _ = false
+
+abbrev pub linear_lent_range : Declarations → Concrete → (base : ℕ) → Range
+linear_lent_range decls ty base = elim (wasm_passing_of_linear decls ty) [
+    some wp_by_address ↦ range (align_up base (wasm_type_align decls ty)) (wasm_type_size decls ty)
+  | _ ↦ range base 0
+  ]
+
+abbrev pub linear_arg_lent_ranges : Declarations → List Value → (cursor : ℕ) → (address : ℕ) → Bool
+linear_arg_lent_ranges _ [] _ _ = false
+linear_arg_lent_ranges decls (v ∷ rest) cursor addr =
+    let r = linear_lent_range decls (value_concrete_type v) cursor in
+    in_range r addr || linear_arg_lent_ranges decls rest (end_of r) addr
+
+abbrev pub linear_arg_lent_end : Declarations → List Concrete → (cursor : ℕ) → ℕ
+linear_arg_lent_end _ [] cursor = cursor
+linear_arg_lent_end decls (t ∷ rest) cursor =
+    let r = linear_lent_range decls t cursor in
+    linear_arg_lent_end decls rest (end_of r)
+
+abbrev pub linear_call_lent_end : Declarations → Concrete → List Concrete → (base : ℕ) → ℕ
+linear_call_lent_end decls res arg_tys base =
+    let ret_r = linear_lent_range decls res base in
+    linear_arg_lent_end decls arg_tys (end_of ret_r)
+
+abbrev pub linear_is_lent :
+    Setting → Routine → (arguments : List Value) (start : Cpu WasmRegisters) (address : ℕ) → Bool
+linear_is_lent setting (function _ res zero) args start addr =
+    let ret_r = linear_lent_range setting.program.declarations res start.registers.sp in
+    in_range ret_r addr || linear_arg_lent_ranges setting.program.declarations args (end_of ret_r) addr
+linear_is_lent _ _ _ _ _ = false
+
+abbrev pub ArgRel : Declarations → Encoding → (ℕ → ℕ) → List Concrete → List Value → ℕ → List WVal → Type 0
+ArgRel _ _ _ [] [] _ [] = Unit {0}
+ArgRel decls enc bytes (t ∷ ts) (v ∷ vs) cursor wps =
+    elim (wasm_passing_of_linear decls t) [
+      some wp_none ↦
+        (h : Holds decls enc t v bytes cursor) × (h.layout.size ≡ 0)
+        × ArgRel decls enc bytes ts vs cursor wps
+    | some wp_i32 ↦
+        (w : WVal) × (wps' : List WVal) × (wps ≡ w ∷ wps')
+        × LinearValRel enc v w
+        × ArgRel decls enc bytes ts vs cursor wps'
+    | some wp_by_address ↦
+        let r = linear_lent_range decls t cursor in
+        (wps' : List WVal) × (wps ≡ vi32 r.start ∷ wps')
+        × Holds decls enc t v bytes r.start
+        × ArgRel decls enc bytes ts vs (end_of r) wps'
+    | _ ↦ ⊥
+    ]
+ArgRel _ _ _ _ _ _ _ = ⊥
+
+abbrev pub RetRel : Declarations → Encoding → Concrete → (ret_addr : ℕ) → Value → (ℕ → ℕ) → List WVal → Type 0
+RetRel decls enc res_ty ret_addr v bytes pushed =
+    elim (wasm_passing_of_linear decls res_ty) [
+      some wp_none ↦
+        (pushed ≡ []) × (h : Holds decls enc res_ty v bytes ret_addr) × (h.layout.size ≡ 0)
+    | some wp_i32 ↦
+        (w : ℕ) × (pushed ≡ [ vi32 w ]) × LinearValRel enc v (vi32 w)
+    | some wp_by_address ↦
+        (pushed ≡ []) × Holds decls enc res_ty v bytes ret_addr
+    | _ ↦ ⊥
+    ]
+
+-- Unmapped linear-memory tail `[min_pages * 65536, 2^32 - 65536)` recorded in `table_space`
+-- so `IsWellFormedFor.cache_is_apart` directly bounds every live real MIR byte below
+-- `min_pages * 65536 ≤ mem_size wm` without modifying upstream `RattleFunction`.
+abbrev pub linear_image : LinearCalleeTable → (StaticId → ℕ) → (min_pages : ℕ) → Image
+linear_image table static_addrs min_pages = record {
+  bytes = λ _. none;
+  code = range 0 0;
+  entry = elim [
+    | function callee _ zero ↦
+        bind (table.lookup callee) λ idx. some (PC_FUNC_BASE + idx)
+    | function _ _ (suc _) ↦ none
+    | panic ↦ some PC_PANIC
+    | overflow ↦ some PC_OVERFLOW
+    | map_pages ↦ some PC_MAP_PAGES
+    | _ ↦ none
+  ];
+  static_address = static_addrs;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range (min_pages * 65536) (4294901760 - min_pages * 65536);
+  instance = no_instances;
+}
+
+-- Non-empty shadow stack `[65536, 131072)` (page 1) with page 0 reserved by address discipline
+-- and statics placed at aligned disjoint addresses starting at `131072` (page 2).
+abbrev pub linear_setting : Program → LinearCalleeTable → (StaticId → ℕ) → (min_pages : ℕ) → Setting
+linear_setting program table static_addrs min_pages = record {
+  program = program;
+  image = linear_image table static_addrs min_pages;
+  stack = range 65536 65536;
+  thread_pointer = 0;
+}
+
+pub record LinearCallEntry (setting : Setting) (table : LinearCalleeTable) (enc : Encoding)
+    (is_private : ℕ → Bool) (callee : Callee) (res_ty : Concrete) (args : List Value)
+    (cpu : Cpu WasmRegisters) : Type 0 where
+  pub idx : ℕ
+  pub ft : FuncType
+  pub fb : FuncBody
+  pub fr : WFrame
+  pub rest : List WFrame
+  pub status_running : cpu.registers.status ≡ w_running
+  pub sp_bounds :
+      (65536 ≤ cpu.registers.sp) × (cpu.registers.sp ≤ 131072) × (cpu.registers.sp % 32 ≡ 0)
+  pub mem_bounds :
+      (cpu.registers.mem_pages ≤ cpu.registers.mem_max_pages)
+      × (cpu.registers.mem_max_pages ≤ MAX_WASM_PAGES)
+      × (setting.image.table_space.start ≤ mem_size (to_wstate cpu).mem)
+  pub callee_hit : table.lookup callee ≡ some idx
+  pub ft_hit : table.func_type idx ≡ some ft
+  pub fb_hit : table.func_body idx ≡ some fb
+  pub res_hit : table.result_type idx ≡ some res_ty
+  pub lent_bounds :
+      linear_call_lent_end setting.program.declarations res_ty (table.param_types idx) cpu.registers.sp ≤ 131072
+  pub lent_private : (a : ℕ)
+      → cpu.registers.sp ≤ a
+      → a < linear_call_lent_end setting.program.declarations res_ty (table.param_types idx) cpu.registers.sp
+      → is_private a ≡ true
+  pub frames_eq : cpu.registers.frames ≡ fr ∷ rest
+  pub fn_idx_eq : fr.fn_idx ≡ idx
+  pub ret_arity_eq : fr.ret_arity ≡ length ft.results
+  pub stack_empty : fr.stack ≡ []
+  pub labels_empty : fr.labels ≡ []
+  pub code_eq : fr.code ≡ fb.body
+  pub root_is_main : rest ≡ [] → (idx ≡ 0) × (cpu.registers.sp ≡ 131072)
+  pub inner_has_caller_sp : (caller : WFrame) (outer : List WFrame)
+      → rest ≡ caller ∷ outer
+      → (0 < idx) × (get_elem? caller.locals 0 ≡ some (vi32 cpu.registers.sp))
+  pub params_rel : elim idx [
+      zero ↦ (args ≡ []) × (table.param_types 0 ≡ []) × (fr.locals ≡ expand_locals fb.locals)
+    | suc k ↦
+        let ret_r = linear_lent_range setting.program.declarations res_ty cpu.registers.sp in
+        let ret_param = cond (is_by_address_pass (wasm_passing_of_linear setting.program.declarations res_ty))
+          [ vi32 ret_r.start ] [] in
+        (wparams : List WVal)
+        × ArgRel setting.program.declarations enc cpu.bytes (table.param_types (suc k)) args (end_of ret_r) wparams
+        × (fr.locals ≡ (vi32 cpu.registers.sp ∷ (ret_param ++ wparams)) ++ expand_locals fb.locals)
+    ]
+
+pub record LinearCallReturn (setting : Setting) (enc : Encoding) (res_ty : Concrete)
+    (start : Cpu WasmRegisters) (result : Value) (now : Cpu WasmRegisters) : Type 0 where
+  pub pushed : List WVal
+  pub ret_rel :
+      RetRel setting.program.declarations enc res_ty
+        (linear_lent_range setting.program.declarations res_ty start.registers.sp).start
+        result now.bytes pushed
+  pub sp_kept : now.registers.sp ≡ start.registers.sp
+  pub pages_kept : now.registers.mem_pages ≡ start.registers.mem_pages
+  pub max_pages_kept : now.registers.mem_max_pages ≡ start.registers.mem_max_pages
+  pub frame_restored : elim start.registers.frames [
+      [] ↦ ⊥
+    | _ ∷ [] ↦
+        (w : ℕ) × (pushed ≡ [ vi32 w ])
+        × (now.registers.status ≡ w_exited (w % 256)) × (now.registers.frames ≡ [])
+    | _ ∷ caller ∷ outer ↦
+        (now.registers.status ≡ w_running)
+        × (now.registers.frames ≡ record caller { stack = pushed ++ caller.stack } ∷ outer)
+    ]
+
+abbrev pub linear_abi : LinearCalleeTable → WasmAbi
+linear_abi table = record {
+  Tables = Unit {0};
+  Passes = λ setting _ enc is_priv routine args cpu. elim routine [
+    | function callee res_ty zero ↦ LinearCallEntry setting table enc is_priv callee res_ty args cpu
+    | panic ↦ cpu.registers.status ≡ w_trapped
+    | overflow ↦ cpu.registers.status ≡ w_overflowed
+    | _ ↦ ⊥
+  ];
+  Returns = λ setting enc routine _ start result now. elim routine [
+    | function _ res_ty _ ↦ LinearCallReturn setting enc res_ty start result now
+    | _ ↦ ⊥
+  ];
+  frame_top = λ _ _ _ start. start.registers.sp;
+  next_sp = wasm_next_sp true;
+  is_lent = linear_is_lent;
+  cache = empty_cache;
+}
+
 -- Positive nonempty-stack witness: when `$sp = 131040` sits below `end_of (range 65536 65536) = 131072`,
 -- a 16-byte by-address return slot (`[u32; 4]`) is placed strictly inside `setting.stack` at `[131040, 131056)`
 -- and `wasm_is_lent` marks its bytes as lent while leaving lower stack bytes unlent.
@@ -279,8 +589,10 @@ nonempty_stack_lent_witness setting callee cpu _ tgt_w depth_eq stk_eq sp_eq =
     let s2 : cpu.registers.sp + 16 ≤ end_of setting.stack = rw (stk_eq, sp_eq) omega in
     let l_sz : wasm_type_size setting.program.declarations (RattleLanguage.Types.array_of (scalar (Ty.int u32)) 4) ≡ 16 =
       rw (tgt_w, depth_eq) refl in
+    let l_al : wasm_type_align setting.program.declarations (RattleLanguage.Types.array_of (scalar (Ty.int u32)) 4) ≡ 4 =
+      rw (tgt_w, depth_eq) refl in
     (s1, s2,
-     rw (sp_eq, l_sz) refl,
-     rw (sp_eq, l_sz) refl,
-     rw (sp_eq, l_sz) refl,
-     rw (sp_eq, l_sz) refl)
+     rw (sp_eq, l_sz, l_al) refl,
+     rw (sp_eq, l_sz, l_al) refl,
+     rw (sp_eq, l_sz, l_al) refl,
+     rw (sp_eq, l_sz, l_al) refl)

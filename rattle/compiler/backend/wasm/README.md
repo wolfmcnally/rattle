@@ -5,9 +5,18 @@
 ## Components
 
 - `binary/` (`wasm_binary`): proved canonical Wasm32 binary encoder and structural validator (`push_u32`, `push_s32`, `push_s64`, `validate_and_encode`).
-- `lower/` (`wasm_lower`): proved multi-function MIR-to-Wasm32 lowerer (`compile_program`) for the closed freestanding scalar, `bool`, `()`/void, and direct-call/specialization subset.
+- `linear/` (`wasm_linear_types`, `wasm_linear_statics`, `wasm_linear_ops`): proved linear-memory Wasm32 foundation crates with an acyclic dependency graph (`wasm_linear_types` → independent parallel `wasm_linear_statics` and `wasm_linear_ops`, zero dependency on `wasm_lower`) covering frame-plan validation (`FramePlanValid`), two-pass static `data`-segment planning/encoding (`PlansOrdered`, `StaticsMatch`), and linear-memory ops, tag decoding, prologue/overflow helpers, scalar ops, and place addressing (`LowersScalarOp`, `LowersPlace`).
+- `lower/` (`wasm_lower`): proved multi-function MIR-to-Wasm32 lowerer (`compile_program`) for the closed freestanding scalar, `bool`, `()`/void, and direct-call/specialization subset (retained for live freestanding callers pending cutover to the unified linear lowerer).
 - `build/` (`wasm_build`): proved multi-unit Wasm32 specialization collector and `WasmIsBuiltFrom` theorem wrapper (`build_checked`).
 - `src/` (`wasm_backend`): full Wasm32 backend crate linking `wasm_binary` for LEB128 encoding; unproved CLI builds attempt `wasm_build::build_checked` first via shared `cli/rattle/src/proved/wasm.rt::try_build_proved`, falling through to the full linear-frame emitter only for explicit unsupported-subset outcomes.
+
+## Linear-Memory Refinement Semantics
+
+`compiler/backend/refinement/wasm/` establishes the modular `WasmProcessor` and `Lower/Linear*.antt` linear-memory refinement foundation:
+
+- **Host call-stack bound and panic-vs-overflow separation:** `Semantics.antt` attaches a finite host call-stack bound premise (`WRun.bounded_stack`) over all frame-list lengths in a complete `WRun`, leaving `WState` and `WStep` unchanged. Because `Executable.antt` and `Claim.antt` quantify over `WRun`, this finite host-stack premise applies across the `WRun` domain; `Bridge.antt` uses it to drain recursive `$overflow` helper calls mapped to `PC_OVERFLOW` (`w_overflowed`) distinctly from guest panics (`w_trapped`).
+- **Linear-memory `BridgeWorld`:** `Bridge.antt` maintains structural memory/stack well-formedness persistently across steps while establishing byte-level `InSync` agreement at synchronization boundaries (per shared `refinement/function/Simulation.antt`), using `Memory.initialize` for `Placed` initial memory/statics and `Storage.read_bytes` in `LinearMemory`.
+- **Current theorem boundary:** `Lower/LinearModule.antt` proves conditional whole-module linear-memory refinement on top of the `WasmProcessor` / `functions_compose` stack; end-to-end freestanding compiler cutover through `wasm_build` and `proved/wasm.rt` wires the remaining rvalue/body lowering crates on top of `linear/{types,statics,ops}`.
 
 ## Standalone Reproducible Self-Hosting Build Route
 

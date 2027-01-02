@@ -1,0 +1,123 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
+from Rattle.layout.specs.Interpreting use Learns, Owns, OwnsAll
+use Rattle.wasm_linear_statics.crate.given {𝓁} as goal
+from Rattle.wasm_linear_types.specs use StaticAddrModel, static_addr_lookup, static_addr_lookup_from
+from RattleDenotation.Context use concrete
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout as MirLayout, layout_of
+from RattleLanguage.Syntax use Static as MirStatic, StaticId
+from RattleLanguage.Types use Environment as MirEnv, instantiate
+from RattleLanguage.Value use Value
+from RattleLanguage.Wasm32 use wasm32
+from RattleMachine.Statics use position_of, value_of_constant
+from RattleWasmRefinement.Lower.LinearStatics use StaticByteOk, StaticPlan, static_addr_of, static_placement_for
+from native.List use get_elem?, get_or, length, take
+from std.List use List, [], ◌++◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub lookup_static_addr : goal.lookup_static_addr-given
+lookup_static_addr = record {
+  loop-entry = λ now.
+      (now.i + length now.entry-iterator ≡ length now.args.addrs.now)
+      × (static_addr_lookup_from now.i now.entry-iterator now.args.target
+         ≡ static_addr_lookup now.args.addrs.now now.args.target);
+}
+
+abbrev pub write_le_u64 : goal.write_le_u64-given
+write_le_u64 = record {
+  loop-i = λ now.
+      (now.i ≤ now.args.count)
+      × (length now.buf.old ≡ length now.args.buf.old)
+      × (now.val ≡ now.args.val / 256 ^ now.i)
+      × ((j : ℕ) → j < now.i
+          → get_or now.buf.old (now.args.off + j) 0 ≡ (now.args.val / 256 ^ j) % 256)
+      × ((x : ℕ) → (x < now.args.off) ⊎ (now.args.off + now.i ≤ x)
+          → get_or now.buf.old x 0 ≡ get_or now.args.buf.old x 0);
+}
+
+abbrev pub encode_constant : goal.encode_constant-given
+encode_constant = record {
+  loop-z = λ now. (now.z ≤ now.esz) × (length now.scratch ≡ now.z);
+}
+
+abbrev pub Pass1Entry : Meaning → StaticAddrModel
+    → Rattle.wasm_linear_statics.types.StaticMeta → MirStatic → Type 0
+Pass1Entry m a mt st =
+    (a.id ≡ st.id) × (a.addr ≡ mt.addr) × (a.size ≡ mt.size)
+    × (mt.id ≡ st.id) × (mt.writable ≡ st.writable)
+    × (0 < mt.align) × (mt.addr % mt.align ≡ 0)
+    × ((me : MirEnv) × (lay : MirLayout)
+        × (instantiate m.program (record { parameter_count = 0; terms = st.terms }) [] ≡ some me)
+        × Agrees m mt.env me
+        × (m.program.target ≡ wasm32 → concrete (record { declarations = m.program; environment = me }) st.type ≡ some (value_of m mt.ty))
+        × (layout_of m.program (value_of m mt.ty) ≡ some lay)
+        × (lay.size ≡ mt.size) × (lay.align ≡ mt.align))
+
+abbrev pub plan_statics : goal.plan_statics-given
+plan_statics = record {
+  loop-entry = λ now.
+      (length now.addrs ≡ length now.metas)
+      × (length now.addrs ≤ length now.args.statics.now)
+      × (take (length now.addrs) now.args.statics.now ++ now.entry-iterator ≡ now.args.statics.now)
+      × (131072 ≤ now.cursor)
+      × (now.cursor ≤ 65534 * 65536)
+      × ((k : ℕ) (mt : Rattle.wasm_linear_statics.types.StaticMeta)
+          → get_elem? now.metas k ≡ some mt
+          → OwnsAll now.types.old mt.env × Owns now.types.old mt.ty)
+      × Learns now.args.types.old now.types.old λ m.
+          ((k : ℕ) (a : StaticAddrModel)
+            (mt : Rattle.wasm_linear_statics.types.StaticMeta) (st : MirStatic)
+            → get_elem? now.addrs k ≡ some a
+            → get_elem? now.metas k ≡ some mt
+            → get_elem? now.args.statics.now k ≡ some st
+            → Pass1Entry m a mt st × (131072 ≤ mt.addr) × (mt.addr + mt.size ≤ now.cursor))
+          × ((k : ℕ) (m1 m2 : Rattle.wasm_linear_statics.types.StaticMeta)
+              → get_elem? now.metas k ≡ some m1
+              → get_elem? now.metas (suc k) ≡ some m2
+              → m1.addr + m1.size ≤ m2.addr)
+          × ((j k : ℕ) (a1 a2 : StaticAddrModel)
+              → j < k
+              → get_elem? now.addrs j ≡ some a1
+              → get_elem? now.addrs k ≡ some a2
+              → a1.id ≢ a2.id);
+  loop-i = λ now.
+      (now.i ≤ length now.args.statics.now)
+      × (length now.segs ≡ now.i)
+      × Learns now.types-initial.old now.types.old λ m.
+          (k : ℕ) (seg : Rattle.wasm_binary.types.DataSeg)
+          (mt : Rattle.wasm_linear_statics.types.StaticMeta) (st : MirStatic)
+          → k < now.i
+          → get_elem? now.segs k ≡ some seg
+          → get_elem? now.metas k ≡ some mt
+          → get_elem? now.args.statics.now k ≡ some st
+          → (seg.offset ≡ mt.addr) × (length seg.bytes ≡ mt.size)
+            × ((j : ℕ) → j < mt.size → get_or seg.bytes j 0 < 256)
+            × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+                (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout)
+                → program.declarations ≡ m.program
+                → Agrees m mt.env me
+                → layout_of m.program (value_of m mt.ty) ≡ some lay
+                → lay.size ≡ mt.size
+                → length plans ≡ length now.addrs
+                → ((sid : StaticId) (pos addr : ℕ)
+                    → static_addr_lookup now.addrs sid ≡ some (pos, addr)
+                    → (position_of sid program.statics ≡ some pos)
+                      × (static_addr_of plans sid ≡ addr)
+                      × (pos < length plans))
+                → (v : Value) × (enc : Bytes)
+                  × (value_of_constant program (static_placement_for tgt plans) st.id
+                       (record { declarations = program.declarations; environment = me }) st.initial
+                       ≡ some v)
+                  × (lay.encode 0 v ≡ some enc)
+                  × ((j : ℕ) → j < mt.size → StaticByteOk (length plans) (enc j) (get_or seg.bytes j 0)));
+  loop-z = λ now. (now.z ≤ now.sz) × (length now.bytes ≡ now.z);
+}

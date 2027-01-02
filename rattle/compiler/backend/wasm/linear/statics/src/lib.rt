@@ -1,0 +1,733 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Two-pass static memory planning and constant byte encoding for proved linear-memory Wasm32.
+
+#![never_panics]
+
+ghost { from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌ };
+ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, value_of };
+ghost { from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, Owns, OwnsAll };
+ghost { from Rattle.layout.specs.Shape use Matches, as_extent, types_in };
+ghost { from Rattle.mir.specs.Constants use constant_of, constants_of, element_of };
+ghost { from Rattle.mir.specs.Items use static_of };
+ghost { from Rattle.mir.specs.Meaning use ty_of };
+ghost { from Rattle.wasm_binary.specs use dataseg_of };
+ghost { from Rattle.wasm_linear_types.specs use StaticAddrModel, static_addr_lookup };
+ghost { from RattleDenotation.Context use Context };
+ghost { from RattleDenotation.Program use Program };
+ghost { from RattleLanguage.Bytes use Bytes };
+ghost { from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of, shape_of };
+ghost {
+    from RattleLanguage.Layout.Shapes use
+        Field as MirField, Shape as MirShape, aggregate_layout, array_shape, elements as shape_elements,
+        encode_fields
+};
+ghost { from RattleLanguage.Options use repeat };
+ghost { from RattleLanguage.Syntax use Static as MirStatic, StaticId, scalar_constant, static_constant };
+ghost { from RattleLanguage.Types use Environment as MirEnv, array_of, variants_of };
+ghost { from RattleLanguage.Value use Value, Values, to_values };
+ghost { from RattleLanguage.Wasm32 use wasm32 };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleMachine.Statics use position_of, value_of_constant, values_of_constants };
+ghost { from RattleWasmModel.Semantics use W32 };
+ghost { from RattleWasmModel.Validate use PAGE_SIZE };
+ghost {
+    from RattleWasmRefinement.Lower.LinearStatics use
+        PlansOrdered, StaticByteOk, StaticPlan, StaticsMatch, static_addr_of, static_placement_for,
+        static_segs
+};
+ghost { from native.List use drop, get_elem?, get_or, length };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+use base::ItemId;
+use layout::{Concrete, Environment, Layout, Types, View};
+use mir::{Constant, Constants, Generics, IntTy, Repeated, Ty};
+use wasm_binary::DataSeg;
+
+use wasm_linear_types::{LinearError, StaticAddr, StaticEntry, align_up_u32, plain_agg_shape};
+
+const STATIC_BASE: u32 = 131_072;
+const MAX_STATIC_PAGES: u32 = 65_534;
+const MAX_CONST_DEPTH: u32 = 64;
+
+#[derive(Drop)]
+pub struct PlannedStatics {
+    pub addrs: Vec<StaticAddr>,
+    pub segs: Vec<DataSeg>,
+    pub min_pages: u32,
+}
+
+#[derive(Drop)]
+struct StaticMeta {
+    id: ItemId,
+    env: Environment,
+    ty: Concrete,
+    lay: Layout,
+    addr: u32,
+    size: u32,
+    align: u32,
+    writable: bool,
+}
+
+pub fn lookup_static_addr(addrs: &[StaticAddr], target: ItemId) -> Option<(usize, u32)>
+    ensures { result ≡ static_addr_lookup addrs.now target }
+{
+    let mut i: usize = 0;
+    for entry in addrs {
+        if entry.id.to_bits() == target.to_bits() {
+            return Some((i, entry.addr));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn write_le_u64(buf: &mut [u8], off: usize, count: usize, mut val: u64) -> Result<(), LinearError>
+    ensures {
+        IfOk result λ _.
+            (length buf.new ≡ length buf.old)
+            × (off + count ≤ length buf.old)
+            × ((i : ℕ) → i < count → get_or buf.new (off + i) 0 ≡ (val / 256 ^ i) % 256)
+            × ((x : ℕ) → (x < off) ⊎ (off + count ≤ x) → get_or buf.new x 0 ≡ get_or buf.old x 0)
+    }
+{
+    let Some(end) = off.checked_add(count) else {
+        return Err(LinearError::UnsupportedStatic);
+    };
+    if end > buf.len() {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    let mut i: usize = 0;
+    while i < count {
+        buf[off + i] = (val % 256) as u8;
+        val >>= 8;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn encode_scalar(
+    types: &Types<'_>,
+    env: &Environment,
+    raw_ty: Ty,
+    bits: u128,
+    expected_ty: Concrete,
+    buf: &mut [u8],
+    off: usize,
+    size: usize,
+) -> Result<(), LinearError>
+    requires {
+        Owns types.now expected_ty
+        × OwnsAll types.now env.now
+        × (off + size ≤ length buf.old)
+    }
+    ensures {
+        IfOk result λ _.
+            (length buf.new ≡ length buf.old)
+            × ((x : ℕ) → (x < off) ⊎ (off + size ≤ x) → get_or buf.new x 0 ≡ get_or buf.old x 0)
+            × ((m : Meaning) (program : Program) (tgt : program.declarations.target ≡ wasm32)
+                (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (inside : StaticId)
+                → IsMeaningOf m types.now
+                → program.declarations ≡ m.program
+                → Agrees m env.now me
+                → layout_of m.program (value_of m expected_ty) ≡ some lay
+                → lay.size ≡ size
+                → (v : Value) × (enc : Bytes)
+                  × (value_of_constant program (static_placement_for tgt plans) inside
+                       (record { declarations = program.declarations; environment = me })
+                       (scalar_constant (ty_of raw_ty) bits) ≡ some v)
+                  × (lay.encode 0 v ≡ some enc)
+                  × ((i : ℕ) → i < size → StaticByteOk (length plans) (enc i) (get_or buf.new (off + i) 0)))
+    }
+{
+    let Ok(cty) = env.resolve_wasm32(raw_ty) else {
+        return Err(LinearError::UnsupportedStatic);
+    };
+    if cty != expected_ty {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    match types.view(cty) {
+        View::Scalar(Ty::Unit) => {
+            if bits != 0 || size != 0 {
+                return Err(LinearError::UnsupportedStatic);
+            }
+            Ok(())
+        }
+        View::Scalar(Ty::Bool) => {
+            if bits >= 2 || size != 1 {
+                return Err(LinearError::UnsupportedStatic);
+            }
+            write_le_u64(buf, off, 1, bits as u64)
+        }
+        View::Scalar(Ty::RawPointer) => {
+            if bits >= 0x1_0000_0000 || size != 4 {
+                return Err(LinearError::UnsupportedStatic);
+            }
+            write_le_u64(buf, off, 4, bits as u64)
+        }
+        View::Scalar(Ty::Int(it)) => {
+            let (sz, max_bits): (usize, u128) = match it {
+                IntTy::U8 | IntTy::I8 => (1, 0xff),
+                IntTy::U16 | IntTy::I16 => (2, 0xffff),
+                IntTy::U32 | IntTy::I32 => (4, 0xffff_ffff),
+                IntTy::U64 | IntTy::I64 => (8, u64::MAX as u128),
+                _ => return Err(LinearError::UnsupportedStatic),
+            };
+            if bits > max_bits || size != sz {
+                return Err(LinearError::UnsupportedStatic);
+            }
+            write_le_u64(buf, off, sz, bits as u64)
+        }
+        _ => Err(LinearError::UnsupportedStatic),
+    }
+}
+
+fn encode_static_ptr(
+    types: &Types<'_>,
+    addrs: &[StaticAddr],
+    target_id: ItemId,
+    delta: u64,
+    expected_ty: Concrete,
+    buf: &mut [u8],
+    off: usize,
+    size: usize,
+) -> Result<(), LinearError>
+    requires {
+        Owns types.now expected_ty
+        × (off + size ≤ length buf.old)
+    }
+    ensures {
+        IfOk result λ _.
+            (length buf.new ≡ length buf.old)
+            × ((x : ℕ) → (x < off) ⊎ (off + size ≤ x) → get_or buf.new x 0 ≡ get_or buf.old x 0)
+            × ((m : Meaning) (program : Program) (tgt : program.declarations.target ≡ wasm32)
+                (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (inside : StaticId)
+                → IsMeaningOf m types.now
+                → program.declarations ≡ m.program
+                → layout_of m.program (value_of m expected_ty) ≡ some lay
+                → lay.size ≡ size
+                → length plans ≡ length addrs.now
+                → ((sid : StaticId) (pos addr : ℕ)
+                    → static_addr_lookup addrs.now sid ≡ Some (pos, addr)
+                    → (position_of sid program.statics ≡ some pos)
+                      × (static_addr_of plans sid ≡ addr)
+                      × (pos < length plans))
+                → (v : Value) × (enc : Bytes)
+                  × (value_of_constant program (static_placement_for tgt plans) inside
+                       (record { declarations = program.declarations; environment = me })
+                       (static_constant target_id delta) ≡ some v)
+                  × (lay.encode 0 v ≡ some enc)
+                  × ((i : ℕ) → i < size → StaticByteOk (length plans) (enc i) (get_or buf.new (off + i) 0)))
+    }
+{
+    if size != 4 {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    let is_non_null = match types.view(expected_ty) {
+        View::Scalar(Ty::RawPointer) => false,
+        View::Scalar(Ty::NonNull) => true,
+        _ => return Err(LinearError::UnsupportedStatic),
+    };
+    let Some((_, base_addr)) = lookup_static_addr(addrs, target_id) else {
+        return Err(LinearError::UnsupportedStatic);
+    };
+    if delta >= 0x1_0000_0000 {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    let Some(addr) = base_addr.checked_add(delta as u32) else {
+        return Err(LinearError::UnsupportedStatic);
+    };
+    if is_non_null && addr == 0 {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    write_le_u64(buf, off, 4, addr as u64)
+}
+
+fn encode_agg_fields<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    addrs: &[StaticAddr],
+    cty: Concrete,
+    variant: u32,
+    idx: u64,
+    fcount: u64,
+    mut fields: Constants<'_>,
+    buf: &mut [u8],
+    off: usize,
+    size: usize,
+    fuel: u32,
+) -> Result<(), LinearError>
+    requires {
+        Owns types.old cty
+        × OwnsAll types.old env.now
+        × (off + size ≤ length buf.old)
+    }
+    ensures {
+        IfOk result λ _.
+            Learns types.old types.new λ m.
+                (length buf.new ≡ length buf.old)
+                × ((x : ℕ) → (x < off) ⊎ (off + size ≤ x)
+                    → get_or buf.new x 0 ≡ get_or buf.old x 0)
+                × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+                    (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (sh : MirShape)
+                    (all_fs : List MirField) (inside : StaticId)
+                    → program.declarations ≡ m.program
+                    → Agrees m env.now me
+                    → layout_of m.program (value_of m cty) ≡ some lay
+                    → shape_of m.program (value_of m cty) ≡ some sh
+                    → sh.size ≡ size
+                    → get_elem? sh.variants variant ≡ some all_fs
+                    → length all_fs ≡ fcount
+                    → idx ≤ fcount
+                    → length plans ≡ length addrs.now
+                    → ((sid : StaticId) (pos addr : ℕ)
+                        → static_addr_lookup addrs.now sid ≡ Some (pos, addr)
+                        → (position_of sid program.statics ≡ some pos)
+                          × (static_addr_of plans sid ≡ addr)
+                          × (pos < length plans))
+                    → (vs : Values) × (enc : Bytes)
+                      × (values_of_constants program (static_placement_for tgt plans) inside
+                           (record { declarations = program.declarations; environment = me })
+                           (constants_of fields) ≡ some vs)
+                      × (encode_fields 0 (drop idx all_fs) vs ≡ some enc)
+                      × ((i : ℕ) → i < size → StaticByteOk (length plans) (enc i) (get_or buf.new (off + i) 0)))
+    }
+{
+    let Some(fc) = fields.next() else {
+        if idx == fcount {
+            return Ok(());
+        }
+        return Err(LinearError::UnsupportedStatic);
+    };
+    if idx >= fcount || fuel == 0 {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    let (foff, fty) = {
+        let Some(shape) = plain_agg_shape(types, cty) else {
+            return Err(LinearError::UnsupportedStatic);
+        };
+        let Some(pair) = shape.field(variant, idx) else {
+            return Err(LinearError::UnsupportedStatic);
+        };
+        pair
+    };
+    if !types.owns(fty) {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    let Ok(flay) = types.layout(fty) else {
+        return Err(LinearError::UnsupportedStatic);
+    };
+    let fsz = flay.size();
+    let Some(fend) = foff.checked_add(fsz) else {
+        return Err(LinearError::UnsupportedStatic);
+    };
+    if fend > size as u64 {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    let Some(abs_off) = off.checked_add(foff as usize) else {
+        return Err(LinearError::UnsupportedStatic);
+    };
+    // Recurse on tail first so overwriting `[abs_off, abs_off + fsz)` matches `encode_fields` directly.
+    encode_agg_fields(
+        types,
+        env,
+        addrs,
+        cty,
+        variant,
+        idx + 1,
+        fcount,
+        fields,
+        buf,
+        off,
+        size,
+        fuel - 1,
+    )?;
+    encode_constant(types, env, addrs, fc, fty, buf, abs_off, fsz as usize, fuel - 1)
+}
+
+fn encode_repeat_go<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    addrs: &[StaticAddr],
+    elem: Repeated<'_>,
+    elem_ty: Concrete,
+    esz: usize,
+    buf: &mut [u8],
+    off: usize,
+    start_off: usize,
+    rem: u64,
+    total_size: usize,
+    fuel: u32,
+) -> Result<(), LinearError>
+    requires {
+        Owns types.old elem_ty
+        × OwnsAll types.old env.now
+        × (0 < rem)
+        × (off + total_size ≤ length buf.old)
+        × (start_off + rem * esz ≤ total_size)
+    }
+    ensures {
+        IfOk result λ _.
+            Learns types.old types.new λ m.
+                (length buf.new ≡ length buf.old)
+                × ((x : ℕ) → (x < off) ⊎ (off + total_size ≤ x)
+                    → get_or buf.new x 0 ≡ get_or buf.old x 0)
+                × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+                    (plans : List StaticPlan) (me : MirEnv) (elay : MirLayout)
+                    (inside : StaticId)
+                    → program.declarations ≡ m.program
+                    → Agrees m env.now me
+                    → layout_of m.program (value_of m elem_ty) ≡ some elay
+                    → elay.size ≡ esz
+                    → length plans ≡ length addrs.now
+                    → ((sid : StaticId) (pos addr : ℕ)
+                        → static_addr_lookup addrs.now sid ≡ Some (pos, addr)
+                        → (position_of sid program.statics ≡ some pos)
+                          × (static_addr_of plans sid ≡ addr)
+                          × (pos < length plans))
+                    → (ev : Value) × (enc : Bytes)
+                      × (value_of_constant program (static_placement_for tgt plans) inside
+                           (record { declarations = program.declarations; environment = me })
+                           (element_of elem) ≡ some ev)
+                      × (encode_fields 0 (shape_elements elay start_off rem) (to_values (repeat rem ev)) ≡ some enc)
+                      × ((i : ℕ) → i < total_size → StaticByteOk (length plans) (enc i) (get_or buf.new (off + i) 0)))
+    }
+{
+    if fuel == 0 {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    let Some(abs_off) = off.checked_add(start_off) else {
+        return Err(LinearError::UnsupportedStatic);
+    };
+    if rem == 1 {
+        return encode_constant(types, env, addrs, elem.get(), elem_ty, buf, abs_off, esz, fuel - 1);
+    }
+    let Some(next_start) = start_off.checked_add(esz) else {
+        return Err(LinearError::UnsupportedStatic);
+    };
+    encode_repeat_go(
+        types,
+        env,
+        addrs,
+        elem.copy(),
+        elem_ty,
+        esz,
+        buf,
+        off,
+        next_start,
+        rem - 1,
+        total_size,
+        fuel,
+    )?;
+    encode_constant(types, env, addrs, elem.get(), elem_ty, buf, abs_off, esz, fuel - 1)
+}
+
+fn encode_constant<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    addrs: &[StaticAddr],
+    c: Constant<'_>,
+    expected_ty: Concrete,
+    buf: &mut [u8],
+    off: usize,
+    size: usize,
+    fuel: u32,
+) -> Result<(), LinearError>
+    requires {
+        Owns types.old expected_ty
+        × OwnsAll types.old env.now
+        × (off + size ≤ length buf.old)
+    }
+    ensures {
+        IfOk result λ _.
+            Learns types.old types.new λ m.
+                (length buf.new ≡ length buf.old)
+                × ((x : ℕ) → (x < off) ⊎ (off + size ≤ x)
+                    → get_or buf.new x 0 ≡ get_or buf.old x 0)
+                × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+                    (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout)
+                    (inside : StaticId)
+                    → program.declarations ≡ m.program
+                    → Agrees m env.now me
+                    → layout_of m.program (value_of m expected_ty) ≡ some lay
+                    → lay.size ≡ size
+                    → length plans ≡ length addrs.now
+                    → ((sid : StaticId) (pos addr : ℕ)
+                        → static_addr_lookup addrs.now sid ≡ Some (pos, addr)
+                        → (position_of sid program.statics ≡ some pos)
+                          × (static_addr_of plans sid ≡ addr)
+                          × (pos < length plans))
+                    → (v : Value) × (enc : Bytes)
+                      × (value_of_constant program (static_placement_for tgt plans) inside
+                           (record { declarations = program.declarations; environment = me })
+                           (constant_of c) ≡ some v)
+                      × (lay.encode 0 v ≡ some enc)
+                      × ((i : ℕ) → i < size → StaticByteOk (length plans) (enc i) (get_or buf.new (off + i) 0)))
+    }
+{
+    if fuel == 0 {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    match c {
+        Constant::Scalar(raw_ty, bits) => {
+            encode_scalar(types, env, raw_ty, bits, expected_ty, buf, off, size)
+        }
+        Constant::Static(target_id, delta) => {
+            encode_static_ptr(types, addrs, target_id, delta, expected_ty, buf, off, size)
+        }
+        Constant::Aggregate(raw_ty, variant, fields) => {
+            let Ok(cty) = env.resolve_wasm32(raw_ty) else {
+                return Err(LinearError::UnsupportedStatic);
+            };
+            if cty != expected_ty {
+                return Err(LinearError::UnsupportedStatic);
+            }
+            let Ok(agg_lay) = types.layout(cty) else {
+                return Err(LinearError::UnsupportedStatic);
+            };
+            if agg_lay.size() != size as u64 {
+                return Err(LinearError::UnsupportedStatic);
+            }
+            let (fcount, tag_opt, untagged, tag_off, tag_sz) = {
+                let Some(shape) = plain_agg_shape(types, cty) else {
+                    return Err(LinearError::UnsupportedStatic);
+                };
+                let Some(fcount) = shape.field_count(variant) else {
+                    return Err(LinearError::UnsupportedStatic);
+                };
+                let tag = shape.tag();
+                (
+                    fcount,
+                    shape.tag_of_variant(variant),
+                    shape.untagged(),
+                    tag.offset(),
+                    tag.size(),
+                )
+            };
+            encode_agg_fields(
+                types, env, addrs, cty, variant, 0, fcount, fields, buf, off, size, fuel,
+            )?;
+            match tag_opt {
+                Some(tag_val) => {
+                    let Some(tend) = tag_off.checked_add(tag_sz) else {
+                        return Err(LinearError::UnsupportedStatic);
+                    };
+                    if tend > size as u64 || tag_sz > 8 {
+                        return Err(LinearError::UnsupportedStatic);
+                    }
+                    let Some(abs_tag_off) = off.checked_add(tag_off as usize) else {
+                        return Err(LinearError::UnsupportedStatic);
+                    };
+                    write_le_u64(buf, abs_tag_off, tag_sz as usize, tag_val)?;
+                }
+                None => {
+                    if untagged != Some(variant) {
+                        return Err(LinearError::UnsupportedStatic);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Constant::Repeat(raw_ty, count, elem) => {
+            let Ok(cty) = env.resolve_wasm32(raw_ty) else {
+                return Err(LinearError::UnsupportedStatic);
+            };
+            if cty != expected_ty {
+                return Err(LinearError::UnsupportedStatic);
+            }
+            let Ok(arr_lay) = types.layout(cty) else {
+                return Err(LinearError::UnsupportedStatic);
+            };
+            if arr_lay.size() != size as u64 {
+                return Err(LinearError::UnsupportedStatic);
+            }
+            let View::Array(elem_ty, arr_len) = types.view(cty) else {
+                return Err(LinearError::UnsupportedStatic);
+            };
+            if arr_len != count || !types.owns(elem_ty) || plain_agg_shape(types, cty).is_none() {
+                return Err(LinearError::UnsupportedStatic);
+            }
+            let Ok(elay) = types.layout(elem_ty) else {
+                return Err(LinearError::UnsupportedStatic);
+            };
+            let esz = elay.size();
+            let Some(total) = count.checked_mul(esz) else {
+                return Err(LinearError::UnsupportedStatic);
+            };
+            if total != size as u64 {
+                return Err(LinearError::UnsupportedStatic);
+            }
+            if count == 0 {
+                if esz > 0x7fff_0000 {
+                    return Err(LinearError::UnsupportedStatic);
+                }
+                // Verify element constant is valid even when count == 0 (for `value_of_constant`).
+                let mut scratch: Vec<u8> = Vec::new();
+                let mut z: usize = 0;
+                while z < esz as usize {
+                    scratch.push(0);
+                    z += 1;
+                }
+                encode_constant(
+                    types,
+                    env,
+                    addrs,
+                    elem.get(),
+                    elem_ty,
+                    scratch.as_mut_slice(),
+                    0,
+                    esz as usize,
+                    fuel - 1,
+                )?;
+                return Ok(());
+            }
+            encode_repeat_go(
+                types,
+                env,
+                addrs,
+                elem,
+                elem_ty,
+                esz as usize,
+                buf,
+                off,
+                0,
+                count,
+                size,
+                fuel,
+            )
+        }
+        _ => Err(LinearError::UnsupportedStatic),
+    }
+}
+
+/// Plans all static addresses (Pass 1) and encodes all static initializers (Pass 2).
+pub fn plan_statics<'a>(
+    types: &mut Types<'a>,
+    statics: &[StaticEntry<'a>],
+) -> Result<PlannedStatics, LinearError>
+    ensures {
+        IfOk result λ ps.
+            Learns types.old types.new λ m.
+                (2 ≤ ps.min_pages) × (ps.min_pages ≤ 65534)
+                × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+                    → program.declarations ≡ m.program
+                    → program.statics ≡ statics.now
+                    → (plans : List StaticPlan)
+                      × PlansOrdered 131072 (ps.min_pages * PAGE_SIZE) plans
+                      × StaticsMatch program tgt plans plans program.statics
+                      × (map dataseg_of ps.segs ≡ static_segs plans)
+                      × ((sid : StaticId) (pos addr : ℕ)
+                          → static_addr_lookup ps.addrs sid ≡ Some (pos, addr)
+                          → static_addr_of plans sid ≡ addr)
+                      × ((sid : StaticId) → static_addr_of plans sid < W32))
+    }
+{
+    let mut addrs: Vec<StaticAddr> = Vec::new();
+    let mut metas: Vec<StaticMeta> = Vec::new();
+    let mut cursor: u32 = STATIC_BASE;
+
+    for entry in statics {
+        let st = entry.get();
+        if lookup_static_addr(addrs.as_slice(), st.id).is_some() {
+            return Err(LinearError::UnsupportedStatic);
+        }
+        let g = Generics {
+            parameter_count: 0,
+            terms: st.terms,
+        };
+        let Ok(env) = types.instantiate(&g, &[]) else {
+            return Err(LinearError::UnsupportedStatic);
+        };
+        let Ok(ty) = env.resolve_wasm32(st.ty) else {
+            return Err(LinearError::UnsupportedStatic);
+        };
+        if !types.owns(ty) {
+            return Err(LinearError::UnsupportedStatic);
+        }
+        let Ok(lay) = types.layout(ty) else {
+            return Err(LinearError::UnsupportedStatic);
+        };
+        let al = lay.align();
+        let sz = lay.size();
+        if al == 0 || al > 65_536 || sz > 0x7fff_0000 {
+            return Err(LinearError::UnsupportedStatic);
+        }
+        let Some(addr) = align_up_u32(cursor, al as u32) else {
+            return Err(LinearError::UnsupportedStatic);
+        };
+        let Some(next_cursor) = addr.checked_add(sz as u32) else {
+            return Err(LinearError::UnsupportedStatic);
+        };
+        if next_cursor > MAX_STATIC_PAGES * 65_536 {
+            return Err(LinearError::UnsupportedStatic);
+        }
+        addrs.push(StaticAddr {
+            id: st.id,
+            addr,
+            size: sz as u32,
+        });
+        metas.push(StaticMeta {
+            id: st.id,
+            env,
+            ty,
+            lay,
+            addr,
+            size: sz as u32,
+            align: al as u32,
+            writable: st.writable,
+        });
+        cursor = next_cursor;
+    }
+
+    let Some(aligned_end) = align_up_u32(cursor, 65_536) else {
+        return Err(LinearError::UnsupportedStatic);
+    };
+    let raw_pages = aligned_end / 65_536;
+    let min_pages = if raw_pages < 2 { 2 } else { raw_pages };
+    if min_pages > MAX_STATIC_PAGES {
+        return Err(LinearError::UnsupportedStatic);
+    }
+
+    let mut segs: Vec<DataSeg> = Vec::new();
+    let mut i: usize = 0;
+    while i < statics.len() {
+        let Some(entry) = statics.get(i) else {
+            return Err(LinearError::UnsupportedStatic);
+        };
+        let Some(meta) = metas.get(i) else {
+            return Err(LinearError::UnsupportedStatic);
+        };
+        let st = entry.get();
+        let sz = meta.size as usize;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut z: usize = 0;
+        while z < sz {
+            bytes.push(0);
+            z += 1;
+        }
+        encode_constant(
+            types,
+            &meta.env,
+            addrs.as_slice(),
+            st.initial,
+            meta.ty,
+            bytes.as_mut_slice(),
+            0,
+            sz,
+            MAX_CONST_DEPTH,
+        )?;
+        segs.push(DataSeg {
+            offset: meta.addr,
+            bytes,
+        });
+        i += 1;
+    }
+
+    Ok(PlannedStatics {
+        addrs,
+        segs,
+        min_pages,
+    })
+}

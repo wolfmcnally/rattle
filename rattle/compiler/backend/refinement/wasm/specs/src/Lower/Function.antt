@@ -160,7 +160,7 @@ mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} {specs : 
   abi = baseline_abi specs
 
   abbrev proc : Processor
-  proc = wasm_processor m_wasm abi
+  proc = wasm_processor m_wasm abi none
 
   abbrev setting : Setting
   setting = wasm_setting program specs

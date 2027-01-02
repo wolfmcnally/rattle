@@ -102,6 +102,8 @@ step_pure_instr _ w_i32_gt_u (vi32 b ∷ vi32 a ∷ stk) =
     some (vi32 (cond (ltb (b % W32) (a % W32)) 1 0) ∷ stk)
 step_pure_instr _ w_i32_ge_u (vi32 b ∷ vi32 a ∷ stk) =
     some (vi32 (cond (leb (b % W32) (a % W32)) 1 0) ∷ stk)
+step_pure_instr _ w_select (vi32 c ∷ v2 ∷ v1 ∷ stk) =
+    some (cond (eqb (c % W32) 0) v2 v1 ∷ stk)
 step_pure_instr _ _ _ = none
 
 abbrev pub run_pure : List WVal → Instrs → List WVal → Option (List WVal)
@@ -154,7 +156,7 @@ pure_no_mem_footprint _ (w_br_if _) _ _ bad = absurd (cc only bad)
 pure_no_mem_footprint _ w_return _ _ bad = absurd (cc only bad)
 pure_no_mem_footprint _ (w_call _) _ _ bad = absurd (cc only bad)
 pure_no_mem_footprint _ w_drop _ _ bad = absurd (cc only bad)
-pure_no_mem_footprint _ w_select _ _ bad = absurd (cc only bad)
+pure_no_mem_footprint _ w_select _ _ _ = (refl, refl)
 pure_no_mem_footprint _ (w_local_set _) _ _ bad = absurd (cc only bad)
 pure_no_mem_footprint _ (w_local_tee _) _ _ bad = absurd (cc only bad)
 pure_no_mem_footprint _ (w_i32_load _ _) _ _ bad = absurd (cc only bad)
@@ -305,7 +307,11 @@ pure_step_exists {ins = w_br_if _} _ _ _ bad = absurd (cc only bad)
 pure_step_exists {ins = w_return} _ _ _ bad = absurd (cc only bad)
 pure_step_exists {ins = w_call _} _ _ _ bad = absurd (cc only bad)
 pure_step_exists {ins = w_drop} _ _ _ bad = absurd (cc only bad)
-pure_step_exists {ins = w_select} _ _ _ bad = absurd (cc only bad)
+pure_step_exists {m} {st} {fr} {ins = w_select} {stk'} sr frs fcode ok =
+    elim fr.stack as (λ s. fr.stack ≡ s → step_pure_instr fr.locals w_select s ≡ some stk' → (w' : WState closed_host) × WStep m closed_host st w') [
+      vi32 _ ∷ _ ∷ _ ∷ _ ↦ λ eq_s _. (_, step_select sr frs fcode eq_s)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] refl ok
 pure_step_exists {ins = w_local_set _} _ _ _ bad = absurd (cc only bad)
 pure_step_exists {ins = w_local_tee _} _ _ _ bad = absurd (cc only bad)
 pure_step_exists {ins = w_i32_load _ _} _ _ _ bad = absurd (cc only bad)
@@ -436,7 +442,7 @@ pure_step_det {st} {fr} {rest} {ins} {code'} {stk'} frs code ok (step_i32_binop 
     binop_agrees w_return _ _ _ _ o _ = absurd (cc only o)
     binop_agrees (w_call _) _ _ _ _ o _ = absurd (cc only o)
     binop_agrees w_drop _ _ _ _ o _ = absurd (cc only o)
-    binop_agrees w_select _ _ _ _ o _ = absurd (cc only o)
+    binop_agrees w_select _ _ _ _ _ e = absurd (cc only e)
     binop_agrees (w_local_get _) _ _ _ _ _ e = absurd (cc only e)
     binop_agrees (w_local_set _) _ _ _ _ o _ = absurd (cc only o)
     binop_agrees (w_local_tee _) _ _ _ _ o _ = absurd (cc only o)
@@ -548,8 +554,17 @@ pure_step_det {fr} frs code ok (step_numeric_trap _ f2 c2 _) =
     absurd (grind_qf only (frs, f2, code, c2, ok))
 pure_step_det {fr} frs code ok (step_drop _ f2 c2 _) =
     absurd (grind_qf only (frs, f2, code, c2, ok))
-pure_step_det {fr} frs code ok (step_select _ f2 c2 _) =
-    absurd (grind_qf only (frs, f2, code, c2, ok))
+pure_step_det {st} {fr} {rest} {ins} {code'} {stk'} frs code ok (step_select {fr = f0} {rest = r0} {c} {v2} {v1} {stk = s0} {code' = c0} _ f2 c2 s2) =
+    let f_eq : f0 ≡ fr = grind_qf only (frs, f2) in
+    let r_eq : r0 ≡ rest = grind_qf only (frs, f2) in
+    let c_eq : fr.code ≡ icons w_select c0 = subst (λ x. x.code ≡ icons w_select c0) f_eq c2 in
+    let s_eq : fr.stack ≡ vi32 c ∷ v2 ∷ v1 ∷ s0 = subst (λ x. x.stack ≡ vi32 c ∷ v2 ∷ v1 ∷ s0) f_eq s2 in
+    let ins_eq : ins ≡ w_select = grind_qf only (code, c_eq) in
+    let tail_eq : c0 ≡ code' = grind_qf only (code, c_eq) in
+    let ok1 = subst (λ i. step_pure_instr fr.locals i fr.stack ≡ some stk') ins_eq ok in
+    let ok2 = subst (λ s. step_pure_instr fr.locals w_select s ≡ some stk') s_eq ok1 in
+    let stk_eq : stk' ≡ cond (eqb (c % W32) 0) v2 v1 ∷ s0 = grind_qf only ok2 in
+    grind_qf only (f_eq, r_eq, tail_eq, stk_eq)
 pure_step_det {fr} frs code ok (step_local_set _ f2 c2 _ _) =
     absurd (grind_qf only (frs, f2, code, c2, ok))
 pure_step_det {fr} frs code ok (step_local_tee _ f2 c2 _ _) =

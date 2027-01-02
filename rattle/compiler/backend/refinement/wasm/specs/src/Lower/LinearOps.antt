@@ -1,0 +1,954 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Linear-memory scalar/aggregate value-to-memory bridge lemmas, pure tag decoding
+-- (`tag_decode_instrs`), constant-byte tag writing (`store_const_le`), and scalar
+-- unary/binary/cast evaluation lemmas over `LinearValRel`.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Processor use Encoding
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes, number_bytes, read_number
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Shapes use index_of_tag, is_number, tags_differ
+from RattleLanguage.Operators use binary_value, cast_value, truncated_value, unary_value
+from RattleLanguage.Options use any
+from RattleLanguage.Proofs.Value use from_bits-to_bits, to_bits-lt
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Mode, Ty, UnaryOp, i32, i8, strict, u32, u8, wrapping
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use
+    Byte, Pointer, Provenance, Value, bool, byte, fits, from_bits, int, no_provenance, ptr,
+    to_bits, uninit, unit
+from RattleLanguage.Wasm32 use wasm32
+from RattleMemory.Memory use Memory
+from RattleWasmModel.Semantics use W32, WMem, WVal, i32_sub_u, read_le, sign_extend, vi32, write_le
+from RattleWasmModel.Syntax use
+    Instr, Instrs, icons, inil, w_i32_add, w_i32_and, w_i32_const, w_i32_eq, w_i32_eqz,
+    w_i32_ge_u, w_i32_gt_u, w_i32_le_u, w_i32_lt_u, w_i32_mul, w_i32_ne, w_i32_or, w_i32_shl,
+    w_i32_shr_u, w_i32_store8, w_i32_sub, w_i32_xor, w_local_get
+from RattleWasmRefinement.Abi use Holds, LinearValRel
+from RattleWasmRefinement.Lower.Codegen use bool_binop_instr, mask_u8, u32_binop_instr, u8_binop_instr
+from RattleWasmRefinement.Lower.Eval use
+    bit_and_255, bool_binop_ok, bool_w_not, gives_in_not_nan, not_any_nan_bool, not_any_nan_u32,
+    not_any_nan_u8, u32_binop_ok, u8_binop_ok, u8_binop_tail
+from RattleWasmRefinement.Lower.LinearMemory use write_le_4_bytes
+from RattleWasmRefinement.Lower.Types use iappend, iappend_assoc, iappend_nil
+from RattleWasmRefinement.Lower.Values use ValRel, run_pure, run_pure_append, step_pure_instr
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- 1. Pure little-endian 4-byte arithmetic helpers
+-- =============================================================================
+
+pub read_le_4_eq : (m : WMem) (a : ℕ)
+    → read_le m a 4
+      ≡ m.bytes a % 256
+        + 256 * (m.bytes (a + 1) % 256
+          + 256 * (m.bytes (a + 2) % 256
+            + 256 * (m.bytes (a + 3) % 256 + 256 * 0)))
+read_le_4_eq m a =
+    let eq2 : a + 1 + 1 ≡ a + 2 = omega in
+    let eq3 : a + 2 + 1 ≡ a + 3 = omega in
+    rw (eq2, eq3) refl
+
+pub reconstruct_u32 : (n : ℕ) → n < W32
+    → n % 256 + 256 * ((n / 256) % 256 + 256 * ((n / 65536) % 256 + 256 * ((n / 16777216) % 256 + 256 * 0))) ≡ n
+reconstruct_u32 n n_lt = omega n_lt
+
+pub number_bytes_4 : (n : ℕ) (p : Provenance) (i : ℕ) → i < 4
+    → ((i ≡ 0) × (number_bytes little_endian 4 n p i ≡ byte (n % 256) p))
+      ⊎ ((i ≡ 1) × (number_bytes little_endian 4 n p i ≡ byte ((n / 256) % 256) p))
+      ⊎ ((i ≡ 2) × (number_bytes little_endian 4 n p i ≡ byte ((n / 65536) % 256) p))
+      ⊎ ((i ≡ 3) × (number_bytes little_endian 4 n p i ≡ byte ((n / 16777216) % 256) p))
+number_bytes_4 n p zero _ = inl (refl, refl)
+number_bytes_4 n p (suc zero) _ = inr (inl (refl, refl))
+number_bytes_4 n p (suc (suc zero)) _ = inr (inr (inl (refl, ap (λ x. byte x p) omega)))
+number_bytes_4 n p (suc (suc (suc zero))) _ = inr (inr (inr (refl, ap (λ x. byte x p) omega)))
+number_bytes_4 _ _ (suc (suc (suc (suc _)))) ilt = absurd (omega ilt)
+
+-- =============================================================================
+-- 2. Scalar `LinearValRel` ↔ `Holds` bridge (1-byte & 4-byte wasm32 scalars)
+-- =============================================================================
+
+pub holds_of_bool_byte : {decls : Declarations} {mem : Memory} {bytes : ℕ → ℕ} {addr : ℕ}
+    → decls.target ≡ wasm32
+    → (b : Bool)
+    → bytes addr ≡ cond b 1 0
+    → Holds decls (Encodes (λ _. Unit {0}) mem) (scalar Ty.bool) (bool b) bytes addr
+holds_of_bool_byte {decls} {mem} {bytes} {addr} tgt b at0 =
+    let lay : Layout = RattleLanguage.Layout.Scalars.bool_layout wasm32 in
+    let hl : layout_of decls (scalar Ty.bool) ≡ some lay =
+      subst (λ t. RattleLanguage.Layout.Scalars.scalar_layout t Ty.bool ≡ some lay) (sym tgt) refl in
+    let n = cond b 1 0 in
+    let enc_eq : lay.encode 0 (bool b) ≡ some (number_bytes little_endian 1 n no_provenance) =
+      elim b as (λ c. lay.encode 0 (bool c) ≡ some (number_bytes little_endian 1 (cond c 1 0) no_provenance)) [
+        true ↦ refl | false ↦ refl
+      ] in
+    record {
+      layout = lay;
+      has_layout = hl;
+      nans = 0;
+      encoded = number_bytes little_endian 1 n no_provenance;
+      encodes = enc_eq;
+      aligned = omega;
+      fits_bytes = λ i ilt.
+          let eq0 : i ≡ 0 = omega ilt in
+          let nb0 : number_bytes little_endian 1 n no_provenance i ≡ byte (n % 256) no_provenance =
+            rw eq0 refl in
+          let eq_b : bytes (addr + i) ≡ n % 256 =
+            ap bytes (omega eq0) ∙ at0 ∙ elim b as (λ c. cond c 1 0 ≡ cond c 1 0 % 256) [ true ↦ refl | false ↦ refl ] in
+          subst (λ by. Encodes (λ _. Unit {0}) mem by (bytes (addr + i))) (sym nb0)
+            (subst (Encodes (λ _. Unit {0}) mem (byte (n % 256) no_provenance)) (sym eq_b)
+              (refl, tt));
+    }
+
+pub holds_of_u8_byte : {decls : Declarations} {mem : Memory} {bytes : ℕ → ℕ} {addr : ℕ}
+    → decls.target ≡ wasm32
+    → (z : ℤ) → fits u8 z ≡ true
+    → bytes addr ≡ to_bits u8 z
+    → Holds decls (Encodes (λ _. Unit {0}) mem) (scalar (Ty.int u8)) (int u8 z) bytes addr
+holds_of_u8_byte {decls} {mem} {bytes} {addr} tgt z fit at0 =
+    let lay = RattleLanguage.Layout.Scalars.int_layout wasm32 u8 in
+    let hl : layout_of decls (scalar (Ty.int u8)) ≡ some lay =
+      subst (λ t. RattleLanguage.Layout.Scalars.scalar_layout t (Ty.int u8) ≡ some lay) (sym tgt) refl in
+    let n = to_bits u8 z in
+    let n_lt : n < 256 = to_bits-lt u8 z in
+    let enc_eq : lay.encode 0 (int u8 z) ≡ some (number_bytes little_endian 1 n no_provenance) =
+      rw fit refl in
+    record {
+      layout = lay;
+      has_layout = hl;
+      nans = 0;
+      encoded = number_bytes little_endian 1 n no_provenance;
+      encodes = enc_eq;
+      aligned = omega;
+      fits_bytes = λ i lt.
+          let eq0 : i ≡ 0 = omega lt in
+          let nb0 : number_bytes little_endian 1 n no_provenance i ≡ byte (n % 256) no_provenance =
+            rw eq0 refl in
+          let eq_b : bytes (addr + i) ≡ n % 256 = ap bytes (omega eq0) ∙ at0 ∙ omega n_lt in
+          subst (λ by. Encodes (λ _. Unit {0}) mem by (bytes (addr + i))) (sym nb0)
+            (subst (Encodes (λ _. Unit {0}) mem (byte (n % 256) no_provenance)) (sym eq_b)
+              (refl, tt));
+    }
+
+pub holds_of_u32_le : {decls : Declarations} {mem : Memory} {bytes : ℕ → ℕ} {addr : ℕ}
+    → decls.target ≡ wasm32
+    → addr % 4 ≡ 0
+    → (z : ℤ) → fits u32 z ≡ true
+    → (bytes addr ≡ to_bits u32 z % 256)
+      × (bytes (addr + 1) ≡ (to_bits u32 z / 256) % 256)
+      × (bytes (addr + 2) ≡ (to_bits u32 z / 65536) % 256)
+      × (bytes (addr + 3) ≡ (to_bits u32 z / 16777216) % 256)
+    → Holds decls (Encodes (λ _. Unit {0}) mem) (scalar (Ty.int u32)) (int u32 z) bytes addr
+holds_of_u32_le {decls} {mem} {bytes} {addr} tgt al z fit (b0, b1, b2, b3) =
+    let lay = RattleLanguage.Layout.Scalars.int_layout wasm32 u32 in
+    let hl : layout_of decls (scalar (Ty.int u32)) ≡ some lay =
+      subst (λ t. RattleLanguage.Layout.Scalars.scalar_layout t (Ty.int u32) ≡ some lay) (sym tgt) refl in
+    let n = to_bits u32 z in
+    let enc_eq : lay.encode 0 (int u32 z) ≡ some (number_bytes little_endian 4 n no_provenance) =
+      rw fit refl in
+    record {
+      layout = lay;
+      has_layout = hl;
+      nans = 0;
+      encoded = number_bytes little_endian 4 n no_provenance;
+      encodes = enc_eq;
+      aligned = al;
+      fits_bytes = λ i lt.
+          elim (number_bytes_4 n no_provenance i lt) [
+            inl (e0, nb) ↦
+              subst (λ by. Encodes (λ _. Unit {0}) mem by (bytes (addr + i))) (sym nb)
+                (ap bytes (omega e0) ∙ b0, tt)
+          | inr (inl (e1, nb)) ↦
+              subst (λ by. Encodes (λ _. Unit {0}) mem by (bytes (addr + i))) (sym nb)
+                (ap bytes (omega e1) ∙ b1, tt)
+          | inr (inr (inl (e2, nb))) ↦
+              subst (λ by. Encodes (λ _. Unit {0}) mem by (bytes (addr + i))) (sym nb)
+                (ap bytes (omega e2) ∙ b2, tt)
+          | inr (inr (inr (e3, nb))) ↦
+              subst (λ by. Encodes (λ _. Unit {0}) mem by (bytes (addr + i))) (sym nb)
+                (ap bytes (omega e3) ∙ b3, tt)
+          ];
+    }
+
+pub holds_of_ptr_le : {decls : Declarations} {mem : Memory} {bytes : ℕ → ℕ} {addr : ℕ}
+    → decls.target ≡ wasm32
+    → addr % 4 ≡ 0
+    → (p : Pointer) → p.address < W32
+    → Encodes (λ _. Unit {0}) mem (byte 0 p.provenance) 0
+    → (bytes addr ≡ p.address % 256)
+      × (bytes (addr + 1) ≡ (p.address / 256) % 256)
+      × (bytes (addr + 2) ≡ (p.address / 65536) % 256)
+      × (bytes (addr + 3) ≡ (p.address / 16777216) % 256)
+    → Holds decls (Encodes (λ _. Unit {0}) mem) (scalar Ty.raw_pointer) (ptr p) bytes addr
+holds_of_ptr_le {decls} {mem} {bytes} {addr} tgt al p p_lt is_pub (b0, b1, b2, b3) =
+    let lay = RattleLanguage.Layout.Scalars.pointer_layout wasm32 0 in
+    let hl : layout_of decls (scalar Ty.raw_pointer) ≡ some lay =
+      subst (λ t. RattleLanguage.Layout.Scalars.scalar_layout t Ty.raw_pointer ≡ some lay) (sym tgt) refl in
+    let n = p.address in
+    let ok_ge : leb 0 n ≡ true = grind_qf in
+    let ok_lt : ltb n (256 ^ 4) ≡ true = grind_qf only p_lt in
+    let enc_eq : lay.encode 0 (ptr p) ≡ some (number_bytes little_endian 4 n p.provenance) =
+      rw (ok_ge, ok_lt) refl in
+    record {
+      layout = lay;
+      has_layout = hl;
+      nans = 0;
+      encoded = number_bytes little_endian 4 n p.provenance;
+      encodes = enc_eq;
+      aligned = al;
+      fits_bytes = λ i ilt.
+          elim (number_bytes_4 n p.provenance i ilt) [
+            inl (e0, nb) ↦
+              subst (λ by. Encodes (λ _. Unit {0}) mem by (bytes (addr + i))) (sym nb)
+                (ap bytes (omega e0) ∙ b0, is_pub.1)
+          | inr (inl (e1, nb)) ↦
+              subst (λ by. Encodes (λ _. Unit {0}) mem by (bytes (addr + i))) (sym nb)
+                (ap bytes (omega e1) ∙ b1, is_pub.1)
+          | inr (inr (inl (e2, nb))) ↦
+              subst (λ by. Encodes (λ _. Unit {0}) mem by (bytes (addr + i))) (sym nb)
+                (ap bytes (omega e2) ∙ b2, is_pub.1)
+          | inr (inr (inr (e3, nb))) ↦
+              subst (λ by. Encodes (λ _. Unit {0}) mem by (bytes (addr + i))) (sym nb)
+                (ap bytes (omega e3) ∙ b3, is_pub.1)
+          ];
+    }
+
+pub holds_of_non_null_le : {decls : Declarations} {mem : Memory} {bytes : ℕ → ℕ} {addr : ℕ}
+    → decls.target ≡ wasm32
+    → addr % 4 ≡ 0
+    → (p : Pointer) → 1 ≤ p.address → p.address < W32
+    → Encodes (λ _. Unit {0}) mem (byte 0 p.provenance) 0
+    → (bytes addr ≡ p.address % 256)
+      × (bytes (addr + 1) ≡ (p.address / 256) % 256)
+      × (bytes (addr + 2) ≡ (p.address / 65536) % 256)
+      × (bytes (addr + 3) ≡ (p.address / 16777216) % 256)
+    → Holds decls (Encodes (λ _. Unit {0}) mem) (scalar Ty.non_null) (ptr p) bytes addr
+holds_of_non_null_le {decls} {mem} {bytes} {addr} tgt al p ge1 p_lt is_pub (b0, b1, b2, b3) =
+    let lay = RattleLanguage.Layout.Scalars.pointer_layout wasm32 1 in
+    let hl : layout_of decls (scalar Ty.non_null) ≡ some lay =
+      subst (λ t. RattleLanguage.Layout.Scalars.scalar_layout t Ty.non_null ≡ some lay) (sym tgt) refl in
+    let n = p.address in
+    let ok_ge : leb 1 n ≡ true = grind_qf only ge1 in
+    let ok_lt : ltb n (256 ^ 4) ≡ true = grind_qf only p_lt in
+    let enc_eq : lay.encode 0 (ptr p) ≡ some (number_bytes little_endian 4 n p.provenance) =
+      rw (ok_ge, ok_lt) refl in
+    record {
+      layout = lay;
+      has_layout = hl;
+      nans = 0;
+      encoded = number_bytes little_endian 4 n p.provenance;
+      encodes = enc_eq;
+      aligned = al;
+      fits_bytes = λ i ilt.
+          elim (number_bytes_4 n p.provenance i ilt) [
+            inl (e0, nb) ↦
+              subst (λ by. Encodes (λ _. Unit {0}) mem by (bytes (addr + i))) (sym nb)
+                (ap bytes (omega e0) ∙ b0, is_pub.1)
+          | inr (inl (e1, nb)) ↦
+              subst (λ by. Encodes (λ _. Unit {0}) mem by (bytes (addr + i))) (sym nb)
+                (ap bytes (omega e1) ∙ b1, is_pub.1)
+          | inr (inr (inl (e2, nb))) ↦
+              subst (λ by. Encodes (λ _. Unit {0}) mem by (bytes (addr + i))) (sym nb)
+                (ap bytes (omega e2) ∙ b2, is_pub.1)
+          | inr (inr (inr (e3, nb))) ↦
+              subst (λ by. Encodes (λ _. Unit {0}) mem by (bytes (addr + i))) (sym nb)
+                (ap bytes (omega e3) ∙ b3, is_pub.1)
+          ];
+    }
+
+-- Reverse direction: reading 1-byte or 4-byte `Holds` yields `LinearValRel`.
+pub linear_val_rel_of_holds_bool : {decls : Declarations} {mem : Memory} {bytes : ℕ → ℕ} {addr : ℕ} {v : Value}
+    → decls.target ≡ wasm32
+    → Holds decls (Encodes (λ _. Unit {0}) mem) (scalar Ty.bool) v bytes addr
+    → LinearValRel (Encodes (λ _. Unit {0}) mem) v (vi32 (bytes addr % 256))
+linear_val_rel_of_holds_bool {decls} {mem} {bytes} {addr} {v} tgt h =
+    let lay0 = RattleLanguage.Layout.Scalars.bool_layout wasm32 in
+    let hl0 : layout_of decls (scalar Ty.bool) ≡ some lay0 =
+      subst (λ t. RattleLanguage.Layout.Scalars.scalar_layout t Ty.bool ≡ some lay0) (sym tgt) refl in
+    let eq_l : h.layout ≡ lay0 = grind_qf only (h.has_layout, hl0) in
+    let enc0 : lay0.encode h.nans v ≡ some h.encoded = subst (λ l. l.encode h.nans v ≡ some h.encoded) eq_l h.encodes in
+    elim v as (λ val. lay0.encode h.nans val ≡ some h.encoded → LinearValRel (Encodes (λ _. Unit {0}) mem) val (vi32 (bytes addr % 256))) [
+      bool b ↦ λ e.
+        let eq_bs : h.encoded ≡ number_bytes little_endian 1 (cond b 1 0) no_provenance =
+          elim b as (λ c. lay0.encode h.nans (bool c) ≡ some h.encoded → h.encoded ≡ number_bytes little_endian 1 (cond c 1 0) no_provenance) [
+            true ↦ λ h'. sym (grind_qf only h')
+          | false ↦ λ h'. sym (grind_qf only h')
+          ] e in
+        let f0 = h.fits_bytes 0 (subst (λ l. 0 < l.size) (sym eq_l) omega) in
+        let f0' : Encodes (λ _. Unit {0}) mem (byte (cond b 1 0 % 256) no_provenance) (bytes (addr + 0)) =
+          subst (λ bs. Encodes (λ _. Unit {0}) mem (bs 0) (bytes (addr + 0))) eq_bs f0 in
+        let b_eq : bytes addr ≡ cond b 1 0 % 256 = ap bytes omega ∙ f0'.0 in
+        rw b_eq (elim b as (λ c. cond c 1 0 % 256 % 256 ≡ cond c 1 0) [ true ↦ refl | false ↦ refl ])
+    | _ ↦ λ bad. absurd (cc only bad)
+    ] enc0
+
+pub linear_val_rel_of_holds_u8 : {decls : Declarations} {mem : Memory} {bytes : ℕ → ℕ} {addr : ℕ} {v : Value}
+    → decls.target ≡ wasm32
+    → Holds decls (Encodes (λ _. Unit {0}) mem) (scalar (Ty.int u8)) v bytes addr
+    → LinearValRel (Encodes (λ _. Unit {0}) mem) v (vi32 (bytes addr % 256))
+linear_val_rel_of_holds_u8 {decls} {mem} {bytes} {addr} {v} tgt h =
+    let lay0 = RattleLanguage.Layout.Scalars.int_layout wasm32 u8 in
+    let hl0 : layout_of decls (scalar (Ty.int u8)) ≡ some lay0 =
+      subst (λ t. RattleLanguage.Layout.Scalars.scalar_layout t (Ty.int u8) ≡ some lay0) (sym tgt) refl in
+    let eq_l : h.layout ≡ lay0 = grind_qf only (h.has_layout, hl0) in
+    let enc0 : lay0.encode h.nans v ≡ some h.encoded = subst (λ l. l.encode h.nans v ≡ some h.encoded) eq_l h.encodes in
+    elim v as (λ val. lay0.encode h.nans val ≡ some h.encoded → LinearValRel (Encodes (λ _. Unit {0}) mem) val (vi32 (bytes addr % 256))) [
+      int ty z ↦ λ e.
+        elim ty as (λ t. lay0.encode h.nans (int t z) ≡ some h.encoded → LinearValRel (Encodes (λ _. Unit {0}) mem) (int t z) (vi32 (bytes addr % 256))) [
+          u8 ↦ λ e8.
+            let (fit, eq_bs) = RattleLanguage.Proofs.Options.only_if_found (fits u8 z)
+                (number_bytes little_endian 1 (to_bits u8 z) no_provenance) e8 in
+            let f0 = h.fits_bytes 0 (subst (λ l. 0 < l.size) (sym eq_l) omega) in
+            let f0' = subst (λ bs. Encodes (λ _. Unit {0}) mem (bs 0) (bytes (addr + 0))) (sym eq_bs) f0 in
+            let n_lt : to_bits u8 z < 256 = to_bits-lt u8 z in
+            let eq_a0 : addr ≡ addr + 0 = omega in
+            let b0 : bytes addr ≡ to_bits u8 z % 256 = ap bytes eq_a0 ∙ f0'.0 in
+            (fit, omega (b0, n_lt))
+        | _ ↦ λ bad. absurd (cc only bad)
+        ] e
+    | _ ↦ λ bad. absurd (cc only bad)
+    ] enc0
+
+pub linear_val_rel_of_holds_u32 : {decls : Declarations} {mem : Memory} {wm : WMem} {addr : ℕ} {v : Value}
+    → decls.target ≡ wasm32
+    → Holds decls (Encodes (λ _. Unit {0}) mem) (scalar (Ty.int u32)) v wm.bytes addr
+    → LinearValRel (Encodes (λ _. Unit {0}) mem) v (vi32 (read_le wm addr 4 % W32))
+linear_val_rel_of_holds_u32 {decls} {mem} {wm} {addr} {v} tgt h =
+    let lay0 = RattleLanguage.Layout.Scalars.int_layout wasm32 u32 in
+    let hl0 : layout_of decls (scalar (Ty.int u32)) ≡ some lay0 =
+      subst (λ t. RattleLanguage.Layout.Scalars.scalar_layout t (Ty.int u32) ≡ some lay0) (sym tgt) refl in
+    let eq_l : h.layout ≡ lay0 = grind_qf only (h.has_layout, hl0) in
+    let enc0 : lay0.encode h.nans v ≡ some h.encoded = subst (λ l. l.encode h.nans v ≡ some h.encoded) eq_l h.encodes in
+    elim v as (λ val. lay0.encode h.nans val ≡ some h.encoded → LinearValRel (Encodes (λ _. Unit {0}) mem) val (vi32 (read_le wm addr 4 % W32))) [
+      int ty z ↦ λ e.
+        elim ty as (λ t. lay0.encode h.nans (int t z) ≡ some h.encoded → LinearValRel (Encodes (λ _. Unit {0}) mem) (int t z) (vi32 (read_le wm addr 4 % W32))) [
+          u32 ↦ λ e32.
+            let (fit, eq_bs) = RattleLanguage.Proofs.Options.only_if_found (fits u32 z)
+                (number_bytes little_endian 4 (to_bits u32 z) no_provenance) e32 in
+            let n = to_bits u32 z in
+            let n_lt : n < W32 = to_bits-lt u32 z in
+            let f_at : (i : ℕ) → i < 4 → Encodes (λ _. Unit {0}) mem (number_bytes little_endian 4 n no_provenance i) (wm.bytes (addr + i)) =
+              λ i ilt. subst (λ bs. Encodes (λ _. Unit {0}) mem (bs i) (wm.bytes (addr + i))) (sym eq_bs)
+                (h.fits_bytes i (subst (λ l. i < l.size) (sym eq_l) ilt)) in
+            let eq_a0 : addr ≡ addr + 0 = omega in
+            let b0 : wm.bytes addr ≡ n % 256 = ap wm.bytes eq_a0 ∙ (f_at 0 omega).0 in
+            let b1 : wm.bytes (addr + 1) ≡ (n / 256) % 256 = (f_at 1 omega).0 in
+            let b2 : wm.bytes (addr + 2) ≡ (n / 65536) % 256 = (f_at 2 omega).0 ∙ omega in
+            let b3 : wm.bytes (addr + 3) ≡ (n / 16777216) % 256 = (f_at 3 omega).0 ∙ omega in
+            let r_eq : read_le wm addr 4 ≡ n =
+              read_le_4_eq wm addr ∙ omega (b0, b1, b2, b3, n_lt) in
+            (fit, omega (r_eq, n_lt))
+        | _ ↦ λ bad. absurd (cc only bad)
+        ] e
+    | _ ↦ λ bad. absurd (cc only bad)
+    ] enc0
+
+pub linear_val_rel_of_holds_ptr : {decls : Declarations} {mem : Memory} {wm : WMem} {addr : ℕ} {v : Value}
+    (lowest : ℕ) (sty : Ty)
+    → decls.target ≡ wasm32
+    → RattleLanguage.Layout.Scalars.scalar_layout wasm32 sty ≡ some (RattleLanguage.Layout.Scalars.pointer_layout wasm32 lowest)
+    → Holds decls (Encodes (λ _. Unit {0}) mem) (scalar sty) v wm.bytes addr
+    → LinearValRel (Encodes (λ _. Unit {0}) mem) v (vi32 (read_le wm addr 4 % W32))
+linear_val_rel_of_holds_ptr {decls} {mem} {wm} {addr} {v} lowest sty tgt sl_eq h =
+    let lay0 = RattleLanguage.Layout.Scalars.pointer_layout wasm32 lowest in
+    let hl0 : layout_of decls (scalar sty) ≡ some lay0 =
+      subst (λ t. RattleLanguage.Layout.Scalars.scalar_layout t sty ≡ some lay0) (sym tgt) sl_eq in
+    let eq_l : h.layout ≡ lay0 = grind_qf only (h.has_layout, hl0) in
+    let enc0 : lay0.encode h.nans v ≡ some h.encoded = subst (λ l. l.encode h.nans v ≡ some h.encoded) eq_l h.encodes in
+    elim v as (λ val. lay0.encode h.nans val ≡ some h.encoded → LinearValRel (Encodes (λ _. Unit {0}) mem) val (vi32 (read_le wm addr 4 % W32))) [
+      ptr p ↦ λ ep.
+        let (ok, eq_bs) = RattleLanguage.Proofs.Options.only_if_found (leb lowest p.address && ltb p.address (256 ^ 4))
+            (number_bytes little_endian 4 p.address p.provenance) ep in
+        let n = p.address in
+        let n_lt : n < W32 = grind_qf only ok in
+        let f_at : (i : ℕ) → i < 4 → Encodes (λ _. Unit {0}) mem (number_bytes little_endian 4 n p.provenance i) (wm.bytes (addr + i)) =
+          λ i ilt. subst (λ bs. Encodes (λ _. Unit {0}) mem (bs i) (wm.bytes (addr + i))) (sym eq_bs)
+            (h.fits_bytes i (subst (λ l. i < l.size) (sym eq_l) ilt)) in
+        let eq_a0 : addr ≡ addr + 0 = omega in
+        let b0 : wm.bytes addr ≡ n % 256 = ap wm.bytes eq_a0 ∙ (f_at 0 omega).0 in
+        let b1 : wm.bytes (addr + 1) ≡ (n / 256) % 256 = (f_at 1 omega).0 in
+        let b2 : wm.bytes (addr + 2) ≡ (n / 65536) % 256 = (f_at 2 omega).0 ∙ omega in
+        let b3 : wm.bytes (addr + 3) ≡ (n / 16777216) % 256 = (f_at 3 omega).0 ∙ omega in
+        let r_eq : read_le wm addr 4 ≡ n =
+          read_le_4_eq wm addr ∙ omega (b0, b1, b2, b3, n_lt) in
+        (n_lt, omega (r_eq, n_lt), (refl, (f_at 0 omega).1))
+    | _ ↦ λ bad. absurd (cc only bad)
+    ] enc0
+
+-- =============================================================================
+-- 3. Pure enum tag decoding (`tag_decode_instrs`) & constant-byte tag writing
+-- =============================================================================
+
+-- Pure Wasm sequence that computes `(∑_{t_i = some m} (reg == m) * (first + i))` and
+-- `(∑_{t_i = some m} (reg == m))` for any `tags : List (Option ℕ)` with distinct tags.
+abbrev pub tag_match_sum : (reg first : ℕ) → List (Option ℕ) → Instrs
+tag_match_sum _ _ [] = icons (w_i32_const 0) inil
+tag_match_sum reg first (none ∷ rest) = tag_match_sum reg (suc first) rest
+tag_match_sum reg first (some m ∷ rest) =
+    iappend (icons (w_local_get reg) (icons (w_i32_const m) (icons w_i32_eq
+      (icons (w_i32_const first) (icons w_i32_mul inil)))))
+      (iappend (tag_match_sum reg (suc first) rest) (icons w_i32_add inil))
+
+abbrev pub tag_hit_sum : (reg : ℕ) → List (Option ℕ) → Instrs
+tag_hit_sum _ [] = icons (w_i32_const 0) inil
+tag_hit_sum reg (none ∷ rest) = tag_hit_sum reg rest
+tag_hit_sum reg (some m ∷ rest) =
+    iappend (icons (w_local_get reg) (icons (w_i32_const m) (icons w_i32_eq inil)))
+      (iappend (tag_hit_sum reg rest) (icons w_i32_add inil))
+
+abbrev pub tag_decode_instrs : (reg : ℕ) → List (Option ℕ) → Option ℕ → Instrs
+tag_decode_instrs reg tags none = tag_match_sum reg 0 tags
+tag_decode_instrs reg tags (some u) =
+    iappend (tag_match_sum reg 0 tags)
+      (iappend (icons (w_i32_const 1)
+        (iappend (tag_hit_sum reg tags)
+          (icons w_i32_sub (icons (w_i32_const u) (icons w_i32_mul inil)))))
+        (icons w_i32_add inil))
+
+any_is_number_false : (m : ℕ) (tags : List (Option ℕ))
+    → any (is_number m) tags ≡ false
+    → (first : ℕ) (other : Option ℕ)
+    → index_of_tag m first tags other ≡ other
+any_is_number_false _ [] _ _ _ = refl
+any_is_number_false m (none ∷ rest) h first other = any_is_number_false m rest h (first + 1) other
+any_is_number_false m (some k ∷ rest) h first other =
+    let ne : eqb k m ≡ false = grind_qf only h in
+    let hr : any (is_number m) rest ≡ false = grind_qf only h in
+    rw ne (any_is_number_false m rest hr (first + 1) other)
+
+abbrev pub all_tags_lt_w32 : List (Option ℕ) → Bool
+all_tags_lt_w32 [] = true
+all_tags_lt_w32 (none ∷ rest) = all_tags_lt_w32 rest
+all_tags_lt_w32 (some m ∷ rest) = ltb m W32 && all_tags_lt_w32 rest
+
+tag_sums_eval : (wl : List WVal) (reg t first : ℕ) (tags : List (Option ℕ)) (stk : List WVal)
+    → get_elem? wl reg ≡ some (vi32 t)
+    → t < W32
+    → tags_differ tags ≡ true
+    → all_tags_lt_w32 tags ≡ true
+    → first + length tags < W32
+    → ((any (is_number t) tags ≡ false)
+        × (run_pure wl (tag_match_sum reg first tags) stk ≡ some (vi32 0 ∷ stk))
+        × (run_pure wl (tag_hit_sum reg tags) stk ≡ some (vi32 0 ∷ stk)))
+      ⊎ ((v : ℕ) × (v < first + length tags)
+        × ((other : Option ℕ) → index_of_tag t first tags other ≡ some v)
+        × (run_pure wl (tag_match_sum reg first tags) stk ≡ some (vi32 v ∷ stk))
+        × (run_pure wl (tag_hit_sum reg tags) stk ≡ some (vi32 1 ∷ stk)))
+tag_sums_eval _ _ _ _ [] _ _ _ _ _ _ = inl (refl, refl, refl)
+tag_sums_eval wl reg t first (none ∷ rest) stk hit t_lt td lts bound =
+    elim (tag_sums_eval wl reg t (suc first) rest stk hit t_lt td lts (omega bound)) [
+      inl (af, ms, hs) ↦ inl (af, ms, hs)
+    | inr (v, vlt, idx_eq, ms, hs) ↦
+        let f_step : suc first ≡ first + 1 = omega in
+        inr (v, omega vlt, λ other.
+          subst (λ k. index_of_tag t k rest other ≡ some v) f_step (idx_eq other),
+          ms, hs)
+    ]
+tag_sums_eval wl reg t first (some m ∷ rest) stk hit t_lt td lts bound =
+    let not_in_rest : any (is_number m) rest ≡ false = grind_qf only td in
+    let td_rest : tags_differ rest ≡ true = grind_qf only td in
+    let m_lt : m < W32 = grind_qf only lts in
+    let lts_rest : all_tags_lt_w32 rest ≡ true = grind_qf only lts in
+    let f_lt : first < W32 = omega bound in
+    let m_head = icons (w_local_get reg) (icons (w_i32_const m) (icons w_i32_eq
+      (icons (w_i32_const first) (icons w_i32_mul inil)))) in
+    let h_head = icons (w_local_get reg) (icons (w_i32_const m) (icons w_i32_eq inil)) in
+    let m_tail = tag_match_sum reg (suc first) rest in
+    let h_tail = tag_hit_sum reg rest in
+    let add1 = icons w_i32_add inil in
+    let eq_mt : (m ≡ t) ⊎ (m ≢ t) = omega in
+    elim eq_mt [
+      inl same ↦
+        let eq_b : eqb m t ≡ true = grind_qf only same in
+        let eq_tm : eqb (t % W32) (m % W32 % W32) ≡ true = grind_qf only (same, t_lt, m_lt) in
+        let af_t : any (is_number t) rest ≡ false = subst (λ x. any (is_number x) rest ≡ false) same not_in_rest in
+        let r_m1 : run_pure wl m_head stk ≡ some (vi32 first ∷ stk) =
+          rw (hit, eq_tm) (ap (λ x. some (vi32 x ∷ stk)) (omega f_lt)) in
+        let ms2 : run_pure wl m_tail (vi32 first ∷ stk) ≡ some (vi32 0 ∷ vi32 first ∷ stk) =
+          elim (tag_sums_eval wl reg t (suc first) rest (vi32 first ∷ stk) hit t_lt td_rest lts_rest (omega bound)) [
+            inl (_, m2, _) ↦ m2
+          | inr (_, _, ie, _, _) ↦
+              absurd (cc only (sym (any_is_number_false t rest af_t (suc first) none) ∙ ie none))
+          ] in
+        let r_h1 : run_pure wl h_head stk ≡ some (vi32 1 ∷ stk) =
+          rw (hit, eq_tm) refl in
+        let hs2 : run_pure wl h_tail (vi32 1 ∷ stk) ≡ some (vi32 0 ∷ vi32 1 ∷ stk) =
+          elim (tag_sums_eval wl reg t (suc first) rest (vi32 1 ∷ stk) hit t_lt td_rest lts_rest (omega bound)) [
+            inl (_, _, h2) ↦ h2
+          | inr (_, _, ie, _, _) ↦
+              absurd (cc only (sym (any_is_number_false t rest af_t (suc first) none) ∙ ie none))
+          ] in
+        let add_f : (first % W32 + 0 % W32) % W32 ≡ first = omega f_lt in
+        inr (first, omega bound, λ _. rw eq_b refl,
+          run_pure_append wl m_head (iappend m_tail add1) stk (vi32 first ∷ stk) r_m1
+          ∙ run_pure_append wl m_tail add1 (vi32 first ∷ stk) (vi32 0 ∷ vi32 first ∷ stk) ms2
+          ∙ ap (λ x. some (vi32 x ∷ stk)) add_f,
+          run_pure_append wl h_head (iappend h_tail add1) stk (vi32 1 ∷ stk) r_h1
+          ∙ run_pure_append wl h_tail add1 (vi32 1 ∷ stk) (vi32 0 ∷ vi32 1 ∷ stk) hs2)
+    | inr diff ↦
+        let ne_b : eqb m t ≡ false = grind_qf only diff in
+        let ne_tm : eqb (t % W32) (m % W32 % W32) ≡ false = grind_qf only (diff, t_lt, m_lt) in
+        let r_m1 : run_pure wl m_head stk ≡ some (vi32 0 ∷ stk) =
+          rw (hit, ne_tm) (ap (λ x. some (vi32 x ∷ stk)) omega) in
+        let r_h1 : run_pure wl h_head stk ≡ some (vi32 0 ∷ stk) =
+          rw (hit, ne_tm) refl in
+        elim (tag_sums_eval wl reg t (suc first) rest (vi32 0 ∷ stk) hit t_lt td_rest lts_rest (omega bound)) [
+          inl (af, ms2, hs2) ↦
+            inl (rw (ne_b, af) refl,
+              run_pure_append wl m_head (iappend m_tail add1) stk (vi32 0 ∷ stk) r_m1
+              ∙ run_pure_append wl m_tail add1 (vi32 0 ∷ stk) (vi32 0 ∷ vi32 0 ∷ stk) ms2,
+              run_pure_append wl h_head (iappend h_tail add1) stk (vi32 0 ∷ stk) r_h1
+              ∙ run_pure_append wl h_tail add1 (vi32 0 ∷ stk) (vi32 0 ∷ vi32 0 ∷ stk) hs2)
+        | inr (v, vlt, ie, ms2, hs2) ↦
+            let v_lt32 : v < W32 = omega (vlt, bound) in
+            let f_step : suc first ≡ first + 1 = omega in
+            let add_v : (0 % W32 + v % W32) % W32 ≡ v = omega v_lt32 in
+            inr (v, omega vlt,
+              λ other. rw ne_b (subst (λ k. index_of_tag t k rest other ≡ some v) f_step (ie other)),
+              run_pure_append wl m_head (iappend m_tail add1) stk (vi32 0 ∷ stk) r_m1
+              ∙ run_pure_append wl m_tail add1 (vi32 0 ∷ stk) (vi32 v ∷ vi32 0 ∷ stk) ms2
+              ∙ ap (λ x. some (vi32 x ∷ stk)) add_v,
+              run_pure_append wl h_head (iappend h_tail add1) stk (vi32 0 ∷ stk) r_h1
+              ∙ run_pure_append wl h_tail add1 (vi32 0 ∷ stk) (vi32 1 ∷ vi32 0 ∷ stk) hs2)
+        ]
+    ]
+
+pub tag_decode_correct : (wl : List WVal) (reg t v : ℕ) (tags : List (Option ℕ))
+    (untagged : Option ℕ) (stk : List WVal)
+    → get_elem? wl reg ≡ some (vi32 t)
+    → t < W32
+    → tags_differ tags ≡ true
+    → all_tags_lt_w32 tags ≡ true
+    → length tags < W32
+    → ((u : ℕ) → untagged ≡ some u → u < W32)
+    → index_of_tag t 0 tags untagged ≡ some v
+    → run_pure wl (tag_decode_instrs reg tags untagged) stk ≡ some (vi32 v ∷ stk)
+tag_decode_correct wl reg t v tags none stk hit t_lt td lts bound _ idx_eq =
+    elim (tag_sums_eval wl reg t 0 tags stk hit t_lt td lts (omega bound)) [
+      inl (af, _, _) ↦ absurd (cc only (sym (any_is_number_false t tags af 0 none) ∙ idx_eq))
+    | inr (v0, _, ie, ms, _) ↦
+        let eq_v : v0 ≡ v = grind_qf only (ie none, idx_eq) in
+        subst (λ x. run_pure wl (tag_match_sum reg 0 tags) stk ≡ some (vi32 x ∷ stk)) eq_v ms
+    ]
+tag_decode_correct wl reg t v tags (some u) stk hit t_lt td lts bound u_ok idx_eq =
+    let u_lt : u < W32 = u_ok u refl in
+    let sub_tail = icons w_i32_sub (icons (w_i32_const u) (icons w_i32_mul inil)) in
+    let rhs = icons (w_i32_const 1) (iappend (tag_hit_sum reg tags) sub_tail) in
+    let add1 = icons w_i32_add inil in
+    elim (tag_sums_eval wl reg t 0 tags stk hit t_lt td lts (omega bound)) [
+      inl (af, ms, _) ↦
+        let eq_v : u ≡ v = grind_qf only (sym (any_is_number_false t tags af 0 (some u)) ∙ idx_eq) in
+        let hs2 : run_pure wl (tag_hit_sum reg tags) (vi32 1 ∷ vi32 0 ∷ stk) ≡ some (vi32 0 ∷ vi32 1 ∷ vi32 0 ∷ stk) =
+          elim (tag_sums_eval wl reg t 0 tags (vi32 1 ∷ vi32 0 ∷ stk) hit t_lt td lts (omega bound)) [
+            inl (_, _, h2) ↦ h2
+          | inr (_, _, ie, _, _) ↦ absurd (cc only (sym (any_is_number_false t tags af 0 none) ∙ ie none))
+          ] in
+        let mul_u : (i32_sub_u 1 0 % W32 * (u % W32 % W32)) % W32 ≡ u = omega u_lt in
+        let sub_mul : run_pure wl rhs (vi32 0 ∷ stk) ≡ some (vi32 u ∷ vi32 0 ∷ stk) =
+          run_pure_append wl (tag_hit_sum reg tags) sub_tail (vi32 1 ∷ vi32 0 ∷ stk) (vi32 0 ∷ vi32 1 ∷ vi32 0 ∷ stk) hs2
+          ∙ ap (λ x. some (vi32 x ∷ vi32 0 ∷ stk)) mul_u in
+        let add_u : (0 % W32 + u % W32) % W32 ≡ v = omega (u_lt, eq_v) in
+        run_pure_append wl (tag_match_sum reg 0 tags) (iappend rhs add1) stk (vi32 0 ∷ stk) ms
+        ∙ run_pure_append wl rhs add1 (vi32 0 ∷ stk) (vi32 u ∷ vi32 0 ∷ stk) sub_mul
+        ∙ ap (λ x. some (vi32 x ∷ stk)) add_u
+    | inr (v0, v0_lt, ie, ms, _) ↦
+        let eq_v : v0 ≡ v = grind_qf only (ie (some u), idx_eq) in
+        let v0_lt32 : v0 < W32 = omega (v0_lt, bound) in
+        let hs2 : run_pure wl (tag_hit_sum reg tags) (vi32 1 ∷ vi32 v0 ∷ stk) ≡ some (vi32 1 ∷ vi32 1 ∷ vi32 v0 ∷ stk) =
+          elim (tag_sums_eval wl reg t 0 tags (vi32 1 ∷ vi32 v0 ∷ stk) hit t_lt td lts (omega bound)) [
+            inl (af, _, _) ↦ absurd (cc only (sym (any_is_number_false t tags af 0 none) ∙ ie none))
+          | inr (_, _, _, _, h2) ↦ h2
+          ] in
+        let mul_0 : (i32_sub_u 1 1 % W32 * (u % W32 % W32)) % W32 ≡ 0 = omega in
+        let sub_mul : run_pure wl rhs (vi32 v0 ∷ stk) ≡ some (vi32 0 ∷ vi32 v0 ∷ stk) =
+          run_pure_append wl (tag_hit_sum reg tags) sub_tail (vi32 1 ∷ vi32 v0 ∷ stk) (vi32 1 ∷ vi32 1 ∷ vi32 v0 ∷ stk) hs2
+          ∙ ap (λ x. some (vi32 x ∷ vi32 v0 ∷ stk)) mul_0 in
+        let add_v0 : (v0 % W32 + 0 % W32) % W32 ≡ v = omega (v0_lt32, eq_v) in
+        run_pure_append wl (tag_match_sum reg 0 tags) (iappend rhs add1) stk (vi32 v0 ∷ stk) ms
+        ∙ run_pure_append wl rhs add1 (vi32 v0 ∷ stk) (vi32 0 ∷ vi32 v0 ∷ stk) sub_mul
+        ∙ ap (λ x. some (vi32 x ∷ stk)) add_v0
+    ]
+
+-- Constant little-endian byte store (`n` bytes of `val` at `[base_reg + off, base_reg + off + n)`).
+abbrev pub store_const_le : (off n val base_reg : ℕ) → Instrs
+store_const_le _ zero _ _ = inil
+store_const_le off (suc n) val base_reg =
+    icons (w_local_get base_reg)
+      (icons (w_i32_const (val % 256))
+        (icons (w_i32_store8 0 off)
+          (store_const_le (suc off) n (val / 256) base_reg)))
+
+-- =============================================================================
+-- 4. Scalar `LinearValRel` ↔ `ValRel` adapters + strict/wrapping ops & casts
+-- =============================================================================
+
+val_rel_non_i32 : (v : Value) (w : WVal) → ((n : ℕ) → w ≢ vi32 n) → ValRel v w → ⊥
+val_rel_non_i32 _ (vi32 n) ne _ = ne n refl
+val_rel_non_i32 unit (RattleWasmModel.Semantics.vi64 _) _ b = b
+val_rel_non_i32 (bool _) (RattleWasmModel.Semantics.vi64 _) _ b = b
+val_rel_non_i32 (int u8 (pos _)) (RattleWasmModel.Semantics.vi64 _) _ b = b
+val_rel_non_i32 (int u8 (negsuc _)) (RattleWasmModel.Semantics.vi64 _) _ b = b
+val_rel_non_i32 (int u32 (pos _)) (RattleWasmModel.Semantics.vi64 _) _ b = b
+val_rel_non_i32 (int u32 (negsuc _)) (RattleWasmModel.Semantics.vi64 _) _ b = b
+val_rel_non_i32 (int _ _) (RattleWasmModel.Semantics.vi64 _) _ b = b
+val_rel_non_i32 _ (RattleWasmModel.Semantics.vi64 _) _ b = b
+val_rel_non_i32 unit (RattleWasmModel.Numerics.vf32 _) _ b = b
+val_rel_non_i32 (bool _) (RattleWasmModel.Numerics.vf32 _) _ b = b
+val_rel_non_i32 (int u8 (pos _)) (RattleWasmModel.Numerics.vf32 _) _ b = b
+val_rel_non_i32 (int u8 (negsuc _)) (RattleWasmModel.Numerics.vf32 _) _ b = b
+val_rel_non_i32 (int u32 (pos _)) (RattleWasmModel.Numerics.vf32 _) _ b = b
+val_rel_non_i32 (int u32 (negsuc _)) (RattleWasmModel.Numerics.vf32 _) _ b = b
+val_rel_non_i32 (int _ _) (RattleWasmModel.Numerics.vf32 _) _ b = b
+val_rel_non_i32 _ (RattleWasmModel.Numerics.vf32 _) _ b = b
+val_rel_non_i32 unit (RattleWasmModel.Numerics.vf64 _) _ b = b
+val_rel_non_i32 (bool _) (RattleWasmModel.Numerics.vf64 _) _ b = b
+val_rel_non_i32 (int u8 (pos _)) (RattleWasmModel.Numerics.vf64 _) _ b = b
+val_rel_non_i32 (int u8 (negsuc _)) (RattleWasmModel.Numerics.vf64 _) _ b = b
+val_rel_non_i32 (int u32 (pos _)) (RattleWasmModel.Numerics.vf64 _) _ b = b
+val_rel_non_i32 (int u32 (negsuc _)) (RattleWasmModel.Numerics.vf64 _) _ b = b
+val_rel_non_i32 (int _ _) (RattleWasmModel.Numerics.vf64 _) _ b = b
+val_rel_non_i32 _ (RattleWasmModel.Numerics.vf64 _) _ b = b
+
+pub linear_of_val_rel : {enc : Encoding} {v : Value} {w : WVal}
+    → v ≢ unit
+    → ValRel v w → LinearValRel enc v w
+linear_of_val_rel {v = bool _} {w = vi32 _} _ vr = vr
+linear_of_val_rel {v = int u8 (pos n)} {w = vi32 _} _ (n_lt, eq_w) =
+    (grind_qf only n_lt, eq_w ∙ sym (grind_qf only n_lt))
+linear_of_val_rel {v = int u32 (pos n)} {w = vi32 _} _ (n_lt, eq_w) =
+    (grind_qf only n_lt, eq_w ∙ sym (grind_qf only n_lt))
+linear_of_val_rel {v = unit} {w = vi32 _} ne _ = absurd (ne refl)
+linear_of_val_rel {v = int u8 (negsuc _)} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v = int u32 (negsuc _)} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v = int i8 _} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v = int RattleLanguage.Syntax.u16 _} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v = int RattleLanguage.Syntax.i16 _} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v = int i32 _} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v = int RattleLanguage.Syntax.u64 _} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v = int RattleLanguage.Syntax.i64 _} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v = int RattleLanguage.Syntax.u128 _} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v = int RattleLanguage.Syntax.i128 _} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v = Value.float _ _} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v = Value.maybe_nan _ _} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v = ptr _} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v = Value.aggregate _ _ _} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v = Value.any_bytes _ _} {w = vi32 _} _ bad = absurd bad
+linear_of_val_rel {v} {w = RattleWasmModel.Semantics.vi64 n} _ bad =
+    absurd (val_rel_non_i32 v (RattleWasmModel.Semantics.vi64 n) (λ _ e. cc only e) bad)
+linear_of_val_rel {v} {w = RattleWasmModel.Numerics.vf32 n} _ bad =
+    absurd (val_rel_non_i32 v (RattleWasmModel.Numerics.vf32 n) (λ _ e. cc only e) bad)
+linear_of_val_rel {v} {w = RattleWasmModel.Numerics.vf64 n} _ bad =
+    absurd (val_rel_non_i32 v (RattleWasmModel.Numerics.vf64 n) (λ _ e. cc only e) bad)
+
+pub val_rel_of_linear_u32 : {enc : Encoding} {z : ℤ} {w : WVal}
+    → LinearValRel enc (int u32 z) w
+    → (n : ℕ) × (z ≡ pos n) × (n < W32) × (w ≡ vi32 n) × ValRel (int u32 z) w
+val_rel_of_linear_u32 {z = pos n} {w = vi32 wn} (fit, eq_w) =
+    let n_lt : n < W32 = grind_qf only fit in
+    let eq_n : wn ≡ n = eq_w ∙ grind_qf only n_lt in
+    (n, refl, n_lt, ap vi32 eq_n, (n_lt, eq_n))
+val_rel_of_linear_u32 {z = negsuc _} {w = vi32 _} (bad, _) = absurd (grind_qf only bad)
+val_rel_of_linear_u32 {w = RattleWasmModel.Semantics.vi64 _} bad = absurd bad
+val_rel_of_linear_u32 {w = RattleWasmModel.Numerics.vf32 _} bad = absurd bad
+val_rel_of_linear_u32 {w = RattleWasmModel.Numerics.vf64 _} bad = absurd bad
+
+pub val_rel_of_linear_u8 : {enc : Encoding} {z : ℤ} {w : WVal}
+    → LinearValRel enc (int u8 z) w
+    → (n : ℕ) × (z ≡ pos n) × (n < 256) × (w ≡ vi32 n) × ValRel (int u8 z) w
+val_rel_of_linear_u8 {z = pos n} {w = vi32 wn} (fit, eq_w) =
+    let n_lt : n < 256 = grind_qf only fit in
+    let eq_n : wn ≡ n = eq_w ∙ grind_qf only n_lt in
+    (n, refl, n_lt, ap vi32 eq_n, (n_lt, eq_n))
+val_rel_of_linear_u8 {z = negsuc _} {w = vi32 _} (bad, _) = absurd (grind_qf only bad)
+val_rel_of_linear_u8 {w = RattleWasmModel.Semantics.vi64 _} bad = absurd bad
+val_rel_of_linear_u8 {w = RattleWasmModel.Numerics.vf32 _} bad = absurd bad
+val_rel_of_linear_u8 {w = RattleWasmModel.Numerics.vf64 _} bad = absurd bad
+
+pub val_rel_of_linear_bool : {enc : Encoding} {b : Bool} {w : WVal}
+    → LinearValRel enc (bool b) w
+    → (w ≡ vi32 (cond b 1 0)) × ValRel (bool b) w
+val_rel_of_linear_bool {w = vi32 _} eq_w = (ap vi32 eq_w, eq_w)
+val_rel_of_linear_bool {w = RattleWasmModel.Semantics.vi64 _} bad = absurd bad
+val_rel_of_linear_bool {w = RattleWasmModel.Numerics.vf32 _} bad = absurd bad
+val_rel_of_linear_bool {w = RattleWasmModel.Numerics.vf64 _} bad = absurd bad
+
+-- Linear `u32` binary ops: extends `u32_binop_instr` with `add/sub/mul strict`
+-- (in MIR, strict overflow returns `none` = UB fault, so valid strict ops match Wasm `i32` ops!).
+abbrev pub lin_u32_binop_instr : BinaryOp → Option Instr
+lin_u32_binop_instr (BinaryOp.add strict) = some w_i32_add
+lin_u32_binop_instr (BinaryOp.sub strict) = some w_i32_sub
+lin_u32_binop_instr (BinaryOp.mul strict) = some w_i32_mul
+lin_u32_binop_instr bop = u32_binop_instr bop
+
+pub lin_u32_binop_ok : {enc : Encoding} (wl : List WVal) (bop : BinaryOp) (ins : Instr)
+    (za : ℤ) (vb : Value) (wva wvb : WVal) (res : Value)
+    → lin_u32_binop_instr bop ≡ some ins
+    → LinearValRel enc (int u32 za) wva
+    → ValRel vb wvb
+    → binary_value bop (int u32 za) vb ≡ some res
+    → (wv : WVal) × (step_pure_instr wl ins [ wvb, wva ] ≡ some [ wv ]) × LinearValRel enc res wv
+lin_u32_binop_ok {enc} wl (BinaryOp.add strict) ins za vb wva wvb res h_ins ra rb ev =
+    let (a, eq_za, ha, eq_wva, _) = val_rel_of_linear_u32 {enc = enc} ra in
+    let ins_eq : ins ≡ w_i32_add = grind_qf only h_ins in
+    let ev' = subst (λ z. binary_value (BinaryOp.add strict) (int u32 z) vb ≡ some res) eq_za ev in
+    elim vb as (λ v. ValRel v wvb → binary_value (BinaryOp.add strict) (int u32 (pos a)) v ≡ some res
+        → (wv : WVal) × (step_pure_instr wl ins [ wvb, wva ] ≡ some [ wv ]) × LinearValRel enc res wv) [
+      int u32 (pos b) ↦ λ rb' ev''.
+        let (hb, eq_wvb) = elim wvb as (λ w. ValRel (int u32 (pos b)) w → (b < W32) × (w ≡ vi32 b)) [
+          vi32 _ ↦ λ (lt_b, eq_b). (lt_b, ap vi32 eq_b)
+        | RattleWasmModel.Semantics.vi64 _ ↦ λ bad. absurd bad
+        | RattleWasmModel.Numerics.vf32 _ ↦ λ bad. absurd bad
+        | RattleWasmModel.Numerics.vf64 _ ↦ λ bad. absurd bad
+        ] rb' in
+        let sum_lt : a + b < W32 = grind only ev'' in
+        let res_eq : res ≡ int u32 (pos (a + b)) = grind only (ev'', sum_lt) in
+        let stp : step_pure_instr wl ins [ wvb, wva ] ≡ some [ vi32 (a + b) ] =
+          rw (ins_eq, eq_wva, eq_wvb) (ap (λ x. some [ vi32 x ]) (omega (ha, hb, sum_lt))) in
+        (vi32 (a + b), stp, subst (λ x. LinearValRel enc x (vi32 (a + b))) (sym res_eq)
+          (grind_qf only sum_lt, sym (grind_qf only sum_lt)))
+    | int u32 (negsuc k) ↦ λ bad _. absurd (elim wvb as (λ w. ValRel (int u32 (negsuc k)) w → ⊥) [
+        vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b
+      | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    | int _ _ ↦ λ _ bad. absurd (cc only bad)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] rb ev'
+lin_u32_binop_ok {enc} wl (BinaryOp.sub strict) ins za vb wva wvb res h_ins ra rb ev =
+    let (a, eq_za, ha, eq_wva, _) = val_rel_of_linear_u32 {enc = enc} ra in
+    let ins_eq : ins ≡ w_i32_sub = grind_qf only h_ins in
+    let ev' = subst (λ z. binary_value (BinaryOp.sub strict) (int u32 z) vb ≡ some res) eq_za ev in
+    elim vb as (λ v. ValRel v wvb → binary_value (BinaryOp.sub strict) (int u32 (pos a)) v ≡ some res
+        → (wv : WVal) × (step_pure_instr wl ins [ wvb, wva ] ≡ some [ wv ]) × LinearValRel enc res wv) [
+      int u32 (pos b) ↦ λ rb' ev''.
+        let (hb, eq_wvb) = elim wvb as (λ w. ValRel (int u32 (pos b)) w → (b < W32) × (w ≡ vi32 b)) [
+          vi32 _ ↦ λ (lt_b, eq_b). (lt_b, ap vi32 eq_b)
+        | RattleWasmModel.Semantics.vi64 _ ↦ λ bad. absurd bad
+        | RattleWasmModel.Numerics.vf32 _ ↦ λ bad. absurd bad
+        | RattleWasmModel.Numerics.vf64 _ ↦ λ bad. absurd bad
+        ] rb' in
+        let b_le : b ≤ a = grind only ev'' in
+        let res_eq : res ≡ int u32 (pos (a - b)) = grind only (ev'', b_le) in
+        let sub_eq : i32_sub_u a b ≡ a - b = grind only (ha, hb, b_le) in
+        let stp : step_pure_instr wl ins [ wvb, wva ] ≡ some [ vi32 (a - b) ] =
+          rw (ins_eq, eq_wva, eq_wvb, sub_eq) refl in
+        let d_lt : a - b < W32 = omega (ha, b_le) in
+        (vi32 (a - b), stp, subst (λ x. LinearValRel enc x (vi32 (a - b))) (sym res_eq)
+          (grind_qf only d_lt, sym (grind_qf only d_lt)))
+    | int u32 (negsuc k) ↦ λ bad _. absurd (elim wvb as (λ w. ValRel (int u32 (negsuc k)) w → ⊥) [
+        vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b
+      | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    | int _ _ ↦ λ _ bad. absurd (cc only bad)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] rb ev'
+lin_u32_binop_ok {enc} wl (BinaryOp.mul strict) ins za vb wva wvb res h_ins ra rb ev =
+    let (a, eq_za, ha, eq_wva, _) = val_rel_of_linear_u32 {enc = enc} ra in
+    let ins_eq : ins ≡ w_i32_mul = grind_qf only h_ins in
+    let ev' = subst (λ z. binary_value (BinaryOp.mul strict) (int u32 z) vb ≡ some res) eq_za ev in
+    elim vb as (λ v. ValRel v wvb → binary_value (BinaryOp.mul strict) (int u32 (pos a)) v ≡ some res
+        → (wv : WVal) × (step_pure_instr wl ins [ wvb, wva ] ≡ some [ wv ]) × LinearValRel enc res wv) [
+      int u32 (pos b) ↦ λ rb' ev''.
+        let (hb, eq_wvb) = elim wvb as (λ w. ValRel (int u32 (pos b)) w → (b < W32) × (w ≡ vi32 b)) [
+          vi32 _ ↦ λ (lt_b, eq_b). (lt_b, ap vi32 eq_b)
+        | RattleWasmModel.Semantics.vi64 _ ↦ λ bad. absurd bad
+        | RattleWasmModel.Numerics.vf32 _ ↦ λ bad. absurd bad
+        | RattleWasmModel.Numerics.vf64 _ ↦ λ bad. absurd bad
+        ] rb' in
+        let p_lt : a * b < W32 = grind only ev'' in
+        let res_eq : res ≡ int u32 (pos (a * b)) = grind only (ev'', p_lt) in
+        let ma : a % W32 ≡ a = omega ha in
+        let mb : b % W32 ≡ b = omega hb in
+        let mp : (a * b) % W32 ≡ a * b = omega p_lt in
+        let stp : step_pure_instr wl ins [ wvb, wva ] ≡ some [ vi32 (a * b) ] =
+          rw (ins_eq, eq_wva, eq_wvb, ma, mb, mp) refl in
+        (vi32 (a * b), stp, subst (λ x. LinearValRel enc x (vi32 (a * b))) (sym res_eq)
+          (grind_qf only p_lt, sym (grind_qf only p_lt)))
+    | int u32 (negsuc k) ↦ λ bad _. absurd (elim wvb as (λ w. ValRel (int u32 (negsuc k)) w → ⊥) [
+        vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b
+      | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    | int _ _ ↦ λ _ bad. absurd (cc only bad)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] rb ev'
+lin_u32_binop_ok {enc} wl bop ins za vb wva wvb res h_ins ra rb ev =
+    let (a, eq_za, ha, eq_wva, _) = val_rel_of_linear_u32 {enc = enc} ra in
+    let ev' = subst (λ z. binary_value bop (int u32 z) vb ≡ some res) eq_za ev in
+    let (wv, stp, vres) = u32_binop_ok wl bop ins a vb wvb res h_ins ha rb ev' in
+    let res_ne_unit : res ≢ unit = λ eq_u.
+      let ev_u : binary_value bop (int u32 (pos a)) vb ≡ some unit = subst (λ x. binary_value bop (int u32 (pos a)) vb ≡ some x) eq_u ev' in
+      elim bop as (λ op. u32_binop_instr op ≡ some ins → binary_value op (int u32 (pos a)) vb ≡ some unit → ⊥) [
+        BinaryOp.add wrapping ↦ λ _ e. grind only e
+      | BinaryOp.sub wrapping ↦ λ _ e. grind only e
+      | BinaryOp.mul wrapping ↦ λ _ e. grind only e
+      | BinaryOp.bit_and ↦ λ _ e. grind only e
+      | BinaryOp.bit_or ↦ λ _ e. grind only e
+      | BinaryOp.bit_xor ↦ λ _ e. grind only e
+      | BinaryOp.shl wrapping ↦ λ _ e. grind only e
+      | BinaryOp.shr wrapping ↦ λ _ e. grind only e
+      | BinaryOp.eq ↦ λ _ e. grind only e
+      | BinaryOp.ne ↦ λ _ e. grind only e
+      | BinaryOp.lt ↦ λ _ e. grind only e
+      | BinaryOp.le ↦ λ _ e. grind only e
+      | BinaryOp.gt ↦ λ _ e. grind only e
+      | BinaryOp.ge ↦ λ _ e. grind only e
+      | _ ↦ λ bad _. cc only bad
+      ] h_ins ev_u in
+    (wv, subst (λ x. step_pure_instr wl ins [ wvb, x ] ≡ some [ wv ]) (sym eq_wva) stp,
+      linear_of_val_rel {enc = enc} res_ne_unit vres)
+
+abbrev pub lin_u8_binop_instr : BinaryOp → Option (Instr × Bool)
+lin_u8_binop_instr (BinaryOp.add strict) = some (w_i32_add, false)
+lin_u8_binop_instr (BinaryOp.sub strict) = some (w_i32_sub, false)
+lin_u8_binop_instr (BinaryOp.mul strict) = some (w_i32_mul, false)
+lin_u8_binop_instr bop = u8_binop_instr bop
+
+pub lin_u8_binop_ok : {enc : Encoding} (wl : List WVal) (bop : BinaryOp) (ins : Instr) (masked : Bool)
+    (za : ℤ) (vb : Value) (wva wvb : WVal) (res : Value)
+    → lin_u8_binop_instr bop ≡ some (ins, masked)
+    → LinearValRel enc (int u8 za) wva
+    → ValRel vb wvb
+    → binary_value bop (int u8 za) vb ≡ some res
+    → (wv : WVal) × (run_pure wl (u8_binop_tail ins masked) [ wvb, wva ] ≡ some [ wv ]) × LinearValRel enc res wv
+lin_u8_binop_ok {enc} wl (BinaryOp.add strict) ins masked za vb wva wvb res h_ins ra rb ev =
+    let (a, eq_za, ha, eq_wva, _) = val_rel_of_linear_u8 {enc = enc} ra in
+    let ins_eq : ins ≡ w_i32_add = grind_qf only h_ins in
+    let m_eq : masked ≡ false = grind_qf only h_ins in
+    let ev' = subst (λ z. binary_value (BinaryOp.add strict) (int u8 z) vb ≡ some res) eq_za ev in
+    elim vb as (λ v. ValRel v wvb → binary_value (BinaryOp.add strict) (int u8 (pos a)) v ≡ some res
+        → (wv : WVal) × (run_pure wl (u8_binop_tail ins masked) [ wvb, wva ] ≡ some [ wv ]) × LinearValRel enc res wv) [
+      int u8 (pos b) ↦ λ rb' ev''.
+        let (hb, eq_wvb) = elim wvb as (λ w. ValRel (int u8 (pos b)) w → (b < 256) × (w ≡ vi32 b)) [
+          vi32 _ ↦ λ (lt_b, eq_b). (lt_b, ap vi32 eq_b)
+        | RattleWasmModel.Semantics.vi64 _ ↦ λ bad. absurd bad
+        | RattleWasmModel.Numerics.vf32 _ ↦ λ bad. absurd bad
+        | RattleWasmModel.Numerics.vf64 _ ↦ λ bad. absurd bad
+        ] rb' in
+        let sum_lt : a + b < 256 = grind only ev'' in
+        let res_eq : res ≡ int u8 (pos (a + b)) = grind only (ev'', sum_lt) in
+        let stp : run_pure wl (u8_binop_tail ins masked) [ wvb, wva ] ≡ some [ vi32 (a + b) ] =
+          rw (ins_eq, m_eq, eq_wva, eq_wvb) (ap (λ x. some [ vi32 x ]) (omega (ha, hb, sum_lt))) in
+        (vi32 (a + b), stp, subst (λ x. LinearValRel enc x (vi32 (a + b))) (sym res_eq)
+          (grind_qf only sum_lt, sym (grind_qf only sum_lt)))
+    | int u8 (negsuc k) ↦ λ bad _. absurd (elim wvb as (λ w. ValRel (int u8 (negsuc k)) w → ⊥) [
+        vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b
+      | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    | int _ _ ↦ λ _ bad. absurd (cc only bad)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] rb ev'
+lin_u8_binop_ok {enc} wl (BinaryOp.sub strict) ins masked za vb wva wvb res h_ins ra rb ev =
+    let (a, eq_za, ha, eq_wva, _) = val_rel_of_linear_u8 {enc = enc} ra in
+    let ins_eq : ins ≡ w_i32_sub = grind_qf only h_ins in
+    let m_eq : masked ≡ false = grind_qf only h_ins in
+    let ev' = subst (λ z. binary_value (BinaryOp.sub strict) (int u8 z) vb ≡ some res) eq_za ev in
+    elim vb as (λ v. ValRel v wvb → binary_value (BinaryOp.sub strict) (int u8 (pos a)) v ≡ some res
+        → (wv : WVal) × (run_pure wl (u8_binop_tail ins masked) [ wvb, wva ] ≡ some [ wv ]) × LinearValRel enc res wv) [
+      int u8 (pos b) ↦ λ rb' ev''.
+        let (hb, eq_wvb) = elim wvb as (λ w. ValRel (int u8 (pos b)) w → (b < 256) × (w ≡ vi32 b)) [
+          vi32 _ ↦ λ (lt_b, eq_b). (lt_b, ap vi32 eq_b)
+        | RattleWasmModel.Semantics.vi64 _ ↦ λ bad. absurd bad
+        | RattleWasmModel.Numerics.vf32 _ ↦ λ bad. absurd bad
+        | RattleWasmModel.Numerics.vf64 _ ↦ λ bad. absurd bad
+        ] rb' in
+        let b_le : b ≤ a = grind only ev'' in
+        let res_eq : res ≡ int u8 (pos (a - b)) = grind only (ev'', b_le) in
+        let sub_eq : i32_sub_u a b ≡ a - b = grind only (ha, hb, b_le) in
+        let stp : run_pure wl (u8_binop_tail ins masked) [ wvb, wva ] ≡ some [ vi32 (a - b) ] =
+          rw (ins_eq, m_eq, eq_wva, eq_wvb, sub_eq) refl in
+        let d_lt : a - b < 256 = omega (ha, b_le) in
+        (vi32 (a - b), stp, subst (λ x. LinearValRel enc x (vi32 (a - b))) (sym res_eq)
+          (grind_qf only d_lt, sym (grind_qf only d_lt)))
+    | int u8 (negsuc k) ↦ λ bad _. absurd (elim wvb as (λ w. ValRel (int u8 (negsuc k)) w → ⊥) [
+        vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b
+      | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    | int _ _ ↦ λ _ bad. absurd (cc only bad)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] rb ev'
+lin_u8_binop_ok {enc} wl (BinaryOp.mul strict) ins masked za vb wva wvb res h_ins ra rb ev =
+    let (a, eq_za, ha, eq_wva, _) = val_rel_of_linear_u8 {enc = enc} ra in
+    let ins_eq : ins ≡ w_i32_mul = grind_qf only h_ins in
+    let m_eq : masked ≡ false = grind_qf only h_ins in
+    let ev' = subst (λ z. binary_value (BinaryOp.mul strict) (int u8 z) vb ≡ some res) eq_za ev in
+    elim vb as (λ v. ValRel v wvb → binary_value (BinaryOp.mul strict) (int u8 (pos a)) v ≡ some res
+        → (wv : WVal) × (run_pure wl (u8_binop_tail ins masked) [ wvb, wva ] ≡ some [ wv ]) × LinearValRel enc res wv) [
+      int u8 (pos b) ↦ λ rb' ev''.
+        let (hb, eq_wvb) = elim wvb as (λ w. ValRel (int u8 (pos b)) w → (b < 256) × (w ≡ vi32 b)) [
+          vi32 _ ↦ λ (lt_b, eq_b). (lt_b, ap vi32 eq_b)
+        | RattleWasmModel.Semantics.vi64 _ ↦ λ bad. absurd bad
+        | RattleWasmModel.Numerics.vf32 _ ↦ λ bad. absurd bad
+        | RattleWasmModel.Numerics.vf64 _ ↦ λ bad. absurd bad
+        ] rb' in
+        let p_lt : a * b < 256 = grind only ev'' in
+        let res_eq : res ≡ int u8 (pos (a * b)) = grind only (ev'', p_lt) in
+        let ma : a % W32 ≡ a = omega ha in
+        let mb : b % W32 ≡ b = omega hb in
+        let mp : (a * b) % W32 ≡ a * b = omega p_lt in
+        let stp : run_pure wl (u8_binop_tail ins masked) [ wvb, wva ] ≡ some [ vi32 (a * b) ] =
+          rw (ins_eq, m_eq, eq_wva, eq_wvb, ma, mb, mp) refl in
+        (vi32 (a * b), stp, subst (λ x. LinearValRel enc x (vi32 (a * b))) (sym res_eq)
+          (grind_qf only p_lt, sym (grind_qf only p_lt)))
+    | int u8 (negsuc k) ↦ λ bad _. absurd (elim wvb as (λ w. ValRel (int u8 (negsuc k)) w → ⊥) [
+        vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b
+      | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    | int _ _ ↦ λ _ bad. absurd (cc only bad)
+    | _ ↦ λ _ bad. absurd (cc only bad)
+    ] rb ev'
+lin_u8_binop_ok {enc} wl bop ins masked za vb wva wvb res h_ins ra rb ev =
+    let (a, eq_za, ha, eq_wva, _) = val_rel_of_linear_u8 {enc = enc} ra in
+    let ev' = subst (λ z. binary_value bop (int u8 z) vb ≡ some res) eq_za ev in
+    let (wv, rp, vres) = u8_binop_ok wl bop ins masked a vb wvb res h_ins ha rb ev' in
+    let res_ne_unit : res ≢ unit = λ eq_u.
+      let ev_u : binary_value bop (int u8 (pos a)) vb ≡ some unit = subst (λ x. binary_value bop (int u8 (pos a)) vb ≡ some x) eq_u ev' in
+      elim bop as (λ op. u8_binop_instr op ≡ some (ins, masked) → binary_value op (int u8 (pos a)) vb ≡ some unit → ⊥) [
+        BinaryOp.add wrapping ↦ λ _ e. grind only e
+      | BinaryOp.sub wrapping ↦ λ _ e. grind only e
+      | BinaryOp.mul wrapping ↦ λ _ e. grind only e
+      | BinaryOp.bit_and ↦ λ _ e. grind only e
+      | BinaryOp.bit_or ↦ λ _ e. grind only e
+      | BinaryOp.bit_xor ↦ λ _ e. grind only e
+      | BinaryOp.eq ↦ λ _ e. grind only e
+      | BinaryOp.ne ↦ λ _ e. grind only e
+      | BinaryOp.lt ↦ λ _ e. grind only e
+      | BinaryOp.le ↦ λ _ e. grind only e
+      | BinaryOp.gt ↦ λ _ e. grind only e
+      | BinaryOp.ge ↦ λ _ e. grind only e
+      | _ ↦ λ bad _. cc only bad
+      ] h_ins ev_u in
+    (wv, subst (λ x. run_pure wl (u8_binop_tail ins masked) [ wvb, x ] ≡ some [ wv ]) (sym eq_wva) rp,
+      linear_of_val_rel {enc = enc} res_ne_unit vres)
+
+pub lin_bool_binop_ok : {enc : Encoding} (wl : List WVal) (bop : BinaryOp) (ins : Instr)
+    (ba : Bool) (vb : Value) (wva wvb : WVal) (res : Value)
+    → bool_binop_instr bop ≡ some ins
+    → LinearValRel enc (bool ba) wva
+    → LinearValRel enc vb wvb
+    → binary_value bop (bool ba) vb ≡ some res
+    → (wv : WVal) × (step_pure_instr wl ins [ wvb, wva ] ≡ some [ wv ]) × LinearValRel enc res wv
+lin_bool_binop_ok {enc} wl bop ins ba vb wva wvb res h_ins ra rb ev =
+    let (eq_wva, _) = val_rel_of_linear_bool {enc = enc} ra in
+    let vrb : ValRel vb wvb = elim vb as (λ v. LinearValRel enc v wvb → binary_value bop (bool ba) v ≡ some res → ValRel v wvb) [
+      bool _ ↦ λ r _. (val_rel_of_linear_bool {enc = enc} r).1
+    | other ↦ λ _ bad. absurd (elim bop as (λ op. bool_binop_instr op ≡ some ins → binary_value op (bool ba) other ≡ some res → ⊥) [
+        BinaryOp.bit_and ↦ λ _ e. grind only e | BinaryOp.bit_or ↦ λ _ e. grind only e
+      | BinaryOp.bit_xor ↦ λ _ e. grind only e | BinaryOp.eq ↦ λ _ e. grind only e
+      | BinaryOp.ne ↦ λ _ e. grind only e | _ ↦ λ b _. cc only b ] h_ins bad)
+    ] rb ev in
+    let (wv, stp, vres) = bool_binop_ok wl bop ins ba vb wvb res h_ins vrb ev in
+    let res_ne_unit : res ≢ unit = λ eq_u.
+      let ev_u : binary_value bop (bool ba) vb ≡ some unit = subst (λ x. binary_value bop (bool ba) vb ≡ some x) eq_u ev in
+      elim bop as (λ op. bool_binop_instr op ≡ some ins → binary_value op (bool ba) vb ≡ some unit → ⊥) [
+        BinaryOp.bit_and ↦ λ _ e. grind only e
+      | BinaryOp.bit_or ↦ λ _ e. grind only e
+      | BinaryOp.bit_xor ↦ λ _ e. grind only e
+      | BinaryOp.eq ↦ λ _ e. grind only e
+      | BinaryOp.ne ↦ λ _ e. grind only e
+      | _ ↦ λ bad _. cc only bad
+      ] h_ins ev_u in
+    (wv, subst (λ x. step_pure_instr wl ins [ wvb, x ] ≡ some [ wv ]) (sym eq_wva) stp,
+      linear_of_val_rel {enc = enc} res_ne_unit vres)

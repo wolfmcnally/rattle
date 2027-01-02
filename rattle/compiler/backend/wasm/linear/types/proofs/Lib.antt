@@ -1,0 +1,418 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget, ⊤
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.wasm_linear_types.crate.needs {𝓁} as goal
+from Rattle.wasm_linear_types.specs use
+    FramePlanValid, agg_layout_of_array, agg_layout_of_instance, eqb_handles_diff_len,
+    field_of_matches, good_shape_of_shape, no_nan_aggregate, no_nan_scalar, tags_differ_of_shape,
+    type_of_offset_hit
+from RattleWasmRefinement.Lower.LinearStep use LocalHome, lh_empty, lh_reg, lh_slot
+from native.List use drop, get_elem?, get_or, length, length-map
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub get_elem?_none : {A : Type 0} (xs : List A) (k : ℕ) → length xs ≤ k → get_elem? xs k ≡ none
+get_elem?_none [] zero _ = refl
+get_elem?_none [] (suc _) _ = refl
+get_elem?_none (_ ∷ _) zero bad = absurd (omega only bad)
+get_elem?_none (_ ∷ xs) (suc k) le = get_elem?_none xs k (omega only le)
+
+pub get_or_oob : {A : Type 0} (xs : List A) (k : ℕ) (d : A) → length xs ≤ k → get_or xs k d ≡ d
+get_or_oob [] zero _ _ = refl
+get_or_oob [] (suc _) _ _ = refl
+get_or_oob (_ ∷ _) zero _ bad = absurd (omega only bad)
+get_or_oob (_ ∷ xs) (suc k) d le = get_or_oob xs k d (omega only le)
+
+pub get_or_eq_some : {A : Type 0} (xs : List A) (k : ℕ) (x d : A)
+    → get_elem? xs k ≡ some x → get_or xs k d ≡ x
+get_or_eq_some [] zero _ _ bad = absurd (cc only bad)
+get_or_eq_some [] (suc _) _ _ bad = absurd (cc only bad)
+get_or_eq_some (a ∷ _) zero x _ hit = grind_qf only hit
+get_or_eq_some (_ ∷ xs) (suc k) x d hit = get_or_eq_some xs k x d hit
+
+pub drop_step : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x
+    → drop i xs ≡ x ∷ drop (suc i) xs
+drop_step [] zero _ bad = absurd (cc only bad)
+drop_step [] (suc _) _ bad = absurd (cc only bad)
+drop_step (a ∷ xs) zero x hit = ap (λ z. z ∷ xs) (grind_qf only hit)
+drop_step (_ ∷ xs) (suc i) x hit = drop_step xs i x hit
+
+pub drop_all : {A : Type 0} (xs : List A) (i : ℕ) → length xs ≤ i → drop i xs ≡ []
+drop_all [] zero _ = refl
+drop_all [] (suc _) _ = refl
+drop_all (_ ∷ _) zero bad = absurd (omega only bad)
+drop_all (_ ∷ xs) (suc i) le = drop_all xs i (omega only le)
+
+pub ruleset default_tactic =
+    (auto, get_elem?_none, drop_step, drop_all, eqb_handles_diff_len)
+
+pub plain_agg_shape-returns : goal.plain_agg_shape-returns-goal
+plain_agg_shape-returns known m l hm tgt hl =
+    let P_sh : RattleOwnership.References.RefValue Rattle.layout.specs.Types.Shape.Shape → Type 0 =
+      λ own_sh.
+        (sh : RattleLanguage.Layout.Shapes.Shape)
+        × (RattleLanguage.Layout.shape_of m.program (Rattle.layout.specs.Handles.value_of m known.args.ty) ≡ some sh)
+        × (RattleLanguage.Layout.layout_of m.program (Rattle.layout.specs.Handles.value_of m known.args.ty)
+            ≡ some (RattleLanguage.Layout.Shapes.aggregate_layout RattleLanguage.Wasm32.wasm32 (Rattle.layout.specs.Handles.value_of m known.args.ty) sh))
+        × Rattle.layout.specs.Shape.Matches own_sh.now sh
+        × (RattleLanguage.Types.variants_of m.program (Rattle.layout.specs.Handles.value_of m known.args.ty)
+            ≡ some (map (map (Rattle.layout.specs.Handles.value_of m)) (Rattle.layout.specs.Shape.types_in own_sh.now.parts)))
+        × (sh.size ≡ l.size) × (sh.align ≡ l.align)
+        × (RattleLanguage.Layout.Shapes.tags_differ sh.tags ≡ true)
+        × RattleLanguage.Proofs.Layout.GoodShape RattleLanguage.Wasm32.wasm32 sh in
+    let hs : Rattle.layout.specs.Internal.Memos.HasShape m (Rattle.layout.specs.Handles.value_of m known.args.ty) known.in_ok-shape.field-0.now =
+      rw known.in_ok-shape.is at known.try_shape-shape.ensures.value m hm in
+    elim known.match-view.branch [
+      | inl way ↦
+          let is_arr : Rattle.layout.specs.Handles.value_of m known.args.ty
+                ≡ RattleLanguage.Types.array_of (Rattle.layout.specs.Handles.value_of m way.in-Array.field-0) way.in-Array.field-1 =
+            rw way.in-Array.is at known.view.ensures.value m hm in
+          let (sh, h_sh, h_agg, mt, sz_eq, al_eq) = agg_layout_of_array tgt is_arr hl hs in
+          let ty_m = Rattle.layout.specs.Handles.value_of m known.args.ty in
+          subst (λ r. RattleLemmas.Options.IfSome r P_sh) (sym way.value-is)
+            (sh, h_sh, h_agg, mt, hs.fields, sz_eq, al_eq,
+             tags_differ_of_shape {decls = m.program} {ty = ty_m} h_sh,
+             good_shape_of_shape {decls = m.program} {ty = ty_m} tgt h_sh)
+      | inr (inl way) ↦
+          let (gargs, is_inst) : (g : RattleLanguage.Types.GenericArgs) × (Rattle.layout.specs.Handles.value_of m known.args.ty ≡ RattleLanguage.Types.instance_of way.in-Instance.field-0 g) =
+            rw way.in-Instance.is at known.view.ensures.value m hm in
+          elim way.after-match-declaration.branch [
+            | inl dway ↦
+                elim dway.after-if-is_none.branch [
+                  | inl iway ↦
+                      let decl_ok : m.program.types way.in-Instance.field-0 ≡ some (Rattle.mir.specs.Items.type_definition_of dway.in-Type.field-0) =
+                        rw (dway.in-Some.is, dway.in-Type.is) at way.declaration.ensures.value m hm in
+                      let no_val : (Rattle.mir.specs.Items.type_definition_of dway.in-Type.field-0).repr.valid ≡ none =
+                        elim dway.in-Type.field-0.repr.valid as (λ ov. elim ov [ some _ ↦ false | none ↦ true ] ≡ true → Rattle.mir.specs.Meaning.option_of ov ≡ none) [
+                          none ↦ λ _. refl
+                        | some _ ↦ λ bad. absurd (cc only bad)
+                        ] (sym dway.is_none.ensures.value ∙ iway.if-is_none.is) in
+                      let no_hide : (Rattle.mir.specs.Items.type_definition_of dway.in-Type.field-0).hides_niche ≡ false =
+                        iway.if-not-hides_niche.is in
+                      let (sh, h_sh, h_agg, mt, sz_eq, al_eq) =
+                        agg_layout_of_instance tgt is_inst decl_ok no_val no_hide hl hs in
+                      let ty_m = Rattle.layout.specs.Handles.value_of m known.args.ty in
+                      let eq_res = way.value-is ∙ dway.value-2-is ∙ iway.value-is in
+                      subst (λ r. RattleLemmas.Options.IfSome r P_sh) (sym eq_res)
+                        (sh, h_sh, h_agg, mt, hs.fields, sz_eq, al_eq,
+                         tags_differ_of_shape {decls = m.program} {ty = ty_m} h_sh,
+                         good_shape_of_shape {decls = m.program} {ty = ty_m} tgt h_sh)
+                  | inr iway ↦
+                      let eq_res = way.value-is ∙ dway.value-2-is ∙ iway.value-is in
+                      subst (λ r. RattleLemmas.Options.IfSome r P_sh) (sym eq_res) tt
+                ]
+            | inr dway ↦
+                let eq_res = way.value-is ∙ dway.value-2-is in
+                subst (λ r. RattleLemmas.Options.IfSome r P_sh) (sym eq_res) tt
+          ]
+      | inr (inr way) ↦
+          subst (λ r. RattleLemmas.Options.IfSome r P_sh) (sym way.value-is) tt
+    ]
+
+pub check_no_nan-returns : goal.check_no_nan-returns-goal
+check_no_nan-returns known is_true m l hm tgt hl =
+    elim known.after-match-view.branch [
+      | inl way ↦ absurd (cc only (sym way.value-is ∙ is_true))
+      | inr (inl way) ↦
+          let is_sc : Rattle.layout.specs.Handles.value_of m known.args.ty ≡ RattleLanguage.Types.scalar (Rattle.mir.specs.Meaning.ty_of way.in-Scalar.field-0) =
+            rw way.in-Scalar.is at known.view.ensures.value m hm in
+          let sl : RattleLanguage.Layout.Scalars.scalar_layout RattleLanguage.Wasm32.wasm32 (Rattle.mir.specs.Meaning.ty_of way.in-Scalar.field-0) ≡ some l =
+            subst (λ tg. RattleLanguage.Layout.Scalars.scalar_layout tg (Rattle.mir.specs.Meaning.ty_of way.in-Scalar.field-0) ≡ some l) tgt
+              (subst (λ t. RattleLanguage.Layout.layout_of m.program t ≡ some l) is_sc hl) in
+          let nf : (f : RattleIeee.Float.Format) → Rattle.mir.specs.Meaning.ty_of way.in-Scalar.field-0 ≢ RattleLanguage.Syntax.Ty.float f =
+            λ f e. elim way.in_default.is [
+              inl h ↦ cc only (rw h.is at e)
+            | inr (inl h) ↦ cc only (rw h.is at e)
+            | inr (inr (inl h)) ↦ cc only (rw h.is at e)
+            | inr (inr (inr (inl h))) ↦ cc only (rw h.is at e)
+            | inr (inr (inr (inr (inl h)))) ↦ cc only (rw h.is at e)
+            | inr (inr (inr (inr (inr (inl h))))) ↦ cc only (rw h.is at e)
+            | inr (inr (inr (inr (inr (inr (inl h)))))) ↦ cc only (rw h.is at e)
+            | inr (inr (inr (inr (inr (inr (inr h)))))) ↦ cc only (rw h.is at e)
+            ] in
+          let nm : (f : RattleIeee.Float.Format) → Rattle.mir.specs.Meaning.ty_of way.in-Scalar.field-0 ≢ RattleLanguage.Syntax.Ty.maybe_nan f =
+            λ f e. elim way.in_default.is [
+              inl h ↦ cc only (rw h.is at e)
+            | inr (inl h) ↦ cc only (rw h.is at e)
+            | inr (inr (inl h)) ↦ cc only (rw h.is at e)
+            | inr (inr (inr (inl h))) ↦ cc only (rw h.is at e)
+            | inr (inr (inr (inr (inl h)))) ↦ cc only (rw h.is at e)
+            | inr (inr (inr (inr (inr (inl h))))) ↦ cc only (rw h.is at e)
+            | inr (inr (inr (inr (inr (inr (inl h)))))) ↦ cc only (rw h.is at e)
+            | inr (inr (inr (inr (inr (inr (inr h)))))) ↦ cc only (rw h.is at e)
+            ] in
+          no_nan_scalar sl nf nm
+      | inr (inr (inl way)) ↦
+          let (sh, h_sh, h_agg, mt, h_vars, _, _, _, _) =
+            rw way.in-Some.is at way.plain_agg_shape-shape.ensures.value m l hm tgt hl in
+          let eq_l : RattleLanguage.Layout.Shapes.aggregate_layout RattleLanguage.Wasm32.wasm32 (Rattle.layout.specs.Handles.value_of m known.args.ty) sh ≡ l =
+            grind_qf only (h_agg, hl) in
+          let all_f : (v k : ℕ) (fs : List RattleLanguage.Layout.Shapes.Field) (f : RattleLanguage.Layout.Shapes.Field)
+              → get_elem? sh.variants v ≡ some fs
+              → get_elem? fs k ≡ some f
+              → RattleWasmRefinement.Lower.LinearRvalue.NoNanLayout f.layout =
+            λ v k fs f fs_at f_at.
+              let v_lt_sh : v < length sh.variants = RattleLanguage.Proofs.Options.index_in_bounds sh.variants v fs fs_at in
+              let v_lt_offs : v < length (Rattle.layout.specs.Shape.offsets_in way.in-Some.field-0.now.parts) =
+                subst (λ xs. v < length xs) (sym mt.offsets) (subst (λ n. v < n) (sym (length-map sh.variants (map (λ (x : RattleLanguage.Layout.Shapes.Field). x.offset)))) v_lt_sh) in
+              let v_lt : v < way.loop-v.v = omega only (v_lt_offs, way.variant_count-vcount.ensures.value, way.loop-v-test.is) in
+              let at_off : Rattle.layout.specs.Shape.at_field (Rattle.layout.specs.Shape.offsets_in way.in-Some.field-0.now.parts) v k ≡ some f.offset =
+                subst (λ o. Rattle.layout.specs.Shape.at_field o v k ≡ some f.offset) (sym mt.offsets)
+                  (rw (RattleWasmRefinement.Lower.Types.get_elem?_map (map (λ (x : RattleLanguage.Layout.Shapes.Field). x.offset)) sh.variants v, fs_at,
+                       RattleWasmRefinement.Lower.Types.get_elem?_map (λ (x : RattleLanguage.Layout.Shapes.Field). x.offset) fs k, f_at) refl) in
+              let (fty_h, at_ty) : (ft : Rattle.layout.types.concrete-Concrete) × (Rattle.layout.specs.Shape.at_field (Rattle.layout.specs.Shape.types_in way.in-Some.field-0.now.parts) v k ≡ some ft) =
+                type_of_offset_hit way.in-Some.field-0.now.parts v k f.offset at_off in
+              let (fs0, f0, fs0_at, f0_at, _, fl_lay, _) = field_of_matches {m = m} h_sh mt h_vars at_off at_ty in
+              let eq_f : f0 ≡ f = grind_qf only (fs0_at, fs_at, f0_at, f_at) in
+              let fl_lay' : RattleLanguage.Layout.layout_of m.program (Rattle.layout.specs.Handles.value_of m fty_h) ≡ some f.layout =
+                subst (λ (x : RattleLanguage.Layout.Shapes.Field). RattleLanguage.Layout.layout_of m.program (Rattle.layout.specs.Handles.value_of m fty_h) ≡ some x.layout) eq_f fl_lay in
+              way.loop-v.invariant v k f.offset fty_h v_lt at_off at_ty m f.layout hm tgt fl_lay' in
+          subst RattleWasmRefinement.Lower.LinearRvalue.NoNanLayout eq_l
+            (no_nan_aggregate (Rattle.layout.specs.Handles.value_of m known.args.ty) sh all_f)
+      | inr (inr (inr way)) ↦ absurd (cc only (sym way.value-is ∙ is_true))
+    ]
+
+ltb_cases : (x y : ℕ) → (x < y) ⊎ (y ≤ x)
+ltb_cases zero zero = inr omega
+ltb_cases zero (suc _) = inl omega
+ltb_cases (suc _) zero = inr omega
+ltb_cases (suc x) (suc y) =
+    elim (ltb_cases x y) [
+      inl lt ↦ inl (omega only lt)
+    | inr le ↦ inr (omega only le)
+    ]
+
+home_apart_sym : (ha hb : LocalHome)
+    → elim ha [
+        lh_empty ↦ ⊤
+      | lh_reg wi ↦ elim hb [ lh_reg wj ↦ wi ≢ wj | _ ↦ ⊤ ]
+      | lh_slot oi si ↦ elim hb [ lh_slot oj sj ↦ (oi + si ≤ oj) ⊎ (oj + sj ≤ oi) | _ ↦ ⊤ ]
+      ]
+    → elim hb [
+        lh_empty ↦ ⊤
+      | lh_reg wj ↦ elim ha [ lh_reg wi ↦ wj ≢ wi | _ ↦ ⊤ ]
+      | lh_slot oj sj ↦ elim ha [ lh_slot oi si ↦ (oj + sj ≤ oi) ⊎ (oi + si ≤ oj) | _ ↦ ⊤ ]
+      ]
+home_apart_sym lh_empty lh_empty _ = tt
+home_apart_sym lh_empty (lh_reg _) _ = tt
+home_apart_sym lh_empty (lh_slot _ _) _ = tt
+home_apart_sym (lh_reg _) lh_empty _ = tt
+home_apart_sym (lh_reg wi) (lh_reg wj) neq = λ eq. neq (sym eq)
+home_apart_sym (lh_reg _) (lh_slot _ _) _ = tt
+home_apart_sym (lh_slot _ _) lh_empty _ = tt
+home_apart_sym (lh_slot _ _) (lh_reg _) _ = tt
+home_apart_sym (lh_slot _ _) (lh_slot _ _) disj =
+    elim disj [ inl h ↦ inr h | inr h ↦ inl h ]
+
+pub validate_frame_plan-loop-i-preserved : goal.validate_frame_plan-loop-i-preserved-goal
+validate_frame_plan-loop-i-preserved known =
+    let eq_n : known.len-n.result ≡ length known.args.fp.now.homes =
+      grind_qf only (known.len-n.ensures.value, known.fields_of-fp.is) in
+    let eq_sc : known.fields_of-fp.scratch_size ≡ known.args.fp.now.scratch_size =
+      grind_qf only known.fields_of-fp.is in
+    let eq_le : known.fields_of-fp.locals_end ≡ known.args.fp.now.locals_end =
+      grind_qf only known.fields_of-fp.is in
+    let eq_t0 : known.fields_of-fp.tmp0 ≡ known.args.fp.now.tmp0 =
+      grind_qf only known.fields_of-fp.is in
+    let eq_t1 : known.fields_of-fp.tmp1 ≡ known.args.fp.now.tmp1 =
+      grind_qf only known.fields_of-fp.is in
+    let eq_nw : known.fields_of-fp.num_wlocals ≡ known.args.fp.now.num_wlocals =
+      grind_qf only known.fields_of-fp.is in
+    let le_i : known.i.result ≤ length known.args.fp.now.homes =
+      omega only (known.loop-i-test.is, known.i.is, eq_n) in
+    let h_valid : (l : ℕ) → l < known.i.result
+        → Rattle.wasm_linear_types.crate.invariants.HomeValidAt {𝓁}
+            known.args.fp.now.scratch_size known.args.fp.now.locals_end
+            known.args.fp.now.tmp0 known.args.fp.now.tmp1 known.args.fp.now.num_wlocals
+            known.args.fp.now.homes l =
+      λ l l_lt.
+        elim (ltb_cases l known.loop-i.i) [
+          inl prev ↦ known.loop-i.invariant.1 l prev
+        | inr ge ↦
+            let eq_l : l ≡ known.loop-i.i = omega only (l_lt, ge, known.i.is) in
+            let eq_elem : get_elem? known.args.fp.now.homes l ≡ some known.element-value.value =
+              grind_qf only (known.fields_of-fp.is, known.deref.ensures.value, known.element-value.is, eq_l) in
+            let eq_get : get_or known.args.fp.now.homes l lh_empty ≡ known.element-value.value =
+              get_or_eq_some known.args.fp.now.homes l known.element-value.value lh_empty eq_elem in
+            let P : LocalHome → Type 0 = λ h.
+              elim h [
+                lh_empty ↦ ⊤
+              | lh_reg wloc ↦
+                  (0 < wloc) × (wloc < known.args.fp.now.num_wlocals)
+                  × (wloc ≢ known.args.fp.now.tmp0) × (wloc ≢ known.args.fp.now.tmp1)
+              | lh_slot off sz ↦
+                  (known.args.fp.now.scratch_size ≤ off) × (off + sz ≤ known.args.fp.now.locals_end)
+              ] in
+            subst P (sym eq_get)
+              (elim known.match-deref.branch [
+                inl way ↦ subst P (sym way.in-Empty.is) tt
+              | inr (inl way) ↦
+                  subst P (sym way.in-Reg.is)
+                    (omega only way.if-wloc-eq0.is,
+                     omega only (way.if-wloc-num_wlocals.is, eq_nw),
+                     (λ e. way.if-wloc-tmp0.is (e ∙ sym eq_t0)),
+                     (λ e. way.if-wloc-tmp1.is (e ∙ sym eq_t1)))
+              | inr (inr way) ↦
+                  let eq_end : way.in-Some.field-0 ≡ way.in-Slot.field-0 + way.in-Slot.field-1 =
+                    grind_qf only (way.checked_add-end.ensures.value, way.in-Some.is) in
+                  subst P (sym way.in-Slot.is)
+                    (omega only (way.if-off-scratch_size.is, eq_sc),
+                     omega only (way.if-end-locals_end.is, eq_end, eq_le))
+              ])
+        ] in
+    (le_i, h_valid)
+
+pub validate_frame_plan-loop-b-preserved : goal.validate_frame_plan-loop-b-preserved-goal
+validate_frame_plan-loop-b-preserved known =
+    let eq_n : known.len-n.result ≡ length known.args.fp.now.homes =
+      grind_qf only (known.len-n.ensures.value, known.fields_of-fp.is) in
+    let lt_b : known.loop-a.a < known.b-2.result =
+      omega only (known.loop-b.invariant.0, known.b-2.is) in
+    let le_b : known.b-2.result ≤ length known.args.fp.now.homes =
+      omega only (known.loop-b-test.is, known.b-2.is, eq_n) in
+    let h_apart : (y : ℕ) → known.loop-a.a < y → y < known.b-2.result
+        → Rattle.wasm_linear_types.crate.invariants.HomesPairApart {𝓁}
+            known.args.fp.now.homes known.loop-a.a y =
+      λ y ha_lt y_lt.
+        elim (ltb_cases y known.loop-b.b) [
+          inl prev ↦ known.loop-b.invariant.2 y ha_lt prev
+        | inr ge ↦
+            let eq_y : y ≡ known.loop-b.b = omega only (y_lt, ge, known.b-2.is) in
+            let eq_ea : get_elem? known.args.fp.now.homes known.loop-a.a ≡ some known.element-value.value =
+              grind_qf only (known.fields_of-fp.is, known.deref-ha.ensures.value, known.element-value.is) in
+            let eq_eb : get_elem? known.args.fp.now.homes y ≡ some known.element-value-2.value =
+              grind_qf only (known.fields_of-fp.is, known.deref-hb.ensures.value, known.element-value-2.is, eq_y) in
+            let ga : get_or known.args.fp.now.homes known.loop-a.a lh_empty ≡ known.element-value.value =
+              get_or_eq_some known.args.fp.now.homes known.loop-a.a known.element-value.value lh_empty eq_ea in
+            let gb : get_or known.args.fp.now.homes y lh_empty ≡ known.element-value-2.value =
+              get_or_eq_some known.args.fp.now.homes y known.element-value-2.value lh_empty eq_eb in
+            let P : LocalHome → LocalHome → Type 0 = λ ha hb.
+              elim ha [
+                lh_empty ↦ ⊤
+              | lh_reg wi ↦ elim hb [ lh_reg wj ↦ wi ≢ wj | _ ↦ ⊤ ]
+              | lh_slot oi si ↦ elim hb [ lh_slot oj sj ↦ (oi + si ≤ oj) ⊎ (oj + sj ≤ oi) | _ ↦ ⊤ ]
+              ] in
+            subst (λ h. P h (get_or known.args.fp.now.homes y lh_empty)) (sym ga)
+              (subst (λ h. P known.element-value.value h) (sym gb)
+                (elim known.match-ha.branch [
+                  inl way ↦ subst (λ h. P h known.element-value-2.value) (sym way.in-Empty-ha.is) tt
+                | inr (inl way) ↦
+                    subst (λ h. P h known.element-value-2.value) (sym way.in-Reg-ha.is)
+                      (elim way.match-hb.branch [
+                        inl w2 ↦
+                          subst (λ h. P (lh_reg way.in-Reg-ha.field-0) h) (sym w2.in-Reg-hb.is) w2.if-wa-wb.is
+                      | inr w2 ↦
+                          elim w2.in_default.is [
+                            inl h0 ↦ subst (λ h. P (lh_reg way.in-Reg-ha.field-0) h) (sym h0.is) tt
+                          | inr h1 ↦ subst (λ h. P (lh_reg way.in-Reg-ha.field-0) h) (sym h1.is) tt
+                          ]
+                      ])
+                | inr (inr way) ↦
+                    subst (λ h. P h known.element-value-2.value) (sym way.in-Slot-ha.is)
+                      (elim way.match-hb-in-Slot.branch [
+                        inl w2 ↦
+                          let eq_ea' : w2.in-Some-checked_add.field-0 ≡ way.in-Slot-ha.field-0 + way.in-Slot-ha.field-1 =
+                            grind_qf only (w2.checked_add-ea.ensures.value, w2.in-Some-checked_add.is) in
+                          let eq_eb' : w2.in-Some-checked_add-2.field-0 ≡ w2.in-Slot-hb.field-0 + w2.in-Slot-hb.field-1 =
+                            grind_qf only (w2.checked_add-eb.ensures.value, w2.in-Some-checked_add-2.is) in
+                          subst (λ h. P (lh_slot way.in-Slot-ha.field-0 way.in-Slot-ha.field-1) h) (sym w2.in-Slot-hb.is)
+                            (elim w2.not-then-ea-ob.branch [
+                              inl d1 ↦ inl (omega only (d1.if-ea-ob.is, eq_ea'))
+                            | inr d2 ↦ inr (omega only (d2.if-eb-oa.is, eq_eb'))
+                            ])
+                      | inr w2 ↦
+                          elim w2.in_default-hb.is [
+                            inl h0 ↦ subst (λ h. P (lh_slot way.in-Slot-ha.field-0 way.in-Slot-ha.field-1) h) (sym h0.is) tt
+                          | inr h1 ↦ subst (λ h. P (lh_slot way.in-Slot-ha.field-0 way.in-Slot-ha.field-1) h) (sym h1.is) tt
+                          ]
+                      ])
+                ]))
+        ] in
+    (lt_b, le_b, h_apart)
+
+pub validate_frame_plan-returns : goal.validate_frame_plan-returns-goal
+validate_frame_plan-returns known =
+    let n_eq : known.len-n.result ≡ length known.args.fp.now.homes =
+      grind_qf only (known.len-n.ensures.value, known.fields_of-fp.is) in
+    let hv : Rattle.wasm_linear_types.specs.HomesValid
+        known.args.fp.now.scratch_size known.args.fp.now.locals_end
+        known.args.fp.now.tmp0 known.args.fp.now.tmp1 known.args.fp.now.num_wlocals
+        known.args.fp.now.homes =
+      λ l.
+        elim (ltb_cases l (length known.args.fp.now.homes)) [
+          inl lt ↦ known.loop-i.invariant.1 l (omega only (lt, n_eq, known.loop-i-test.is))
+        | inr ge ↦
+            let eq_oob : get_or known.args.fp.now.homes l lh_empty ≡ lh_empty =
+              get_or_oob known.args.fp.now.homes l lh_empty ge in
+            subst (λ h. elim h [
+              lh_empty ↦ ⊤
+            | lh_reg wloc ↦
+                (0 < wloc) × (wloc < known.args.fp.now.num_wlocals)
+                × (wloc ≢ known.args.fp.now.tmp0) × (wloc ≢ known.args.fp.now.tmp1)
+            | lh_slot off sz ↦
+                (known.args.fp.now.scratch_size ≤ off) × (off + sz ≤ known.args.fp.now.locals_end)
+            ]) (sym eq_oob) tt
+        ] in
+    let P_ap : LocalHome → LocalHome → Type 0 = λ ha hb.
+      elim ha [
+        lh_empty ↦ ⊤
+      | lh_reg wi ↦ elim hb [ lh_reg wj ↦ wi ≢ wj | _ ↦ ⊤ ]
+      | lh_slot oi si ↦ elim hb [ lh_slot oj sj ↦ (oi + si ≤ oj) ⊎ (oj + sj ≤ oi) | _ ↦ ⊤ ]
+      ] in
+    let ha : Rattle.wasm_linear_types.specs.HomesApart known.args.fp.now.homes =
+      λ i j neq.
+        elim (ltb_cases i (length known.args.fp.now.homes)) [
+          inr ge_i ↦
+            subst (λ h. P_ap h (get_or known.args.fp.now.homes j lh_empty))
+              (sym (get_or_oob known.args.fp.now.homes i lh_empty ge_i)) tt
+        | inl lt_i ↦
+            elim (ltb_cases j (length known.args.fp.now.homes)) [
+              inr ge_j ↦
+                let eq_j : get_or known.args.fp.now.homes j lh_empty ≡ lh_empty =
+                  get_or_oob known.args.fp.now.homes j lh_empty ge_j in
+                subst (λ h. P_ap (get_or known.args.fp.now.homes i lh_empty) h) (sym eq_j)
+                  (elim (get_or known.args.fp.now.homes i lh_empty) as (λ x. P_ap x lh_empty) [ lh_empty ↦ tt | lh_reg _ ↦ tt | lh_slot _ _ ↦ tt ])
+            | inl lt_j ↦
+                elim (ltb_cases i j) [
+                  inl ij ↦ known.loop-a.invariant.1 i j (omega only (lt_i, n_eq, known.loop-a-test.is)) ij lt_j
+                | inr ji ↦
+                    let j_lt_i : j < i = omega only (ji, neq) in
+                    home_apart_sym
+                      (get_or known.args.fp.now.homes j lh_empty)
+                      (get_or known.args.fp.now.homes i lh_empty)
+                      (known.loop-a.invariant.1 j i (omega only (lt_j, n_eq, known.loop-a-test.is)) j_lt_i lt_i)
+                ]
+            ]
+        ] in
+    let eq_fs : known.fields_of-fp.frame_size ≡ known.args.fp.now.frame_size =
+      grind_qf only known.fields_of-fp.is in
+    let eq_sc : known.fields_of-fp.scratch_size ≡ known.args.fp.now.scratch_size =
+      grind_qf only known.fields_of-fp.is in
+    let eq_le : known.fields_of-fp.locals_end ≡ known.args.fp.now.locals_end =
+      grind_qf only known.fields_of-fp.is in
+    let eq_t0 : known.fields_of-fp.tmp0 ≡ known.args.fp.now.tmp0 =
+      grind_qf only known.fields_of-fp.is in
+    let eq_t1 : known.fields_of-fp.tmp1 ≡ known.args.fp.now.tmp1 =
+      grind_qf only known.fields_of-fp.is in
+    let eq_nw : known.fields_of-fp.num_wlocals ≡ known.args.fp.now.num_wlocals =
+      grind_qf only known.fields_of-fp.is in
+    record {
+      frame_aligned = subst (λ n. n % 32 ≡ 0) eq_fs known.if-frame_size-ne0.is;
+      frame_fits = omega only (known.if-frame_size-gt65536.is, eq_fs);
+      scratch_le_locals = omega only (known.if-scratch_size-locals_end.is, eq_sc, eq_le);
+      locals_le_frame = omega only (known.if-locals_end-frame_size.is, eq_le, eq_fs);
+      tmps_ok =
+        (omega only (known.if-tmp0-eq0.is, eq_t0),
+         omega only (known.if-tmp0-tmp1.is, eq_t0, eq_t1),
+         omega only (known.if-tmp1-num_wlocals.is, eq_t1, eq_nw));
+      homes_valid = hv;
+      homes_apart = ha;
+    }

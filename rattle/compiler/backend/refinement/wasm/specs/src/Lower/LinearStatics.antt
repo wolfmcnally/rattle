@@ -1,0 +1,763 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Initialized static data segment layout, `Statics.initial_memory` execution,
+-- `Memory.antt::initialize` (`Placed`), `IsWellFormedFor`, `Agree` (`InSync` + `IsPublic`
+-- for forward/backward static references), and `ExposedReal` proofs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use StartsIn, as_loaded
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Expressions use nonzero_addresses
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use
+    Agree, Encodes, IsPublic, IsWellFormedFor, block_is, has_byte, is_outside_mir, is_real
+from RattleFunction.Processor use Setting, in_cache
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_equality, by_test
+from RattleLanguage.Bytes use Bytes, Range, end_of, from_offset, in_range, overlap, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use all, any
+from RattleLanguage.Syntax use FunctionId, Static, StaticId
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Types use instantiate
+from RattleLanguage.Value use BlockId, Byte, Provenance, Value, byte, no_provenance, to_block, uninit
+from RattleLanguage.Wasm32 use wasm32
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use running, start
+from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMachine.Thread use new_thread
+from RattleMachine.World use World
+from RattleMemory.Memory use
+    Block, Memory, allocate, has_address, holds_static, is_clear_of, new_block, pointer_into, static
+from RattleMemory.Proofs.Memory use Disjoint, found_has
+from RattleMemory.Result use done, ◌>>=◌
+from RattleTrees.Node use Choice
+from RattleWasmModel.Semantics use W32, WMem, apply_data, init_memory, write_byte, write_bytes, zero_mem
+from RattleWasmModel.Syntax use DataSeg, MemLimits
+from RattleWasmModel.Validate use AllDataInBounds, MAX_WASM_PAGES, PAGE_SIZE, ValidMemLimits
+from RattleWasmRefinement.Bridge use ExposedReal, main_invocation
+from RattleWasmRefinement.Memory use
+    Clear, Image as MemImage, Placed, Supplies, initialize as mem_initialize
+from native.Bool use all_below_of_forall, eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- 1. Ordered static layout plan and `Placement`
+-- =============================================================================
+
+pub record StaticPlan : Type 0 where
+  pub id : StaticId
+  pub addr : ℕ
+  pub size : ℕ
+  pub align : ℕ
+  pub writable : Bool
+  pub bytes : List ℕ
+
+abbrev pub static_addr_of : List StaticPlan → StaticId → ℕ
+static_addr_of [] _ = 0
+static_addr_of (p ∷ rest) sid = cond (eqb p.id sid) p.addr (static_addr_of rest sid)
+
+abbrev pub static_placement_for : {target : Target} → target ≡ wasm32 → List StaticPlan → Placement target
+static_placement_for {target} tgt plans = record {
+  of_static = static_addr_of plans;
+  of_nans = λ _. 0;
+  of_function = λ _ _. subst (λ t. Choice (nonzero_addresses t)) (sym tgt) (0, omega);
+  of_table = λ _ _. subst (λ t. Choice (nonzero_addresses t)) (sym tgt) (0, omega);
+}
+
+abbrev pub static_placement_of : List StaticPlan → Placement wasm32
+static_placement_of plans = static_placement_for refl plans
+
+abbrev pub static_seg_of : StaticPlan → DataSeg
+static_seg_of p = record { offset = p.addr; bytes = p.bytes }
+
+abbrev pub static_segs : List StaticPlan → List DataSeg
+static_segs = map static_seg_of
+
+abbrev pub static_mem_limits : (min_pages : ℕ) → MemLimits
+static_mem_limits min_pages = record { min_pages = min_pages; max_pages = some min_pages }
+
+-- Structural ordering invariant for `plans`:
+--   * strictly ordered non-overlapping aligned intervals starting at `cursor ≥ 131072`;
+--   * every `p.addr + p.size ≤ end_bound` (`end_bound = min_pages * 65536`);
+--   * every `StaticId` is distinct across `plans`;
+--   * `length p.bytes ≡ p.size` and every byte `< 256`.
+abbrev pub StaticIdFresh : StaticId → List StaticPlan → Type 0
+StaticIdFresh _ [] = Unit {0}
+StaticIdFresh sid (p ∷ rest) = (sid ≢ p.id) × StaticIdFresh sid rest
+
+abbrev pub PlansOrdered : (cursor end_bound : ℕ) → List StaticPlan → Type 0
+PlansOrdered cursor end_bound [] = cursor ≤ end_bound
+PlansOrdered cursor end_bound (p ∷ rest) =
+    (cursor ≤ p.addr)
+    × (0 < p.align)
+    × (p.addr % p.align ≡ 0)
+    × (p.addr + p.size ≤ end_bound)
+    × (length p.bytes ≡ p.size)
+    × ((i : ℕ) → i < p.size → get_or p.bytes i 0 < 256)
+    × StaticIdFresh p.id rest
+    × PlansOrdered (p.addr + p.size) end_bound rest
+
+-- Provenance produced by `value_of_constant` + `layout.encode 0`:
+-- either `no_provenance` or `to_block pos` with `pos < num_statics` (every static block is real!).
+abbrev pub StaticProvOk : (num_statics : ℕ) → Provenance → Type 0
+StaticProvOk _ no_provenance = Unit {0}
+StaticProvOk n (to_block pos) = pos < n
+StaticProvOk _ _ = ⊥
+
+abbrev pub StaticByteOk : (num_statics : ℕ) → Byte → ℕ → Type 0
+StaticByteOk _ uninit _ = Unit {0}
+StaticByteOk n (byte val prov) target_b = (val < 256) × (target_b ≡ val) × StaticProvOk n prov
+
+-- Per-static semantic correspondence between one `StaticPlan` and its MIR `Static` entry.
+pub record StaticMatches (program : Program) (tgt : program.declarations.target ≡ wasm32)
+    (all_plans : List StaticPlan) (p : StaticPlan) (st : Static) : Type 0 where
+  pub id_eq : p.id ≡ st.id
+  pub writable_eq : p.writable ≡ st.writable
+  pub env : RattleLanguage.Types.Environment
+  pub inst_ok :
+      instantiate program.declarations (record { parameter_count = 0; terms = st.terms }) [] ≡ some env
+  pub layout : Layout
+  pub lay_ok :
+      type_layout (record { declarations = program.declarations; environment = env }) st.type ≡ some layout
+  pub size_eq : layout.size ≡ p.size
+  pub align_eq : layout.align ≡ p.align
+  pub init_val : Value
+  pub val_ok :
+      value_of_constant program (static_placement_for tgt all_plans)
+        st.id (record { declarations = program.declarations; environment = env }) st.initial
+      ≡ some init_val
+  pub encoded : Bytes
+  pub enc_ok : layout.encode 0 init_val ≡ some encoded
+  pub bytes_ok : (i : ℕ) → i < p.size → StaticByteOk (length all_plans) (encoded i) (get_or p.bytes i 0)
+
+-- Whole-list static correspondence matching `plans` 1-to-1 with `sts` (`program.statics`).
+pub data StaticsMatch (program : Program) (tgt : program.declarations.target ≡ wasm32)
+    (all_plans : List StaticPlan) : List StaticPlan → List Static → Type 0 where
+  sm_nil : StaticsMatch program tgt all_plans [] []
+  sm_cons : {p : StaticPlan} {st : Static} {ps : List StaticPlan} {sts : List Static}
+      → StaticMatches program tgt all_plans p st
+      → StaticsMatch program tgt all_plans ps sts
+      → StaticsMatch program tgt all_plans (p ∷ ps) (st ∷ sts)
+
+-- =============================================================================
+-- 2. Concrete initial MIR memory blocks & `Memory.antt::initialize` (`Placed`)
+-- =============================================================================
+
+abbrev pub block_of_match : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {all_plans : List StaticPlan} {p : StaticPlan} {st : Static}
+    → StaticMatches program tgt all_plans p st → Block
+block_of_match {p} m =
+    let r = range p.addr p.size in
+    record (new_block (static p.id) r (overwrite r m.encoded (λ _. uninit))) { writable = p.writable }
+
+abbrev pub init_mem_of : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {all_plans : List StaticPlan} {ps : List StaticPlan} {sts : List Static}
+    → StaticsMatch program tgt all_plans ps sts → Memory
+init_mem_of sm_nil = []
+init_mem_of (sm_cons m rest) = block_of_match m ∷ init_mem_of rest
+
+pub init_mem_len : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {all_plans ps : List StaticPlan} {sts : List Static}
+    (sm : StaticsMatch program tgt all_plans ps sts)
+    → length (init_mem_of sm) ≡ length ps
+init_mem_len sm_nil = refl
+init_mem_len (sm_cons _ rest) = ap suc (init_mem_len rest)
+
+pub all_data_in_bounds_of : (cursor min_pages : ℕ) (plans : List StaticPlan)
+    → PlansOrdered cursor (min_pages * PAGE_SIZE) plans
+    → AllDataInBounds (some (static_mem_limits min_pages)) (static_segs plans)
+all_data_in_bounds_of _ _ [] _ = tt
+all_data_in_bounds_of _ min_pages (p ∷ rest) (_, _, _, hi, len_eq, _, _, ord_r) =
+    (omega (hi, len_eq), all_data_in_bounds_of (p.addr + p.size) min_pages rest ord_r)
+
+pub clear_after_cursor : (cursor end_bound : ℕ) (r : Range) (plans : List StaticPlan)
+    → end_of r ≤ cursor
+    → PlansOrdered cursor end_bound plans
+    → Clear r (static_segs plans)
+clear_after_cursor _ _ _ [] _ _ = tt
+clear_after_cursor cursor end_bound r (p ∷ rest) le_c (c_le, _, _, _, _, _, _, ord_r) =
+    (inl (omega (le_c, c_le)), clear_after_cursor (p.addr + p.size) end_bound r rest (omega (le_c, c_le)) ord_r)
+
+pub plan_image : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {all_plans : List StaticPlan} {p : StaticPlan} {st : Static}
+    (m : StaticMatches program tgt all_plans p st)
+    → length p.bytes ≡ p.size
+    → MemImage (from_offset p.addr (block_of_match m).contents) p.bytes
+plan_image {all_plans} {p} m len_eq i lt =
+    let i_lt : i < p.size = omega (lt, len_eq) in
+    let in_r : in_range (range p.addr p.size) (p.addr + i) ≡ true = grind_qf only i_lt in
+    let sub_i : (p.addr + i) - p.addr ≡ i = omega in
+    let at_i : from_offset p.addr (block_of_match m).contents i ≡ m.encoded i =
+      rw (in_r, sub_i) refl in
+    let ok = m.bytes_ok i i_lt in
+    subst (λ b. RattleWasmRefinement.Memory.Encodes b (get_or p.bytes i 0)) (sym at_i)
+      (elim (m.encoded i) as (λ b. StaticByteOk (length all_plans) b (get_or p.bytes i 0) → RattleWasmRefinement.Memory.Encodes b (get_or p.bytes i 0)) [
+        uninit ↦ λ _. tt
+      | byte _ _ ↦ λ (lt256, eq_b, _). (lt256, eq_b)
+      ] ok)
+
+pub init_mem_supplies : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {all_plans ps : List StaticPlan} {sts : List Static}
+    (cursor end_bound : ℕ)
+    (ord : PlansOrdered cursor end_bound ps)
+    (sm : StaticsMatch program tgt all_plans ps sts)
+    (i : ℕ) (b : Block)
+    → get_elem? (init_mem_of sm) i ≡ some b
+    → (sid : ℕ) × (b.kind ≡ static sid) × Supplies b (static_segs ps)
+init_mem_supplies _ _ _ sm_nil zero _ bad = absurd (cc only bad)
+init_mem_supplies _ _ _ sm_nil (suc _) _ bad = absurd (cc only bad)
+init_mem_supplies cursor end_bound ord (sm_cons {p} m _) zero b hit =
+    let (_, _, _, _, len_eq, _, _, ord_r) = ord in
+    let eq_b : block_of_match m ≡ b = grind_qf only hit in
+    let sup0 : Supplies (block_of_match m) (static_segs (p ∷ _)) =
+      inl (refl, len_eq, plan_image m len_eq, clear_after_cursor (p.addr + p.size) end_bound (range p.addr p.size) _ omega ord_r) in
+    subst (λ bl. (sid : ℕ) × (bl.kind ≡ static sid) × Supplies bl (static_segs (p ∷ _))) eq_b
+      (p.id, refl, sup0)
+init_mem_supplies _ end_bound ord (sm_cons {p} _ rest) (suc i) b hit =
+    let (_, _, _, _, _, _, _, ord_r) = ord in
+    let (sid, k_eq, sup_r) = init_mem_supplies (p.addr + p.size) end_bound ord_r rest i b hit in
+    (sid, k_eq, inr sup_r)
+
+-- Every block in `init_mem_of sm` lies inside `[cursor, end_bound)`.
+init_mem_in_interval : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {all_plans ps : List StaticPlan} {sts : List Static}
+    (cursor end_bound : ℕ)
+    (ord : PlansOrdered cursor end_bound ps)
+    (sm : StaticsMatch program tgt all_plans ps sts)
+    (i : ℕ) (b : Block)
+    → get_elem? (init_mem_of sm) i ≡ some b
+    → (cursor ≤ b.addresses.start) × (end_of b.addresses ≤ end_bound)
+init_mem_in_interval _ _ _ sm_nil zero _ bad = absurd (cc only bad)
+init_mem_in_interval _ _ _ sm_nil (suc _) _ bad = absurd (cc only bad)
+init_mem_in_interval _ _ ord (sm_cons m _) zero b hit =
+    let (c_le, _, _, hi, _, _, _, _) = ord in
+    let eq_b : block_of_match m ≡ b = grind_qf only hit in
+    subst (λ bl. (_ ≤ bl.addresses.start) × (end_of bl.addresses ≤ _)) eq_b (c_le, hi)
+init_mem_in_interval _ end_bound ord (sm_cons {p} _ rest) (suc i) b hit =
+    let (c_le, _, _, _, _, _, _, ord_r) = ord in
+    let (lo, hi) = init_mem_in_interval (p.addr + p.size) end_bound ord_r rest i b hit in
+    (omega (c_le, lo), hi)
+
+pub init_mem_disjoint : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {all_plans ps : List StaticPlan} {sts : List Static}
+    (cursor end_bound : ℕ)
+    (ord : PlansOrdered cursor end_bound ps)
+    (sm : StaticsMatch program tgt all_plans ps sts)
+    → Disjoint (init_mem_of sm)
+init_mem_disjoint _ _ _ sm_nil zero _ _ bad _ = absurd (cc only bad)
+init_mem_disjoint _ _ _ sm_nil (suc _) _ _ bad _ = absurd (cc only bad)
+init_mem_disjoint _ _ _ (sm_cons _ _) zero zero _ _ _ = refl
+init_mem_disjoint _ end_bound ord (sm_cons {p} m rest) zero (suc j) x hi hj =
+    let (_, _, _, _, _, _, _, ord_r) = ord in
+    elim (get_elem? (init_mem_of rest) j)
+      as (λ ob. get_elem? (init_mem_of rest) j ≡ ob → found_has ob x ≡ true → 0 ≡ suc j) [
+      none ↦ λ _ bad. absurd (cc only bad)
+    | some bj ↦ λ eq_j has_j.
+        let (lo_j, _) = init_mem_in_interval (p.addr + p.size) end_bound ord_r rest j bj eq_j in
+        absurd (grind_qf only (hi, has_j, lo_j))
+    ] refl hj
+init_mem_disjoint _ end_bound ord (sm_cons {p} m rest) (suc i) zero x hi hj =
+    let (_, _, _, _, _, _, _, ord_r) = ord in
+    elim (get_elem? (init_mem_of rest) i)
+      as (λ ob. get_elem? (init_mem_of rest) i ≡ ob → found_has ob x ≡ true → suc i ≡ 0) [
+      none ↦ λ _ bad. absurd (cc only bad)
+    | some bi ↦ λ eq_i has_i.
+        let (lo_i, _) = init_mem_in_interval (p.addr + p.size) end_bound ord_r rest i bi eq_i in
+        absurd (grind_qf only (hj, has_i, lo_i))
+    ] refl hi
+init_mem_disjoint _ end_bound ord (sm_cons {p} _ rest) (suc i) (suc j) x hi hj =
+    let (_, _, _, _, _, _, _, ord_r) = ord in
+    ap suc (init_mem_disjoint (p.addr + p.size) end_bound ord_r rest i j x hi hj)
+
+-- Direct application of `Memory.antt::initialize`!
+pub statics_placed : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {plans : List StaticPlan} {sts : List Static}
+    (min_pages : ℕ)
+    → 2 ≤ min_pages → min_pages ≤ 65534
+    → PlansOrdered 131072 (min_pages * PAGE_SIZE) plans
+    → (sm : StaticsMatch program tgt plans plans sts)
+    → Placed (init_mem_of sm) (init_memory (some (static_mem_limits min_pages)) (static_segs plans))
+statics_placed {plans} min_pages ge2 le_max ord sm =
+    mem_initialize (init_mem_of sm) (static_mem_limits min_pages) (static_segs plans)
+      (omega le_max, (omega, omega le_max))
+      (all_data_in_bounds_of 131072 min_pages plans ord)
+      (init_mem_disjoint 131072 (min_pages * PAGE_SIZE) ord sm)
+      (init_mem_supplies 131072 (min_pages * PAGE_SIZE) ord sm)
+
+-- Every static block in `init_mem_of sm` has `131072 ≤ start < 2^63` (`is_real ≡ true`) and `exposed ≡ false`.
+pub init_mem_is_real : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {plans : List StaticPlan} {sts : List Static}
+    (min_pages : ℕ)
+    → min_pages ≤ 65534
+    → PlansOrdered 131072 (min_pages * PAGE_SIZE) plans
+    → (sm : StaticsMatch program tgt plans plans sts)
+    → (pos : ℕ) → pos < length plans
+    → block_is is_real (init_mem_of sm) pos ≡ true
+init_mem_is_real {plans} min_pages le_max ord sm pos lt_pos =
+    let lt_m : pos < length (init_mem_of sm) = subst (λ n. pos < n) (sym (init_mem_len sm)) lt_pos in
+    go (init_mem_of sm) pos lt_m (λ b hit.
+      let (lo, hi) = init_mem_in_interval 131072 (min_pages * PAGE_SIZE) ord sm pos b hit in
+      grind_qf only (lo, hi, le_max))
+  where
+    go : (xs : Memory) (k : ℕ) → k < length xs
+        → ((b : Block) → get_elem? xs k ≡ some b → is_real b ≡ true)
+        → block_is is_real xs k ≡ true
+    go [] _ bad _ = absurd (omega bad)
+    go (x ∷ _) zero _ h = h x refl
+    go (_ ∷ rest) (suc k) lt h = go rest k (omega lt) h
+
+-- =============================================================================
+-- 3. `Agree` (`InSync` with `IsPublic` for forward/backward static pointers),
+--    `IsWellFormedFor`, and `ExposedReal` on `init_mem_of sm`
+-- =============================================================================
+
+pub init_mem_exposed_real : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {all_plans ps : List StaticPlan} {sts : List Static}
+    (sm : StaticsMatch program tgt all_plans ps sts)
+    → ExposedReal (init_mem_of sm)
+init_mem_exposed_real sm_nil zero _ bad _ = absurd (cc only bad)
+init_mem_exposed_real sm_nil (suc _) _ bad _ = absurd (cc only bad)
+init_mem_exposed_real (sm_cons m _) zero b hit exp =
+    let eq_b : block_of_match m ≡ b = grind_qf only hit in
+    absurd (cc only (subst (λ x. x.exposed ≡ true) (sym eq_b) exp))
+init_mem_exposed_real (sm_cons _ rest) (suc k) b hit exp =
+    init_mem_exposed_real rest k b hit exp
+
+init_mem_bytes_prov : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {all_plans ps : List StaticPlan} {sts : List Static}
+    (sm : StaticsMatch program tgt all_plans ps sts)
+    (id : BlockId) (b : Block) (a : ℕ)
+    → get_elem? (init_mem_of sm) id ≡ some b
+    → has_address b a ≡ true
+    → (n : ℕ) (prov : Provenance) → b.contents a ≡ byte n prov
+    → StaticProvOk (length all_plans) prov
+init_mem_bytes_prov sm_nil zero _ _ bad _ _ _ _ = absurd (cc only bad)
+init_mem_bytes_prov sm_nil (suc _) _ _ bad _ _ _ _ = absurd (cc only bad)
+init_mem_bytes_prov {all_plans} (sm_cons {p} m _) zero b a hit has n prov eq_c =
+    let eq_b : block_of_match m ≡ b = grind_qf only hit in
+    let has0 : has_address (block_of_match m) a ≡ true = subst (λ x. has_address x a ≡ true) (sym eq_b) has in
+    let in_r : in_range (range p.addr p.size) a ≡ true = grind_qf only has0 in
+    let idx = a - p.addr in
+    let idx_lt : idx < p.size = grind_qf only in_r in
+    let eq_enc : m.encoded idx ≡ byte n prov =
+      sym (rw in_r refl) ∙ ap (λ x. x.contents a) eq_b ∙ eq_c in
+    let ok = m.bytes_ok idx idx_lt in
+    let ok' : StaticByteOk (length all_plans) (byte n prov) (get_or p.bytes idx 0) =
+      subst (λ by. StaticByteOk (length all_plans) by (get_or p.bytes idx 0)) eq_enc ok in
+    ok'.2
+init_mem_bytes_prov (sm_cons _ rest) (suc id) b a hit has n prov eq_c =
+    init_mem_bytes_prov rest id b a hit has n prov eq_c
+
+pub statics_in_sync : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {plans : List StaticPlan} {sts : List Static}
+    (min_pages : ℕ)
+    → 2 ≤ min_pages → min_pages ≤ 65534
+    → PlansOrdered 131072 (min_pages * PAGE_SIZE) plans
+    → (sm : StaticsMatch program tgt plans plans sts)
+    → Agree (λ _. Unit {0}) (init_mem_of sm)
+        (init_memory (some (static_mem_limits min_pages)) (static_segs plans)).bytes
+statics_in_sync {plans} min_pages ge2 le_max ord sm id b a hit hb =
+    let m0 = init_memory (some (static_mem_limits min_pages)) (static_segs plans) in
+    let placed = statics_placed min_pages ge2 le_max ord sm in
+    let ha : has_address b a ≡ true = grind_qf only hb in
+    let (_, enc_num) = placed.cell id b a hit ha in
+    elim (b.contents a) as (λ by. b.contents a ≡ by → RattleWasmRefinement.Memory.Encodes by (m0.bytes a) → Encodes (λ _. Unit {0}) (init_mem_of sm) by (m0.bytes a)) [
+      uninit ↦ λ _ _. tt
+    | byte n prov ↦ λ eq_c (_, eq_v).
+        let sp_ok = init_mem_bytes_prov sm id b a hit ha n prov eq_c in
+        let is_pub : IsPublic (λ _. Unit {0}) (init_mem_of sm) prov =
+          elim prov as (λ pr. StaticProvOk (length plans) pr → IsPublic (λ _. Unit {0}) (init_mem_of sm) pr) [
+            no_provenance ↦ λ _. tt
+          | to_block pos ↦ λ lt_p. init_mem_is_real min_pages le_max ord sm pos lt_p
+          | RattleLanguage.Value.to_function _ _ ↦ λ bad. absurd bad
+          | RattleLanguage.Value.to_c_function _ _ ↦ λ bad. absurd bad
+          | RattleLanguage.Value.to_table _ _ ↦ λ bad. absurd bad
+          ] sp_ok in
+        (eq_v, is_pub)
+    ] refl enc_num
+
+write_bytes_lt_256 : (m : WMem) (a : ℕ) (bs : List ℕ)
+    → ((x : ℕ) → m.bytes x < 256)
+    → (x : ℕ) → (write_bytes m a bs).bytes x < 256
+write_bytes_lt_256 _ _ [] prev x = prev x
+write_bytes_lt_256 m a (b ∷ bs) prev x =
+    write_bytes_lt_256 (write_byte m a b) (a + 1) bs
+      (λ y. elim (eqb y a) as (λ c. cond c (b % 256) (m.bytes y) < 256) [ true ↦ omega | false ↦ prev y ]) x
+
+apply_data_lt_256 : (m : WMem) (ds : List DataSeg)
+    → ((x : ℕ) → m.bytes x < 256)
+    → (x : ℕ) → (apply_data m ds).bytes x < 256
+apply_data_lt_256 _ [] prev x = prev x
+apply_data_lt_256 m (d ∷ ds) prev x =
+    apply_data_lt_256 (write_bytes m d.offset d.bytes) ds (write_bytes_lt_256 m d.offset d.bytes prev) x
+
+static_addr_fresh_skip : (p : StaticPlan) (rest : List StaticPlan) (sid : StaticId)
+    → StaticIdFresh p.id rest
+    → (q : StaticPlan) → (sid ≡ p.id → ⊥) → static_addr_of (p ∷ rest) sid ≡ static_addr_of rest sid
+static_addr_fresh_skip p _ sid _ _ neq =
+    let ne : eqb p.id sid ≡ false = grind only neq in rw ne refl
+
+-- Look up a static's address in `static_addr_of` from a block in `init_mem_of sm`.
+init_mem_has_statics : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {all_plans ps : List StaticPlan} {sts : List Static}
+    (cursor end_bound : ℕ)
+    (ord : PlansOrdered cursor end_bound ps)
+    (sm : StaticsMatch program tgt all_plans ps sts)
+    (id : BlockId) (b : Block) (sid : StaticId)
+    → get_elem? (init_mem_of sm) id ≡ some b
+    → holds_static sid b ≡ true
+    → b.addresses.start ≡ static_addr_of ps sid
+init_mem_has_statics _ _ _ sm_nil zero _ _ bad _ = absurd (cc only bad)
+init_mem_has_statics _ _ _ sm_nil (suc _) _ _ bad _ = absurd (cc only bad)
+init_mem_has_statics _ _ _ (sm_cons {p} m _) zero b sid hit hs =
+    let eq_b : block_of_match m ≡ b = grind_qf only hit in
+    let eq_id : eqb p.id sid ≡ true = subst (λ x. holds_static sid x ≡ true) (sym eq_b) hs in
+    sym (ap (λ x. x.addresses.start) eq_b) ∙ sym (rw eq_id refl)
+init_mem_has_statics {program} {tgt} {all_plans} _ end_bound ord (sm_cons {p} _ rest) (suc id) b sid hit hs =
+    let (_, _, _, _, _, _, fresh, ord_r) = ord in
+    let ih = init_mem_has_statics (p.addr + p.size) end_bound ord_r rest id b sid hit hs in
+    let neq : p.id ≢ sid = find_neq rest fresh id b sid hit hs in
+    let ne_b : eqb p.id sid ≡ false = grind only neq in
+    ih ∙ sym (rw ne_b refl)
+  where
+    find_neq : {ps' : List StaticPlan} {sts' : List Static}
+        (sm' : StaticsMatch program tgt all_plans ps' sts')
+        → StaticIdFresh p.id ps'
+        → (k : ℕ) (bl : Block) (s : StaticId)
+        → get_elem? (init_mem_of sm') k ≡ some bl
+        → holds_static s bl ≡ true
+        → p.id ≢ s
+    find_neq sm_nil _ zero _ _ bad _ = absurd (cc only bad)
+    find_neq sm_nil _ (suc _) _ _ bad _ = absurd (cc only bad)
+    find_neq (sm_cons {p = q} mq _) (neq_q, _) zero bl s h0 hs0 =
+        let eq_bl : block_of_match mq ≡ bl = grind_qf only h0 in
+        let eq_qs : q.id ≡ s = grind only (subst (λ x. holds_static s x ≡ true) (sym eq_bl) hs0) in
+        λ e. neq_q (e ∙ sym eq_qs)
+    find_neq (sm_cons _ r) (_, fr_r) (suc k) bl s h0 hs0 = find_neq r fr_r k bl s h0 hs0
+
+pub statics_well_formed : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {plans : List StaticPlan} {sts : List Static}
+    (setting : Setting) (min_pages : ℕ)
+    → setting.stack ≡ range 65536 65536
+    → ((a : ℕ) → setting.image.bytes a ≡ none)
+    → ((a : ℕ) → in_cache setting.image a ≡ true → (min_pages * PAGE_SIZE ≤ a) × (a + PAGE_SIZE < 4294967296))
+    → ((sid : StaticId) → setting.image.static_address sid ≡ static_addr_of plans sid)
+    → 2 ≤ min_pages → min_pages ≤ 65534
+    → PlansOrdered 131072 (min_pages * PAGE_SIZE) plans
+    → (sm : StaticsMatch program tgt plans plans sts)
+    → IsWellFormedFor setting wasm32 (init_mem_of sm)
+        (init_memory (some (static_mem_limits min_pages)) (static_segs plans)).bytes
+statics_well_formed {plans} setting min_pages stk_eq no_img cache_bounds st_addr ge2 le_max ord sm =
+    let disj = init_mem_disjoint 131072 (min_pages * PAGE_SIZE) ord sm in
+    let no_static_in_cache : (a : ℕ) → in_cache setting.image a ≡ true → any (has_byte a) (init_mem_of sm) ≡ false =
+      λ a ic.
+        let (ge_mp, _) = cache_bounds a ic in
+        by_test (any (has_byte a) (init_mem_of sm))
+          (λ hb.
+            let (k, blk, hit, hba) = any_found (has_byte a) (init_mem_of sm) hb in
+            let (_, hi) = init_mem_in_interval 131072 (min_pages * PAGE_SIZE) ord sm k blk hit in
+            absurd (grind_qf only (hba, hi, ge_mp)))
+          (λ nhb. nhb) in
+    record {
+      has_bytes = apply_data_lt_256 (zero_mem min_pages min_pages) (static_segs plans) (λ _. omega);
+      has_image = λ a _ h. absurd (cc only (no_img a, h));
+      is_mapped = λ a h.
+          by_test (any (has_byte a) (init_mem_of sm))
+            (λ hb.
+              let (k, blk, hit, hba) = any_found (has_byte a) (init_mem_of sm) hb in
+              let (lo, hi) = init_mem_in_interval 131072 (min_pages * PAGE_SIZE) ord sm k blk hit in
+              grind_qf only (hba, lo, hi, le_max))
+            (λ nhb.
+              by_test (in_cache setting.image a)
+                (λ ic.
+                  let (ge_mp, lt_us) = cache_bounds a ic in
+                  (omega (ge2, ge_mp), omega lt_us))
+                (λ nic.
+                  let in_stk : in_range setting.stack a ≡ true = grind_qf only (h, nhb, no_img a, nic) in
+                  grind_qf only (stk_eq, in_stk)));
+      image_is_apart = λ a h.
+          let ic : in_cache setting.image a ≡ true = grind_qf only (h, no_img a) in
+          let (ge_mp, _) = cache_bounds a ic in
+          let not_stk : in_range setting.stack a ≡ false = grind_qf only (stk_eq, ge2, ge_mp) in
+          let not_wr : any (λ (block : Block). has_byte a block && block.writable) (init_mem_of sm) ≡ false =
+            by_test (any (λ (block : Block). has_byte a block && block.writable) (init_mem_of sm))
+              (λ hw.
+                let (k, blk, hit, hbw) = any_found (λ (block : Block). has_byte a block && block.writable) (init_mem_of sm) hw in
+                let hb = any_at (has_byte a) (init_mem_of sm) k blk hit (grind_qf only hbw) in
+                absurd (cc only (no_static_in_cache a ic, hb)))
+              (λ nhw. nhw) in
+          rw (not_stk, not_wr) refl;
+      cache_is_apart = λ a ic. rw (no_static_in_cache a ic, no_img a) refl;
+      has_statics = λ id b s hit hs.
+          let (lo, hi) = init_mem_in_interval 131072 (min_pages * PAGE_SIZE) ord sm id b hit in
+          (grind_qf only (lo, hi, le_max),
+           init_mem_has_statics 131072 (min_pages * PAGE_SIZE) ord sm id b s hit hs ∙ sym (st_addr s));
+      are_disjoint = λ i j a h.
+          let bi : block_is (has_byte a) (init_mem_of sm) i ≡ true = grind_qf only h in
+          let bj : block_is (has_byte a) (init_mem_of sm) j ≡ true = grind_qf only h in
+          let fi : found_has (get_elem? (init_mem_of sm) i) a ≡ true =
+            elim (get_elem? (init_mem_of sm) i) as (λ ob. elim ob [ some bl ↦ has_byte a bl | none ↦ false ] ≡ true → found_has ob a ≡ true) [
+              none ↦ λ bad. absurd (cc only bad)
+            | some bl ↦ λ hb. grind_qf only hb
+            ] bi in
+          let fj : found_has (get_elem? (init_mem_of sm) j) a ≡ true =
+            elim (get_elem? (init_mem_of sm) j) as (λ ob. elim ob [ some bl ↦ has_byte a bl | none ↦ false ] ≡ true → found_has ob a ≡ true) [
+              none ↦ λ bad. absurd (cc only bad)
+            | some bl ↦ λ hb. grind_qf only hb
+            ] bj in
+          disj i j a fi fj;
+      owns_stack = λ id b a hit ha on_stk.
+          let (lo, hi) = init_mem_in_interval 131072 (min_pages * PAGE_SIZE) ord sm id b hit in
+          absurd (grind_qf only (stk_eq, ha, on_stk, lo, hi, le_max));
+    }
+
+
+-- =============================================================================
+-- 4. `Statics.initial_memory` execution and `StartsIn`
+-- =============================================================================
+
+abbrev pub InPlans : StaticPlan → List StaticPlan → Type 0
+InPlans _ [] = ⊥
+InPlans q (p ∷ rest) = (q ≡ p) ⊎ InPlans q rest
+
+abbrev pub HasStaticId : StaticId → List StaticPlan → Type 0
+HasStaticId _ [] = ⊥
+HasStaticId sid (p ∷ rest) = (sid ≡ p.id) ⊎ HasStaticId sid rest
+
+fresh_not_has : (sid : StaticId) (ps : List StaticPlan)
+    → StaticIdFresh sid ps
+    → (s : StaticId) → HasStaticId s ps → sid ≢ s
+fresh_not_has _ [] _ _ bad = absurd bad
+fresh_not_has sid (p ∷ _) (neq, _) s (inl eq) = λ h. neq (h ∙ eq)
+fresh_not_has sid (_ ∷ rest) (_, fr) s (inr has) = fresh_not_has sid rest fr s has
+
+in_plans_has_id : (q : StaticPlan) (ps : List StaticPlan) → InPlans q ps → HasStaticId q.id ps
+in_plans_has_id _ [] bad = absurd bad
+in_plans_has_id _ (_ ∷ _) (inl eq) = inl (ap (λ (x : StaticPlan). x.id) eq)
+in_plans_has_id q (_ ∷ rest) (inr inp) = inr (in_plans_has_id q rest inp)
+
+pub plans_lookup_ok : (cursor end_bound : ℕ) (ps : List StaticPlan)
+    → PlansOrdered cursor end_bound ps
+    → (q : StaticPlan) → InPlans q ps
+    → static_addr_of ps q.id ≡ q.addr
+plans_lookup_ok _ _ [] _ _ bad = absurd bad
+plans_lookup_ok _ _ (p ∷ _) _ q (inl eq) =
+    let eq_id : eqb p.id q.id ≡ true = grind only (ap (λ (x : StaticPlan). x.id) eq) in
+    rw eq_id (sym (ap (λ (x : StaticPlan). x.addr) eq))
+plans_lookup_ok _ end_bound (p ∷ rest) (_, _, _, _, _, _, fresh, ord_r) q (inr inp) =
+    let neq : p.id ≢ q.id = fresh_not_has p.id rest fresh q.id (in_plans_has_id q rest inp) in
+    let ne_b : eqb p.id q.id ≡ false = grind only neq in
+    rw ne_b (plans_lookup_ok (p.addr + p.size) end_bound rest ord_r q inp)
+
+all_append : {A : Type 0} (f : A → Bool) (xs ys : List A)
+    → all f xs ≡ true → all f ys ≡ true → all f (xs ++ ys) ≡ true
+all_append _ [] _ _ hy = hy
+all_append f (x ∷ xs) ys hx hy =
+    let fx : f x ≡ true = grind_qf only hx in
+    let fxs : all f xs ≡ true = grind_qf only hx in
+    let rec = all_append f xs ys fxs hy in
+    rw (fx, rec) refl
+
+clear_before_cursor : (cursor addr size : ℕ) (acc : Memory)
+    → cursor ≤ addr
+    → ((k : ℕ) (old : Block) → get_elem? acc k ≡ some old → end_of old.addresses ≤ cursor)
+    → all (is_clear_of (range addr size)) acc ≡ true
+clear_before_cursor _ _ _ [] _ _ = refl
+clear_before_cursor cursor addr size (old ∷ rest) le_c below =
+    let end_le : end_of old.addresses ≤ cursor = below 0 old refl in
+    let no_ov : overlap old.addresses (range addr size) ≡ false = grind_qf only (end_le, le_c) in
+    let clr : is_clear_of (range addr size) old ≡ true = grind_qf only no_ov in
+    let tl = clear_before_cursor cursor addr size rest le_c (λ k. below (suc k)) in
+    rw (clr, tl) refl
+
+below_after_append : (acc : Memory) (b : Block) (bound : ℕ)
+    → ((k : ℕ) (old : Block) → get_elem? acc k ≡ some old → end_of old.addresses ≤ bound)
+    → end_of b.addresses ≤ bound
+    → (k : ℕ) (old : Block) → get_elem? (acc ++ [ b ]) k ≡ some old → end_of old.addresses ≤ bound
+below_after_append [] b bound _ hb zero old hit =
+    let eq : b ≡ old = grind_qf only hit in subst (λ x. end_of x.addresses ≤ bound) eq hb
+below_after_append [] _ _ _ _ (suc _) _ bad = absurd (cc only bad)
+below_after_append (x ∷ _) _ _ hacc _ zero old hit = hacc 0 old hit
+below_after_append (_ ∷ rest) b bound hacc hb (suc k) old hit =
+    below_after_append rest b bound (λ j. hacc (suc j)) hb k old hit
+
+abbrev pub mem_with_bytes : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {all_plans ps : List StaticPlan} {sts : List Static}
+    (f : (p : StaticPlan) (st : Static) → StaticMatches program tgt all_plans p st → Bytes)
+    → StaticsMatch program tgt all_plans ps sts → Memory
+mem_with_bytes _ sm_nil = []
+mem_with_bytes f (sm_cons {p} {st} m rest) =
+    let r = range p.addr p.size in
+    record (new_block (static p.id) r (overwrite r (f p st m) (λ _. uninit))) { writable = p.writable }
+    ∷ mem_with_bytes f rest
+
+mem_with_encoded_eq : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {all_plans ps : List StaticPlan} {sts : List Static}
+    (sm : StaticsMatch program tgt all_plans ps sts)
+    → mem_with_bytes (λ _ _ m. m.encoded) sm ≡ init_mem_of sm
+mem_with_encoded_eq sm_nil = refl
+mem_with_encoded_eq (sm_cons m rest) = ap (λ tl. block_of_match m ∷ tl) (mem_with_encoded_eq rest)
+
+add_statics_run : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {all_plans ps : List StaticPlan} {sts : List Static}
+    (contents : Static → Context → Layout → Option Bytes)
+    (f : (p : StaticPlan) (st : Static) → StaticMatches program tgt all_plans p st → Bytes)
+    (h_contents : (p : StaticPlan) (st : Static) (m : StaticMatches program tgt all_plans p st)
+      → contents st (record { declarations = program.declarations; environment = m.env }) m.layout
+        ≡ some (f p st m))
+    (cursor min_pages : ℕ)
+    → 131072 ≤ cursor → min_pages ≤ 65534
+    → PlansOrdered cursor (min_pages * PAGE_SIZE) ps
+    → ((q : StaticPlan) → InPlans q ps → static_addr_of all_plans q.id ≡ q.addr)
+    → (sm : StaticsMatch program tgt all_plans ps sts)
+    → (acc : Memory)
+    → ((k : ℕ) (old : Block) → get_elem? acc k ≡ some old → end_of old.addresses ≤ cursor)
+    → ((sid : StaticId) → HasStaticId sid ps → all (λ old. not (holds_static sid old)) acc ≡ true)
+    → add_statics program (static_placement_for tgt all_plans) contents sts acc
+      ≡ done (acc ++ mem_with_bytes f sm)
+add_statics_run _ _ _ _ _ _ _ _ _ sm_nil acc _ _ = ap done (sym (append-nil acc))
+add_statics_run {program} {tgt} {all_plans} contents f h_contents cursor min_pages ge_c le_max
+    ord lookup_ok (sm_cons {p} {st} m rest) acc acc_below acc_fresh =
+    let (c_le, al_pos, al_div, hi, _, _, fresh, ord_r) = ord in
+    let plc = static_placement_for tgt all_plans in
+    let no_dup : all (λ old. not (holds_static st.id old)) acc ≡ true =
+      subst (λ s. all (λ old. not (holds_static s old)) acc ≡ true) m.id_eq
+        (acc_fresh p.id (inl refl)) in
+    let addr_eq : static_addr_of all_plans st.id ≡ p.addr =
+      subst (λ s. static_addr_of all_plans s ≡ p.addr) m.id_eq (lookup_ok p (inl refl)) in
+    let r = range p.addr p.size in
+    let blk = record (new_block (static p.id) r (overwrite r (f p st m) (λ _. uninit))) { writable = p.writable } in
+    let blk_st =
+      let r_st = range (plc.of_static st.id) m.layout.size in
+      record (new_block (static st.id) r_st (overwrite r_st (f p st m) (λ _. uninit))) { writable = st.writable } in
+    let blk_eq : blk_st ≡ blk =
+      λ i.
+        let rr = range (addr_eq i) (m.size_eq i) in
+        record (new_block (static (sym m.id_eq i)) rr (overwrite rr (f p st m) (λ _. uninit))) {
+          writable = sym m.writable_eq i;
+        } in
+    let placed_ok : ltb 0 p.addr && eqb (p.addr % m.layout.align) 0 ≡ true =
+      let al_div' : p.addr % m.layout.align ≡ 0 = subst (λ a. p.addr % a ≡ 0) (sym m.align_eq) al_div in
+      grind_qf only (ge_c, c_le, al_div') in
+    let in_space : ltb (end_of r) (address_space program.declarations.target) ≡ true =
+      subst (λ t. ltb (end_of r) (address_space t) ≡ true) (sym tgt)
+        (grind_qf only (hi, le_max)) in
+    let clr : all (is_clear_of r) acc ≡ true = clear_before_cursor cursor p.addr p.size acc c_le acc_below in
+    let step_alloc : allocate program.declarations.target blk_st m.layout.align acc
+          ≡ done (pointer_into (length acc) p.addr, acc ++ [ blk ]) =
+      ap (λ b. allocate program.declarations.target b m.layout.align acc) blk_eq
+      ∙ rw (placed_ok, in_space, clr) refl in
+    let step_one : add_static program plc contents st acc ≡ done (acc ++ [ blk ]) =
+      (λ i.
+        RattleMemory.Result.require (no_dup i)
+        RattleMemory.Result.>>
+        (RattleMemory.Result.required (m.inst_ok i)
+          >>= λ env0.
+            let ctx0 : Context = record { declarations = program.declarations; environment = env0 } in
+            RattleMemory.Result.required (type_layout ctx0 st.type)
+            >>= λ lay0.
+              RattleMemory.Result.required (contents st ctx0 lay0)
+              >>= λ bs0.
+                let addr0 = range (plc.of_static st.id) lay0.size in
+                let blk0 = new_block (static st.id) addr0 (overwrite addr0 bs0 (λ _. uninit)) in
+                allocate program.declarations.target (record blk0 { writable = st.writable }) lay0.align acc
+                >>= λ al0. done al0.1))
+      ∙ (λ i.
+          RattleMemory.Result.required (m.lay_ok i)
+          >>= λ lay0.
+            RattleMemory.Result.required (contents st (record { declarations = program.declarations; environment = m.env }) lay0)
+            >>= λ bs0.
+              let addr0 = range (plc.of_static st.id) lay0.size in
+              let blk0 = new_block (static st.id) addr0 (overwrite addr0 bs0 (λ _. uninit)) in
+              allocate program.declarations.target (record blk0 { writable = st.writable }) lay0.align acc
+              >>= λ al0. done al0.1)
+      ∙ (λ i.
+          RattleMemory.Result.required (h_contents p st m i)
+          >>= λ bs0.
+            let addr0 = range (plc.of_static st.id) m.layout.size in
+            let blk0 = new_block (static st.id) addr0 (overwrite addr0 bs0 (λ _. uninit)) in
+            allocate program.declarations.target (record blk0 { writable = st.writable }) m.layout.align acc
+            >>= λ al0. done al0.1)
+      ∙ (λ i. step_alloc i >>= λ al0. done al0.1) in
+    let acc' = acc ++ [ blk ] in
+    let acc'_below : (k : ℕ) (old : Block) → get_elem? acc' k ≡ some old → end_of old.addresses ≤ p.addr + p.size =
+      below_after_append acc blk (p.addr + p.size)
+        (λ k old hit. omega (acc_below k old hit, c_le)) omega in
+    let acc'_fresh : (sid : StaticId) → HasStaticId sid _ → all (λ old. not (holds_static sid old)) acc' ≡ true =
+      λ sid has.
+        let neq : p.id ≢ sid = fresh_not_has p.id _ fresh sid has in
+        let b_ok : not (holds_static sid blk) ≡ true = grind only neq in
+        all_append (λ old. not (holds_static sid old)) acc [ blk ]
+          (acc_fresh sid (inr has)) (rw b_ok refl) in
+    let rec =
+      add_statics_run contents f h_contents (p.addr + p.size) min_pages (omega (ge_c, c_le)) le_max
+        ord_r (λ q inp. lookup_ok q (inr inp)) rest acc' acc'_below acc'_fresh in
+    rw step_one (rec ∙ ap done (append_assoc acc [ blk ] (mem_with_bytes f rest)))
+
+pub statics_initial_memory : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {plans : List StaticPlan}
+    (min_pages : ℕ)
+    → min_pages ≤ 65534
+    → PlansOrdered 131072 (min_pages * PAGE_SIZE) plans
+    → (sm : StaticsMatch program tgt plans plans program.statics)
+    → initial_memory program (static_placement_for tgt plans) ≡ done (init_mem_of sm)
+statics_initial_memory {program} {tgt} {plans} min_pages le_max ord sm =
+    let plc = static_placement_for tgt plans in
+    let lookup_ok = plans_lookup_ok 131072 (min_pages * PAGE_SIZE) plans ord in
+    let pass1 =
+      add_statics_run {program = program} {tgt = tgt} {all_plans = plans}
+        (λ _ _ _. some (λ _. uninit)) (λ _ _ _. λ _. uninit) (λ _ _ _. refl)
+        131072 min_pages omega le_max ord lookup_ok sm []
+        (λ k _ bad. elim k as (λ j. get_elem? [] j ≡ some _ → _) [ zero ↦ λ b. absurd (cc only b) | suc _ ↦ λ b. absurd (cc only b) ] bad)
+        (λ _ _. refl) in
+    let pass2 =
+      add_statics_run {program = program} {tgt = tgt} {all_plans = plans}
+        (λ item ctx lay. RattleLanguage.Options.bind (value_of_constant program plc item.id ctx item.initial) (lay.encode (plc.of_nans item.id)))
+        (λ _ _ m. m.encoded)
+        (λ _ _ m. rw (m.val_ok, m.enc_ok) refl)
+        131072 min_pages omega le_max ord lookup_ok sm []
+        (λ k _ bad. elim k as (λ j. get_elem? [] j ≡ some _ → _) [ zero ↦ λ b. absurd (cc only b) | suc _ ↦ λ b. absurd (cc only b) ] bad)
+        (λ _ _. refl) in
+    rw pass1 (pass2 ∙ ap done (mem_with_encoded_eq sm))
+
+abbrev pub world_with_mem : Memory → World
+world_with_mem mem = record { memory = mem; history = empty_history; sleepers = []; trace = [] }
+
+pub statics_starts_in : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {plans : List StaticPlan}
+    (main_id : FunctionId) (config : RuntimeConfig) (min_pages : ℕ)
+    → config.inputs ≡ none
+    → min_pages ≤ 65534
+    → PlansOrdered 131072 (min_pages * PAGE_SIZE) plans
+    → (sm : StaticsMatch program tgt plans plans program.statics)
+    → StartsIn (record { program = program; main = main_invocation main_id; config = config })
+        (running [ new_thread (main_invocation main_id) ] (world_with_mem (init_mem_of sm)))
+statics_starts_in {program} {tgt} {plans} main_id config min_pages no_in le_max ord sm =
+    let eq_p : as_loaded config program ≡ program =
+      subst (λ oi. record program { statics = RattleBehavior.Behavior.all_statics oi program.statics } ≡ program)
+        (sym no_in) refl in
+    (static_placement_for tgt plans,
+     ap (start (main_invocation main_id))
+       (subst (λ oi. initial_memory (record program { statics = RattleBehavior.Behavior.all_statics oi program.statics })
+           (static_placement_for tgt plans) ≡ done (init_mem_of sm))
+         (sym no_in) (statics_initial_memory min_pages le_max ord sm)))
+
+-- Positive witness for a nonzero-offset static constant (`static_constant id 4`):
+-- `value_of_constant` resolves `static_constant id offset` under `static_placement_for`
+-- to `ptr (pointer_into pos (static_addr_of plans id + offset))`!
+pub nonzero_offset_static_witness :
+    (program : Program) (tgt : program.declarations.target ≡ wasm32)
+    (plans : List StaticPlan) (ctx : Context) (inside target_id pos addr : ℕ)
+    → RattleMachine.Statics.position_of target_id program.statics ≡ some pos
+    → static_addr_of plans target_id ≡ addr
+    → value_of_constant program (static_placement_for tgt plans) inside ctx
+        (RattleLanguage.Syntax.static_constant target_id 4)
+      ≡ some (Value.ptr (pointer_into pos (addr + 4)))
+nonzero_offset_static_witness program tgt plans ctx inside target_id pos addr pos_eq addr_eq =
+    rw (pos_eq, addr_eq) refl

@@ -1,0 +1,1072 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Linear-memory structured control stack (`LinearCtrlFrame`), compile-time
+-- body/statement/arms lowering certificates (`LowersBody`, `LowersStmt`,
+-- `LowersArms`), Zone 3 stack-slot invariant (`SlotsMatchZ3`), `switch` key
+-- matching (`match_keys_instrs`), and 0-Wasm-step `with_storage` unwinding
+-- (`unwind_storages`) for `return` and `exit`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, as_bits, concrete, performs
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, normally, or_fault, returned_value, run_action,
+    run_body
+from RattleDenotation.Expressions use Locals, end_storage
+from RattleDenotation.Operations use Call, Op
+from RattleFunction.Agreement use Encodes, IsWellFormedFor, lies_on
+from RattleFunction.Frames use Frame, storage_frame
+from RattleFunction.Operations use at_builtin, resumed
+from RattleFunction.Processor use Encoding, Setting
+from RattleFunction.Proofs.Blocks use free_is_possible_for, free_kills
+from RattleFunction.Proofs.Frame use Grows, InFrame, Slots, Start, with_slot
+from RattleFunction.Proofs.Moves use frame_after_free, may_follow_slot
+from RattleFunction.Simulation use Reaches, State, by_memory
+from RattleLanguage.Bytes use Range, in_range, overlap, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.MemoryOp use free_stack
+from RattleLanguage.Options use all, find, is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, StaticId, Statement, Ty, arm, assign, block, constant, copy, exit,
+    i32, label, loop, otherwise, return, skip, stack_overflow, store, u16, u32, u8, unreachable,
+    user_abort, with_storage, ◌⨾◌
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use BlockId, Pointer, Value, int, ptr, to_bits
+from RattleLanguage.Wasm32 use wasm32
+from RattleMachine.Thread use Caller, Computation
+from RattleMemory.Memory use Block, deallocate, is_stack, pointer_into
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleTrees.Node use op, ◌⊕◌
+from RattleTrees.Proofs.Tree use again, bind_assoc, iterate_unfold, node-bind, pure-bind, root-node, step-bind
+from RattleTrees.Tree use Tree, iterate, pure, step, ◌>>=◌
+from RattleWasmModel.Semantics use W32, WFrame, WLabel, WVal, vi32
+from RattleWasmModel.Syntax use
+    Instrs, WasmModule, bt_empty, icons, inil, w_block, w_br, w_call, w_i32_const, w_i32_eq,
+    w_i32_or, w_if, w_local_get, w_local_set, w_loop, w_return, w_unreachable
+from RattleWasmRefinement.Abi use
+    LinearCalleeTable, LinearValRel, linear_abi, wasm_passing_of_linear, wp_by_address, wp_i32,
+    wp_none
+from RattleWasmRefinement.Bridge use wf_after_set
+from RattleWasmRefinement.Lower.LinearCall use LowersCall
+from RattleWasmRefinement.Lower.LinearEval use LinearEnv, LinearPoint
+from RattleWasmRefinement.Lower.LinearMemory use copy_bytes_at
+from RattleWasmRefinement.Lower.LinearPlace use LowersScalarOp
+from RattleWasmRefinement.Lower.LinearRvalue use
+    LowersRvalue, LowersStore, locals_match_grows, set_sp_offset_instrs
+from RattleWasmRefinement.Lower.LinearStep use FramePlan, lh_empty, lh_reg, lh_slot
+from RattleWasmRefinement.Lower.Types use iappend, iappend_assoc, iappend_nil
+from RattleWasmRefinement.Lower.Values use run_pure, run_pure_append
+from RattleWasmRefinement.Processor use wasm_processor
+from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
+from native.List use drop, get_elem?, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- 1. Pure `switch` key-list matching (`match_keys_instrs`)
+-- =============================================================================
+
+pub data IsSwitchInt : Concrete → Type 0 where
+  isi_u8 : IsSwitchInt (scalar (Ty.int u8))
+  isi_u16 : IsSwitchInt (scalar (Ty.int u16))
+  isi_u32 : IsSwitchInt (scalar (Ty.int u32))
+  isi_i32 : IsSwitchInt (scalar (Ty.int i32))
+  isi_usize : IsSwitchInt (scalar Ty.usize)
+  isi_isize : IsSwitchInt (scalar Ty.isize)
+
+-- `LinearValRel` agrees with `as_bits` for unsigned integers (`u8`, `u16`, `u32`) and `i32`.
+pub switch_u8_u16_u32_i32_bits : {enc : Encoding} {v : Value} {w b : ℕ}
+    → ((it : RattleLanguage.Syntax.IntTy) (z : RattleIntegers.Integer.ℤ)
+        → v ≡ int it z
+        → (it ≡ u8) ⊎ (it ≡ u16) ⊎ (it ≡ u32) ⊎ (it ≡ i32))
+    → LinearValRel enc v (vi32 w)
+    → as_bits v ≡ some b
+    → w ≡ b
+switch_u8_u16_u32_i32_bits {v = int u8 _} _ lvr ab = lvr.1 ∙ sym (grind_qf only ab)
+switch_u8_u16_u32_i32_bits {v = int u16 _} _ lvr ab = lvr.1 ∙ sym (grind_qf only ab)
+switch_u8_u16_u32_i32_bits {v = int u32 _} _ lvr ab = lvr.1 ∙ sym (grind_qf only ab)
+switch_u8_u16_u32_i32_bits {v = int i32 _} _ lvr ab = lvr.1 ∙ sym (grind_qf only ab)
+switch_u8_u16_u32_i32_bits {v = int RattleLanguage.Syntax.i8 z} ok _ _ =
+    elim (ok RattleLanguage.Syntax.i8 z refl) [
+      inl e ↦ absurd (cc only e)
+    | inr (inl e) ↦ absurd (cc only e)
+    | inr (inr (inl e)) ↦ absurd (cc only e)
+    | inr (inr (inr e)) ↦ absurd (cc only e)
+    ]
+switch_u8_u16_u32_i32_bits {v = int RattleLanguage.Syntax.i16 z} ok _ _ =
+    elim (ok RattleLanguage.Syntax.i16 z refl) [
+      inl e ↦ absurd (cc only e)
+    | inr (inl e) ↦ absurd (cc only e)
+    | inr (inr (inl e)) ↦ absurd (cc only e)
+    | inr (inr (inr e)) ↦ absurd (cc only e)
+    ]
+switch_u8_u16_u32_i32_bits {v = int RattleLanguage.Syntax.u64 _} _ lvr _ = absurd lvr
+switch_u8_u16_u32_i32_bits {v = int RattleLanguage.Syntax.i64 _} _ lvr _ = absurd lvr
+switch_u8_u16_u32_i32_bits {v = int RattleLanguage.Syntax.u128 _} _ lvr _ = absurd lvr
+switch_u8_u16_u32_i32_bits {v = int RattleLanguage.Syntax.i128 _} _ lvr _ = absurd lvr
+switch_u8_u16_u32_i32_bits {v = RattleLanguage.Value.unit} _ _ bad = absurd (cc only bad)
+switch_u8_u16_u32_i32_bits {v = RattleLanguage.Value.bool _} _ _ bad = absurd (cc only bad)
+switch_u8_u16_u32_i32_bits {v = RattleLanguage.Value.float _ _} _ _ bad = absurd (cc only bad)
+switch_u8_u16_u32_i32_bits {v = RattleLanguage.Value.maybe_nan _ _} _ _ bad = absurd (cc only bad)
+switch_u8_u16_u32_i32_bits {v = ptr _} _ _ bad = absurd (cc only bad)
+switch_u8_u16_u32_i32_bits {v = RattleLanguage.Value.any_bytes _ _} _ _ bad = absurd (cc only bad)
+switch_u8_u16_u32_i32_bits {v = RattleLanguage.Value.aggregate _ _ _} _ _ bad = absurd (cc only bad)
+
+abbrev pub match_keys_instrs : (scrut_loc : ℕ) → List ℕ → Instrs
+match_keys_instrs _ [] = icons (w_i32_const 0) inil
+match_keys_instrs loc (k ∷ []) =
+    icons (w_local_get loc) (icons (w_i32_const k) (icons w_i32_eq inil))
+match_keys_instrs loc (k ∷ k2 ∷ ks) =
+    iappend
+      (icons (w_local_get loc) (icons (w_i32_const k) (icons w_i32_eq inil)))
+      (iappend (match_keys_instrs loc (k2 ∷ ks)) (icons w_i32_or inil))
+
+pub eval_match_keys_ok : (wlocals stk : List WVal) (loc bits : ℕ) (keys : List ℕ)
+    → get_elem? wlocals loc ≡ some (vi32 bits)
+    → bits < W32
+    → all (λ k. ltb k W32) keys ≡ true
+    → run_pure wlocals (match_keys_instrs loc keys) stk
+      ≡ some (vi32 (cond (is_some (find (eqb bits) keys)) 1 0) ∷ stk)
+eval_match_keys_ok _ _ _ _ [] _ _ _ = refl
+eval_match_keys_ok wlocals stk loc bits (k ∷ []) hit b_lt all_k =
+    let k_lt : k < W32 = grind_qf only all_k in
+    let b_mod : bits % W32 ≡ bits = omega b_lt in
+    let k_mod : k % W32 ≡ k = omega k_lt in
+    rw (hit, b_mod, k_mod, k_mod)
+      (elim (eqb bits k) as (λ b. some (vi32 (cond b 1 0) ∷ stk) ≡ some (vi32 (cond (is_some (cond b (some k) none)) 1 0) ∷ stk)) [
+        true ↦ refl
+      | false ↦ refl
+      ])
+eval_match_keys_ok wlocals stk loc bits (k ∷ k2 ∷ ks) hit b_lt all_k =
+    let k_lt : k < W32 = grind_qf only all_k in
+    let all_r : all (λ x. ltb x W32) (k2 ∷ ks) ≡ true = grind_qf only all_k in
+    let b_mod : bits % W32 ≡ bits = omega b_lt in
+    let k_mod : k % W32 ≡ k = omega k_lt in
+    let p1 : run_pure wlocals (icons (w_local_get loc) (icons (w_i32_const k) (icons w_i32_eq inil))) stk
+             ≡ some (vi32 (cond (eqb bits k) 1 0) ∷ stk) =
+      rw (hit, b_mod, k_mod, k_mod) refl in
+    let p2 : run_pure wlocals (match_keys_instrs loc (k2 ∷ ks)) (vi32 (cond (eqb bits k) 1 0) ∷ stk)
+             ≡ some (vi32 (cond (is_some (find (eqb bits) (k2 ∷ ks))) 1 0) ∷ vi32 (cond (eqb bits k) 1 0) ∷ stk) =
+      eval_match_keys_ok wlocals (vi32 (cond (eqb bits k) 1 0) ∷ stk) loc bits (k2 ∷ ks) hit b_lt all_r in
+    let p3 = run_pure_append wlocals (match_keys_instrs loc (k2 ∷ ks)) (icons w_i32_or inil)
+               (vi32 (cond (eqb bits k) 1 0) ∷ stk) _ p2 in
+    run_pure_append wlocals
+      (icons (w_local_get loc) (icons (w_i32_const k) (icons w_i32_eq inil)))
+      (iappend (match_keys_instrs loc (k2 ∷ ks)) (icons w_i32_or inil))
+      stk _ p1
+    ∙ p3
+    ∙ elim (eqb bits k) as (λ b1.
+        run_pure wlocals (icons w_i32_or inil)
+          (vi32 (cond (is_some (find (eqb bits) (k2 ∷ ks))) 1 0) ∷ vi32 (cond b1 1 0) ∷ stk)
+        ≡ some (vi32 (cond (is_some (cond b1 (some k) (find (eqb bits) (k2 ∷ ks)))) 1 0) ∷ stk)) [
+        true ↦ elim (is_some (find (eqb bits) (k2 ∷ ks))) as (λ b2. run_pure wlocals (icons w_i32_or inil) (vi32 (cond b2 1 0) ∷ vi32 1 ∷ stk) ≡ some (vi32 1 ∷ stk)) [
+          true ↦ refl
+        | false ↦ refl
+        ]
+      | false ↦ elim (is_some (find (eqb bits) (k2 ∷ ks))) as (λ b2. run_pure wlocals (icons w_i32_or inil) (vi32 (cond b2 1 0) ∷ vi32 0 ∷ stk) ≡ some (vi32 (cond b2 1 0) ∷ stk)) [
+          true ↦ refl
+        | false ↦ refl
+        ]
+      ]
+
+-- =============================================================================
+-- 2. Compile-time lowering certificates (`LowersStmt`, `LowersArms`, `LowersBody`)
+-- =============================================================================
+
+abbrev pub ranges_disjoint : Range → List Range → Bool
+ranges_disjoint r rs = all (λ r0. not (overlap r0 r)) rs
+
+mutual
+  pub data LowersStmt (m : WasmModule) (table : LinearCalleeTable) (ov : ℕ)
+      (res_ty : Concrete) (ctx : Context) (fp : FramePlan) (local_tys : List Concrete)
+      (static_addr : StaticId → ℕ)
+      : List Range → ℕ → List ℕ → Statement → Instrs → Type 0 where
+    ls_assign : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (dst : Local) (rv : RattleLanguage.Syntax.Rvalue) (ins : Instrs)
+        → LowersRvalue ctx fp local_tys static_addr dst rv ins
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift (assign dst rv) ins
+    ls_store : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (pl : RattleLanguage.Syntax.Place) (src : Operand) (ins : Instrs)
+        → LowersStore ctx fp local_tys pl src ins
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift (store pl src) ins
+    ls_call : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (dst : Local) (name : RattleLanguage.Syntax.FunctionRef)
+        (args : List Operand) (ins : Instrs)
+        → LowersCall m table ctx fp local_tys dst name args ins
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift (Statement.call dst name args) ins
+    ls_with_storage : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (target : Local) (raw_ty : Ty) (conc_ty : Concrete) (lay : Layout)
+        (z3_off z3_sz target_wloc : ℕ) (body : Body) (ins_body : Instrs)
+        → concrete ctx raw_ty ≡ some conc_ty
+        → layout_of ctx.declarations conc_ty ≡ some lay
+        → lay.size ≡ z3_sz
+        → fp.home target ≡ lh_reg target_wloc
+        → fp.locals_end ≤ z3_off
+        → z3_off + z3_sz ≤ fp.frame_size
+        → 0 < fp.frame_size
+        → ((sp : ℕ) → sp % 32 ≡ 0 → (sp + z3_off) % lay.align ≡ 0)
+        → ranges_disjoint (range z3_off z3_sz) z3 ≡ true
+        → LowersBody m table ov res_ty ctx fp local_tys static_addr (range z3_off z3_sz ∷ z3) depth shift body ins_body
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+            (with_storage target raw_ty body)
+            (iappend (set_sp_offset_instrs z3_off target_wloc) ins_body)
+    ls_cond : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (c : Operand) (thn els : Body) (ins_c ins_t ins_e : Instrs)
+        → LowersScalarOp ctx fp local_tys c (scalar Ty.bool) ins_c
+        → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 depth (map suc shift) thn ins_t
+        → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 depth (map suc shift) els ins_e
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+            (Statement.cond c thn els)
+            (iappend ins_c (icons (w_if bt_empty ins_t ins_e) inil))
+    ls_switch : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (src : Operand) (src_ty : Concrete) (arms : Arms) (ins_s ins_arms : Instrs)
+        → LowersScalarOp ctx fp local_tys src src_ty ins_s
+        → IsSwitchInt src_ty
+        → LowersArms m table ov res_ty ctx fp local_tys static_addr z3 depth shift arms ins_arms
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+            (Statement.switch src arms)
+            (iappend ins_s (icons (w_local_set fp.tmp0) ins_arms))
+    ls_block : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (body : Body) (ins_b : Instrs)
+        → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 (suc depth) (0 ∷ map suc shift) body ins_b
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+            (block body) (icons (w_block bt_empty ins_b) inil)
+    ls_loop : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (body : Body) (ins_b : Instrs)
+        → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 (suc depth) (0 ∷ map suc shift) body ins_b
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+            (loop body) (icons (w_loop bt_empty (iappend ins_b (icons (w_br 0) inil))) inil)
+    ls_exit : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (k widx : ℕ)
+        → k < depth
+        → get_elem? shift k ≡ some widx
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+            (exit k) (icons (w_br widx) inil)
+    ls_return_empty_local : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (src : Local) (lay : Layout)
+        → wasm_passing_of_linear ctx.declarations res_ty ≡ some wp_none
+        → layout_of ctx.declarations res_ty ≡ some lay
+        → lay.size ≡ 0
+        → get_elem? local_tys src ≡ some res_ty
+        → fp.home src ≡ lh_empty
+        → ((sp : ℕ) → sp % 32 ≡ 0 → sp % lay.align ≡ 0)
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+            (return (copy src)) (icons w_return inil)
+    ls_return_empty_unit : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        → res_ty ≡ scalar Ty.unit
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+            (return (constant Ty.unit 0)) (icons w_return inil)
+    ls_return_i32 : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (src : Operand) (ins_src : Instrs)
+        → wasm_passing_of_linear ctx.declarations res_ty ≡ some wp_i32
+        → LowersScalarOp ctx fp local_tys src res_ty ins_src
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+            (return src) (iappend ins_src (icons w_return inil))
+    ls_return_by_addr : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (src : Local) (src_off sz : ℕ) (lay : Layout)
+        → wasm_passing_of_linear ctx.declarations res_ty ≡ some wp_by_address
+        → layout_of ctx.declarations res_ty ≡ some lay
+        → lay.size ≡ sz
+        → get_elem? local_tys src ≡ some res_ty
+        → fp.home src ≡ lh_slot src_off sz
+        → fp.tmp0 ≢ 1
+        → fp.tmp1 ≢ 1
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+            (return (copy src))
+            (iappend (set_sp_offset_instrs src_off fp.tmp0)
+              (iappend (copy_bytes_at 0 sz fp.tmp0 1) (icons w_return inil)))
+    ls_label : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (lbl : ℕ)
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift (label lbl) inil
+    ls_abort_panic : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+          (Statement.abort user_abort) (icons w_unreachable inil)
+    ls_abort_overflow : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+          (Statement.abort stack_overflow) (icons (w_call ov) (icons w_unreachable inil))
+    ls_unreachable : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+          unreachable (icons w_unreachable inil)
+
+  pub data LowersArms (m : WasmModule) (table : LinearCalleeTable) (ov : ℕ)
+      (res_ty : Concrete) (ctx : Context) (fp : FramePlan) (local_tys : List Concrete)
+      (static_addr : StaticId → ℕ)
+      : List Range → ℕ → List ℕ → Arms → Instrs → Type 0 where
+    la_otherwise : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (body : Body) (ins_b : Instrs)
+        → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 depth shift body ins_b
+        → LowersArms m table ov res_ty ctx fp local_tys static_addr z3 depth shift (otherwise body) ins_b
+    la_arm : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (keys : List ℕ) (body : Body) (rest : Arms) (ins_b ins_r : Instrs)
+        → all (λ k. ltb k W32) keys ≡ true
+        → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 depth (map suc shift) body ins_b
+        → LowersArms m table ov res_ty ctx fp local_tys static_addr z3 depth (map suc shift) rest ins_r
+        → LowersArms m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+            (arm keys body rest)
+            (iappend (match_keys_instrs fp.tmp0 keys) (icons (w_if bt_empty ins_b ins_r) inil))
+
+  pub data LowersBody (m : WasmModule) (table : LinearCalleeTable) (ov : ℕ)
+      (res_ty : Concrete) (ctx : Context) (fp : FramePlan) (local_tys : List Concrete)
+      (static_addr : StaticId → ℕ)
+      : List Range → ℕ → List ℕ → Body → Instrs → Type 0 where
+    lb_skip : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 depth shift skip inil
+    lb_seq : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (first : Statement) (rest : Body) (ins_f ins_r : Instrs)
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift first ins_f
+        → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 depth shift rest ins_r
+        → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 depth shift
+            (first ⨾ rest) (iappend ins_f ins_r)
+
+-- =============================================================================
+-- 3. Structural fuel sizes (strictly decreasing on every intra-round transition)
+-- =============================================================================
+
+abbrev mutual
+  pub lin_stmt_size : Statement → ℕ
+  lin_stmt_size (Statement.cond _ thn els) = 2 + lin_body_size thn + lin_body_size els
+  lin_stmt_size (Statement.switch _ arms) = 2 + lin_arms_size arms
+  lin_stmt_size (with_storage _ _ body) = 2 + lin_body_size body
+  lin_stmt_size (block body) = 2 + lin_body_size body
+  lin_stmt_size (loop body) = 2 + lin_body_size body
+  lin_stmt_size _ = 1
+
+  pub lin_arms_size : Arms → ℕ
+  lin_arms_size (otherwise body) = 1 + lin_body_size body
+  lin_arms_size (arm _ body rest) = 2 + lin_body_size body + lin_arms_size rest
+
+  pub lin_body_size : Body → ℕ
+  lin_body_size skip = 0
+  lin_body_size (first ⨾ rest) = lin_stmt_size first + lin_body_size rest
+
+-- =============================================================================
+-- 4. Runtime control stack (`LinearCtrlFrame`), labels, `eval_lin_stack`
+-- =============================================================================
+
+pub data LinearCtrlFrame (m : WasmModule) (table : LinearCalleeTable) (ov : ℕ)
+    (res_ty : Concrete) (ctx : Context) (fp : FramePlan) (local_tys : List Concrete)
+    (static_addr : StaticId → ℕ) : Type 0 where
+  lcf_block : (rest : Body) (ins_rest : Instrs) (z3 : List Range) (depth : ℕ) (shift : List ℕ)
+      → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 depth shift rest ins_rest
+      → LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr
+  lcf_loop : (lbody rest : Body) (ins_lbody ins_rest : Instrs) (z3 : List Range) (depth : ℕ) (shift : List ℕ)
+      → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 (suc depth) (0 ∷ map suc shift) lbody ins_lbody
+      → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 depth shift rest ins_rest
+      → LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr
+  lcf_if : (rest : Body) (ins_rest : Instrs) (z3 : List Range) (depth : ℕ) (shift : List ℕ)
+      → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 depth shift rest ins_rest
+      → LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr
+  lcf_storage : (bid : BlockId) (z3_off z3_sz : ℕ) (raw_ty : Ty) (conc_ty : Concrete) (lay : Layout)
+      (rest : Body) (ins_rest : Instrs) (z3 : List Range) (depth : ℕ) (shift : List ℕ)
+      → concrete ctx raw_ty ≡ some conc_ty
+      → layout_of ctx.declarations conc_ty ≡ some lay
+      → lay.size ≡ z3_sz
+      → fp.locals_end ≤ z3_off
+      → z3_off + z3_sz ≤ fp.frame_size
+      → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 depth shift rest ins_rest
+      → LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr
+
+mod _ {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {res_ty : Concrete}
+    {ctx : Context} {fp : FramePlan} {local_tys : List Concrete} {static_addr : StaticId → ℕ} where
+
+  abbrev pub lin_shift_of : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr) → List ℕ
+  lin_shift_of [] = []
+  lin_shift_of (lcf_block _ _ _ _ _ _ ∷ outer) = 0 ∷ map suc (lin_shift_of outer)
+  lin_shift_of (lcf_loop _ _ _ _ _ _ _ _ _ ∷ outer) = 0 ∷ map suc (lin_shift_of outer)
+  lin_shift_of (lcf_if _ _ _ _ _ _ ∷ outer) = map suc (lin_shift_of outer)
+  lin_shift_of (lcf_storage _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ∷ outer) = lin_shift_of outer
+
+  abbrev pub lin_mir_depth : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr) → ℕ
+  lin_mir_depth [] = 0
+  lin_mir_depth (lcf_block _ _ _ _ _ _ ∷ outer) = suc (lin_mir_depth outer)
+  lin_mir_depth (lcf_loop _ _ _ _ _ _ _ _ _ ∷ outer) = suc (lin_mir_depth outer)
+  lin_mir_depth (lcf_if _ _ _ _ _ _ ∷ outer) = lin_mir_depth outer
+  lin_mir_depth (lcf_storage _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ∷ outer) = lin_mir_depth outer
+
+  abbrev pub lin_z3_of : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr) → List Range
+  lin_z3_of [] = []
+  lin_z3_of (lcf_block _ _ _ _ _ _ ∷ outer) = lin_z3_of outer
+  lin_z3_of (lcf_loop _ _ _ _ _ _ _ _ _ ∷ outer) = lin_z3_of outer
+  lin_z3_of (lcf_if _ _ _ _ _ _ ∷ outer) = lin_z3_of outer
+  lin_z3_of (lcf_storage _ off sz _ _ _ _ _ _ _ _ _ _ _ _ _ _ ∷ outer) = range off sz ∷ lin_z3_of outer
+
+  abbrev pub lin_stack_size : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr) → ℕ
+  lin_stack_size [] = 0
+  lin_stack_size (lcf_block rest _ _ _ _ _ ∷ outer) = 1 + lin_body_size rest + lin_stack_size outer
+  lin_stack_size (lcf_loop _ rest _ _ _ _ _ _ _ ∷ outer) = 1 + lin_body_size rest + lin_stack_size outer
+  lin_stack_size (lcf_if rest _ _ _ _ _ ∷ outer) = 1 + lin_body_size rest + lin_stack_size outer
+  lin_stack_size (lcf_storage _ _ _ _ _ _ rest _ _ _ _ _ _ _ _ _ _ ∷ outer) = 1 + lin_body_size rest + lin_stack_size outer
+
+  -- Trailing instructions at the end of the current block/loop/storage/function.
+  -- Crucially, `lcf_storage` emits ZERO Wasm labels, so its `rest` sits directly in the
+  -- enclosing Wasm code sequence (`iappend ins_rest (lin_stack_tail outer)`)!
+  abbrev pub lin_stack_tail : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr) → Instrs
+  lin_stack_tail [] = icons w_unreachable inil
+  lin_stack_tail (lcf_block _ _ _ _ _ _ ∷ _) = inil
+  lin_stack_tail (lcf_loop _ _ _ _ _ _ _ _ _ ∷ _) = icons (w_br 0) inil
+  lin_stack_tail (lcf_if _ _ _ _ _ _ ∷ _) = inil
+  lin_stack_tail (lcf_storage _ _ _ _ _ _ _ ins_rest _ _ _ _ _ _ _ _ _ ∷ outer) =
+      iappend ins_rest (lin_stack_tail outer)
+
+  abbrev pub lin_labels_of : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr) → List WLabel
+  lin_labels_of [] = []
+  lin_labels_of (lcf_block _ ins_rest _ _ _ _ ∷ outer) =
+      record { arity = 0; loop_body = none; saved_stack = []; cont = iappend ins_rest (lin_stack_tail outer) }
+      ∷ lin_labels_of outer
+  lin_labels_of (lcf_loop _ _ ins_lbody ins_rest _ _ _ _ _ ∷ outer) =
+      record { arity = 0; loop_body = some (iappend ins_lbody (icons (w_br 0) inil)); saved_stack = []; cont = iappend ins_rest (lin_stack_tail outer) }
+      ∷ lin_labels_of outer
+  lin_labels_of (lcf_if _ ins_rest _ _ _ _ ∷ outer) =
+      record { arity = 0; loop_body = none; saved_stack = []; cont = iappend ins_rest (lin_stack_tail outer) }
+      ∷ lin_labels_of outer
+  lin_labels_of (lcf_storage _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ∷ outer) = lin_labels_of outer
+
+  -- Structural consistency of a runtime control stack: every frame's stored `(z3, depth, shift)`
+  -- matches its `outer` tail!
+  pub data LinStackOk : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr) → Type 0 where
+    lso_nil : LinStackOk []
+    lso_block : {rest : Body} {ins_rest : Instrs} {z3 : List Range} {d : ℕ} {sh : List ℕ}
+        {lb : LowersBody m table ov res_ty ctx fp local_tys static_addr z3 d sh rest ins_rest}
+        {outer : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr)}
+        → z3 ≡ lin_z3_of outer → d ≡ lin_mir_depth outer → sh ≡ lin_shift_of outer
+        → LinStackOk outer
+        → LinStackOk (lcf_block rest ins_rest z3 d sh lb ∷ outer)
+    lso_loop : {lbody rest : Body} {ins_lbody ins_rest : Instrs} {z3 : List Range} {d : ℕ} {sh : List ℕ}
+        {lb_b : LowersBody m table ov res_ty ctx fp local_tys static_addr z3 (suc d) (0 ∷ map suc sh) lbody ins_lbody}
+        {lb_r : LowersBody m table ov res_ty ctx fp local_tys static_addr z3 d sh rest ins_rest}
+        {outer : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr)}
+        → z3 ≡ lin_z3_of outer → d ≡ lin_mir_depth outer → sh ≡ lin_shift_of outer
+        → LinStackOk outer
+        → LinStackOk (lcf_loop lbody rest ins_lbody ins_rest z3 d sh lb_b lb_r ∷ outer)
+    lso_if : {rest : Body} {ins_rest : Instrs} {z3 : List Range} {d : ℕ} {sh : List ℕ}
+        {lb : LowersBody m table ov res_ty ctx fp local_tys static_addr z3 d sh rest ins_rest}
+        {outer : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr)}
+        → z3 ≡ lin_z3_of outer → d ≡ lin_mir_depth outer → sh ≡ lin_shift_of outer
+        → LinStackOk outer
+        → LinStackOk (lcf_if rest ins_rest z3 d sh lb ∷ outer)
+    lso_storage : {bid : BlockId} {off sz : ℕ} {rty : Ty} {cty : Concrete} {lay : Layout}
+        {rest : Body} {ins_rest : Instrs} {z3 : List Range} {d : ℕ} {sh : List ℕ}
+        {c_eq : concrete ctx rty ≡ some cty} {l_eq : layout_of ctx.declarations cty ≡ some lay}
+        {sz_eq : lay.size ≡ sz} {o_lo : fp.locals_end ≤ off} {o_hi : off + sz ≤ fp.frame_size}
+        {lb : LowersBody m table ov res_ty ctx fp local_tys static_addr z3 d sh rest ins_rest}
+        {outer : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr)}
+        → z3 ≡ lin_z3_of outer → d ≡ lin_mir_depth outer → sh ≡ lin_shift_of outer
+        → LinStackOk outer
+        → LinStackOk (lcf_storage bid off sz rty cty lay rest ins_rest z3 d sh c_eq l_eq sz_eq o_lo o_hi lb ∷ outer)
+
+  abbrev pub lin_loop_step : List Ty → Body → Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+  lin_loop_step raw_tys lbody cur =
+      run_body ctx raw_tys lbody cur >>= λ fl. pure (after_iteration fl)
+
+  abbrev pub eval_lin_stack : List Ty → Ty → ℕ → List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr) → Flow → Computation
+  eval_lin_stack _ ret_raw _ [] flow = or_fault (returned_value ctx ret_raw flow)
+  eval_lin_stack raw_tys ret_raw sp_inner (lcf_block rest _ _ _ _ _ ∷ outer) flow =
+      and_then (run_body ctx raw_tys rest) (after_block flow)
+      >>= eval_lin_stack raw_tys ret_raw sp_inner outer
+  eval_lin_stack raw_tys ret_raw sp_inner (lcf_loop lbody rest _ _ _ _ _ _ _ ∷ outer) flow =
+      again (lin_loop_step raw_tys lbody) (after_iteration flow)
+      >>= and_then (run_body ctx raw_tys rest)
+      >>= eval_lin_stack raw_tys ret_raw sp_inner outer
+  eval_lin_stack raw_tys ret_raw sp_inner (lcf_if rest _ _ _ _ _ ∷ outer) flow =
+      and_then (run_body ctx raw_tys rest) flow
+      >>= eval_lin_stack raw_tys ret_raw sp_inner outer
+  eval_lin_stack raw_tys ret_raw sp_inner (lcf_storage bid off _ rty _ _ rest _ _ _ _ _ _ _ _ _ _ ∷ outer) flow =
+      (run_action (end_storage ctx rty (ptr (pointer_into bid (sp_inner + off)))) >>= λ _. pure flow)
+      >>= and_then (run_body ctx raw_tys rest)
+      >>= eval_lin_stack raw_tys ret_raw sp_inner outer
+
+  pub lin_loop_unfold_stack : (raw_tys : List Ty) (ret_raw : Ty) (sp_inner : ℕ)
+      (lbody rest : Body) (ins_b ins_r : Instrs) (z3 : List Range) (d : ℕ) (sh : List ℕ)
+      (lb_b : LowersBody m table ov res_ty ctx fp local_tys static_addr z3 (suc d) (0 ∷ map suc sh) lbody ins_b)
+      (lb_r : LowersBody m table ov res_ty ctx fp local_tys static_addr z3 d sh rest ins_r)
+      (outer : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr)) (ml : Locals)
+      → (iterate (lin_loop_step raw_tys lbody) ml
+          >>= and_then (run_body ctx raw_tys rest)
+          >>= eval_lin_stack raw_tys ret_raw sp_inner outer)
+        ≡ (run_body ctx raw_tys lbody ml
+            >>= eval_lin_stack raw_tys ret_raw sp_inner (lcf_loop lbody rest ins_b ins_r z3 d sh lb_b lb_r ∷ outer))
+  lin_loop_unfold_stack raw_tys ret_raw sp_inner lbody rest _ _ _ _ _ _ _ outer ml =
+      let u1 = ap (λ t. t >>= and_then (run_body ctx raw_tys rest) >>= eval_lin_stack raw_tys ret_raw sp_inner outer)
+                 (iterate_unfold (lin_loop_step raw_tys lbody) ml) in
+      let u2 = bind_assoc (run_body ctx raw_tys lbody ml) (λ fl. pure (after_iteration fl))
+                 (again (lin_loop_step raw_tys lbody)) in
+      let u3 : (run_body ctx raw_tys lbody ml >>= λ fl. pure (after_iteration fl) >>= again (lin_loop_step raw_tys lbody))
+               ≡ (run_body ctx raw_tys lbody ml >>= λ fl. again (lin_loop_step raw_tys lbody) (after_iteration fl)) =
+        ap (λ f. run_body ctx raw_tys lbody ml >>= f)
+          (fun_ext λ fl. pure-bind (after_iteration fl) (again (lin_loop_step raw_tys lbody))) in
+      u1
+      ∙ ap (λ t. t >>= eval_lin_stack raw_tys ret_raw sp_inner outer)
+          (ap (λ t. t >>= and_then (run_body ctx raw_tys rest)) (u2 ∙ u3)
+           ∙ bind_assoc (run_body ctx raw_tys lbody ml)
+               (λ fl. again (lin_loop_step raw_tys lbody) (after_iteration fl))
+               (and_then (run_body ctx raw_tys rest)))
+      ∙ bind_assoc (run_body ctx raw_tys lbody ml)
+          (λ fl. again (lin_loop_step raw_tys lbody) (after_iteration fl) >>= and_then (run_body ctx raw_tys rest))
+          (eval_lin_stack raw_tys ret_raw sp_inner outer)
+
+  pub eval_lin_stack_loop_end : (raw_tys : List Ty) (ret_raw : Ty) (sp_inner : ℕ)
+      (lbody rest : Body) (ins_b ins_r : Instrs) (z3 : List Range) (d : ℕ) (sh : List ℕ)
+      (lb_b : LowersBody m table ov res_ty ctx fp local_tys static_addr z3 (suc d) (0 ∷ map suc sh) lbody ins_b)
+      (lb_r : LowersBody m table ov res_ty ctx fp local_tys static_addr z3 d sh rest ins_r)
+      (outer : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr)) (ml : Locals)
+      → eval_lin_stack raw_tys ret_raw sp_inner (lcf_loop lbody rest ins_b ins_r z3 d sh lb_b lb_r ∷ outer) (normally ml)
+        ≡ step (run_body ctx raw_tys lbody ml
+            >>= eval_lin_stack raw_tys ret_raw sp_inner (lcf_loop lbody rest ins_b ins_r z3 d sh lb_b lb_r ∷ outer))
+  eval_lin_stack_loop_end raw_tys ret_raw sp_inner lbody rest ins_b ins_r z3 d sh lb_b lb_r outer ml =
+      ap (λ t. t >>= eval_lin_stack raw_tys ret_raw sp_inner outer)
+        (step-bind (iterate (lin_loop_step raw_tys lbody) ml) (and_then (run_body ctx raw_tys rest)))
+      ∙ step-bind
+          (iterate (lin_loop_step raw_tys lbody) ml >>= and_then (run_body ctx raw_tys rest))
+          (eval_lin_stack raw_tys ret_raw sp_inner outer)
+      ∙ ap step (lin_loop_unfold_stack raw_tys ret_raw sp_inner lbody rest ins_b ins_r z3 d sh lb_b lb_r outer ml)
+
+  -- ===========================================================================
+  -- 5. Active Zone-3 `Slots` invariant (`SlotsMatchZ3`)
+  -- ===========================================================================
+
+  abbrev pub active_storages : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr) → List (BlockId × Range)
+  active_storages [] = []
+  active_storages (lcf_storage bid off sz _ _ _ _ _ _ _ _ _ _ _ _ _ _ ∷ outer) =
+      (bid, range off sz) ∷ active_storages outer
+  active_storages (_ ∷ outer) = active_storages outer
+
+  pub data MemIn {A : Type 0} (x : A) : List A → Type 0 where
+    mi_here : {xs : List A} → MemIn x (x ∷ xs)
+    mi_there : {y : A} {xs : List A} → MemIn x xs → MemIn x (y ∷ xs)
+
+  pub data NoDupId : List (BlockId × Range) → Type 0 where
+    nd_nil : NoDupId []
+    nd_cons : {b : BlockId} {r : Range} {xs : List (BlockId × Range)}
+        → ((r' : Range) → MemIn (b, r') xs → ⊥)
+        → NoDupId xs
+        → NoDupId ((b, r) ∷ xs)
+
+  pub record SlotsMatchActive (sp_inner : ℕ) (slots : Slots)
+      (act : List (BlockId × Range)) : Type 0 where
+    pub live_each : (bid : BlockId) (r : Range)
+        → MemIn (bid, r) act
+        → (blk : Block) × (slots bid ≡ some blk)
+          × (blk.addresses ≡ range (sp_inner + r.start) r.size)
+          × (fp.locals_end ≤ r.start) × (r.start + r.size ≤ fp.frame_size)
+    pub only_active : (bid : BlockId) (blk : Block)
+        → slots bid ≡ some blk
+        → (r : Range) × MemIn (bid, r) act
+          × (blk.addresses ≡ range (sp_inner + r.start) r.size)
+    pub distinct_ids : NoDupId act
+
+  abbrev pub SlotsMatchZ3 : (sp_inner : ℕ) → Slots
+      → List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr) → Type 0
+  SlotsMatchZ3 sp_inner slots stk = SlotsMatchActive sp_inner slots (active_storages stk)
+
+  pub slots_all_none_at_nil : {sp_inner : ℕ} {slots : Slots}
+      → SlotsMatchZ3 sp_inner slots []
+      → (id : BlockId) → slots id ≡ none
+  slots_all_none_at_nil {slots} sm id =
+      elim (slots id) as (λ ob. slots id ≡ ob → slots id ≡ none) [
+        none ↦ λ eq_n. eq_n
+      | some blk ↦ λ eq_s.
+          let (_, mem, _) = sm.only_active id blk eq_s in
+          elim mem [ ]
+      ] refl
+
+  pub slots_match_to_in_z3 : {sp_inner : ℕ} {slots : Slots}
+      {stk : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr)}
+      → SlotsMatchZ3 sp_inner slots stk
+      → (id : BlockId) (part : Block)
+      → slots id ≡ some part
+      → (sp_inner + fp.locals_end ≤ part.addresses.start)
+        × (part.addresses.start + part.addresses.size ≤ sp_inner + fp.frame_size)
+  slots_match_to_in_z3 {sp_inner = sp_inner} sm id part eq_s =
+      let (r, mem, eq_addr) = sm.only_active id part eq_s in
+      let (_, _, _, lo_r, hi_r) = sm.live_each id r mem in
+      let eq_st : part.addresses.start ≡ sp_inner + r.start = ap (λ (x : Range). x.start) eq_addr in
+      let eq_sz : part.addresses.size ≡ r.size = ap (λ (x : Range). x.size) eq_addr in
+      (omega (eq_st, lo_r), omega (eq_st, eq_sz, hi_r))
+
+  pub all_mem_disjoint : (r : Range) (xs : List (BlockId × Range))
+      → all (λ r0. not (overlap r0 r)) (map (λ p. p.1) xs) ≡ true
+      → (bid : BlockId) (r0 : Range) → MemIn (bid, r0) xs
+      → overlap r0 r ≡ false
+  all_mem_disjoint _ [] _ _ _ mem = elim mem [ ]
+  all_mem_disjoint r ((b0, r0) ∷ xs) h bid r1 mi_here = grind_qf only h
+  all_mem_disjoint r ((b0, r0) ∷ xs) h bid r1 (mi_there mem) =
+      all_mem_disjoint r xs (grind_qf only h) bid r1 mem
+
+  pub map_active_is_z3 : (stk : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr))
+      → map (λ p. p.1) (active_storages stk) ≡ lin_z3_of stk
+  map_active_is_z3 [] = refl
+  map_active_is_z3 (lcf_block _ _ _ _ _ _ ∷ outer) = map_active_is_z3 outer
+  map_active_is_z3 (lcf_loop _ _ _ _ _ _ _ _ _ ∷ outer) = map_active_is_z3 outer
+  map_active_is_z3 (lcf_if _ _ _ _ _ _ ∷ outer) = map_active_is_z3 outer
+  map_active_is_z3 (lcf_storage _ off sz _ _ _ _ _ _ _ _ _ _ _ _ _ _ ∷ outer) =
+      ap (λ rs. range off sz ∷ rs) (map_active_is_z3 outer)
+
+  pub shift_overlap_false : (sp : ℕ) (r0 r1 : Range)
+      → overlap r0 r1 ≡ false
+      → overlap (range (sp + r0.start) r0.size) (range (sp + r1.start) r1.size) ≡ false
+  shift_overlap_false sp r0 r1 h = grind only h
+
+  pub slots_match_apart : {sp_inner : ℕ} {slots : Slots}
+      {stk : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr)}
+      → SlotsMatchZ3 sp_inner slots stk
+      → (off sz : ℕ)
+      → ranges_disjoint (range off sz) (lin_z3_of stk) ≡ true
+      → (id : BlockId) (part : Block)
+      → slots id ≡ some part
+      → overlap part.addresses (range (sp_inner + off) sz) ≡ false
+  slots_match_apart {sp_inner} {stk} sm off sz disj id part eq_s =
+      let (r0, mem, eq_addr) = sm.only_active id part eq_s in
+      let disj' : all (λ r. not (overlap r (range off sz))) (map (λ p. p.1) (active_storages stk)) ≡ true =
+        subst (λ rs. all (λ r. not (overlap r (range off sz))) rs ≡ true) (sym (map_active_is_z3 stk)) disj in
+      let ov0 : overlap r0 (range off sz) ≡ false = all_mem_disjoint (range off sz) (active_storages stk) disj' id r0 mem in
+      subst (λ a. overlap a (range (sp_inner + off) sz) ≡ false) (sym eq_addr)
+        (shift_overlap_false sp_inner r0 (range off sz) ov0)
+
+  mem_in_tail : {b b0 : BlockId} {r r0 : Range} {xs : List (BlockId × Range)}
+      → b ≢ b0 → MemIn (b, r) ((b0, r0) ∷ xs) → MemIn (b, r) xs
+  mem_in_tail ne mi_here = absurd (ne refl)
+  mem_in_tail _ (mi_there m) = m
+
+  -- Pop one `(bid, r)` from `SlotsMatchActive` after `free_stack`.
+  pub slots_match_pop_active : {sp_inner : ℕ} {slots : Slots}
+      {bid : BlockId} {r : Range} {act : List (BlockId × Range)}
+      → SlotsMatchActive sp_inner slots ((bid, r) ∷ act)
+      → SlotsMatchActive sp_inner (with_slot slots bid none) act
+  slots_match_pop_active {sp_inner} {slots} {bid} {act} sm =
+      let (no_dup_bid, nd_outer) : (((r' : Range) → MemIn (bid, r') act → ⊥) × NoDupId act) =
+        elim sm.distinct_ids [ nd_cons f nd ↦ (f, nd) ] in
+      record {
+        live_each = λ b r0 mem.
+            let ne_b : b ≢ bid = λ e. no_dup_bid r0 (subst (λ x. MemIn (x, r0) act) e mem) in
+            let (blk, eq_s, eq_a, lo, hi) = sm.live_each b r0 (mi_there mem) in
+            let eq_ws : with_slot slots bid none b ≡ some blk =
+              RattleFunction.Proofs.Frame.with_slot_elsewhere slots bid none b ne_b ∙ eq_s in
+            (blk, eq_ws, eq_a, lo, hi);
+        only_active = λ b blk eq_ws.
+            elim (ℕ_discrete b bid) [
+              yes eq_b ↦
+                let eq_none : with_slot slots bid none b ≡ none =
+                  subst (λ x. with_slot slots bid none x ≡ none) (sym eq_b)
+                    (RattleFunction.Proofs.Frame.with_slot_here slots bid none) in
+                absurd (cc only (sym eq_none ∙ eq_ws))
+            | no ne_b ↦
+                let eq_s : slots b ≡ some blk =
+                  sym (RattleFunction.Proofs.Frame.with_slot_elsewhere slots bid none b ne_b) ∙ eq_ws in
+                let (r0, mem, eq_a) = sm.only_active b blk eq_s in
+                (r0, mem_in_tail ne_b mem, eq_a)
+            ];
+        distinct_ids = nd_outer;
+      }
+
+  -- MIR `Frame` stack shape matching active `lcf_storage` frames above `base`.
+  abbrev pub frames_of_stk :
+      List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr) → List Frame → List Frame
+  frames_of_stk [] base = base
+  frames_of_stk (lcf_storage _ _ sz _ _ lay _ _ _ _ _ _ _ _ _ _ _ ∷ outer) base =
+      storage_frame sz lay.align ∷ frames_of_stk outer base
+  frames_of_stk (_ ∷ outer) base = frames_of_stk outer base
+
+  -- ===========================================================================
+  -- 6. 0-Wasm-step `free_stack` step for a single `lcf_storage` head
+  -- ===========================================================================
+
+  dealloc_of_done : (mem mem' : RattleMemory.Memory.Memory) (p : Pointer) (sz : ℕ)
+      → RattleMemory.Memory.perform_memory wasm32 (free_stack p sz) tt mem ≡ done (tt, mem')
+      → deallocate mem p sz is_stack ≡ done mem'
+  dealloc_of_done mem mem' p sz went =
+      elim (deallocate mem p sz is_stack)
+        as (λ r. deallocate mem p sz is_stack ≡ r
+              → RattleMemory.Result.◌>>=◌ {B = Unit {0} × RattleMemory.Memory.Memory} r (λ m0. done (tt, m0)) ≡ done (tt, mem')
+              → deallocate mem p sz is_stack ≡ done mem') [
+        done m0 ↦ λ eq_d eq_b.
+          let eq_m : m0 ≡ mem' = ap (λ (x : Unit {0} × RattleMemory.Memory.Memory). x.1) (grind_qf only eq_b) in
+          eq_d ∙ ap done eq_m
+      | undefined ↦ λ _ bad. absurd (cc only bad)
+      | impossible ↦ λ _ bad. absurd (cc only bad)
+      ] refl went
+
+  pub step_free_top_storage :
+      {setting : Setting} {start : Start setting} {raw_tys : List Ty}
+      {sp_inner min_pages : ℕ} {rest_frames : List WFrame}
+      (env : LinearEnv m table ov min_pages setting start ctx fp local_tys raw_tys static_addr sp_inner rest_frames)
+      {Goal : State (wasm_processor m (linear_abi table) (some ov)) → Type 0}
+      {now : State (wasm_processor m (linear_abi table) (some ov))}
+      {slots : Slots} {ml : Locals} {fr : WFrame} {callers : List Caller}
+      (bid : BlockId) (off sz : ℕ) (rty : Ty) (cty : Concrete) (lay : Layout)
+      (rest : Body) (k_outer : Flow → Computation) (flow : Flow)
+      {act : List (BlockId × Range)}
+      (c_eq : concrete ctx rty ≡ some cty) (l_eq : layout_of ctx.declarations cty ≡ some lay)
+      (sz_eq : lay.size ≡ sz) (o_lo : fp.locals_end ≤ off) (o_hi : off + sz ≤ fp.frame_size)
+      (pt : LinearPoint env now slots ml fr)
+      (sm : SlotsMatchActive sp_inner slots ((bid, range off sz) ∷ act))
+      → now.thread ≡ resumed
+          ((run_action (end_storage ctx rty (ptr (pointer_into bid (sp_inner + off)))) >>= λ _. pure flow)
+            >>= and_then (run_body ctx raw_tys rest)
+            >>= k_outer)
+          callers
+      → ((now' : State (wasm_processor m (linear_abi table) (some ov)))
+          → LinearPoint env now' (with_slot slots bid none) ml fr
+          → SlotsMatchActive sp_inner (with_slot slots bid none) act
+          → (now'.steps ≡ suc now.steps)
+          → (now'.instructions ≡ now.instructions)
+          → (now'.frames ≡ drop 1 now.frames)
+          → (now'.tables ≡ now.tables)
+          → (now'.cpu ≡ now.cpu)
+          → Grows setting now.memory now'.memory
+          → now'.thread ≡ resumed
+              (and_then (run_body ctx raw_tys rest) flow >>= k_outer)
+              callers
+          → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now')
+      → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now
+  step_free_top_storage {setting} {raw_tys} {sp_inner = sp_inner} env {Goal} {now} {slots} {ml} {fr} {callers}
+      bid off sz rty cty lay rest k_outer flow {act} c_eq l_eq sz_eq o_lo o_hi pt sm eq_th cont =
+      let (blk, eq_slot, _, _, _) = sm.live_each bid (range off sz) mi_here in
+      let ptr_v = pointer_into bid (sp_inner + off) in
+      let es_eq : end_storage ctx rty (ptr ptr_v)
+                  ≡ performs (RattleDenotation.Operations.on_memory (free_stack ptr_v sz)) (λ _. some RattleLanguage.Value.unit) =
+        rw (c_eq, l_eq, sz_eq) refl in
+      let k_next : Unit {0} → Computation = λ _.
+        ((pure RattleLanguage.Value.unit >>= λ _. pure flow)
+          >>= and_then (run_body ctx raw_tys rest)
+          >>= k_outer) in
+      let comp_eq : ((run_action (end_storage ctx rty (ptr ptr_v)) >>= λ _. pure flow)
+              >>= and_then (run_body ctx raw_tys rest) >>= k_outer)
+            ≡ RattleTrees.Tree.node (op (inl (RattleDenotation.Operations.on_memory (free_stack ptr_v sz))) k_next) =
+        ap (λ eo. (run_action eo >>= λ _. pure flow) >>= and_then (run_body ctx raw_tys rest) >>= k_outer) es_eq
+        ∙ ap (λ t. t >>= and_then (run_body ctx raw_tys rest) >>= k_outer)
+            (node-bind (op (inl (RattleDenotation.Operations.on_memory (free_stack ptr_v sz))) (λ _. pure RattleLanguage.Value.unit)) (λ _. pure flow))
+        ∙ ap (λ t. t >>= k_outer)
+            (node-bind (op (inl (RattleDenotation.Operations.on_memory (free_stack ptr_v sz))) (λ _. pure RattleLanguage.Value.unit >>= λ _. pure flow)) (and_then (run_body ctx raw_tys rest)))
+        ∙ node-bind (op (inl (RattleDenotation.Operations.on_memory (free_stack ptr_v sz))) (λ _. (pure RattleLanguage.Value.unit >>= λ _. pure flow) >>= and_then (run_body ctx raw_tys rest))) k_outer in
+      let at_b : now.thread ≡ at_builtin (RattleDenotation.Operations.on_memory (free_stack ptr_v sz)) k_next callers =
+        eq_th ∙ ap (λ t. resumed t callers) comp_eq
+        ∙ ap (λ nd. RattleMachine.Thread.at_node nd callers) (root-node (op (inl (RattleDenotation.Operations.on_memory (free_stack ptr_v sz))) k_next)) in
+      let on_stk : lies_on setting.stack (range (sp_inner + off) sz) ≡ true =
+        rw env.stk_eq (grind_qf only (env.sp_ge, env.sp_eq, env.top_le, o_lo, o_hi, fp.scratch_le_locals, fp.locals_le_frame)) in
+      let is_loc : RattleFunction.Operations.IsLocal setting now.memory (free_stack ptr_v sz) tt =
+        (may_follow_slot pt.inf bid blk eq_slot (sp_inner + off) sz, on_stk) in
+      let not_imp : (skipped : ℕ) → ¬ (RattleFunction.Operations.perform_local_for wasm32 now.memory (free_stack ptr_v sz) tt skipped ≡ impossible) =
+        λ _. free_is_possible_for now.memory ptr_v sz wasm32 in
+      by_memory at_b tt is_loc not_imp
+        λ _ _ mem' went.
+          let dealloc_eq : deallocate now.memory ptr_v sz is_stack ≡ done mem' =
+            dealloc_of_done now.memory mem' ptr_v sz went in
+          let (inf', grows') = frame_after_free pt.inf bid blk eq_slot (sp_inner + off) sz mem' dealloc_eq in
+          let (other_id, old_blk, pts, set_eq) = free_kills now.memory ptr_v sz mem' dealloc_eq in
+          let wf' : IsWellFormedFor setting wasm32 mem' now.cpu.bytes =
+            subst (λ m0. IsWellFormedFor setting wasm32 m0 now.cpu.bytes) set_eq
+              (wf_after_set pt.wf env.no_img other_id old_blk (record old_blk { live = false })
+                pts.1 refl refl refl refl (λ bad. absurd (cc only bad))) in
+          let sm' : SlotsMatchActive sp_inner (with_slot slots bid none) act =
+            slots_match_pop_active sm in
+          let pt' : LinearPoint env _ (with_slot slots bid none) ml fr = record {
+            sr = pt.sr; frs = pt.frs; sp_now = pt.sp_now;
+            pg_ge = pt.pg_ge; pg_le = pt.pg_le; mx_le = pt.mx_le;
+            loc0 = pt.loc0; loc1 = pt.loc1; locs_len = pt.locs_len; fstk = pt.fstk;
+            inf = inf'; wf = wf';
+            in_z3 = λ id0 part0 eq0.
+              let (r0, mem0, eq_a0) = sm'.only_active id0 part0 eq0 in
+              let (_, _, _, lo0, hi0) = sm'.live_each id0 r0 mem0 in
+              let eq_st0 : part0.addresses.start ≡ sp_inner + r0.start = ap (λ (x : Range). x.start) eq_a0 in
+              let eq_sz0 : part0.addresses.size ≡ r0.size = ap (λ (x : Range). x.size) eq_a0 in
+              (omega (eq_st0, lo0), omega (eq_st0, eq_sz0, hi0));
+            lmatch = locals_match_grows {setting = setting} {fp = fp} grows' (λ _ _ _. refl) pt.lmatch;
+            typed = pt.typed;
+          } in
+          let th'_eq : k_next tt ≡ (and_then (run_body ctx raw_tys rest) flow >>= k_outer) =
+            ap (λ t. t >>= and_then (run_body ctx raw_tys rest) >>= k_outer)
+              (pure-bind RattleLanguage.Value.unit (λ _. pure flow))
+            ∙ ap (λ t. t >>= k_outer)
+                (pure-bind flow (and_then (run_body ctx raw_tys rest))) in
+          let fr_drop : RattleFunction.Frames.frames_after now.thread now.frames ≡ drop 1 now.frames =
+            ap (λ th. RattleFunction.Frames.frames_after th now.frames) at_b in
+          cont _ pt' sm' refl refl fr_drop refl refl grows' (ap (λ t. resumed t callers) th'_eq)
+
+  -- ===========================================================================
+  -- 7. Unwind all enclosing `lcf_storage` frames on `returning v` (0 Wasm steps!)
+  -- ===========================================================================
+
+  pub unwind_for_return :
+      {setting : Setting} {start : Start setting} {raw_tys : List Ty}
+      {sp_inner min_pages : ℕ} {rest_frames : List WFrame}
+      (env : LinearEnv m table ov min_pages setting start ctx fp local_tys raw_tys static_addr sp_inner rest_frames)
+      {Goal : State (wasm_processor m (linear_abi table) (some ov)) → Type 0}
+      {ml : Locals} {fr : WFrame} {callers : List Caller}
+      {base_frames : List Frame} {ret_raw : Ty} {v : Value}
+      (stk : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr))
+      {now : State (wasm_processor m (linear_abi table) (some ov))}
+      {slots : Slots}
+      (pt : LinearPoint env now slots ml fr)
+      (sm : SlotsMatchZ3 sp_inner slots stk)
+      → now.frames ≡ frames_of_stk stk base_frames
+      → now.thread ≡ resumed (eval_lin_stack raw_tys ret_raw sp_inner stk (RattleDenotation.Denotation.returning v)) callers
+      → ((now' : State (wasm_processor m (linear_abi table) (some ov))) (slots' : Slots)
+          → LinearPoint env now' slots' ml fr
+          → ((id : BlockId) → slots' id ≡ none)
+          → (now.steps ≤ now'.steps)
+          → (now'.instructions ≡ now.instructions)
+          → (now'.frames ≡ base_frames)
+          → (now'.tables ≡ now.tables)
+          → (now'.cpu ≡ now.cpu)
+          → Grows setting now.memory now'.memory
+          → now'.thread ≡ resumed (or_fault (returned_value ctx ret_raw (RattleDenotation.Denotation.returning v))) callers
+          → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now')
+      → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now
+  unwind_for_return _ [] pt sm fr_eq th_eq cont =
+      cont _ _ pt (slots_all_none_at_nil sm) omega refl fr_eq refl refl RattleFunction.Proofs.Frame.grows_reflexive th_eq
+  unwind_for_return {raw_tys} {sp_inner = sp_inner} env {callers = callers} {ret_raw = ret_raw} {v = v}
+      (lcf_block rest _ _ _ _ _ ∷ outer) pt sm fr_eq th_eq cont =
+      let th' = th_eq ∙ ap (λ t. resumed t callers) (pure-bind (RattleDenotation.Denotation.returning v) (eval_lin_stack raw_tys ret_raw sp_inner outer)) in
+      unwind_for_return env {callers = callers} {ret_raw = ret_raw} {v = v} outer pt sm fr_eq th' cont
+  unwind_for_return {raw_tys} {sp_inner = sp_inner} env {callers = callers} {ret_raw = ret_raw} {v = v}
+      (lcf_loop lbody rest _ _ _ _ _ _ _ ∷ outer) pt sm fr_eq th_eq cont =
+      let th' = th_eq ∙ ap (λ t. resumed t callers)
+          (ap (λ t. t >>= eval_lin_stack raw_tys ret_raw sp_inner outer)
+             (pure-bind (RattleDenotation.Denotation.returning v) (and_then (run_body ctx raw_tys rest)))
+           ∙ pure-bind (RattleDenotation.Denotation.returning v) (eval_lin_stack raw_tys ret_raw sp_inner outer)) in
+      unwind_for_return env {callers = callers} {ret_raw = ret_raw} {v = v} outer pt sm fr_eq th' cont
+  unwind_for_return {raw_tys} {sp_inner = sp_inner} env {callers = callers} {ret_raw = ret_raw} {v = v}
+      (lcf_if rest _ _ _ _ _ ∷ outer) pt sm fr_eq th_eq cont =
+      let th' = th_eq ∙ ap (λ t. resumed t callers) (pure-bind (RattleDenotation.Denotation.returning v) (eval_lin_stack raw_tys ret_raw sp_inner outer)) in
+      unwind_for_return env {callers = callers} {ret_raw = ret_raw} {v = v} outer pt sm fr_eq th' cont
+  unwind_for_return {setting} {raw_tys} {sp_inner = sp_inner} env {callers = callers} {base_frames = base_frames} {ret_raw = ret_raw} {v = v}
+      (lcf_storage bid off sz rty cty lay rest ins_rest z3 d sh c_eq l_eq sz_eq o_lo o_hi lb ∷ outer) pt sm fr_eq th_eq cont =
+      step_free_top_storage env bid off sz rty cty lay rest (eval_lin_stack raw_tys ret_raw sp_inner outer)
+        (RattleDenotation.Denotation.returning v) c_eq l_eq sz_eq o_lo o_hi pt sm th_eq
+        λ now1 pt1 sm1 stp1 ins1 fr1 tb1 cpu1 gr1 th1.
+          let th1' = th1 ∙ ap (λ t. resumed t callers) (pure-bind (RattleDenotation.Denotation.returning v) (eval_lin_stack raw_tys ret_raw sp_inner outer)) in
+          let fr1' : now1.frames ≡ frames_of_stk outer base_frames = fr1 ∙ ap (drop 1) fr_eq in
+          unwind_for_return env {callers = callers} {base_frames = base_frames} {ret_raw = ret_raw} {v = v} outer pt1 sm1 fr1' th1'
+            λ now2 slots2 pt2 all_n stp2 ins2 fr2 tb2 cpu2 gr2 th2.
+              cont now2 slots2 pt2 all_n (omega (stp1, stp2)) (ins2 ∙ ins1) fr2 (tb2 ∙ tb1) (cpu2 ∙ cpu1)
+                (RattleFunction.Proofs.Frame.grows_transitive gr1 gr2) th2
+
+  -- ===========================================================================
+  -- 8. Resolve `exit k` (unwinding intervening `lcf_storage` frames in 0 Wasm steps!)
+  -- ===========================================================================
+
+  get_elem?_map_none_nat : (xs : List ℕ) (k : ℕ)
+      → get_elem? xs k ≡ none → get_elem? (map suc xs) k ≡ none
+  get_elem?_map_none_nat [] zero _ = refl
+  get_elem?_map_none_nat [] (suc _) _ = refl
+  get_elem?_map_none_nat (_ ∷ _) zero bad = absurd (cc only bad)
+  get_elem?_map_none_nat (_ ∷ xs) (suc k) h = get_elem?_map_none_nat xs k h
+
+  get_elem?_map_suc : (xs : List ℕ) (k v : ℕ)
+      → get_elem? xs k ≡ some v → get_elem? (map suc xs) k ≡ some (suc v)
+  get_elem?_map_suc [] zero _ bad = absurd (cc only bad)
+  get_elem?_map_suc [] (suc _) _ bad = absurd (cc only bad)
+  get_elem?_map_suc (x ∷ _) zero v h = grind_qf only h
+  get_elem?_map_suc (_ ∷ xs) (suc k) v h = get_elem?_map_suc xs k v h
+
+  pub data LinExitOutcome
+      (setting : Setting) (start : Start setting) (raw_tys : List Ty)
+      (sp_inner min_pages : ℕ) (rest_frames : List WFrame)
+      (env : LinearEnv m table ov min_pages setting start ctx fp local_tys raw_tys static_addr sp_inner rest_frames)
+      (now_orig now' : State (wasm_processor m (linear_abi table) (some ov)))
+      (slots' : Slots) (ml : Locals) (fr : WFrame) (callers : List Caller)
+      (base_frames : List Frame) (ret_raw : Ty)
+      (stk : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr)) (widx : ℕ) : Type 0 where
+    leo_block : (rest : Body) (ins_rest : Instrs) (outer : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr))
+        (lbl : WLabel)
+        → LowersBody m table ov res_ty ctx fp local_tys static_addr (lin_z3_of outer) (lin_mir_depth outer) (lin_shift_of outer) rest ins_rest
+        → LinStackOk outer
+        → SlotsMatchZ3 sp_inner slots' outer
+        → get_elem? (lin_labels_of stk) widx ≡ some lbl
+        → lbl.loop_body ≡ none
+        → lbl.arity ≡ 0
+        → lbl.saved_stack ≡ []
+        → lbl.cont ≡ iappend ins_rest (lin_stack_tail outer)
+        → drop (suc widx) (lin_labels_of stk) ≡ lin_labels_of outer
+        → now'.frames ≡ frames_of_stk outer base_frames
+        → now'.thread ≡ resumed (run_body ctx raw_tys rest ml >>= eval_lin_stack raw_tys ret_raw sp_inner outer) callers
+        → lin_body_size rest + lin_stack_size outer < lin_stack_size stk
+        → LinExitOutcome setting start raw_tys sp_inner min_pages rest_frames env now_orig now' slots' ml fr callers base_frames ret_raw stk widx
+    leo_loop : (lbody rest : Body) (ins_b ins_r : Instrs) (z3 : List Range) (d : ℕ) (sh : List ℕ)
+        (lb_b : LowersBody m table ov res_ty ctx fp local_tys static_addr z3 (suc d) (0 ∷ map suc sh) lbody ins_b)
+        (lb_r : LowersBody m table ov res_ty ctx fp local_tys static_addr z3 d sh rest ins_r)
+        (outer : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr)) (lbl : WLabel)
+        → z3 ≡ lin_z3_of outer → d ≡ lin_mir_depth outer → sh ≡ lin_shift_of outer
+        → LinStackOk outer
+        → SlotsMatchZ3 sp_inner slots' (lcf_loop lbody rest ins_b ins_r z3 d sh lb_b lb_r ∷ outer)
+        → get_elem? (lin_labels_of stk) widx ≡ some lbl
+        → lbl.loop_body ≡ some (iappend ins_b (icons (w_br 0) inil))
+        → lbl.saved_stack ≡ []
+        → drop widx (lin_labels_of stk) ≡ lin_labels_of (lcf_loop lbody rest ins_b ins_r z3 d sh lb_b lb_r ∷ outer)
+        → now'.frames ≡ frames_of_stk (lcf_loop lbody rest ins_b ins_r z3 d sh lb_b lb_r ∷ outer) base_frames
+        → now'.thread ≡ resumed (step (run_body ctx raw_tys lbody ml >>= eval_lin_stack raw_tys ret_raw sp_inner (lcf_loop lbody rest ins_b ins_r z3 d sh lb_b lb_r ∷ outer))) callers
+        → LinExitOutcome setting start raw_tys sp_inner min_pages rest_frames env now_orig now' slots' ml fr callers base_frames ret_raw stk widx
+
+  pub step_exit_unwind :
+      {setting : Setting} {start : Start setting} {raw_tys : List Ty}
+      {sp_inner min_pages : ℕ} {rest_frames : List WFrame}
+      (env : LinearEnv m table ov min_pages setting start ctx fp local_tys raw_tys static_addr sp_inner rest_frames)
+      {Goal : State (wasm_processor m (linear_abi table) (some ov)) → Type 0}
+      {ml : Locals} {fr : WFrame} {callers : List Caller}
+      {base_frames : List Frame} {ret_raw : Ty}
+      (stk : List (LinearCtrlFrame m table ov res_ty ctx fp local_tys static_addr))
+      (ok_stk : LinStackOk stk)
+      {now : State (wasm_processor m (linear_abi table) (some ov))}
+      {slots : Slots}
+      (k widx : ℕ)
+      → k < lin_mir_depth stk
+      → get_elem? (lin_shift_of stk) k ≡ some widx
+      → (pt : LinearPoint env now slots ml fr)
+      → (sm : SlotsMatchZ3 sp_inner slots stk)
+      → now.frames ≡ frames_of_stk stk base_frames
+      → now.thread ≡ resumed (eval_lin_stack raw_tys ret_raw sp_inner stk (RattleDenotation.Denotation.exiting k ml)) callers
+      → ((now' : State (wasm_processor m (linear_abi table) (some ov))) (slots' : Slots)
+          → LinearPoint env now' slots' ml fr
+          → (now.steps ≤ now'.steps)
+          → (now'.instructions ≡ now.instructions)
+          → (now'.tables ≡ now.tables)
+          → (now'.cpu ≡ now.cpu)
+          → LinExitOutcome setting start raw_tys sp_inner min_pages rest_frames env now now' slots' ml fr callers base_frames ret_raw stk widx
+          → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now')
+      → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now
+  step_exit_unwind _ [] _ _ _ k_lt _ _ _ _ _ _ = absurd (omega k_lt)
+  step_exit_unwind {raw_tys} {sp_inner = sp_inner} env {ret_raw}
+      (lcf_block rest ins_r z3 d sh lb_r ∷ outer) (lso_block ez ed es ok_o) zero widx _ eq_w pt sm fr_eq th_eq cont =
+      let w0 : 0 ≡ widx = grind_qf only eq_w in
+      let lb_r' : LowersBody m table ov res_ty ctx fp local_tys static_addr (lin_z3_of outer) (lin_mir_depth outer) (lin_shift_of outer) rest ins_r =
+        subst (λ z. LowersBody m table ov res_ty ctx fp local_tys static_addr z (lin_mir_depth outer) (lin_shift_of outer) rest ins_r) ez
+          (subst (λ d0. LowersBody m table ov res_ty ctx fp local_tys static_addr z3 d0 (lin_shift_of outer) rest ins_r) ed
+            (subst (λ s0. LowersBody m table ov res_ty ctx fp local_tys static_addr z3 d s0 rest ins_r) es lb_r)) in
+      let lbl : WLabel = record { arity = 0; loop_body = none; saved_stack = []; cont = iappend ins_r (lin_stack_tail outer) } in
+      cont _ _ pt omega refl refl refl
+        (leo_block rest ins_r outer lbl lb_r' ok_o sm
+          (subst (λ i. get_elem? (lbl ∷ lin_labels_of outer) i ≡ some lbl) w0 refl)
+          refl refl refl refl
+          (subst (λ i. drop (suc i) (lbl ∷ lin_labels_of outer) ≡ lin_labels_of outer) w0 refl)
+          fr_eq th_eq omega)
+  step_exit_unwind {raw_tys} {sp_inner = sp_inner} env {ml = ml} {callers = callers} {ret_raw = ret_raw}
+      (lcf_block rest ins_r z3 d sh lb_r ∷ outer) (lso_block _ _ _ ok_o) (suc k) widx k_lt eq_w pt sm fr_eq th_eq cont =
+      let (w', eq_w', w_eq) : (w' : ℕ) × (get_elem? (lin_shift_of outer) k ≡ some w') × (widx ≡ suc w') =
+        elim (get_elem? (lin_shift_of outer) k)
+          as (λ o. get_elem? (lin_shift_of outer) k ≡ o → get_elem? (map suc (lin_shift_of outer)) k ≡ some widx → (w' : ℕ) × (get_elem? (lin_shift_of outer) k ≡ some w') × (widx ≡ suc w')) [
+          none ↦ λ en ew.
+            let eq_n : get_elem? (map suc (lin_shift_of outer)) k ≡ none =
+              get_elem?_map_none_nat (lin_shift_of outer) k en in
+            absurd (cc only (sym eq_n ∙ ew))
+        | some w' ↦ λ es ew.
+            let eq_s = get_elem?_map_suc (lin_shift_of outer) k w' es in
+            (w', es, sym (grind_qf only (sym eq_s ∙ ew)))
+        ] refl eq_w in
+      let th' = th_eq ∙ ap (λ t. resumed t callers) (pure-bind (RattleDenotation.Denotation.exiting k ml) (eval_lin_stack raw_tys ret_raw sp_inner outer)) in
+      step_exit_unwind env {ml = ml} {callers = callers} {ret_raw = ret_raw} outer ok_o k w' (omega k_lt) eq_w' pt sm fr_eq th'
+        λ now' slots' pt' stp' ins' tb' cpu' out.
+          let lbl_hd : WLabel = record { arity = 0; loop_body = none; saved_stack = []; cont = iappend ins_r (lin_stack_tail outer) } in
+          elim out [
+            leo_block r2 ir2 o2 lbl lb2 ok2 sm2 gh lb_n lb_a lb_s lb_c dr2 fr2 th2 sz2 ↦
+              cont now' slots' pt' stp' ins' tb' cpu'
+                (leo_block r2 ir2 o2 lbl lb2 ok2 sm2
+                  (subst (λ i. get_elem? (lbl_hd ∷ lin_labels_of outer) i ≡ some lbl) (sym w_eq) gh)
+                  lb_n lb_a lb_s lb_c
+                  (subst (λ i. drop (suc i) (lbl_hd ∷ lin_labels_of outer) ≡ lin_labels_of o2) (sym w_eq) dr2)
+                  fr2 th2 (omega sz2))
+          | leo_loop lb2 r2 ib2 ir2 z2 d2 sh2 lbb2 lbr2 o2 lbl ez2 ed2 es2 ok2 sm2 gh lb_b lb_s dr2 fr2 th2 ↦
+              cont now' slots' pt' stp' ins' tb' cpu'
+                (leo_loop lb2 r2 ib2 ir2 z2 d2 sh2 lbb2 lbr2 o2 lbl ez2 ed2 es2 ok2 sm2
+                  (subst (λ i. get_elem? (lbl_hd ∷ lin_labels_of outer) i ≡ some lbl) (sym w_eq) gh)
+                  lb_b lb_s
+                  (subst (λ i. drop i (lbl_hd ∷ lin_labels_of outer) ≡ lin_labels_of (lcf_loop lb2 r2 ib2 ir2 z2 d2 sh2 lbb2 lbr2 ∷ o2)) (sym w_eq) dr2)
+                  fr2 th2)
+          ]
+  step_exit_unwind {raw_tys} {sp_inner = sp_inner} env {ml = ml} {callers = callers} {ret_raw = ret_raw}
+      (lcf_loop lbody rest ins_b ins_r z3 d sh lb_b lb_r ∷ outer) (lso_loop ez ed es ok_o) zero widx _ eq_w pt sm fr_eq th_eq cont =
+      let w0 : 0 ≡ widx = grind_qf only eq_w in
+      let lbl : WLabel = record { arity = 0; loop_body = some (iappend ins_b (icons (w_br 0) inil)); saved_stack = []; cont = iappend ins_r (lin_stack_tail outer) } in
+      let th' = th_eq ∙ ap (λ t. resumed t callers) (eval_lin_stack_loop_end raw_tys ret_raw sp_inner lbody rest ins_b ins_r z3 d sh lb_b lb_r outer ml) in
+      cont _ _ pt omega refl refl refl
+        (leo_loop lbody rest ins_b ins_r z3 d sh lb_b lb_r outer lbl ez ed es ok_o sm
+          (subst (λ i. get_elem? (lbl ∷ lin_labels_of outer) i ≡ some lbl) w0 refl)
+          refl refl
+          (subst (λ i. drop i (lbl ∷ lin_labels_of outer) ≡ lbl ∷ lin_labels_of outer) w0 refl)
+          fr_eq th')
+  step_exit_unwind {raw_tys} {sp_inner = sp_inner} env {ml = ml} {callers = callers} {ret_raw = ret_raw}
+      (lcf_loop lbody rest ins_b ins_r z3 d sh lb_b lb_r ∷ outer) (lso_loop _ _ _ ok_o) (suc k) widx k_lt eq_w pt sm fr_eq th_eq cont =
+      let (w', eq_w', w_eq) : (w' : ℕ) × (get_elem? (lin_shift_of outer) k ≡ some w') × (widx ≡ suc w') =
+        elim (get_elem? (lin_shift_of outer) k)
+          as (λ o. get_elem? (lin_shift_of outer) k ≡ o → get_elem? (map suc (lin_shift_of outer)) k ≡ some widx → (w' : ℕ) × (get_elem? (lin_shift_of outer) k ≡ some w') × (widx ≡ suc w')) [
+          none ↦ λ en ew.
+            let eq_n = get_elem?_map_none_nat (lin_shift_of outer) k en in
+            absurd (cc only (sym eq_n ∙ ew))
+        | some w' ↦ λ es ew.
+            let eq_s = get_elem?_map_suc (lin_shift_of outer) k w' es in
+            (w', es, sym (grind_qf only (sym eq_s ∙ ew)))
+        ] refl eq_w in
+      let th' = th_eq ∙ ap (λ t. resumed t callers)
+          (ap (λ t. t >>= eval_lin_stack raw_tys ret_raw sp_inner outer)
+             (pure-bind (RattleDenotation.Denotation.exiting k ml) (and_then (run_body ctx raw_tys rest)))
+           ∙ pure-bind (RattleDenotation.Denotation.exiting k ml) (eval_lin_stack raw_tys ret_raw sp_inner outer)) in
+      step_exit_unwind env {ml = ml} {callers = callers} {ret_raw = ret_raw} outer ok_o k w' (omega k_lt) eq_w' pt sm fr_eq th'
+        λ now' slots' pt' stp' ins' tb' cpu' out.
+          let lbl_hd : WLabel = record { arity = 0; loop_body = some (iappend ins_b (icons (w_br 0) inil)); saved_stack = []; cont = iappend ins_r (lin_stack_tail outer) } in
+          elim out [
+            leo_block r2 ir2 o2 lbl lb2 ok2 sm2 gh lb_n lb_a lb_s lb_c dr2 fr2 th2 sz2 ↦
+              cont now' slots' pt' stp' ins' tb' cpu'
+                (leo_block r2 ir2 o2 lbl lb2 ok2 sm2
+                  (subst (λ i. get_elem? (lbl_hd ∷ lin_labels_of outer) i ≡ some lbl) (sym w_eq) gh)
+                  lb_n lb_a lb_s lb_c
+                  (subst (λ i. drop (suc i) (lbl_hd ∷ lin_labels_of outer) ≡ lin_labels_of o2) (sym w_eq) dr2)
+                  fr2 th2 (omega sz2))
+          | leo_loop lb2 r2 ib2 ir2 z2 d2 sh2 lbb2 lbr2 o2 lbl ez2 ed2 es2 ok2 sm2 gh lb_b lb_s dr2 fr2 th2 ↦
+              cont now' slots' pt' stp' ins' tb' cpu'
+                (leo_loop lb2 r2 ib2 ir2 z2 d2 sh2 lbb2 lbr2 o2 lbl ez2 ed2 es2 ok2 sm2
+                  (subst (λ i. get_elem? (lbl_hd ∷ lin_labels_of outer) i ≡ some lbl) (sym w_eq) gh)
+                  lb_b lb_s
+                  (subst (λ i. drop i (lbl_hd ∷ lin_labels_of outer) ≡ lin_labels_of (lcf_loop lb2 r2 ib2 ir2 z2 d2 sh2 lbb2 lbr2 ∷ o2)) (sym w_eq) dr2)
+                  fr2 th2)
+          ]
+  step_exit_unwind {raw_tys} {sp_inner = sp_inner} env {ml = ml} {callers = callers} {ret_raw = ret_raw}
+      (lcf_if rest ins_r z3 d sh lb_r ∷ outer) (lso_if _ _ _ ok_o) k widx k_lt eq_w pt sm fr_eq th_eq cont =
+      let (w', eq_w', w_eq) : (w' : ℕ) × (get_elem? (lin_shift_of outer) k ≡ some w') × (widx ≡ suc w') =
+        elim (get_elem? (lin_shift_of outer) k)
+          as (λ o. get_elem? (lin_shift_of outer) k ≡ o → get_elem? (map suc (lin_shift_of outer)) k ≡ some widx → (w' : ℕ) × (get_elem? (lin_shift_of outer) k ≡ some w') × (widx ≡ suc w')) [
+          none ↦ λ en ew.
+            let eq_n = get_elem?_map_none_nat (lin_shift_of outer) k en in
+            absurd (cc only (sym eq_n ∙ ew))
+        | some w' ↦ λ es ew.
+            let eq_s = get_elem?_map_suc (lin_shift_of outer) k w' es in
+            (w', es, sym (grind_qf only (sym eq_s ∙ ew)))
+        ] refl eq_w in
+      let th' = th_eq ∙ ap (λ t. resumed t callers) (pure-bind (RattleDenotation.Denotation.exiting k ml) (eval_lin_stack raw_tys ret_raw sp_inner outer)) in
+      step_exit_unwind env {ml = ml} {callers = callers} {ret_raw = ret_raw} outer ok_o k w' k_lt eq_w' pt sm fr_eq th'
+        λ now' slots' pt' stp' ins' tb' cpu' out.
+          let lbl_hd : WLabel = record { arity = 0; loop_body = none; saved_stack = []; cont = iappend ins_r (lin_stack_tail outer) } in
+          elim out [
+            leo_block r2 ir2 o2 lbl lb2 ok2 sm2 gh lb_n lb_a lb_s lb_c dr2 fr2 th2 sz2 ↦
+              cont now' slots' pt' stp' ins' tb' cpu'
+                (leo_block r2 ir2 o2 lbl lb2 ok2 sm2
+                  (subst (λ i. get_elem? (lbl_hd ∷ lin_labels_of outer) i ≡ some lbl) (sym w_eq) gh)
+                  lb_n lb_a lb_s lb_c
+                  (subst (λ i. drop (suc i) (lbl_hd ∷ lin_labels_of outer) ≡ lin_labels_of o2) (sym w_eq) dr2)
+                  fr2 th2 (omega sz2))
+          | leo_loop lb2 r2 ib2 ir2 z2 d2 sh2 lbb2 lbr2 o2 lbl ez2 ed2 es2 ok2 sm2 gh lb_b lb_s dr2 fr2 th2 ↦
+              cont now' slots' pt' stp' ins' tb' cpu'
+                (leo_loop lb2 r2 ib2 ir2 z2 d2 sh2 lbb2 lbr2 o2 lbl ez2 ed2 es2 ok2 sm2
+                  (subst (λ i. get_elem? (lbl_hd ∷ lin_labels_of outer) i ≡ some lbl) (sym w_eq) gh)
+                  lb_b lb_s
+                  (subst (λ i. drop i (lbl_hd ∷ lin_labels_of outer) ≡ lin_labels_of (lcf_loop lb2 r2 ib2 ir2 z2 d2 sh2 lbb2 lbr2 ∷ o2)) (sym w_eq) dr2)
+                  fr2 th2)
+          ]
+  step_exit_unwind {raw_tys} {sp_inner = sp_inner} env {ml = ml} {callers = callers} {base_frames = base_frames} {ret_raw = ret_raw}
+      (lcf_storage bid off sz rty cty lay rest ins_r z3 d sh c_eq l_eq sz_eq o_lo o_hi lb_r ∷ outer) (lso_storage _ _ _ ok_o) k widx k_lt eq_w pt sm fr_eq th_eq cont =
+      step_free_top_storage env bid off sz rty cty lay rest (eval_lin_stack raw_tys ret_raw sp_inner outer)
+        (RattleDenotation.Denotation.exiting k ml) c_eq l_eq sz_eq o_lo o_hi pt sm th_eq
+        λ now1 pt1 sm1 stp1 ins1 fr1 tb1 cpu1 _ th1.
+          let th1' = th1 ∙ ap (λ t. resumed t callers) (pure-bind (RattleDenotation.Denotation.exiting k ml) (eval_lin_stack raw_tys ret_raw sp_inner outer)) in
+          let fr1' : now1.frames ≡ frames_of_stk outer base_frames = fr1 ∙ ap (drop 1) fr_eq in
+          step_exit_unwind env {ml = ml} {callers = callers} {base_frames = base_frames} {ret_raw = ret_raw} outer ok_o k widx k_lt eq_w pt1 sm1 fr1' th1'
+            λ now2 slots2 pt2 stp2 ins2 tb2 cpu2 out.
+              elim out [
+                leo_block r2 ir2 o2 lbl lb2 ok2 sm2 gh lb_n lb_a lb_s lb_c dr2 fr2 th2 sz2 ↦
+                  cont now2 slots2 pt2 (omega (stp1, stp2)) (ins2 ∙ ins1) (tb2 ∙ tb1) (cpu2 ∙ cpu1)
+                    (leo_block r2 ir2 o2 lbl lb2 ok2 sm2 gh lb_n lb_a lb_s lb_c dr2 fr2 th2 (omega sz2))
+              | leo_loop lb2 r2 ib2 ir2 z2 d2 sh2 lbb2 lbr2 o2 lbl ez2 ed2 es2 ok2 sm2 gh lb_b lb_s dr2 fr2 th2 ↦
+                  cont now2 slots2 pt2 (omega (stp1, stp2)) (ins2 ∙ ins1) (tb2 ∙ tb1) (cpu2 ∙ cpu1)
+                    (leo_loop lb2 r2 ib2 ir2 z2 d2 sh2 lbb2 lbr2 o2 lbl ez2 ed2 es2 ok2 sm2 gh lb_b lb_s dr2 fr2 th2)
+              ]

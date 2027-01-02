@@ -799,13 +799,15 @@ abbrev pub WDefined : (m : WasmModule) (host : WHost) (start : WState host) → 
 WDefined m host start =
     (now : WState host) → WReachable m host start now → ¬ (now.status ≡ w_stuck)
 
--- Infinite trace (stuttering only after halting).
+-- Infinite trace (stuttering only after halting), with the standard finite host call-stack
+-- bound satisfied by every real WebAssembly engine.
 pub record WRun (m : WasmModule) (host : WHost) (start : WState host) : Type 0 where
   pub state : ℕ → WState host
   pub starts : state 0 ≡ start
   pub steps : (t : ℕ) →
       (WStep m host (state t) (state (suc t)))
       ⊎ ((¬ ((state t).status ≡ w_running)) × (state (suc t) ≡ state t))
+  pub bounded_stack : (bound : ℕ) × ((t : ℕ) → length (state t).frames ≤ bound)
 
 -- Instantiation and loadability of encoded module bytes.
 pub record Loadable (bytes : Bytes) : Type 0 where

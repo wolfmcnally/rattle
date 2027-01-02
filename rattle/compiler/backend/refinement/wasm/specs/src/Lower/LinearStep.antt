@@ -1,0 +1,991 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Three-zone linear-memory frame invariant, `LocalHome` / `LocalHolds` value
+-- correspondence, `InFrame` preservation under private frame writes and `Grows`,
+-- and reusable Wasm stepping combinators (`step_copy_bytes`, `step_load8_u`,
+-- `step_store8`, `step_load_i32`, `step_store_i32`) for `Lower/LinearBody.antt`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleFunction.Agreement use
+    Agree, Encodes, IsPublic, IsWellFormedFor, has_byte, is_private, is_real, lies_on, own_part
+from RattleFunction.Operations use is_readable, is_writable
+from RattleFunction.Processor use Cpu, Encoding, Setting, in_cache
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
+from RattleFunction.Proofs.Frame use
+    Grows, InFrame, Slots, Start, is_callers, is_spill_for, own_found, private_unless_owned_for,
+    same_place, stays_encoded, stays_public, whose_block
+from RattleFunction.Simulation use
+    Reaches, State, after_instruction, by_instruction, plain_rights
+from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, number_bytes, range, read_number
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use any
+from RattleLanguage.Proofs.Bytes use read_written_number, read_written_provenance
+from RattleLanguage.Proofs.Value use from_bits-to_bits, to_bits-lt
+from RattleLanguage.Syntax use Ty, i16, i32, i8, u16, u32, u8
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use BlockId, Pointer, Value, byte, fits, from_bits, int, no_provenance, ptr, to_bits
+from RattleLanguage.Wasm32 use wasm32
+from RattleMemory.Memory use Block, Memory
+from RattleWasmModel.Semantics use
+    W32, WFrame, WMem, WState, WStep, WVal, closed_host, mem_size, read_le, replace_frame,
+    sign_extend, step_load8_u, step_load_i32, step_local_get, step_local_set, step_store8,
+    step_store_i32, vi32, w_running, write_byte, write_le
+from RattleWasmModel.Syntax use
+    Instr, Instrs, WasmModule, icons, inil, w_i32_load, w_i32_load8_u, w_i32_store, w_i32_store8,
+    w_local_get, w_local_set
+from RattleWasmModel.Validate use MAX_WASM_PAGES
+from RattleWasmRefinement.Abi use
+    Holds, LinearCalleeTable, LinearValRel, linear_abi, wasm_next_sp
+from RattleWasmRefinement.Bridge use wf_after_bytes
+from RattleWasmRefinement.Lower.Control use
+    classify_wstep, vw_block, vw_br_block, vw_br_loop, vw_call_defined, vw_end_frame_inner,
+    vw_end_frame_main, vw_end_label, vw_if, vw_local_set, vw_loop, vw_nop, vw_other,
+    vw_return_inner, vw_return_main, vw_stack_overflow, vw_unreachable
+from RattleWasmRefinement.Lower.LinearMemory use
+    copy_bytes_at, load8_u_may_run, load8_u_step_det, load_i32_may_run, load_i32_step_det,
+    store8_may_run, store8_step_det, store_i32_may_run, store_i32_step_det, write_byte_at,
+    write_byte_other, write_le_4_bytes, write_le_limits, write_le_outside
+from RattleWasmRefinement.Lower.Types use iappend
+from RattleWasmRefinement.Lower.Values use
+    pure_no_mem_footprint, pure_step_det, pure_step_exists, run_pure, step_pure_instr
+from RattleWasmRefinement.Processor use WasmRegisters, to_wstate, wasm_processor
+from native.Bool use eqb
+from native.List use get_elem?, length, length-set, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- 1. Three-zone frame plan and `LocalHome` / `LocalHolds`
+-- =============================================================================
+
+pub data LocalHome : Type 0 where
+  lh_empty : LocalHome
+  lh_reg : (wloc : ℕ) → LocalHome
+  lh_slot : (off size : ℕ) → LocalHome
+
+abbrev pub LocalHolds :
+    Declarations → Encoding → (ℕ → ℕ) → ℕ → List WVal → LocalHome → Concrete → Value → Type 0
+LocalHolds decls enc bytes sp _ lh_empty ty v =
+    (h : Holds decls enc ty v bytes sp) × (h.layout.size ≡ 0)
+LocalHolds _ enc _ _ locals (lh_reg wloc) _ v =
+    (w : WVal) × (get_elem? locals wloc ≡ some w) × LinearValRel enc v w
+LocalHolds decls enc bytes sp _ (lh_slot off size) ty v =
+    (h : Holds decls enc ty v bytes (sp + off)) × (h.layout.size ≡ size)
+
+-- Static three-zone layout for a linear-memory function:
+--   Zone 1 `[0, scratch_size)`:          outgoing call lent slots (never holds locals)
+--   Zone 2 `[scratch_size, locals_end)`: memory-resident MIR locals (always `is_private`)
+--   Zone 3 `[locals_end, frame_size)`:   `WithStorage` MIR stack blocks (disjoint from Zones 1–2)
+-- Plus two dedicated scratch Wasm `i32` registers (`tmp0`, `tmp1`) disjoint from `local 0` (`$sp`)
+-- and from every MIR local register `lh_reg wloc`.
+pub record FramePlan : Type 0 where
+  pub scratch_size : ℕ
+  pub locals_end : ℕ
+  pub frame_size : ℕ
+  pub num_wlocals : ℕ
+  pub tmp0 : ℕ
+  pub tmp1 : ℕ
+  pub home : ℕ → LocalHome
+  pub scratch_le_locals : scratch_size ≤ locals_end
+  pub locals_le_frame : locals_end ≤ frame_size
+  pub frame_aligned : frame_size % 32 ≡ 0
+  pub frame_fits : frame_size ≤ 65536
+  pub tmps_ok : (0 < tmp0) × (tmp0 < tmp1) × (tmp1 < num_wlocals)
+  pub homes_valid : (l : ℕ) → elim (home l) [
+      lh_empty ↦ Unit {0}
+    | lh_reg wloc ↦ (0 < wloc) × (wloc < num_wlocals) × (wloc ≢ tmp0) × (wloc ≢ tmp1)
+    | lh_slot off sz ↦ (scratch_size ≤ off) × (off + sz ≤ locals_end)
+    ]
+  pub homes_apart : (i j : ℕ) → i ≢ j → elim (home i) [
+      lh_empty ↦ Unit {0}
+    | lh_reg wi ↦ elim (home j) [ lh_reg wj ↦ wi ≢ wj | _ ↦ Unit {0} ]
+    | lh_slot oi si ↦ elim (home j) [
+        lh_slot oj sj ↦ (oi + si ≤ oj) ⊎ (oj + sj ≤ oi)
+      | _ ↦ Unit {0}
+      ]
+    ]
+
+-- Every live `WithStorage` stack block allocated by this function lies in Zone 3.
+abbrev pub SlotsInZone3 : (sp_inner locals_end frame_size : ℕ) → Slots → Type 0
+SlotsInZone3 sp_inner locals_end frame_size slots =
+    (id : BlockId) (part : Block)
+    → slots id ≡ some part
+    → (sp_inner + locals_end ≤ part.addresses.start)
+      × (end_of part.addresses ≤ sp_inner + frame_size)
+
+-- =============================================================================
+-- 2. Zone 1–2 privacy and `InFrame` / `Holds` / `LinearValRel` monotonicity
+-- =============================================================================
+
+pub zone12_is_private : {setting : Setting} {start : Start setting} {slots : Slots}
+    {mem : Memory} {bytes : ℕ → ℕ}
+    (fp : FramePlan) (sp_inner : ℕ)
+    → setting.stack ≡ range 65536 65536
+    → 65536 ≤ sp_inner
+    → sp_inner + fp.frame_size ≡ start.top
+    → start.top ≤ 131072
+    → InFrame start (λ _. Unit {0}) slots mem bytes
+    → IsWellFormedFor setting wasm32 mem bytes
+    → SlotsInZone3 sp_inner fp.locals_end fp.frame_size slots
+    → (a : ℕ) → sp_inner ≤ a → a < sp_inner + fp.locals_end
+    → is_private setting mem a ≡ true
+zone12_is_private {setting} {start} fp sp_inner stk_eq ge_stk sp_eq top_le inf wf in_z3 a lo hi =
+    is_spill_for inf {target = wasm32} wf a omega (omega (hi, fp.locals_le_frame, sp_eq))
+      (grind_qf only (stk_eq, ge_stk, lo, hi, fp.locals_le_frame, sp_eq, top_le))
+      (λ id part is_s in_p.
+        let (p_lo, _) = in_z3 id part is_s in
+        absurd (grind_qf only (in_p, p_lo, hi)))
+
+pub zone12_write_byte_in_frame : {setting : Setting} {start : Start setting} {slots : Slots}
+    {mem : Memory} {wm : WMem}
+    (fp : FramePlan) (sp_inner : ℕ)
+    → setting.stack ≡ range 65536 65536
+    → ((x : ℕ) → setting.image.bytes x ≡ none)
+    → 65536 ≤ sp_inner
+    → sp_inner + fp.frame_size ≡ start.top
+    → start.top ≤ 131072
+    → InFrame start (λ _. Unit {0}) slots mem wm.bytes
+    → IsWellFormedFor setting wasm32 mem wm.bytes
+    → SlotsInZone3 sp_inner fp.locals_end fp.frame_size slots
+    → (a v : ℕ) → sp_inner ≤ a → a < sp_inner + fp.locals_end
+    → InFrame start (λ _. Unit {0}) slots mem (write_byte wm a v).bytes
+      × IsWellFormedFor setting wasm32 mem (write_byte wm a v).bytes
+zone12_write_byte_in_frame {setting} {start} {slots} {mem} {wm} fp sp_inner stk_eq no_img ge_stk sp_eq top_le inf wf in_z3 a v lo hi =
+    let priv_a : is_private setting mem a ≡ true =
+      zone12_is_private fp sp_inner stk_eq ge_stk sp_eq top_le inf wf in_z3 a lo hi in
+    let no_mir_a : any (has_byte a) mem ≡ false = grind_qf only priv_a in
+    let wf' : IsWellFormedFor setting wasm32 mem (write_byte wm a v).bytes =
+      wf_after_bytes wf no_img
+        (λ x. elim (eqb x a) as (λ b. cond b (v % 256) (wm.bytes x) < 256) [ true ↦ omega | false ↦ wf.has_bytes x ]) in
+    let agree' : Agree (λ _. Unit {0}) mem (write_byte wm a v).bytes =
+      λ id blk x hit hbx.
+        let cs : (x ≡ a) ⊎ (x ≢ a) = omega in
+        elim cs [
+          inl eq_xa ↦
+            let hb_a = subst (λ y. has_byte y blk ≡ true) eq_xa hbx in
+            absurd (cc only (no_mir_a, any_at (has_byte a) mem id blk hit hb_a))
+        | inr diff ↦
+            subst (Encodes (λ _. Unit {0}) mem (blk.contents x))
+              (sym (write_byte_other wm a v x diff))
+              (inf.agree id blk x hit hbx)
+        ] in
+    let inf' : InFrame start (λ _. Unit {0}) slots mem (write_byte wm a v).bytes =
+      record {
+        agree = agree';
+        grows = inf.grows;
+        blocks = inf.blocks;
+        are_new = inf.are_new;
+        keeps_callers = λ x ge_top is_c.
+            let diff : x ≢ a = omega (ge_top, sp_eq, fp.locals_le_frame, hi) in
+            write_byte_other wm a v x diff ∙ inf.keeps_callers x ge_top is_c;
+      } in
+    (inf', wf')
+
+abbrev pub holds_grows : {setting : Setting} {decls : Declarations} {mem mem' : Memory}
+    {bytes bytes' : ℕ → ℕ} {ty : Concrete} {v : Value} {addr : ℕ}
+    → Grows setting mem mem'
+    → (h : Holds decls (Encodes (λ _. Unit {0}) mem) ty v bytes addr)
+    → ((i : ℕ) → i < h.layout.size → bytes' (addr + i) ≡ bytes (addr + i))
+    → Holds decls (Encodes (λ _. Unit {0}) mem') ty v bytes' addr
+holds_grows {mem'} {bytes} {addr} grows h same = record {
+  layout = h.layout;
+  has_layout = h.has_layout;
+  nans = h.nans;
+  encoded = h.encoded;
+  encodes = h.encodes;
+  aligned = h.aligned;
+  fits_bytes = λ i lt.
+      subst (Encodes (λ _. Unit {0}) mem' (h.encoded i)) (sym (same i lt))
+        (stays_encoded (λ _. Unit {0}) grows (h.encoded i) (bytes (addr + i)) (h.fits_bytes i lt));
+}
+
+linear_val_rel_non_i32 : (enc : Encoding) (v : Value) (w : WVal)
+    → ((n : ℕ) → w ≢ vi32 n)
+    → LinearValRel enc v w → ⊥
+linear_val_rel_non_i32 enc v (vi32 n) ne _ = ne n refl
+linear_val_rel_non_i32 enc v (RattleWasmModel.Semantics.vi64 n) _ bad =
+    elim v as (λ val. LinearValRel enc val (RattleWasmModel.Semantics.vi64 n) → ⊥) [
+      Value.unit ↦ λ b. b
+    | Value.bool _ ↦ λ b. b
+    | Value.int ty _ ↦ λ b. elim ty as (λ t. LinearValRel enc (Value.int t _) (RattleWasmModel.Semantics.vi64 n) → ⊥) [
+        RattleLanguage.Syntax.u8 ↦ λ x. x
+      | RattleLanguage.Syntax.i8 ↦ λ x. x
+      | RattleLanguage.Syntax.u16 ↦ λ x. x
+      | RattleLanguage.Syntax.i16 ↦ λ x. x
+      | RattleLanguage.Syntax.u32 ↦ λ x. x
+      | RattleLanguage.Syntax.i32 ↦ λ x. x
+      | RattleLanguage.Syntax.u64 ↦ λ x. x
+      | RattleLanguage.Syntax.i64 ↦ λ x. x
+      | RattleLanguage.Syntax.u128 ↦ λ x. x
+      | RattleLanguage.Syntax.i128 ↦ λ x. x
+      ] b
+    | Value.float _ _ ↦ λ b. b
+    | Value.maybe_nan _ _ ↦ λ b. b
+    | Value.ptr _ ↦ λ b. b
+    | Value.aggregate _ _ _ ↦ λ b. b
+    | Value.any_bytes _ _ ↦ λ b. b
+    ] bad
+linear_val_rel_non_i32 enc v (RattleWasmModel.Numerics.vf32 n) _ bad =
+    elim v as (λ val. LinearValRel enc val (RattleWasmModel.Numerics.vf32 n) → ⊥) [
+      Value.unit ↦ λ b. b
+    | Value.bool _ ↦ λ b. b
+    | Value.int ty _ ↦ λ b. elim ty as (λ t. LinearValRel enc (Value.int t _) (RattleWasmModel.Numerics.vf32 n) → ⊥) [
+        RattleLanguage.Syntax.u8 ↦ λ x. x
+      | RattleLanguage.Syntax.i8 ↦ λ x. x
+      | RattleLanguage.Syntax.u16 ↦ λ x. x
+      | RattleLanguage.Syntax.i16 ↦ λ x. x
+      | RattleLanguage.Syntax.u32 ↦ λ x. x
+      | RattleLanguage.Syntax.i32 ↦ λ x. x
+      | RattleLanguage.Syntax.u64 ↦ λ x. x
+      | RattleLanguage.Syntax.i64 ↦ λ x. x
+      | RattleLanguage.Syntax.u128 ↦ λ x. x
+      | RattleLanguage.Syntax.i128 ↦ λ x. x
+      ] b
+    | Value.float _ _ ↦ λ b. b
+    | Value.maybe_nan _ _ ↦ λ b. b
+    | Value.ptr _ ↦ λ b. b
+    | Value.aggregate _ _ _ ↦ λ b. b
+    | Value.any_bytes _ _ ↦ λ b. b
+    ] bad
+linear_val_rel_non_i32 enc v (RattleWasmModel.Numerics.vf64 n) _ bad =
+    elim v as (λ val. LinearValRel enc val (RattleWasmModel.Numerics.vf64 n) → ⊥) [
+      Value.unit ↦ λ b. b
+    | Value.bool _ ↦ λ b. b
+    | Value.int ty _ ↦ λ b. elim ty as (λ t. LinearValRel enc (Value.int t _) (RattleWasmModel.Numerics.vf64 n) → ⊥) [
+        RattleLanguage.Syntax.u8 ↦ λ x. x
+      | RattleLanguage.Syntax.i8 ↦ λ x. x
+      | RattleLanguage.Syntax.u16 ↦ λ x. x
+      | RattleLanguage.Syntax.i16 ↦ λ x. x
+      | RattleLanguage.Syntax.u32 ↦ λ x. x
+      | RattleLanguage.Syntax.i32 ↦ λ x. x
+      | RattleLanguage.Syntax.u64 ↦ λ x. x
+      | RattleLanguage.Syntax.i64 ↦ λ x. x
+      | RattleLanguage.Syntax.u128 ↦ λ x. x
+      | RattleLanguage.Syntax.i128 ↦ λ x. x
+      ] b
+    | Value.float _ _ ↦ λ b. b
+    | Value.maybe_nan _ _ ↦ λ b. b
+    | Value.ptr _ ↦ λ b. b
+    | Value.aggregate _ _ _ ↦ λ b. b
+    | Value.any_bytes _ _ ↦ λ b. b
+    ] bad
+
+pub linear_val_rel_grows : {setting : Setting} {mem mem' : Memory} {v : Value} {w : WVal}
+    → Grows setting mem mem'
+    → LinearValRel (Encodes (λ _. Unit {0}) mem) v w
+    → LinearValRel (Encodes (λ _. Unit {0}) mem') v w
+linear_val_rel_grows {v = Value.bool _} {w = vi32 _} _ r = r
+linear_val_rel_grows {v = Value.int RattleLanguage.Syntax.u8 _} {w = vi32 _} _ r = r
+linear_val_rel_grows {v = Value.int RattleLanguage.Syntax.i8 _} {w = vi32 _} _ r = r
+linear_val_rel_grows {v = Value.int RattleLanguage.Syntax.u16 _} {w = vi32 _} _ r = r
+linear_val_rel_grows {v = Value.int RattleLanguage.Syntax.i16 _} {w = vi32 _} _ r = r
+linear_val_rel_grows {v = Value.int RattleLanguage.Syntax.u32 _} {w = vi32 _} _ r = r
+linear_val_rel_grows {v = Value.int RattleLanguage.Syntax.i32 _} {w = vi32 _} _ r = r
+linear_val_rel_grows {v = Value.ptr p} {w = vi32 _} grows (lt, eq_w, (_, is_pub)) =
+    (lt, eq_w, (refl, stays_public (λ _. Unit {0}) grows p.provenance is_pub))
+linear_val_rel_grows {v = Value.unit} {w = vi32 _} _ bad = absurd bad
+linear_val_rel_grows {v = Value.int RattleLanguage.Syntax.u64 _} {w = vi32 _} _ bad = absurd bad
+linear_val_rel_grows {v = Value.int RattleLanguage.Syntax.i64 _} {w = vi32 _} _ bad = absurd bad
+linear_val_rel_grows {v = Value.int RattleLanguage.Syntax.u128 _} {w = vi32 _} _ bad = absurd bad
+linear_val_rel_grows {v = Value.int RattleLanguage.Syntax.i128 _} {w = vi32 _} _ bad = absurd bad
+linear_val_rel_grows {v = Value.float _ _} {w = vi32 _} _ bad = absurd bad
+linear_val_rel_grows {v = Value.maybe_nan _ _} {w = vi32 _} _ bad = absurd bad
+linear_val_rel_grows {v = Value.aggregate _ _ _} {w = vi32 _} _ bad = absurd bad
+linear_val_rel_grows {v = Value.any_bytes _ _} {w = vi32 _} _ bad = absurd bad
+linear_val_rel_grows {mem} {v} {w = RattleWasmModel.Semantics.vi64 n} _ bad =
+    absurd (linear_val_rel_non_i32 (Encodes (λ _. Unit {0}) mem) v (RattleWasmModel.Semantics.vi64 n) (λ _ e. cc only e) bad)
+linear_val_rel_grows {mem} {v} {w = RattleWasmModel.Numerics.vf32 n} _ bad =
+    absurd (linear_val_rel_non_i32 (Encodes (λ _. Unit {0}) mem) v (RattleWasmModel.Numerics.vf32 n) (λ _ e. cc only e) bad)
+linear_val_rel_grows {mem} {v} {w = RattleWasmModel.Numerics.vf64 n} _ bad =
+    absurd (linear_val_rel_non_i32 (Encodes (λ _. Unit {0}) mem) v (RattleWasmModel.Numerics.vf64 n) (λ _ e. cc only e) bad)
+
+-- =============================================================================
+-- 3. Reusable Wasm step combinators in `Reaches` over `linear_abi`
+-- =============================================================================
+
+-- `local.get r` single step preserving `$sp` (since `locals` does not change).
+pub step_local_get_lin :
+    {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {setting : Setting}
+    {Goal : State (wasm_processor m (linear_abi table) (some ov)) → Type 0}
+    {now : State (wasm_processor m (linear_abi table) (some ov))}
+    {fr : WFrame} {rest : List WFrame} {idx : ℕ} {v : WVal} {code' : Instrs}
+    → now.cpu.registers.status ≡ w_running
+    → now.cpu.registers.frames ≡ fr ∷ rest
+    → fr.code ≡ icons (w_local_get idx) code'
+    → get_elem? fr.locals idx ≡ some v
+    → wasm_next_sp true (to_wstate now.cpu) (to_wstate now.cpu) now.cpu.registers.sp ≡ now.cpu.registers.sp
+    → ((cpu' : Cpu WasmRegisters)
+        → let fr' = record fr { stack = v ∷ fr.stack; code = code' } in
+          (cpu'.registers.status ≡ w_running)
+          → (cpu'.registers.frames ≡ fr' ∷ rest)
+          → (cpu'.registers.mem_pages ≡ now.cpu.registers.mem_pages)
+          → (cpu'.registers.mem_max_pages ≡ now.cpu.registers.mem_max_pages)
+          → (cpu'.bytes ≡ now.cpu.bytes)
+          → (cpu'.registers.sp ≡ now.cpu.registers.sp)
+          → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal
+              (after_instruction (wasm_processor m (linear_abi table) (some ov)) setting now cpu'))
+    → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now
+step_local_get_lin {m} {table} {ov} {setting} {now} {fr} {rest} {idx} {v} {code'} sr frs fcode hit sp_sync cont =
+    let may : RattleWasmRefinement.Processor.WasmMayRun m setting.image
+          (plain_rights (wasm_processor m (linear_abi table) (some ov)) setting now) now.cpu =
+      (sr,
+       (_, step_local_get sr frs fcode hit),
+       λ w' wstep.
+         let eq_w = pure_step_det {stk' = v ∷ fr.stack} frs fcode (rw hit refl) wstep in
+         (ap (λ s. s.trace) eq_w,
+          (λ _ fp _ _.
+             let fp0 : RattleWasmRefinement.Processor.state_load_footprint (to_wstate now.cpu) ≡ none = rw (frs, fcode) refl in
+             absurd (cc only (fp, fp0)),
+           λ _ fp _ _.
+             let fp0 : RattleWasmRefinement.Processor.state_store_footprint (to_wstate now.cpu) ≡ none = rw (frs, fcode) refl in
+             absurd (cc only (fp, fp0)),
+           λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq_w))))) in
+    by_instruction may λ cpu' (wstep, _, sp_eq).
+      let eq_w = pure_step_det {stk' = v ∷ fr.stack} frs fcode (rw hit refl) wstep in
+      let fr' = record fr { stack = v ∷ fr.stack; code = code' } in
+      let next_eq : wasm_next_sp true (to_wstate now.cpu) (to_wstate cpu') now.cpu.registers.sp
+                  ≡ wasm_next_sp true (to_wstate now.cpu) (to_wstate now.cpu) now.cpu.registers.sp =
+        ap (λ w. wasm_next_sp true (to_wstate now.cpu) w now.cpu.registers.sp) eq_w
+        ∙ sym (rw frs refl) in
+      cont cpu'
+        (ap (λ s. s.status) eq_w ∙ sr)
+        (ap (λ s. s.frames) eq_w)
+        (ap (λ s. s.mem.pages) eq_w)
+        (ap (λ s. s.mem.max_pages) eq_w)
+        (ap (λ s. s.mem.bytes) eq_w)
+        (sp_eq ∙ next_eq ∙ sp_sync)
+
+-- Any byte `a ≥ start.top` that was `is_private` at `start` stays `is_private` throughout the frame
+-- (covers both lent arg slots and the lent return slot!).
+pub lent_stays_private : {setting : Setting} {start : Start setting} {slots : Slots}
+    {mem : Memory} {bytes : ℕ → ℕ}
+    → setting.stack ≡ range 65536 65536
+    → start.top ≤ 131072
+    → InFrame start (λ _. Unit {0}) slots mem bytes
+    → IsWellFormedFor setting wasm32 mem bytes
+    → (a : ℕ) → start.top ≤ a → a < 131072
+    → is_private setting start.memory a ≡ true
+    → is_private setting mem a ≡ true
+lent_stays_private {setting} {start} {mem} {bytes} stk_eq top_le inf wf a lo hi priv_start =
+    let on_stk : in_range setting.stack a ≡ true = grind_qf only priv_start in
+    private_unless_owned_for setting wasm32 mem bytes a wf on_stk
+      λ id part found has.
+        elim (whose_block inf id part found) [
+          inl is_slot ↦
+            let (_, in_below) = inf.are_new id part is_slot in
+            absurd (grind_qf only (in_below, has, lo, hi, stk_eq, top_le))
+        | inr is_old ↦
+            let old = own_found setting start.memory id part is_old in
+            let same = (same_place setting (is_real old.0) old.0 part old.3).1 a in
+            absurd (grind_qf only (any_at (has_byte a) start.memory id old.0 old.1 (same ∙ has), priv_start))
+        ]
+
+-- Writing a lent byte (`start.is_lent a ≡ true`, `start.top ≤ a < 131072`, `is_private` at start)
+-- preserves `InFrame` and `IsWellFormedFor` (used for `wp_by_address` return copy-out).
+pub lent_write_byte_in_frame : {setting : Setting} {start : Start setting} {slots : Slots}
+    {mem : Memory} {wm : WMem}
+    → setting.stack ≡ range 65536 65536
+    → ((x : ℕ) → setting.image.bytes x ≡ none)
+    → start.top ≤ 131072
+    → InFrame start (λ _. Unit {0}) slots mem wm.bytes
+    → IsWellFormedFor setting wasm32 mem wm.bytes
+    → (a v : ℕ) → start.top ≤ a → a < 131072
+    → start.is_lent a ≡ true
+    → is_private setting start.memory a ≡ true
+    → InFrame start (λ _. Unit {0}) slots mem (write_byte wm a v).bytes
+      × IsWellFormedFor setting wasm32 mem (write_byte wm a v).bytes
+lent_write_byte_in_frame {setting} {start} {slots} {mem} {wm} stk_eq no_img top_le inf wf a v lo hi is_l priv_start =
+    let priv_a = lent_stays_private stk_eq top_le inf wf a lo hi priv_start in
+    let no_mir_a : any (has_byte a) mem ≡ false = grind_qf only priv_a in
+    let wf' : IsWellFormedFor setting wasm32 mem (write_byte wm a v).bytes =
+      wf_after_bytes wf no_img
+        (λ x. elim (eqb x a) as (λ b. cond b (v % 256) (wm.bytes x) < 256) [ true ↦ omega | false ↦ wf.has_bytes x ]) in
+    let agree' : Agree (λ _. Unit {0}) mem (write_byte wm a v).bytes =
+      λ id blk x hit hbx.
+        let cs : (x ≡ a) ⊎ (x ≢ a) = omega in
+        elim cs [
+          inl eq_xa ↦
+            let hb_a = subst (λ y. has_byte y blk ≡ true) eq_xa hbx in
+            absurd (cc only (no_mir_a, any_at (has_byte a) mem id blk hit hb_a))
+        | inr diff ↦
+            subst (Encodes (λ _. Unit {0}) mem (blk.contents x))
+              (sym (write_byte_other wm a v x diff))
+              (inf.agree id blk x hit hbx)
+        ] in
+    let inf' : InFrame start (λ _. Unit {0}) slots mem (write_byte wm a v).bytes =
+      record {
+        agree = agree';
+        grows = inf.grows;
+        blocks = inf.blocks;
+        are_new = inf.are_new;
+        keeps_callers = λ x ge_top is_c.
+            let diff : x ≢ a = λ eq.
+              let lent_x : start.is_lent x ≡ true = subst (λ y. start.is_lent y ≡ true) (sym eq) is_l in
+              grind_qf only (is_c, lent_x) in
+            write_byte_other wm a v x diff ∙ inf.keeps_callers x ge_top is_c;
+      } in
+    (inf', wf')
+
+-- Helper: `wasm_next_sp true` preserves `sp` whenever the top frame's `fn_idx` and `local 0` match.
+pub next_sp_same_frame : (st st' : WState closed_host) (fr fr' : WFrame) (rest : List WFrame) (sp : ℕ)
+    → st'.frames ≡ fr' ∷ rest
+    → fr'.fn_idx ≡ fr.fn_idx
+    → get_elem? fr'.locals 0 ≡ some (vi32 sp)
+    → ((fr.fn_idx ≡ 0) → (sp ≡ 0 → sp ≡ 131072))
+    → (0 < sp)
+    → wasm_next_sp true st st' sp ≡ sp
+next_sp_same_frame st st' fr fr' rest sp frs' fn_eq loc0 _ sp_pos =
+    let ne0 : eqb sp 0 ≡ false = grind_qf only sp_pos in
+    rw (frs', loc0)
+      (elim fr'.fn_idx as (λ idx. elim idx [ zero ↦ cond (eqb sp 0) 131072 sp | suc _ ↦ sp ] ≡ sp) [
+        zero ↦ rw ne0 refl
+      | suc _ ↦ refl
+      ])
+
+-- Any single pure instruction (`step_pure_instr`) preserves memory, locals, and `$sp` (when `0 < sp`).
+pub step_pure_lin :
+    {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {setting : Setting}
+    {Goal : State (wasm_processor m (linear_abi table) (some ov)) → Type 0}
+    {now : State (wasm_processor m (linear_abi table) (some ov))}
+    {fr : WFrame} {rest : List WFrame} {ins : Instr} {code' : Instrs} {stk' : List WVal}
+    → now.cpu.registers.status ≡ w_running
+    → now.cpu.registers.frames ≡ fr ∷ rest
+    → fr.code ≡ icons ins code'
+    → step_pure_instr fr.locals ins fr.stack ≡ some stk'
+    → wasm_next_sp true (to_wstate now.cpu) (replace_frame (to_wstate now.cpu) (record fr { stack = stk'; code = code' }) rest) now.cpu.registers.sp ≡ now.cpu.registers.sp
+    → ((cpu' : Cpu WasmRegisters)
+        → let fr' = record fr { stack = stk'; code = code' } in
+          (cpu'.registers.status ≡ w_running)
+          → (cpu'.registers.frames ≡ fr' ∷ rest)
+          → (cpu'.registers.mem_pages ≡ now.cpu.registers.mem_pages)
+          → (cpu'.registers.mem_max_pages ≡ now.cpu.registers.mem_max_pages)
+          → (cpu'.bytes ≡ now.cpu.bytes)
+          → (cpu'.registers.sp ≡ now.cpu.registers.sp)
+          → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal
+              (after_instruction (wasm_processor m (linear_abi table) (some ov)) setting now cpu'))
+    → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now
+step_pure_lin {m} {table} {ov} {setting} {now} {fr} {rest} {ins} {code'} {stk'} sr frs fcode sp_ok sp_sync cont =
+    let (fl, fs) = pure_no_mem_footprint fr.locals ins fr.stack stk' sp_ok in
+    let may : RattleWasmRefinement.Processor.WasmMayRun m setting.image
+          (plain_rights (wasm_processor m (linear_abi table) (some ov)) setting now) now.cpu =
+      (sr,
+       pure_step_exists {m = m} {st = to_wstate now.cpu} sr frs fcode sp_ok,
+       λ w' wstep.
+         let eq_w = pure_step_det frs fcode sp_ok wstep in
+         (ap (λ s. s.trace) eq_w,
+          (λ _ fp _ _.
+             let fp0 : RattleWasmRefinement.Processor.state_load_footprint (to_wstate now.cpu) ≡ none =
+               rw (frs, fcode) fl in
+             absurd (cc only (fp, fp0)),
+           λ _ fp _ _.
+             let fp0 : RattleWasmRefinement.Processor.state_store_footprint (to_wstate now.cpu) ≡ none =
+               rw (frs, fcode) fs in
+             absurd (cc only (fp, fp0)),
+           λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq_w))))) in
+    by_instruction may λ cpu' (wstep, _, sp_eq).
+      let eq_w = pure_step_det frs fcode sp_ok wstep in
+      let fr' = record fr { stack = stk'; code = code' } in
+      let next_eq : wasm_next_sp true (to_wstate now.cpu) (to_wstate cpu') now.cpu.registers.sp
+                  ≡ now.cpu.registers.sp =
+        ap (λ w. wasm_next_sp true (to_wstate now.cpu) w now.cpu.registers.sp) eq_w ∙ sp_sync in
+      cont cpu'
+        (ap (λ s. s.status) eq_w ∙ sr)
+        (ap (λ s. s.frames) eq_w)
+        (ap (λ s. s.mem.pages) eq_w)
+        (ap (λ s. s.mem.max_pages) eq_w)
+        (ap (λ s. s.mem.bytes) eq_w)
+        (sp_eq ∙ next_eq)
+
+-- Multi-step pure sequence (`run_pure fr.locals xs fr.stack ≡ some stk'`) in `Reaches`.
+pub step_run_pure_lin :
+    {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {setting : Setting}
+    {Goal : State (wasm_processor m (linear_abi table) (some ov)) → Type 0}
+    (xs : Instrs)
+    {now : State (wasm_processor m (linear_abi table) (some ov))}
+    {fr : WFrame} {rest : List WFrame} {tail : Instrs} {stk' : List WVal}
+    → now.cpu.registers.status ≡ w_running
+    → now.cpu.registers.frames ≡ fr ∷ rest
+    → fr.code ≡ iappend xs tail
+    → run_pure fr.locals xs fr.stack ≡ some stk'
+    → ((stk0 : List WVal) (c0 : Instrs)
+        → wasm_next_sp true (to_wstate now.cpu)
+            (replace_frame (to_wstate now.cpu) (record fr { stack = stk0; code = c0 }) rest)
+            now.cpu.registers.sp
+          ≡ now.cpu.registers.sp)
+    → ((now' : State (wasm_processor m (linear_abi table) (some ov)))
+        → let fr' = record fr { stack = stk'; code = tail } in
+          (now'.thread ≡ now.thread)
+          → (now'.memory ≡ now.memory)
+          → (now'.frames ≡ now.frames)
+          → (now'.touched ≡ now.touched)
+          → (now'.tables ≡ now.tables)
+          → (now'.steps ≡ now.steps)
+          → (now.instructions ≤ now'.instructions)
+          → (now'.cpu.registers.status ≡ w_running)
+          → (now'.cpu.registers.frames ≡ fr' ∷ rest)
+          → (now'.cpu.registers.mem_pages ≡ now.cpu.registers.mem_pages)
+          → (now'.cpu.registers.mem_max_pages ≡ now.cpu.registers.mem_max_pages)
+          → (now'.cpu.bytes ≡ now.cpu.bytes)
+          → (now'.cpu.registers.sp ≡ now.cpu.registers.sp)
+          → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now')
+    → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now
+step_run_pure_lin inil {now} {fr} {rest} {tail} {stk'} sr frs fcode rp _ cont =
+    let eq_s : fr.stack ≡ stk' = grind_qf only rp in
+    let eq_f : fr ≡ record fr { stack = stk'; code = tail } =
+      λ i. record fr { stack = eq_s i; code = fcode i } in
+    cont now refl refl refl refl refl refl omega sr (frs ∙ ap (λ f. f ∷ rest) eq_f) refl refl refl refl
+step_run_pure_lin {m} {table} {ov} {setting} {Goal} (icons ins xs) {now} {fr} {rest} {tail} {stk'}
+    sr frs fcode rp sp_sync cont =
+    go (λ now1 fr1 rest1 tail1 stk1'.
+          step_run_pure_lin {m = m} {table = table} {ov = ov} {setting = setting} {Goal = Goal} xs
+            {now = now1} {fr = fr1} {rest = rest1} {tail = tail1} {stk' = stk1'})
+      (step_pure_instr fr.locals ins fr.stack) refl rp
+  where
+    go : ((now1 : State (wasm_processor m (linear_abi table) (some ov)))
+          (fr1 : WFrame) (rest1 : List WFrame) (tail1 : Instrs) (stk1' : List WVal)
+          → now1.cpu.registers.status ≡ w_running
+          → now1.cpu.registers.frames ≡ fr1 ∷ rest1
+          → fr1.code ≡ iappend xs tail1
+          → run_pure fr1.locals xs fr1.stack ≡ some stk1'
+          → ((stk0 : List WVal) (c0 : Instrs)
+              → wasm_next_sp true (to_wstate now1.cpu)
+                  (replace_frame (to_wstate now1.cpu) (record fr1 { stack = stk0; code = c0 }) rest1)
+                  now1.cpu.registers.sp
+                ≡ now1.cpu.registers.sp)
+          → ((now' : State (wasm_processor m (linear_abi table) (some ov)))
+              → let fr' = record fr1 { stack = stk1'; code = tail1 } in
+                (now'.thread ≡ now1.thread) → (now'.memory ≡ now1.memory)
+                → (now'.frames ≡ now1.frames) → (now'.touched ≡ now1.touched) → (now'.tables ≡ now1.tables)
+                → (now'.steps ≡ now1.steps) → (now1.instructions ≤ now'.instructions)
+                → (now'.cpu.registers.status ≡ w_running)
+                → (now'.cpu.registers.frames ≡ fr' ∷ rest1)
+                → (now'.cpu.registers.mem_pages ≡ now1.cpu.registers.mem_pages)
+                → (now'.cpu.registers.mem_max_pages ≡ now1.cpu.registers.mem_max_pages)
+                → (now'.cpu.bytes ≡ now1.cpu.bytes)
+                → (now'.cpu.registers.sp ≡ now1.cpu.registers.sp)
+                → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now')
+          → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now1)
+        → (ms : Option (List WVal)) → step_pure_instr fr.locals ins fr.stack ≡ ms
+        → RattleLanguage.Options.bind ms (run_pure fr.locals xs) ≡ some stk'
+        → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now
+    go _ none _ bad = absurd (cc only bad)
+    go ih (some mid) h_one h_rest =
+        step_pure_lin sr frs fcode h_one (sp_sync mid (iappend xs tail))
+          λ cpu1 sr1 frs1 pg1 mx1 bs1 sp1.
+            let now1 = after_instruction (wasm_processor m (linear_abi table) (some ov)) setting now cpu1 in
+            let fr1 = record fr { stack = mid; code = iappend xs tail } in
+            let sp_sync1 : (stk0 : List WVal) (c0 : Instrs)
+                → wasm_next_sp true (to_wstate now1.cpu)
+                    (replace_frame (to_wstate now1.cpu) (record fr1 { stack = stk0; code = c0 }) rest)
+                    now1.cpu.registers.sp
+                  ≡ now1.cpu.registers.sp =
+              λ stk0 c0. rw sp1 (sp_sync stk0 c0) in
+            ih now1 fr1 rest tail stk'
+              sr1 frs1 refl h_rest sp_sync1
+              λ now' th' m' f' tc' tb' stp' ins' sr' frs' pg' mx' bs' sp'.
+                cont now' th' m' f' tc' tb' stp' (omega ins') sr' frs' (pg' ∙ pg1) (mx' ∙ mx1) (bs' ∙ bs1) (sp' ∙ sp1)
+
+-- `local.set idx` step (`idx < length fr.locals`).
+pub step_local_set_lin :
+    {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {setting : Setting}
+    {Goal : State (wasm_processor m (linear_abi table) (some ov)) → Type 0}
+    {now : State (wasm_processor m (linear_abi table) (some ov))}
+    {fr : WFrame} {rest : List WFrame} {idx : ℕ} {v : WVal} {stk : List WVal} {code' : Instrs}
+    → now.cpu.registers.status ≡ w_running
+    → now.cpu.registers.frames ≡ fr ∷ rest
+    → fr.code ≡ icons (w_local_set idx) code'
+    → fr.stack ≡ v ∷ stk
+    → idx < length fr.locals
+    → ((cpu' : Cpu WasmRegisters)
+        → let fr' = record fr { locals = set fr.locals idx v; stack = stk; code = code' } in
+          (cpu'.registers.status ≡ w_running)
+          → (cpu'.registers.frames ≡ fr' ∷ rest)
+          → (cpu'.registers.mem_pages ≡ now.cpu.registers.mem_pages)
+          → (cpu'.registers.mem_max_pages ≡ now.cpu.registers.mem_max_pages)
+          → (cpu'.bytes ≡ now.cpu.bytes)
+          → (cpu'.registers.sp ≡ wasm_next_sp true (to_wstate now.cpu)
+              (replace_frame (to_wstate now.cpu) fr' rest) now.cpu.registers.sp)
+          → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal
+              (after_instruction (wasm_processor m (linear_abi table) (some ov)) setting now cpu'))
+    → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now
+step_local_set_lin {m} {table} {ov} {setting} {now} {fr} {rest} {idx} {v} {stk} {code'} sr frs fcode fstk inb cont =
+    let det : (w' : WState closed_host) → WStep m closed_host (to_wstate now.cpu) w'
+        → w' ≡ replace_frame (to_wstate now.cpu)
+            (record fr { locals = set fr.locals idx v; stack = stk; code = code' }) rest =
+      λ w' wstep. elim (classify_wstep frs wstep) [
+        vw_local_set i0 v0 s0 c0 c2 s2 _ eq_w ↦
+          eq_w ∙ grind_qf only (c2, s2, fcode, fstk)
+      | vw_unreachable _ c2 _ ↦ absurd (cc only (fcode, c2))
+      | vw_nop _ c2 _ ↦ absurd (cc only (fcode, c2))
+      | vw_block _ _ _ c2 _ ↦ absurd (cc only (fcode, c2))
+      | vw_loop _ _ _ c2 _ ↦ absurd (cc only (fcode, c2))
+      | vw_if _ _ _ _ _ _ c2 _ _ ↦ absurd (cc only (fcode, c2))
+      | vw_end_label _ _ c2 _ _ ↦ absurd (cc only (fcode, c2))
+      | vw_br_block _ _ _ c2 _ _ _ ↦ absurd (cc only (fcode, c2))
+      | vw_br_loop _ _ _ _ c2 _ _ _ ↦ absurd (cc only (fcode, c2))
+      | vw_call_defined _ _ _ _ c2 _ _ _ _ ↦ absurd (cc only (fcode, c2))
+      | vw_stack_overflow _ _ c2 _ ↦ absurd (cc only (fcode, c2))
+      | vw_return_inner _ _ _ _ c2 _ _ ↦ absurd (cc only (fcode, c2))
+      | vw_return_main _ _ _ _ c2 _ _ ↦ absurd (cc only (fcode, c2))
+      | vw_end_frame_inner _ _ _ c2 _ ↦ absurd (cc only (fcode, c2))
+      | vw_end_frame_main _ c2 _ ↦ absurd (cc only (fcode, c2))
+      | vw_other _ _ c2 nc ↦ absurd (grind_qf only (fcode, c2, nc))
+      ] in
+    let may : RattleWasmRefinement.Processor.WasmMayRun m setting.image
+          (plain_rights (wasm_processor m (linear_abi table) (some ov)) setting now) now.cpu =
+      (sr,
+       (_, step_local_set sr frs fcode fstk inb),
+       λ w' wstep.
+         let eq_w = det w' wstep in
+         (ap (λ s. s.trace) eq_w,
+          (λ _ fp _ _.
+             let fp0 : RattleWasmRefinement.Processor.state_load_footprint (to_wstate now.cpu) ≡ none =
+               rw (frs, fcode) refl in
+             absurd (cc only (fp, fp0)),
+           λ _ fp _ _.
+             let fp0 : RattleWasmRefinement.Processor.state_store_footprint (to_wstate now.cpu) ≡ none =
+               rw (frs, fcode) refl in
+             absurd (cc only (fp, fp0)),
+           λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq_w))))) in
+    by_instruction may λ cpu' (wstep, _, sp_eq).
+      let eq_w = det (to_wstate cpu') wstep in
+      let fr' = record fr { locals = set fr.locals idx v; stack = stk; code = code' } in
+      cont cpu'
+        (ap (λ s. s.status) eq_w ∙ sr)
+        (ap (λ s. s.frames) eq_w)
+        (ap (λ s. s.mem.pages) eq_w)
+        (ap (λ s. s.mem.max_pages) eq_w)
+        (ap (λ s. s.mem.bytes) eq_w)
+        (sp_eq ∙ ap (λ w. wasm_next_sp true (to_wstate now.cpu) w now.cpu.registers.sp) eq_w)
+
+-- `i32.load8_u` step in `Reaches` over `linear_abi`.
+pub step_load8_u_lin :
+    {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {setting : Setting}
+    {Goal : State (wasm_processor m (linear_abi table) (some ov)) → Type 0}
+    {now : State (wasm_processor m (linear_abi table) (some ov))}
+    {fr : WFrame} {rest : List WFrame} {al off base : ℕ} {stk : List WVal} {code' : Instrs}
+    → now.cpu.registers.status ≡ w_running
+    → now.cpu.registers.frames ≡ fr ∷ rest
+    → fr.code ≡ icons (w_i32_load8_u al off) code'
+    → fr.stack ≡ vi32 base ∷ stk
+    → base % W32 + off + 1 ≤ mem_size (to_wstate now.cpu).mem
+    → is_readable setting now.memory now.touched (base % W32 + off) ≡ true
+    → wasm_next_sp true (to_wstate now.cpu)
+        (replace_frame (to_wstate now.cpu)
+          (record fr { stack = vi32 (now.cpu.bytes (base % W32 + off) % 256) ∷ stk; code = code' }) rest)
+        now.cpu.registers.sp ≡ now.cpu.registers.sp
+    → ((cpu' : Cpu WasmRegisters)
+        → let fr' = record fr { stack = vi32 (now.cpu.bytes (base % W32 + off) % 256) ∷ stk; code = code' } in
+          (cpu'.registers.status ≡ w_running)
+          → (cpu'.registers.frames ≡ fr' ∷ rest)
+          → (cpu'.registers.mem_pages ≡ now.cpu.registers.mem_pages)
+          → (cpu'.registers.mem_max_pages ≡ now.cpu.registers.mem_max_pages)
+          → (cpu'.bytes ≡ now.cpu.bytes)
+          → (cpu'.registers.sp ≡ now.cpu.registers.sp)
+          → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal
+              (after_instruction (wasm_processor m (linear_abi table) (some ov)) setting now cpu'))
+    → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now
+step_load8_u_lin {m} {table} {ov} {setting} {now} {fr} {rest} {al} {off} {base} {stk} {code'}
+    sr frs fcode fstk inb rd_ok sp_sync cont =
+    let may = load8_u_may_run {img = setting.image} {cpu = now.cpu} sr frs fcode fstk inb (grind_qf only rd_ok) in
+    by_instruction may λ cpu' (wstep, _, sp_eq).
+      let eq_w = load8_u_step_det frs fcode fstk wstep in
+      cont cpu'
+        (ap (λ s. s.status) eq_w ∙ sr)
+        (ap (λ s. s.frames) eq_w)
+        (ap (λ s. s.mem.pages) eq_w)
+        (ap (λ s. s.mem.max_pages) eq_w)
+        (ap (λ s. s.mem.bytes) eq_w)
+        (sp_eq ∙ ap (λ w. wasm_next_sp true (to_wstate now.cpu) w now.cpu.registers.sp) eq_w ∙ sp_sync)
+
+-- `i32.load` step in `Reaches` over `linear_abi`.
+pub step_load_i32_lin :
+    {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {setting : Setting}
+    {Goal : State (wasm_processor m (linear_abi table) (some ov)) → Type 0}
+    {now : State (wasm_processor m (linear_abi table) (some ov))}
+    {fr : WFrame} {rest : List WFrame} {al off base : ℕ} {stk : List WVal} {code' : Instrs}
+    → now.cpu.registers.status ≡ w_running
+    → now.cpu.registers.frames ≡ fr ∷ rest
+    → fr.code ≡ icons (w_i32_load al off) code'
+    → fr.stack ≡ vi32 base ∷ stk
+    → base % W32 + off + 4 ≤ mem_size (to_wstate now.cpu).mem
+    → ((a : ℕ) → in_range (range (base % W32 + off) 4) a ≡ true
+        → is_readable setting now.memory now.touched a ≡ true)
+    → wasm_next_sp true (to_wstate now.cpu)
+        (replace_frame (to_wstate now.cpu)
+          (record fr { stack = vi32 (read_le (to_wstate now.cpu).mem (base % W32 + off) 4 % W32) ∷ stk; code = code' }) rest)
+        now.cpu.registers.sp ≡ now.cpu.registers.sp
+    → ((cpu' : Cpu WasmRegisters)
+        → let fr' = record fr { stack = vi32 (read_le (to_wstate now.cpu).mem (base % W32 + off) 4 % W32) ∷ stk; code = code' } in
+          (cpu'.registers.status ≡ w_running)
+          → (cpu'.registers.frames ≡ fr' ∷ rest)
+          → (cpu'.registers.mem_pages ≡ now.cpu.registers.mem_pages)
+          → (cpu'.registers.mem_max_pages ≡ now.cpu.registers.mem_max_pages)
+          → (cpu'.bytes ≡ now.cpu.bytes)
+          → (cpu'.registers.sp ≡ now.cpu.registers.sp)
+          → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal
+              (after_instruction (wasm_processor m (linear_abi table) (some ov)) setting now cpu'))
+    → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now
+step_load_i32_lin {m} {table} {ov} {setting} {now} {fr} {rest} {al} {off} {base} {stk} {code'}
+    sr frs fcode fstk inb rd_ok sp_sync cont =
+    let may = load_i32_may_run {img = setting.image} {cpu = now.cpu} sr frs fcode fstk inb (λ a inr_a. grind_qf only (rd_ok a inr_a)) in
+    by_instruction may λ cpu' (wstep, _, sp_eq).
+      let eq_w = load_i32_step_det frs fcode fstk inb wstep in
+      cont cpu'
+        (ap (λ s. s.status) eq_w ∙ sr)
+        (ap (λ s. s.frames) eq_w)
+        (ap (λ s. s.mem.pages) eq_w)
+        (ap (λ s. s.mem.max_pages) eq_w)
+        (ap (λ s. s.mem.bytes) eq_w)
+        (sp_eq ∙ ap (λ w. wasm_next_sp true (to_wstate now.cpu) w now.cpu.registers.sp) eq_w ∙ sp_sync)
+
+-- `i32.store8` step in `Reaches` over `linear_abi`.
+pub step_store8_lin :
+    {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {setting : Setting}
+    {Goal : State (wasm_processor m (linear_abi table) (some ov)) → Type 0}
+    {now : State (wasm_processor m (linear_abi table) (some ov))}
+    {fr : WFrame} {rest : List WFrame} {al off base val : ℕ} {stk : List WVal} {code' : Instrs}
+    → now.cpu.registers.status ≡ w_running
+    → now.cpu.registers.frames ≡ fr ∷ rest
+    → fr.code ≡ icons (w_i32_store8 al off) code'
+    → fr.stack ≡ vi32 val ∷ vi32 base ∷ stk
+    → base % W32 + off + 1 ≤ mem_size (to_wstate now.cpu).mem
+    → is_writable setting now.memory now.touched (base % W32 + off) ≡ true
+    → wasm_next_sp true (to_wstate now.cpu)
+        (record (to_wstate now.cpu) {
+          frames = record fr { stack = stk; code = code' } ∷ rest;
+          mem = write_byte (to_wstate now.cpu).mem (base % W32 + off) (val % 256);
+        })
+        now.cpu.registers.sp ≡ now.cpu.registers.sp
+    → ((cpu' : Cpu WasmRegisters)
+        → let fr' = record fr { stack = stk; code = code' } in
+          (cpu'.registers.status ≡ w_running)
+          → (cpu'.registers.frames ≡ fr' ∷ rest)
+          → (cpu'.registers.mem_pages ≡ now.cpu.registers.mem_pages)
+          → (cpu'.registers.mem_max_pages ≡ now.cpu.registers.mem_max_pages)
+          → (cpu'.bytes ≡ (write_byte (to_wstate now.cpu).mem (base % W32 + off) (val % 256)).bytes)
+          → (cpu'.registers.sp ≡ now.cpu.registers.sp)
+          → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal
+              (after_instruction (wasm_processor m (linear_abi table) (some ov)) setting now cpu'))
+    → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now
+step_store8_lin {m} {table} {ov} {setting} {now} {fr} {rest} {al} {off} {base} {val} {stk} {code'}
+    sr frs fcode fstk inb wr_ok sp_sync cont =
+    let may = store8_may_run {img = setting.image} {cpu = now.cpu} sr frs fcode fstk inb wr_ok in
+    by_instruction may λ cpu' (wstep, _, sp_eq).
+      let eq_w = store8_step_det frs fcode fstk wstep in
+      cont cpu'
+        (ap (λ s. s.status) eq_w ∙ sr)
+        (ap (λ s. s.frames) eq_w)
+        (ap (λ s. s.mem.pages) eq_w)
+        (ap (λ s. s.mem.max_pages) eq_w)
+        (ap (λ s. s.mem.bytes) eq_w)
+        (sp_eq ∙ ap (λ w. wasm_next_sp true (to_wstate now.cpu) w now.cpu.registers.sp) eq_w ∙ sp_sync)
+
+-- `i32.store` step in `Reaches` over `linear_abi`.
+pub step_store_i32_lin :
+    {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {setting : Setting}
+    {Goal : State (wasm_processor m (linear_abi table) (some ov)) → Type 0}
+    {now : State (wasm_processor m (linear_abi table) (some ov))}
+    {fr : WFrame} {rest : List WFrame} {al off base val : ℕ} {stk : List WVal} {code' : Instrs}
+    → now.cpu.registers.status ≡ w_running
+    → now.cpu.registers.frames ≡ fr ∷ rest
+    → fr.code ≡ icons (w_i32_store al off) code'
+    → fr.stack ≡ vi32 val ∷ vi32 base ∷ stk
+    → base % W32 + off + 4 ≤ mem_size (to_wstate now.cpu).mem
+    → ((a : ℕ) → in_range (range (base % W32 + off) 4) a ≡ true
+        → is_writable setting now.memory now.touched a ≡ true)
+    → wasm_next_sp true (to_wstate now.cpu)
+        (record (to_wstate now.cpu) {
+          frames = record fr { stack = stk; code = code' } ∷ rest;
+          mem = write_le (to_wstate now.cpu).mem (base % W32 + off) (val % W32) 4;
+        })
+        now.cpu.registers.sp ≡ now.cpu.registers.sp
+    → ((cpu' : Cpu WasmRegisters)
+        → let fr' = record fr { stack = stk; code = code' } in
+          (cpu'.registers.status ≡ w_running)
+          → (cpu'.registers.frames ≡ fr' ∷ rest)
+          → (cpu'.registers.mem_pages ≡ now.cpu.registers.mem_pages)
+          → (cpu'.registers.mem_max_pages ≡ now.cpu.registers.mem_max_pages)
+          → (cpu'.bytes ≡ (write_le (to_wstate now.cpu).mem (base % W32 + off) (val % W32) 4).bytes)
+          → (cpu'.registers.sp ≡ now.cpu.registers.sp)
+          → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal
+              (after_instruction (wasm_processor m (linear_abi table) (some ov)) setting now cpu'))
+    → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now
+step_store_i32_lin {m} {table} {ov} {setting} {now} {fr} {rest} {al} {off} {base} {val} {stk} {code'}
+    sr frs fcode fstk inb wr_ok sp_sync cont =
+    let may = store_i32_may_run {img = setting.image} {cpu = now.cpu} sr frs fcode fstk inb wr_ok in
+    by_instruction may λ cpu' (wstep, _, sp_eq).
+      let eq_w = store_i32_step_det frs fcode fstk inb wstep in
+      let (pg_w, mx_w) = write_le_limits (to_wstate now.cpu).mem (base % W32 + off) (val % W32) 4 in
+      cont cpu'
+        (ap (λ s. s.status) eq_w ∙ sr)
+        (ap (λ s. s.frames) eq_w)
+        (ap (λ s. s.mem.pages) eq_w ∙ pg_w)
+        (ap (λ s. s.mem.max_pages) eq_w ∙ mx_w)
+        (ap (λ s. s.mem.bytes) eq_w)
+        (sp_eq ∙ ap (λ w. wasm_next_sp true (to_wstate now.cpu) w now.cpu.registers.sp) eq_w ∙ sp_sync)
+
+-- Reusable multi-step `copy_bytes_at off n src_reg dst_reg` combinator (`4 * n` steps).
+-- Copies `n` bytes from `[src_base + off, src_base + off + n)` to `[dst_base + off, dst_base + off + n)`
+-- when disjoint, in-bounds, readable at source, and writable at destination.
+pub step_copy_bytes_lin :
+    {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {setting : Setting}
+    {Goal : State (wasm_processor m (linear_abi table) (some ov)) → Type 0}
+    (off n src_reg dst_reg : ℕ)
+    {now : State (wasm_processor m (linear_abi table) (some ov))}
+    {fr : WFrame} {rest : List WFrame} {tail : Instrs} {src_base dst_base : ℕ}
+    → now.cpu.registers.status ≡ w_running
+    → now.cpu.registers.frames ≡ fr ∷ rest
+    → fr.code ≡ iappend (copy_bytes_at off n src_reg dst_reg) tail
+    → get_elem? fr.locals src_reg ≡ some (vi32 src_base)
+    → get_elem? fr.locals dst_reg ≡ some (vi32 dst_base)
+    → src_base < W32
+    → dst_base < W32
+    → (src_base + off + n ≤ dst_base + off) ⊎ (dst_base + off + n ≤ src_base + off)
+    → src_base + off + n ≤ mem_size (to_wstate now.cpu).mem
+    → dst_base + off + n ≤ mem_size (to_wstate now.cpu).mem
+    → ((i : ℕ) → i < n → now.cpu.bytes (src_base + off + i) < 256)
+    → ((i : ℕ) → i < n → is_readable setting now.memory now.touched (src_base + off + i) ≡ true)
+    → ((i : ℕ) → i < n → is_writable setting now.memory now.touched (dst_base + off + i) ≡ true)
+    → (0 < now.cpu.registers.sp)
+    → get_elem? fr.locals 0 ≡ some (vi32 now.cpu.registers.sp)
+    → ((now' : State (wasm_processor m (linear_abi table) (some ov)))
+        → let fr' = record fr { code = tail } in
+          (now'.thread ≡ now.thread)
+          → (now'.memory ≡ now.memory)
+          → (now'.frames ≡ now.frames)
+          → (now'.touched ≡ now.touched)
+          → (now'.tables ≡ now.tables)
+          → (now'.steps ≡ now.steps)
+          → (now.instructions ≤ now'.instructions)
+          → (now'.cpu.registers.status ≡ w_running)
+          → (now'.cpu.registers.frames ≡ fr' ∷ rest)
+          → (now'.cpu.registers.mem_pages ≡ now.cpu.registers.mem_pages)
+          → (now'.cpu.registers.mem_max_pages ≡ now.cpu.registers.mem_max_pages)
+          → (now'.cpu.registers.sp ≡ now.cpu.registers.sp)
+          → ((i : ℕ) → i < n → now'.cpu.bytes (dst_base + off + i) ≡ now.cpu.bytes (src_base + off + i))
+          → ((x : ℕ) → (x < dst_base + off) ⊎ (dst_base + off + n ≤ x) → now'.cpu.bytes x ≡ now.cpu.bytes x)
+          → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now')
+    → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now
+step_copy_bytes_lin off zero _ _ {now} {fr} {rest} {tail} sr frs fcode _ _ _ _ _ _ _ _ _ _ _ _ cont =
+    let eq_f : fr ≡ record fr { code = tail } = λ i. record fr { code = fcode i } in
+    cont now refl refl refl refl refl refl omega sr (frs ∙ ap (λ f. f ∷ rest) eq_f) refl refl refl
+      (λ _ lt. absurd (omega lt)) (λ _ _. refl)
+step_copy_bytes_lin {m} {table} {ov} {setting} {Goal} off (suc n) src_reg dst_reg {now}
+    {fr} {rest} {tail} {src_base} {dst_base}
+    sr frs fcode h_src h_dst src_lt dst_lt disj src_inb dst_inb src_b256 rd_ok wr_ok sp_pos loc0 cont =
+    let sp0 = now.cpu.registers.sp in
+    let sp_sync_of : (stk0 : List WVal) (c0 : Instrs) (wm0 : WMem)
+        → wasm_next_sp true (to_wstate now.cpu)
+            (record (to_wstate now.cpu) { frames = record fr { stack = stk0; code = c0 } ∷ rest; mem = wm0 })
+            sp0 ≡ sp0 =
+      λ stk0 c0 wm0. next_sp_same_frame (to_wstate now.cpu)
+        (record (to_wstate now.cpu) { frames = record fr { stack = stk0; code = c0 } ∷ rest; mem = wm0 })
+        fr (record fr { stack = stk0; code = c0 }) rest sp0 refl refl loc0 (λ _ e. absurd (omega (sp_pos, e))) sp_pos in
+    let c_rest = iappend (copy_bytes_at (suc off) n src_reg dst_reg) tail in
+    let c1 = icons (w_local_get src_reg) (icons (w_i32_load8_u 0 off) (icons (w_i32_store8 0 off) c_rest)) in
+    let c2 = icons (w_i32_load8_u 0 off) (icons (w_i32_store8 0 off) c_rest) in
+    let c3 = icons (w_i32_store8 0 off) c_rest in
+    step_pure_lin sr frs fcode (rw h_dst refl) (sp_sync_of (vi32 dst_base ∷ fr.stack) c1 (to_wstate now.cpu).mem)
+      λ cpu1 sr1 frs1 pg1 mx1 bs1 sp1.
+        let now1 = after_instruction (wasm_processor m (linear_abi table) (some ov)) setting now cpu1 in
+        let fr1 = record fr { stack = vi32 dst_base ∷ fr.stack; code = c1 } in
+        step_pure_lin {now = now1} {fr = fr1} sr1 frs1 refl (rw h_src refl)
+          (rw sp1 (sp_sync_of (vi32 src_base ∷ vi32 dst_base ∷ fr.stack) c2 (to_wstate now1.cpu).mem))
+          λ cpu2 sr2 frs2 pg2 mx2 bs2 sp2.
+            let now2 = after_instruction (wasm_processor m (linear_abi table) (some ov)) setting now1 cpu2 in
+            let fr2 = record fr { stack = vi32 src_base ∷ vi32 dst_base ∷ fr.stack; code = c2 } in
+            let src_mod : src_base % W32 + off ≡ src_base + off = omega src_lt in
+            let src_inb2 : src_base % W32 + off + 1 ≤ mem_size (to_wstate now2.cpu).mem =
+              rw (pg2, pg1, src_mod) (omega src_inb) in
+            let rd0 : is_readable setting now2.memory now2.touched (src_base % W32 + off) ≡ true =
+              let eq_a : src_base + off + 0 ≡ src_base % W32 + off = omega src_lt in
+              subst (λ a. is_readable setting now.memory now.touched a ≡ true) eq_a (rd_ok 0 omega) in
+            step_load8_u_lin {now = now2} {fr = fr2} sr2 frs2 refl refl src_inb2 rd0
+              (rw (sp2, sp1) (sp_sync_of (vi32 (now2.cpu.bytes (src_base % W32 + off) % 256) ∷ vi32 dst_base ∷ fr.stack) c3 (to_wstate now2.cpu).mem))
+              λ cpu3 sr3 frs3 pg3 mx3 bs3 sp3.
+                let now3 = after_instruction (wasm_processor m (linear_abi table) (some ov)) setting now2 cpu3 in
+                let bval = now2.cpu.bytes (src_base % W32 + off) % 256 in
+                let fr3 = record fr { stack = vi32 bval ∷ vi32 dst_base ∷ fr.stack; code = c3 } in
+                let dst_mod : dst_base % W32 + off ≡ dst_base + off = omega dst_lt in
+                let dst_inb3 : dst_base % W32 + off + 1 ≤ mem_size (to_wstate now3.cpu).mem =
+                  rw (pg3, pg2, pg1, dst_mod) (omega dst_inb) in
+                let wr0 : is_writable setting now3.memory now3.touched (dst_base % W32 + off) ≡ true =
+                  let eq_d : dst_base + off + 0 ≡ dst_base % W32 + off = omega dst_lt in
+                  subst (λ a. is_writable setting now.memory now.touched a ≡ true) eq_d (wr_ok 0 omega) in
+                step_store8_lin {now = now3} {fr = fr3} sr3 frs3 refl refl dst_inb3 wr0
+                  (rw (sp3, sp2, sp1) (sp_sync_of fr.stack c_rest (write_byte (to_wstate now3.cpu).mem (dst_base % W32 + off) (bval % 256))))
+                  λ cpu4 sr4 frs4 pg4 mx4 bs4 sp4.
+                    let now4 = after_instruction (wasm_processor m (linear_abi table) (some ov)) setting now3 cpu4 in
+                    let fr4 = record fr { code = c_rest } in
+                    let lt256 : now.cpu.bytes (src_base + off) < 256 =
+                      let eq_s0 : src_base + off + 0 ≡ src_base + off = omega in
+                      subst (λ a. now.cpu.bytes a < 256) eq_s0 (src_b256 0 omega) in
+                    let bval_eq : bval ≡ now.cpu.bytes (src_base + off) =
+                      let raw_eq : now2.cpu.bytes (src_base % W32 + off) ≡ now.cpu.bytes (src_base + off) =
+                        ap (λ f. f (src_base % W32 + off)) (bs2 ∙ bs1) ∙ ap now.cpu.bytes src_mod in
+                      omega (raw_eq, lt256) in
+                    let dst_ne_src_tail : (i : ℕ) → i < n → src_base + suc off + i ≢ dst_base % W32 + off =
+                      λ i lt. elim disj [ inl l ↦ omega (l, lt, dst_mod) | inr r ↦ omega (r, lt, dst_mod) ] in
+                    let bs4_at : (x : ℕ) → x ≢ dst_base + off → now4.cpu.bytes x ≡ now.cpu.bytes x =
+                      λ x neq.
+                        let neq' : x ≢ dst_base % W32 + off = subst (λ y. x ≢ y) (sym dst_mod) neq in
+                        ap (λ f. f x) bs4
+                        ∙ write_byte_other (to_wstate now3.cpu).mem (dst_base % W32 + off) (bval % 256) x neq'
+                        ∙ ap (λ f. f x) (bs3 ∙ bs2 ∙ bs1) in
+                    let bs4_here : now4.cpu.bytes (dst_base + off) ≡ now.cpu.bytes (src_base + off) =
+                      ap (λ f. f (dst_base + off)) bs4
+                      ∙ ap (write_byte (to_wstate now3.cpu).mem (dst_base % W32 + off) (bval % 256)).bytes (sym dst_mod)
+                      ∙ write_byte_at (to_wstate now3.cpu).mem (dst_base % W32 + off) (bval % 256)
+                      ∙ omega (bval_eq, lt256) in
+                    let disj_next : (src_base + suc off + n ≤ dst_base + suc off) ⊎ (dst_base + suc off + n ≤ src_base + suc off) =
+                      elim disj [ inl l ↦ inl (omega l) | inr r ↦ inr (omega r) ] in
+                    step_copy_bytes_lin (suc off) n src_reg dst_reg {now = now4} {fr = fr4} {rest = rest} {tail = tail}
+                      sr4 frs4 refl h_src h_dst src_lt dst_lt disj_next
+                      (rw (pg4, pg3, pg2, pg1) (omega src_inb))
+                      (rw (pg4, pg3, pg2, pg1) (omega dst_inb))
+                      (λ i lt.
+                        let neq : src_base + suc off + i ≢ dst_base + off =
+                          elim disj [ inl l ↦ omega (l, lt) | inr r ↦ omega (r, lt) ] in
+                        let eq_s : src_base + off + suc i ≡ src_base + suc off + i = omega in
+                        rw (bs4_at (src_base + suc off + i) neq)
+                          (subst (λ a. now.cpu.bytes a < 256) eq_s (src_b256 (suc i) (omega lt))))
+                      (λ i lt.
+                        let eq_s : src_base + off + suc i ≡ src_base + suc off + i = omega in
+                        subst (λ a. is_readable setting now.memory now.touched a ≡ true) eq_s (rd_ok (suc i) (omega lt)))
+                      (λ i lt.
+                        let eq_d : dst_base + off + suc i ≡ dst_base + suc off + i = omega in
+                        subst (λ a. is_writable setting now.memory now.touched a ≡ true) eq_d (wr_ok (suc i) (omega lt)))
+                      (rw (sp4, sp3, sp2, sp1) sp_pos)
+                      (rw (sp4, sp3, sp2, sp1) loc0)
+                      λ now' th' m' f' tc' tb' stp' ins' sr' frs' pg' mx' sp' at_tail out_tail.
+                        cont now' th' m' f' tc' tb' stp' (omega ins') sr' frs'
+                          (pg' ∙ pg4 ∙ pg3 ∙ pg2 ∙ pg1)
+                          (mx' ∙ mx4 ∙ mx3 ∙ mx2 ∙ mx1)
+                          (sp' ∙ sp4 ∙ sp3 ∙ sp2 ∙ sp1)
+                          (λ i lt. elim i as (λ k. k < suc n → now'.cpu.bytes (dst_base + off + k) ≡ now.cpu.bytes (src_base + off + k)) [
+                            zero ↦ λ _.
+                              ap now'.cpu.bytes omega
+                              ∙ out_tail (dst_base + off) (inl omega)
+                              ∙ bs4_here
+                              ∙ ap now.cpu.bytes omega
+                          | suc j ↦ λ ltj.
+                              let eq_d : dst_base + off + suc j ≡ dst_base + suc off + j = omega in
+                              let eq_s : src_base + off + suc j ≡ src_base + suc off + j = omega in
+                              let neq_s : src_base + suc off + j ≢ dst_base + off =
+                                elim disj [ inl l ↦ omega (l, ltj) | inr r ↦ omega (r, ltj) ] in
+                              ap now'.cpu.bytes eq_d
+                              ∙ at_tail j (omega ltj)
+                              ∙ bs4_at (src_base + suc off + j) neq_s
+                              ∙ ap now.cpu.bytes (sym eq_s)
+                          ] lt)
+                          (λ x sep.
+                            let sep_tail : (x < dst_base + suc off) ⊎ (dst_base + suc off + n ≤ x) =
+                              elim sep [ inl l ↦ inl (omega l) | inr r ↦ inr (omega r) ] in
+                            let neq0 : x ≢ dst_base + off =
+                              elim sep [ inl l ↦ omega l | inr r ↦ omega r ] in
+                            out_tail x sep_tail ∙ bs4_at x neq0)

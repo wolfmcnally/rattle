@@ -1,0 +1,108 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget, ⊤
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Handles use Meaning, value_of
+from Rattle.layout.specs.Interpreting use IsMeaningOf
+from Rattle.layout.specs.Shape use at_field, offsets_in, types_in
+use Rattle.wasm_linear_types.crate.given {𝓁} as goal
+from Rattle.wasm_linear_types.specs use eqb_handles, lookup_linear_spec, lookup_linear_spec_from
+from RattleLanguage.Layout use Layout as MirLayout, layout_of
+from RattleLanguage.Wasm32 use wasm32
+from RattleWasmRefinement.Lower.LinearRvalue use NoNanLayout
+from RattleWasmRefinement.Lower.LinearStep use LocalHome, lh_empty, lh_reg, lh_slot
+from native.List use drop, get_or, length
+from std.List use List
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub HomeValidAt : (scratch locals_end tmp0 tmp1 num_wlocals : ℕ) → List LocalHome → ℕ → Type 0
+HomeValidAt scratch locals_end tmp0 tmp1 num_wlocals homes l =
+    elim (get_or homes l lh_empty) [
+      lh_empty ↦ ⊤
+    | lh_reg wloc ↦ (0 < wloc) × (wloc < num_wlocals) × (wloc ≢ tmp0) × (wloc ≢ tmp1)
+    | lh_slot off sz ↦ (scratch ≤ off) × (off + sz ≤ locals_end)
+    ]
+
+abbrev pub HomesPairApart : List LocalHome → ℕ → ℕ → Type 0
+HomesPairApart homes i j =
+    elim (get_or homes i lh_empty) [
+      lh_empty ↦ ⊤
+    | lh_reg wi ↦ elim (get_or homes j lh_empty) [ lh_reg wj ↦ wi ≢ wj | _ ↦ ⊤ ]
+    | lh_slot oi si ↦
+        elim (get_or homes j lh_empty) [
+          lh_slot oj sj ↦ (oi + si ≤ oj) ⊎ (oj + sj ≤ oi)
+        | _ ↦ ⊤
+        ]
+    ]
+
+abbrev pub eq_handles : goal.eq_handles-given
+eq_handles = record {
+  loop-i = λ now.
+      (now.i ≤ length now.args.xs.now)
+      × (eqb_handles (drop now.i now.args.xs.now) (drop now.i now.args.ys.now)
+         ≡ eqb_handles now.args.xs.now now.args.ys.now);
+}
+
+abbrev pub lookup_linear_spec_rt : goal.lookup_linear_spec_rt-given
+lookup_linear_spec_rt = record {
+  loop-entry = λ now.
+      (now.idx + length now.entry-iterator ≡ length now.args.specs.now)
+      × (lookup_linear_spec_from now.idx now.entry-iterator now.args.fid now.args.gargs.now
+         ≡ lookup_linear_spec now.args.specs.now now.args.fid now.args.gargs.now);
+}
+
+abbrev pub check_no_nan : goal.check_no_nan-given
+check_no_nan = record {
+  loop-v = λ now.
+      (v0 : ℕ) (k0 : ℕ) (off0 : ℕ) (fty0 : Rattle.layout.types.concrete-Concrete)
+      → v0 < now.v
+      → at_field (offsets_in now.shape.now.parts) v0 k0 ≡ some off0
+      → at_field (types_in now.shape.now.parts) v0 k0 ≡ some fty0
+      → (m : Meaning) (l : MirLayout)
+      → IsMeaningOf m now.args.types.now
+      → m.program.target ≡ wasm32
+      → layout_of m.program (value_of m fty0) ≡ some l
+      → NoNanLayout l;
+  loop-f = λ now.
+      ((v0 : ℕ) (k0 : ℕ) (off0 : ℕ) (fty0 : Rattle.layout.types.concrete-Concrete)
+        → v0 < now.v
+        → at_field (offsets_in now.shape.now.parts) v0 k0 ≡ some off0
+        → at_field (types_in now.shape.now.parts) v0 k0 ≡ some fty0
+        → (m : Meaning) (l : MirLayout)
+        → IsMeaningOf m now.args.types.now
+        → m.program.target ≡ wasm32
+        → layout_of m.program (value_of m fty0) ≡ some l
+        → NoNanLayout l)
+      × ((k0 : ℕ) (off0 : ℕ) (fty0 : Rattle.layout.types.concrete-Concrete)
+        → k0 < now.f
+        → at_field (offsets_in now.shape.now.parts) now.v k0 ≡ some off0
+        → at_field (types_in now.shape.now.parts) now.v k0 ≡ some fty0
+        → (m : Meaning) (l : MirLayout)
+        → IsMeaningOf m now.args.types.now
+        → m.program.target ≡ wasm32
+        → layout_of m.program (value_of m fty0) ≡ some l
+        → NoNanLayout l);
+}
+
+abbrev pub validate_frame_plan : goal.validate_frame_plan-given
+validate_frame_plan = record {
+  loop-i = λ now.
+      (now.i ≤ length now.args.fp.now.homes)
+      × ((l : ℕ) → l < now.i
+          → HomeValidAt now.args.fp.now.scratch_size now.args.fp.now.locals_end
+              now.args.fp.now.tmp0 now.args.fp.now.tmp1 now.args.fp.now.num_wlocals
+              now.args.fp.now.homes l);
+  loop-a = λ now.
+      (now.a ≤ length now.args.fp.now.homes)
+      × ((x y : ℕ) → x < now.a → x < y → y < length now.args.fp.now.homes
+          → HomesPairApart now.args.fp.now.homes x y);
+  loop-b = λ now.
+      (now.a < now.b)
+      × (now.b ≤ length now.args.fp.now.homes)
+      × ((y : ℕ) → now.a < y → y < now.b
+          → HomesPairApart now.args.fp.now.homes now.a y);
+}

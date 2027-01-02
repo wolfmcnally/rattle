@@ -1,0 +1,21 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+use Rattle.wasm_linear_ops.crate.given {𝓁} as goal
+from std.List use map, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub bump_shift : goal.bump_shift-given
+bump_shift = record {
+  loop-s = λ now.
+      now.out ++ map suc now.s-iterator ≡ map suc now.args.shift.now;
+}
+
+abbrev pub push_shift_zero : goal.push_shift_zero-given
+push_shift_zero = record {
+  loop-s = λ now.
+      now.out ++ map suc now.s-iterator ≡ 0 ∷ map suc now.args.shift.now;
+}

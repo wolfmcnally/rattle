@@ -1,0 +1,763 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
+from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, Owns
+from Rattle.layout.specs.Shape use at_field, offsets_in, tags_in, types_in
+from Rattle.mir.specs.Meaning use operand_of, place_of, project, ty_of
+from Rattle.mir.types use rvalue-Projection as MirProjection
+from Rattle.wasm_binary.specs use instrs_of
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.wasm_linear_ops.crate.needs {𝓁} as goal
+from Rattle.wasm_linear_types.specs use
+    FramePlanModel, FramePlanValid, array_shape_of_shape, field_of_matches, fp_of, learns_owns_all,
+    learns_refl, learns_trans, learns_weaken
+from RattleDenotation.Context use Context
+from RattleLanguage.Layout use Layout as MirLayout, layout_of, shape_of
+from RattleLanguage.Syntax use Place as MirPlace, Ty, constant, deref, u32, u8
+from RattleLanguage.Types use
+    Concrete as MirConcrete, Environment as MirEnv, array_of, concrete_type, scalar
+from RattleLanguage.Wasm32 use wasm32
+from RattleLemmas.Results use IfOk
+from RattleWasmModel.Semantics use W32
+from RattleWasmRefinement.Lower.LinearOps use all_tags_lt_w32, tag_hit_sum, tag_match_sum
+from RattleWasmRefinement.Lower.LinearPlace use
+    LowersPlace, LowersScalarOp, lp_deref, lp_element, lp_field, lp_further, lp_unaligned,
+    lso_const_bool, lso_const_ptr, lso_const_u32, lso_const_u8, lso_copy
+from RattleWasmRefinement.Lower.LinearStep use LocalHome, lh_empty, lh_reg
+from native.List use drop, get_elem?, get_or, length
+from std.Bool use true
+from std.List use List, [], append-nil, append_assoc, map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc)
+
+in_bounds_index : {A : Type 0} (xs : List A) (i : ℕ)
+    → i < length xs → (x : A) × (get_elem? xs i ≡ some x)
+in_bounds_index [] _ bad = absurd (omega only bad)
+in_bounds_index (a ∷ _) zero _ = (a, refl)
+in_bounds_index (_ ∷ xs) (suc i) lt = in_bounds_index xs i (omega only lt)
+
+drop_all : {A : Type 0} (xs : List A) (i : ℕ) → length xs ≤ i → drop i xs ≡ []
+drop_all [] zero _ = refl
+drop_all [] (suc _) _ = refl
+drop_all (_ ∷ _) zero bad = absurd (omega only bad)
+drop_all (_ ∷ xs) (suc i) le = drop_all xs i (omega only le)
+
+drop_step : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x
+    → drop i xs ≡ x ∷ drop (suc i) xs
+drop_step [] zero _ bad = absurd (cc only bad)
+drop_step [] (suc _) _ bad = absurd (cc only bad)
+drop_step (a ∷ xs) zero x hit = ap (λ z. z ∷ xs) (grind_qf only hit)
+drop_step (_ ∷ xs) (suc i) x hit = drop_step xs i x hit
+
+get_elem?_none_ge : {A : Type 0} (xs : List A) (i : ℕ) → length xs ≤ i → get_elem? xs i ≡ none
+get_elem?_none_ge [] zero _ = refl
+get_elem?_none_ge [] (suc _) _ = refl
+get_elem?_none_ge (_ ∷ _) zero bad = absurd (omega only bad)
+get_elem?_none_ge (_ ∷ xs) (suc i) le = get_elem?_none_ge xs i (omega only le)
+
+get_elem?_map_to : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x
+    → get_elem? (map f xs) i ≡ some (f x)
+get_elem?_map_to _ [] zero _ bad = absurd (cc only bad)
+get_elem?_map_to _ [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_map_to f (a ∷ _) zero x hit = ap (λ z. some (f z)) (grind_qf only hit)
+get_elem?_map_to f (_ ∷ xs) (suc i) x hit = get_elem?_map_to f xs i x hit
+
+get_or_of_get_elem? : {A : Type 0} (xs : List A) (i : ℕ) (x d : A)
+    → get_elem? xs i ≡ some x
+    → get_or xs i d ≡ x
+get_or_of_get_elem? [] zero _ _ bad = absurd (cc only bad)
+get_or_of_get_elem? [] (suc _) _ _ bad = absurd (cc only bad)
+get_or_of_get_elem? (a ∷ _) zero _ _ hit = grind_qf only hit
+get_or_of_get_elem? (_ ∷ xs) (suc i) x d hit = get_or_of_get_elem? xs i x d hit
+
+project_cons : (base : MirPlace) (p : MirProjection) (rest : List MirProjection)
+    → project base (p ∷ rest) ≡ project (project base [ p ]) rest
+project_cons _ (MirProjection.Further _) _ = refl
+project_cons _ MirProjection.Unaligned _ = refl
+project_cons _ (MirProjection.Field _ _) _ = refl
+project_cons _ (MirProjection.Element _) _ = refl
+
+-- =============================================================================
+-- 1. `tag_match_sum_rt` & `tag_hit_sum_rt`
+-- =============================================================================
+
+pub tag_match_sum_rt-returns : goal.tag_match_sum_rt-returns-goal
+tag_match_sum_rt-returns known =
+    let tags = tags_in known.args.shape.now.parts in
+    let reg = known.args.reg in
+    let idx = known.args.idx in
+    let rest = known.in_ok-rest.field-0 in
+    let (h_rest, h_all) =
+      subst (λ r. IfOk r λ ins.
+          (instrs_of ins ≡ tag_match_sum reg (idx + 1) (drop (idx + 1) tags))
+          × (all_tags_lt_w32 (drop (idx + 1) tags) ≡ true))
+        known.in_ok-rest.is known.tag_match_sum_rt-rest.ensures.value in
+    let Goal : RattleGenerated.Prelude.Result (Rattle.wasm_binary.types.Instrs) (Rattle.wasm_linear_types.types.LinearError) → Type 0 =
+      λ r. IfOk r λ ins.
+        (instrs_of ins ≡ tag_match_sum reg idx (drop idx tags))
+        × (all_tags_lt_w32 (drop idx tags) ≡ true) in
+    let cases : (idx < length tags) ⊎ (length tags ≤ idx) = omega in
+    elim cases [
+      inr ge ↦
+        let d0 : drop idx tags ≡ [] = drop_all tags idx ge in
+        let d1 : drop (idx + 1) tags ≡ [] = drop_all tags (idx + 1) (omega ge) in
+        let none_at : get_elem? tags idx ≡ none = get_elem?_none_ge tags idx ge in
+        let tm_none : Rattle.layout.specs.Errors.to_maybe known.tag_of_variant.result ≡ none =
+          known.tag_of_variant.ensures.value ∙ rw none_at refl in
+        elim known.match-tag_of_variant.branch [
+          inl w ↦
+            subst Goal (sym w.value-is)
+              (h_rest ∙ ap (tag_match_sum reg (idx + 1)) d1 ∙ ap (tag_match_sum reg idx) (sym d0),
+               ap all_tags_lt_w32 d0)
+        | inr w ↦
+            absurd (grind_qf only (tm_none, w.in-Some.is))
+        ]
+    | inl lt ↦
+        let (mt, h_at) = in_bounds_index tags idx lt in
+        let s_eq : suc idx ≡ idx + 1 = omega in
+        let d_step : drop idx tags ≡ mt ∷ drop (idx + 1) tags =
+          drop_step tags idx mt h_at ∙ ap (λ k. mt ∷ drop k tags) s_eq in
+        let tm_eq : Rattle.layout.specs.Errors.to_maybe known.tag_of_variant.result ≡ mt =
+          known.tag_of_variant.ensures.value ∙ rw h_at refl in
+        elim known.match-tag_of_variant.branch [
+          inl w ↦
+            let mt_none : mt ≡ none = sym tm_eq ∙ grind_qf only w.in-None.is in
+            let d_none : drop idx tags ≡ none ∷ drop (idx + 1) tags =
+              d_step ∙ ap (λ x. x ∷ drop (idx + 1) tags) mt_none in
+            subst Goal (sym w.value-is)
+              (h_rest ∙ ap (λ k. tag_match_sum reg k (drop (idx + 1) tags)) (sym s_eq)
+               ∙ ap (tag_match_sum reg idx) (sym d_none),
+               ap all_tags_lt_w32 d_none ∙ h_all)
+        | inr w ↦
+            let tv = w.in-Some.field-0 in
+            let mt_some : mt ≡ some tv = sym tm_eq ∙ grind_qf only w.in-Some.is in
+            let d_some : drop idx tags ≡ some tv ∷ drop (idx + 1) tags =
+              d_step ∙ ap (λ x. x ∷ drop (idx + 1) tags) mt_some in
+            let tv_lt : native.Bool.ltb tv W32 ≡ true = grind_qf only w.if-tag_val-ge4294967296.is in
+            let ins_eq : instrs_of w.iappend_rt-in-Some.result ≡ tag_match_sum reg idx (some tv ∷ drop (idx + 1) tags) =
+              w.iappend_rt-in-Some.ensures.value
+              ∙ ap (λ b. RattleWasmRefinement.Lower.Types.iappend (instrs_of (Rattle.wasm_binary.types.Instrs.Cons w.new.result w.new-in-Some-7.result)) b)
+                  (w.iappend_rt.ensures.value
+                   ∙ ap (λ a. RattleWasmRefinement.Lower.Types.iappend a (instrs_of w.one_instr-in-Some-2.result)) h_rest
+                   ∙ ap (λ b. RattleWasmRefinement.Lower.Types.iappend (tag_match_sum reg (idx + 1) (drop (idx + 1) tags)) b) w.one_instr-in-Some-2.ensures.value)
+              ∙ grind_qf only (w.new.ensures.value, w.new-in-Some.ensures.value, w.new-in-Some-2.ensures.value,
+                               w.new-in-Some-3.ensures.value, w.new-in-Some-4.ensures.value, w.new-in-Some-5.ensures.value,
+                               w.new-in-Some-6.ensures.value, w.new-in-Some-7.ensures.value,
+                               w.one_instr-in-Some.ensures.value, s_eq) in
+            subst Goal (sym w.value-is)
+              (ins_eq ∙ ap (tag_match_sum reg idx) (sym d_some),
+               ap all_tags_lt_w32 d_some ∙ rw (tv_lt, h_all) refl)
+        ]
+    ]
+
+pub tag_hit_sum_rt-returns : goal.tag_hit_sum_rt-returns-goal
+tag_hit_sum_rt-returns known =
+    let tags = tags_in known.args.shape.now.parts in
+    let reg = known.args.reg in
+    let idx = known.args.idx in
+    let rest = known.in_ok-rest.field-0 in
+    let h_rest =
+      subst (λ r. IfOk r λ ins. instrs_of ins ≡ tag_hit_sum reg (drop (idx + 1) tags))
+        known.in_ok-rest.is known.tag_hit_sum_rt-rest.ensures.value in
+    let Goal : RattleGenerated.Prelude.Result (Rattle.wasm_binary.types.Instrs) (Rattle.wasm_linear_types.types.LinearError) → Type 0 =
+      λ r. IfOk r λ ins. instrs_of ins ≡ tag_hit_sum reg (drop idx tags) in
+    let cases : (idx < length tags) ⊎ (length tags ≤ idx) = omega in
+    elim cases [
+      inr ge ↦
+        let d0 : drop idx tags ≡ [] = drop_all tags idx ge in
+        let d1 : drop (idx + 1) tags ≡ [] = drop_all tags (idx + 1) (omega ge) in
+        let none_at : get_elem? tags idx ≡ none = get_elem?_none_ge tags idx ge in
+        let tm_none : Rattle.layout.specs.Errors.to_maybe known.tag_of_variant.result ≡ none =
+          known.tag_of_variant.ensures.value ∙ rw none_at refl in
+        elim known.match-tag_of_variant.branch [
+          inl w ↦
+            subst Goal (sym w.value-is)
+              (h_rest ∙ ap (tag_hit_sum reg) d1 ∙ ap (tag_hit_sum reg) (sym d0))
+        | inr w ↦
+            absurd (grind_qf only (tm_none, w.in-Some.is))
+        ]
+    | inl lt ↦
+        let (mt, h_at) = in_bounds_index tags idx lt in
+        let s_eq : suc idx ≡ idx + 1 = omega in
+        let d_step : drop idx tags ≡ mt ∷ drop (idx + 1) tags =
+          drop_step tags idx mt h_at ∙ ap (λ k. mt ∷ drop k tags) s_eq in
+        let tm_eq : Rattle.layout.specs.Errors.to_maybe known.tag_of_variant.result ≡ mt =
+          known.tag_of_variant.ensures.value ∙ rw h_at refl in
+        elim known.match-tag_of_variant.branch [
+          inl w ↦
+            let mt_none : mt ≡ none = sym tm_eq ∙ grind_qf only w.in-None.is in
+            let d_none : drop idx tags ≡ none ∷ drop (idx + 1) tags =
+              d_step ∙ ap (λ x. x ∷ drop (idx + 1) tags) mt_none in
+            subst Goal (sym w.value-is) (h_rest ∙ ap (tag_hit_sum reg) (sym d_none))
+        | inr w ↦
+            let tv = w.in-Some.field-0 in
+            let mt_some : mt ≡ some tv = sym tm_eq ∙ grind_qf only w.in-Some.is in
+            let d_some : drop idx tags ≡ some tv ∷ drop (idx + 1) tags =
+              d_step ∙ ap (λ x. x ∷ drop (idx + 1) tags) mt_some in
+            let ins_eq : instrs_of w.iappend_rt-in-Some.result ≡ tag_hit_sum reg (some tv ∷ drop (idx + 1) tags) =
+              w.iappend_rt-in-Some.ensures.value
+              ∙ ap (λ b. RattleWasmRefinement.Lower.Types.iappend (instrs_of (Rattle.wasm_binary.types.Instrs.Cons w.new.result w.new-in-Some-3.result)) b)
+                  (w.iappend_rt.ensures.value
+                   ∙ ap (λ a. RattleWasmRefinement.Lower.Types.iappend a (instrs_of w.one_instr-in-Some-2.result)) h_rest
+                   ∙ ap (λ b. RattleWasmRefinement.Lower.Types.iappend (tag_hit_sum reg (drop (idx + 1) tags)) b) w.one_instr-in-Some-2.ensures.value)
+              ∙ grind_qf only (w.new.ensures.value, w.new-in-Some.ensures.value,
+                               w.new-in-Some-2.ensures.value, w.new-in-Some-3.ensures.value,
+                               w.one_instr-in-Some.ensures.value) in
+            subst Goal (sym w.value-is) (ins_eq ∙ ap (tag_hit_sum reg) (sym d_some))
+        ]
+    ]
+
+-- =============================================================================
+-- 2. `lower_scalar_const` & `lower_scalar_op`
+-- =============================================================================
+
+pub lower_scalar_const-returns : goal.lower_scalar_const-returns-goal
+lower_scalar_const-returns known =
+    let ty = known.in-Ok.field-0 in
+    let h_own : Owns known.args.types.now ty = known.owns.ensures.owned known.if-not-owns.is in
+    let mk_conc : (m : Meaning) (me : MirEnv)
+        → m.program.target ≡ wasm32
+        → Agrees m known.args.env.now me
+        → RattleDenotation.Context.concrete (record { declarations = m.program; environment = me }) (ty_of known.args.raw_ty)
+          ≡ some (value_of m ty) =
+      λ m me tgt ag.
+        let gv = subst (λ r. Rattle.layout.specs.Errors.Gives r (value_of m) (concrete_type wasm32 me (ty_of known.args.raw_ty)))
+          known.in-Ok.is (known.resolve_wasm32-ty.ensures.agrees m me ag) in
+        subst (λ tg. concrete_type tg me (ty_of known.args.raw_ty) ≡ some (value_of m ty)) (sym tgt) gv in
+    let Goal : RattleGenerated.Prelude.Result (Rattle.layout.types.concrete-Concrete × Rattle.wasm_binary.types.Instrs) (Rattle.wasm_linear_types.types.LinearError) → Type 0 =
+      λ r. IfOk r λ p.
+        Owns known.args.types.now p.0
+        × ((m : Meaning) (me : MirEnv) (fp : FramePlanModel) (fpv : FramePlanValid fp) (local_tys : List MirConcrete)
+            → IsMeaningOf m known.args.types.now
+            → m.program.target ≡ wasm32
+            → Agrees m known.args.env.now me
+            → LowersScalarOp (record { declarations = m.program; environment = me })
+                (fp_of fp fpv) local_tys (constant (ty_of known.args.raw_ty) known.args.bits)
+                (value_of m p.0) (instrs_of p.1)) in
+    elim known.after-match-view.branch [
+      inl w ↦
+        subst Goal (sym w.value-is)
+          (h_own, λ m me fp fpv local_tys hm tgt ag.
+            let vm : value_of m ty ≡ scalar Ty.bool =
+              subst (Rattle.layout.specs.Interpreting.IsViewOf m (value_of m ty))
+                (w.in-Scalar.is ∙ ap Rattle.layout.types.types-View.Scalar w.in-Bool.is)
+                (known.view.ensures.value m hm) in
+            let c_eq = mk_conc m me tgt ag ∙ ap some vm in
+            subst (λ ins. LowersScalarOp (record { declarations = m.program; environment = me })
+                (fp_of fp fpv) local_tys (constant (ty_of known.args.raw_ty) known.args.bits)
+                (value_of m ty) ins)
+              (sym w.one_instr.ensures.value)
+              (subst (λ t. LowersScalarOp (record { declarations = m.program; environment = me })
+                  (fp_of fp fpv) local_tys (constant (ty_of known.args.raw_ty) known.args.bits)
+                  t (RattleWasmModel.Syntax.icons (RattleWasmModel.Syntax.w_i32_const known.args.bits) RattleWasmModel.Syntax.inil))
+                (sym vm)
+                (lso_const_bool (ty_of known.args.raw_ty) known.args.bits c_eq w.if-bits-ge2.is)))
+    | inr (inl w) ↦
+        subst Goal (sym w.value-is)
+          (h_own, λ m me fp fpv local_tys hm tgt ag.
+            let vm : value_of m ty ≡ scalar (Ty.int u8) =
+              subst (Rattle.layout.specs.Interpreting.IsViewOf m (value_of m ty))
+                (w.in-Scalar.is ∙ ap Rattle.layout.types.types-View.Scalar (w.in-Int.is ∙ ap Rattle.mir.types.ty-Ty.Int w.in-U8.is))
+                (known.view.ensures.value m hm) in
+            let c_eq = mk_conc m me tgt ag ∙ ap some vm in
+            subst (λ ins. LowersScalarOp (record { declarations = m.program; environment = me })
+                (fp_of fp fpv) local_tys (constant (ty_of known.args.raw_ty) known.args.bits)
+                (value_of m ty) ins)
+              (sym w.one_instr-in-U8.ensures.value)
+              (subst (λ t. LowersScalarOp (record { declarations = m.program; environment = me })
+                  (fp_of fp fpv) local_tys (constant (ty_of known.args.raw_ty) known.args.bits)
+                  t (RattleWasmModel.Syntax.icons (RattleWasmModel.Syntax.w_i32_const known.args.bits) RattleWasmModel.Syntax.inil))
+                (sym vm)
+                (lso_const_u8 (ty_of known.args.raw_ty) known.args.bits c_eq w.if-bits-ge256.is)))
+    | inr (inr (inl w)) ↦
+        subst Goal (sym w.value-is)
+          (h_own, λ m me fp fpv local_tys hm tgt ag.
+            let vm : value_of m ty ≡ scalar (Ty.int u32) =
+              subst (Rattle.layout.specs.Interpreting.IsViewOf m (value_of m ty))
+                (w.in-Scalar.is ∙ ap Rattle.layout.types.types-View.Scalar (w.in-Int.is ∙ ap Rattle.mir.types.ty-Ty.Int w.in-U32.is))
+                (known.view.ensures.value m hm) in
+            let c_eq = mk_conc m me tgt ag ∙ ap some vm in
+            subst (λ ins. LowersScalarOp (record { declarations = m.program; environment = me })
+                (fp_of fp fpv) local_tys (constant (ty_of known.args.raw_ty) known.args.bits)
+                (value_of m ty) ins)
+              (sym w.one_instr-in-U32.ensures.value)
+              (subst (λ t. LowersScalarOp (record { declarations = m.program; environment = me })
+                  (fp_of fp fpv) local_tys (constant (ty_of known.args.raw_ty) known.args.bits)
+                  t (RattleWasmModel.Syntax.icons (RattleWasmModel.Syntax.w_i32_const known.args.bits) RattleWasmModel.Syntax.inil))
+                (sym vm)
+                (lso_const_u32 (ty_of known.args.raw_ty) known.args.bits c_eq w.if-bits-ge4294967296.is)))
+    | inr (inr (inr (inl w))) ↦
+        subst Goal (sym w.value-is)
+          (h_own, λ m me fp fpv local_tys hm tgt ag.
+            let vm : value_of m ty ≡ scalar Ty.raw_pointer =
+              subst (Rattle.layout.specs.Interpreting.IsViewOf m (value_of m ty))
+                (w.in-Scalar.is ∙ ap Rattle.layout.types.types-View.Scalar w.in-RawPointer.is)
+                (known.view.ensures.value m hm) in
+            let c_eq = mk_conc m me tgt ag ∙ ap some vm in
+            subst (λ ins. LowersScalarOp (record { declarations = m.program; environment = me })
+                (fp_of fp fpv) local_tys (constant (ty_of known.args.raw_ty) known.args.bits)
+                (value_of m ty) ins)
+              (sym w.one_instr-in-RawPointer.ensures.value)
+              (subst (λ t. LowersScalarOp (record { declarations = m.program; environment = me })
+                  (fp_of fp fpv) local_tys (constant (ty_of known.args.raw_ty) known.args.bits)
+                  t (RattleWasmModel.Syntax.icons (RattleWasmModel.Syntax.w_i32_const known.args.bits) RattleWasmModel.Syntax.inil))
+                (sym vm)
+                (lso_const_ptr (ty_of known.args.raw_ty) known.args.bits c_eq w.if-bits-ge4294967296-in-RawPointer.is)))
+    | inr (inr (inr (inr w))) ↦
+        subst Goal (sym w.value-is) tt
+    ]
+
+pub lower_scalar_op-returns : goal.lower_scalar_op-returns-goal
+lower_scalar_op-returns known =
+    let Goal : RattleGenerated.Prelude.Result (Rattle.layout.types.concrete-Concrete × Rattle.wasm_binary.types.Instrs) (Rattle.wasm_linear_types.types.LinearError) → Type 0 =
+      λ r. IfOk r λ p.
+        (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+        → IsMeaningOf m known.args.types.now
+        → m.program.target ≡ wasm32
+        → Agrees m known.args.env.now me
+        → LowersScalarOp (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (operand_of known.args.op) (value_of m p.0) (instrs_of p.1) in
+    elim known.match-op.branch [
+      inl w ↦
+        let l = w.in-Copy.field-0 in
+        let ty_h = w.in-Some.field-0.now in
+        let wloc = w.in-Reg.field-0 in
+        let ty_at : get_elem? known.args.local_tys.now l ≡ some ty_h =
+          grind_qf only (w.get-ty.ensures.value, w.in-Some.is) in
+        let home_at : get_elem? known.args.fp.now.homes l ≡ some (lh_reg wloc) =
+          grind_qf only (known.fields_of-fp.is, w.deref.ensures.value, w.get-wloc.ensures.value,
+                         w.in-Some-get.is, w.in-Reg.is) in
+        let home_eq : get_or known.args.fp.now.homes l lh_empty ≡ lh_reg wloc =
+          get_or_of_get_elem? known.args.fp.now.homes l (lh_reg wloc) lh_empty home_at in
+        subst Goal (sym w.value-is)
+          (λ m me fpv _ _ _.
+            let op_eq : operand_of known.args.op ≡ RattleLanguage.Syntax.copy l =
+              ap operand_of w.in-Copy.is in
+            subst (λ o. LowersScalarOp (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                o (value_of m ty_h) (instrs_of w.one_instr.result))
+              (sym op_eq)
+              (subst (λ ins. LowersScalarOp (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  (RattleLanguage.Syntax.copy l) (value_of m ty_h) ins)
+                (sym w.one_instr.ensures.value)
+                (lso_copy l wloc (value_of m ty_h)
+                  (get_elem?_map_to (value_of m) known.args.local_tys.now l ty_h ty_at)
+                  home_eq)))
+    | inr (inl w) ↦
+        let op_eq : operand_of known.args.op ≡ constant (ty_of w.in-Constant.field-0) w.in-Constant.field-1 =
+          ap operand_of w.in-Constant.is in
+        subst Goal (sym w.value-is)
+          (elim w.lower_scalar_const.result
+            as (λ r.
+                (IfOk r λ p.
+                  Owns known.args.types.now p.0
+                  × ((m : Meaning) (me : MirEnv) (fp : FramePlanModel) (fpv : FramePlanValid fp) (local_tys : List MirConcrete)
+                      → IsMeaningOf m known.args.types.now
+                      → m.program.target ≡ wasm32
+                      → Agrees m known.args.env.now me
+                      → LowersScalarOp (record { declarations = m.program; environment = me })
+                          (fp_of fp fpv) local_tys (constant (ty_of w.in-Constant.field-0) w.in-Constant.field-1)
+                          (value_of m p.0) (instrs_of p.1)))
+                → Goal r) [
+            RattleGenerated.Prelude.Ok p ↦ λ ok m me fpv hm tgt ag.
+              subst (λ o. LowersScalarOp (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  o (value_of m p.0) (instrs_of p.1))
+                (sym op_eq)
+                (ok.1 m me known.args.fp.now fpv (map (value_of m) known.args.local_tys.now) hm tgt ag)
+          | RattleGenerated.Prelude.Err _ ↦ λ _. tt
+          ] w.lower_scalar_const.ensures.value)
+    | inr (inr w) ↦
+        let op_eq : operand_of known.args.op ≡ constant (ty_of w.in-WideConstant.field-0) w.in-WideConstant.field-1 =
+          ap operand_of w.in-WideConstant.is in
+        subst Goal (sym w.value-is)
+          (elim w.lower_scalar_const-in-WideConstant.result
+            as (λ r.
+                (IfOk r λ p.
+                  Owns known.args.types.now p.0
+                  × ((m : Meaning) (me : MirEnv) (fp : FramePlanModel) (fpv : FramePlanValid fp) (local_tys : List MirConcrete)
+                      → IsMeaningOf m known.args.types.now
+                      → m.program.target ≡ wasm32
+                      → Agrees m known.args.env.now me
+                      → LowersScalarOp (record { declarations = m.program; environment = me })
+                          (fp_of fp fpv) local_tys (constant (ty_of w.in-WideConstant.field-0) w.in-WideConstant.field-1)
+                          (value_of m p.0) (instrs_of p.1)))
+                → Goal r) [
+            RattleGenerated.Prelude.Ok p ↦ λ ok m me fpv hm tgt ag.
+              subst (λ o. LowersScalarOp (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  o (value_of m p.0) (instrs_of p.1))
+                (sym op_eq)
+                (ok.1 m me known.args.fp.now fpv (map (value_of m) known.args.local_tys.now) hm tgt ag)
+          | RattleGenerated.Prelude.Err _ ↦ λ _. tt
+          ] w.lower_scalar_const-in-WideConstant.ensures.value)
+    ]
+
+-- =============================================================================
+-- 3. `lower_place_step`, `lower_place_go`, `lower_place`
+-- =============================================================================
+
+pub lower_place_step-lower_scalar_op-ins_idx-requires :
+    goal.lower_place_step-lower_scalar_op-ins_idx-requires-goal
+lower_place_step-lower_scalar_op-ins_idx-requires known =
+    learns_owns_all
+      (learns_trans known.layout-in-Element.ensures.value known.layout-elay.ensures.value)
+      known.requires.1
+
+pub lower_place_step-lower_scalar_op-ins_idx-in-Further-requires :
+    goal.lower_place_step-lower_scalar_op-ins_idx-in-Further-requires-goal
+lower_place_step-lower_scalar_op-ins_idx-in-Further-requires known =
+    learns_owns_all known.layout-elay-in-Further.ensures.value known.requires.1
+
+pub lower_place_step-returns : goal.lower_place_step-returns-goal
+lower_place_step-returns known =
+    let Q : Rattle.layout.types.concrete-Concrete → Rattle.wasm_binary.types.Instrs → Meaning → Type 0 =
+      λ pty pins m.
+        (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (base : MirPlace)
+        → m.program.target ≡ wasm32
+        → Agrees m known.args.env.now me
+        → LowersPlace (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            base (value_of m known.args.cur_ty) (instrs_of known.args.ins)
+        → LowersPlace (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (project base [ known.args.proj ]) (value_of m pty) (instrs_of pins) in
+    let Goal : (k : Rattle.layout.specs.Interpreting.Known)
+        → RattleGenerated.Prelude.Result (Rattle.layout.types.concrete-Concrete × Rattle.wasm_binary.types.Instrs) (Rattle.wasm_linear_types.types.LinearError)
+        → Type 0 =
+      λ k r. IfOk r λ p. Owns k p.0 × Learns known.args.types.old k (Q p.0 p.1) in
+    subst (λ k. Goal k known.match-proj.value) (sym known.end-types)
+      (elim known.match-proj.branch [
+        inl w ↦
+          let off = w.in-Some-field.field-0.0 in
+          let fty = w.in-Some-field.field-0.1 in
+          let own_f : Owns w.borrow-layout.new fty = w.owns.ensures.owned w.if-not-owns.is in
+          let at_off : at_field (offsets_in w.in-Some.field-0.now.parts) w.in-Field.field-0 w.in-Field.field-1 ≡ some off =
+            sym w.field-pair.ensures.offset ∙ ap Rattle.layout.specs.Shape.first_of_pair w.in-Some-field.is in
+          let at_ty : at_field (types_in w.in-Some.field-0.now.parts) w.in-Field.field-0 w.in-Field.field-1 ≡ some fty =
+            sym w.field-pair.ensures.ty ∙ ap Rattle.layout.specs.Shape.second_of_pair w.in-Some-field.is in
+          let lr = learns_weaken (λ m hm rel me fpv base tgt ag lp_base.
+            let (agg_lay, hl_agg, _) =
+              subst (λ r. Rattle.layout.specs.Errors.Relates r (λ own lay. RattleLanguage.Layout.extent_of lay ≡ Rattle.layout.specs.Shape.as_extent own) (layout_of m.program (value_of m known.args.cur_ty)))
+                w.in-Ok.is rel in
+            let hs = subst (λ o. RattleLemmas.Options.MatchOption o (Rattle.layout.specs.Interpreting.IsLaidOut w.borrow-layout.new known.args.cur_ty → shape_of m.program (value_of m known.args.cur_ty) ≡ none) (λ sh. Rattle.layout.specs.Internal.Memos.HasShape m (value_of m known.args.cur_ty) sh.now))
+              w.in-Some.is (w.try_shape-shape.ensures.value m hm) in
+            let (fields, fld, fs_at, f_at, eq_off, _, fty_at) =
+              field_of_matches {m = m} {ty = value_of m known.args.cur_ty} {own_sh = w.in-Some.field-0.now} {sh = hs.shape}
+                hs.found hs.matches hs.fields at_off at_ty in
+            let fld_bind : RattleLanguage.Options.bind (get_elem? hs.shape.variants w.in-Field.field-0) (λ fs. get_elem? fs w.in-Field.field-1) ≡ some fld =
+              rw fs_at f_at in
+            let ins_eq : instrs_of w.iappend_rt.result ≡ RattleWasmRefinement.Lower.Types.iappend (instrs_of known.args.ins) (RattleWasmRefinement.Lower.LinearPlace.add_offset_instrs off) =
+              w.iappend_rt.ensures.value
+              ∙ ap (RattleWasmRefinement.Lower.Types.iappend (instrs_of known.args.ins)) w.add_offset_rt.ensures.value in
+            let pr_eq : project base [ known.args.proj ] ≡ RattleLanguage.Syntax.field_of base w.in-Field.field-0 w.in-Field.field-1 =
+              ap (λ p. project base [ p ]) w.in-Field.is in
+            subst (λ pl. LowersPlace (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                pl (value_of m fty) (instrs_of w.iappend_rt.result))
+              (sym pr_eq)
+              (subst (λ ins. LowersPlace (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  (RattleLanguage.Syntax.field_of base w.in-Field.field-0 w.in-Field.field-1) (value_of m fty) ins)
+                (sym ins_eq)
+                (lp_field base (value_of m known.args.cur_ty) (value_of m fty)
+                  w.in-Field.field-0 w.in-Field.field-1 off agg_lay hs.shape fld
+                  (map (map (value_of m)) (types_in w.in-Some.field-0.now.parts))
+                  (instrs_of known.args.ins)
+                  lp_base hl_agg hs.found fld_bind hs.fields fty_at eq_off w.if-off-ge4294967296.is)))
+            w.layout.ensures.value in
+          subst (λ r. Goal known.match-proj.types r) (sym w.value-is)
+            (subst (λ k. Owns k fty × Learns known.args.types.old k (Q fty w.iappend_rt.result)) (sym w.types-is) (own_f, lr))
+      | inr (inl w) ↦
+          let elem_ty = w.in-Array.field-0 in
+          let count = w.in-Array.field-1 in
+          let stride = w.size-stride.result in
+          let own_e : Owns w.borrow-layout-in-Element-2.new elem_ty =
+            w.layout-elay.ensures.value.owns elem_ty (w.owns-in-Element.ensures.owned w.if-not-owns-in-Element.is) in
+          let lr12 = learns_trans w.layout-in-Element.ensures.value w.layout-elay.ensures.value in
+          let lso_ok = subst (λ r. IfOk r λ p.
+              (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+              → IsMeaningOf m w.borrow-layout-in-Element-2.new
+              → m.program.target ≡ wasm32
+              → Agrees m known.args.env.now me
+              → LowersScalarOp (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  (operand_of w.in-Element.field-0) (value_of m p.0) (instrs_of p.1))
+            w.in_ok-ins_idx.is w.lower_scalar_op-ins_idx.ensures.value in
+          let lr = learns_weaken (λ m hm2 (rel_arr, rel_el) me fpv base tgt ag lp_base.
+            let (hm1, _) = w.layout-elay.ensures.value.at m hm2 in
+            let (arr_lay, hl_arr, _) =
+              subst (λ r. Rattle.layout.specs.Errors.Relates r (λ own lay. RattleLanguage.Layout.extent_of lay ≡ Rattle.layout.specs.Shape.as_extent own) (layout_of m.program (value_of m known.args.cur_ty)))
+                w.in-Ok-layout.is rel_arr in
+            let (elem_lay, hl_el, ext_el) =
+              subst (λ r. Rattle.layout.specs.Errors.Relates r (λ own lay. RattleLanguage.Layout.extent_of lay ≡ Rattle.layout.specs.Shape.as_extent own) (layout_of m.program (value_of m elem_ty)))
+                w.in-Ok-layout-2.is rel_el in
+            let eq_arr : value_of m known.args.cur_ty ≡ array_of (value_of m elem_ty) count =
+              subst (Rattle.layout.specs.Interpreting.IsViewOf m (value_of m known.args.cur_ty))
+                w.in-Array.is (w.view-elem_ty.ensures.value m hm1) in
+            let h_sh_arr : shape_of m.program (array_of (value_of m elem_ty) count) ≡ some (RattleLanguage.Layout.Shapes.array_shape elem_lay count) =
+              elim w.try_shape.result
+                as (λ o. w.try_shape.result ≡ o
+                    → RattleLemmas.Options.MatchOption o (Rattle.layout.specs.Interpreting.IsLaidOut w.borrow-layout-in-Element.new known.args.cur_ty → shape_of m.program (value_of m known.args.cur_ty) ≡ none) (λ sh. Rattle.layout.specs.Internal.Memos.HasShape m (value_of m known.args.cur_ty) sh.now)
+                    → shape_of m.program (array_of (value_of m elem_ty) count) ≡ some (RattleLanguage.Layout.Shapes.array_shape elem_lay count)) [
+                RattleGenerated.Prelude.None ↦ λ eq_o _.
+                  absurd (grind_qf only (w.is_none.ensures.value, w.if-is_none.is, eq_o))
+              | RattleGenerated.Prelude.Some _ ↦ λ _ hs.
+                  let h_sh0 : shape_of m.program (array_of (value_of m elem_ty) count) ≡ some hs.shape =
+                    subst (λ t. shape_of m.program t ≡ some hs.shape) eq_arr hs.found in
+                  h_sh0 ∙ ap some (array_shape_of_shape {decls = m.program} {elem = value_of m elem_ty} {count = count} h_sh0 hl_el)
+              ] refl (w.try_shape.ensures.value m hm1) in
+            let sz_eq : elem_lay.size ≡ stride =
+              grind_qf only (ext_el, w.size-stride.ensures.value) in
+            let lp_arr : LowersPlace (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                base (array_of (value_of m elem_ty) count) (instrs_of known.args.ins) =
+              subst (λ t. LowersPlace (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  base t (instrs_of known.args.ins))
+                eq_arr lp_base in
+            let hl_arr' : layout_of m.program (array_of (value_of m elem_ty) count) ≡ some arr_lay =
+              subst (λ t. layout_of m.program t ≡ some arr_lay) eq_arr hl_arr in
+            let ins_eq : instrs_of w.iappend_rt-in-Element-2.result
+                ≡ RattleWasmRefinement.Lower.Types.iappend (instrs_of known.args.ins)
+                    (RattleWasmRefinement.Lower.Types.iappend (instrs_of w.in_ok-ins_idx.field-0.1)
+                      (RattleWasmRefinement.Lower.LinearPlace.add_scaled_instrs stride)) =
+              w.iappend_rt-in-Element-2.ensures.value
+              ∙ ap (RattleWasmRefinement.Lower.Types.iappend (instrs_of known.args.ins))
+                  (w.iappend_rt-in-Element.ensures.value
+                   ∙ ap (RattleWasmRefinement.Lower.Types.iappend (instrs_of w.in_ok-ins_idx.field-0.1))
+                       w.add_scaled_rt.ensures.value) in
+            let pr_eq : project base [ known.args.proj ] ≡ RattleLanguage.Syntax.element_of base (operand_of w.in-Element.field-0) =
+              ap (λ p. project base [ p ]) w.in-Element.is in
+            subst (λ pl. LowersPlace (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                pl (value_of m elem_ty) (instrs_of w.iappend_rt-in-Element-2.result))
+              (sym pr_eq)
+              (subst (λ ins. LowersPlace (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  (RattleLanguage.Syntax.element_of base (operand_of w.in-Element.field-0)) (value_of m elem_ty) ins)
+                (sym ins_eq)
+                (lp_element base (operand_of w.in-Element.field-0) (value_of m elem_ty)
+                  (value_of m w.in_ok-ins_idx.field-0.0) count stride arr_lay elem_lay
+                  (instrs_of known.args.ins) (instrs_of w.in_ok-ins_idx.field-0.1)
+                  lp_arr (lso_ok m me fpv hm2 tgt ag) hl_arr' h_sh_arr sz_eq w.if-stride-ge4294967296.is)))
+            lr12 in
+          subst (λ r. Goal known.match-proj.types r) (sym w.value-is)
+            (subst (λ k. Owns k elem_ty × Learns known.args.types.old k (Q elem_ty w.iappend_rt-in-Element-2.result)) (sym w.types-is) (own_e, lr))
+      | inr (inr (inl w)) ↦
+          let stride = w.size-stride-in-Further.result in
+          let own_c : Owns w.borrow-layout-in-Further.new known.args.cur_ty =
+            w.layout-elay-in-Further.ensures.value.owns known.args.cur_ty known.requires.0 in
+          let lso_ok = subst (λ r. IfOk r λ p.
+              (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+              → IsMeaningOf m w.borrow-layout-in-Further.new
+              → m.program.target ≡ wasm32
+              → Agrees m known.args.env.now me
+              → LowersScalarOp (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  (operand_of w.in-Further.field-0) (value_of m p.0) (instrs_of p.1))
+            w.in_ok-ins_idx-2.is w.lower_scalar_op-ins_idx-in-Further.ensures.value in
+          let lr = learns_weaken (λ m hm rel_el me fpv base tgt ag lp_base.
+            let (elem_lay, hl_el, ext_el) =
+              subst (λ r. Rattle.layout.specs.Errors.Relates r (λ own lay. RattleLanguage.Layout.extent_of lay ≡ Rattle.layout.specs.Shape.as_extent own) (layout_of m.program (value_of m known.args.cur_ty)))
+                w.in-Ok-layout-3.is rel_el in
+            let sz_eq : elem_lay.size ≡ stride =
+              grind_qf only (ext_el, w.size-stride-in-Further.ensures.value) in
+            let ins_eq : instrs_of w.iappend_rt-in-Further-2.result
+                ≡ RattleWasmRefinement.Lower.Types.iappend (instrs_of known.args.ins)
+                    (RattleWasmRefinement.Lower.Types.iappend (instrs_of w.in_ok-ins_idx-2.field-0.1)
+                      (RattleWasmRefinement.Lower.LinearPlace.add_scaled_instrs stride)) =
+              w.iappend_rt-in-Further-2.ensures.value
+              ∙ ap (RattleWasmRefinement.Lower.Types.iappend (instrs_of known.args.ins))
+                  (w.iappend_rt-in-Further.ensures.value
+                   ∙ ap (RattleWasmRefinement.Lower.Types.iappend (instrs_of w.in_ok-ins_idx-2.field-0.1))
+                       w.add_scaled_rt-in-Further.ensures.value) in
+            let pr_eq : project base [ known.args.proj ] ≡ RattleLanguage.Syntax.further base (operand_of w.in-Further.field-0) =
+              ap (λ p. project base [ p ]) w.in-Further.is in
+            subst (λ pl. LowersPlace (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                pl (value_of m known.args.cur_ty) (instrs_of w.iappend_rt-in-Further-2.result))
+              (sym pr_eq)
+              (subst (λ ins. LowersPlace (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  (RattleLanguage.Syntax.further base (operand_of w.in-Further.field-0)) (value_of m known.args.cur_ty) ins)
+                (sym ins_eq)
+                (lp_further base (operand_of w.in-Further.field-0) (value_of m known.args.cur_ty)
+                  (value_of m w.in_ok-ins_idx-2.field-0.0) stride elem_lay
+                  (instrs_of known.args.ins) (instrs_of w.in_ok-ins_idx-2.field-0.1)
+                  lp_base (lso_ok m me fpv hm tgt ag) hl_el sz_eq w.if-stride-ge4294967296-in-Further.is)))
+            w.layout-elay-in-Further.ensures.value in
+          subst (λ r. Goal known.match-proj.types r) (sym w.value-is)
+            (subst (λ k. Owns k known.args.cur_ty × Learns known.args.types.old k (Q known.args.cur_ty w.iappend_rt-in-Further-2.result)) (sym w.types-is) (own_c, lr))
+      | inr (inr (inr w)) ↦
+          let lr = learns_weaken (λ m _ _ me fpv base _ _ lp_base.
+            let pr_eq : project base [ known.args.proj ] ≡ RattleLanguage.Syntax.unaligned base =
+              ap (λ p. project base [ p ]) w.in-Unaligned.is in
+            subst (λ pl. LowersPlace (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                pl (value_of m known.args.cur_ty) (instrs_of known.args.ins))
+              (sym pr_eq)
+              (lp_unaligned base (value_of m known.args.cur_ty) (instrs_of known.args.ins) lp_base))
+            (learns_refl {k = known.args.types.old}) in
+          subst (λ r. Goal known.match-proj.types r) (sym w.value-is)
+            (subst (λ k. Owns k known.args.cur_ty × Learns known.args.types.old k (Q known.args.cur_ty known.args.ins)) (sym w.types-is) (known.requires.0, lr))
+      ])
+
+pub lower_place_go-lower_place_go-requires :
+    goal.lower_place_go-lower_place_go-requires-goal
+lower_place_go-lower_place_go-requires known =
+    let (own_next, lr_step) =
+      subst (λ r. IfOk r λ p.
+          Owns known.borrow-lower_place_step.new p.0
+          × Learns known.args.types.old known.borrow-lower_place_step.new λ m.
+              (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (base : MirPlace)
+              → m.program.target ≡ wasm32
+              → Agrees m known.args.env.now me
+              → LowersPlace (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  base (value_of m known.args.cur_ty) (instrs_of known.args.ins)
+              → LowersPlace (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  (project base [ known.in-Some.field-0 ]) (value_of m p.0) (instrs_of p.1))
+        known.in_ok-next_ty.is known.lower_place_step-next_ty.ensures.value in
+    (own_next, learns_owns_all lr_step known.requires.1)
+
+pub lower_place_go-returns : goal.lower_place_go-returns-goal
+lower_place_go-returns known =
+    let (_, lr_step) =
+      subst (λ r. IfOk r λ p.
+          Owns known.borrow-lower_place_step.new p.0
+          × Learns known.args.types.old known.borrow-lower_place_step.new λ m.
+              (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (base : MirPlace)
+              → m.program.target ≡ wasm32
+              → Agrees m known.args.env.now me
+              → LowersPlace (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  base (value_of m known.args.cur_ty) (instrs_of known.args.ins)
+              → LowersPlace (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  (project base [ known.in-Some.field-0 ]) (value_of m p.0) (instrs_of p.1))
+        known.in_ok-next_ty.is known.lower_place_step-next_ty.ensures.value in
+    let eq_projs : known.args.projs ≡ known.in-Some.field-0 ∷ known.borrow-next.new =
+      grind_qf only (known.next-proj.ensures.value.lower, known.in-Some.is) in
+    let Goal : RattleGenerated.Prelude.Result (Rattle.layout.types.concrete-Concrete × Rattle.wasm_binary.types.Instrs) (Rattle.wasm_linear_types.types.LinearError) → Type 0 =
+      λ r. IfOk r λ p.
+        Owns known.args.types.new p.0
+        × Learns known.args.types.old known.args.types.new λ m.
+            (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (base : MirPlace)
+            → m.program.target ≡ wasm32
+            → Agrees m known.args.env.now me
+            → LowersPlace (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                base (value_of m known.args.cur_ty) (instrs_of known.args.ins)
+            → LowersPlace (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                (project base known.args.projs) (value_of m p.0) (instrs_of p.1) in
+    elim known.lower_place_go.result
+      as (λ r.
+          (IfOk r λ p.
+            Owns known.args.types.new p.0
+            × Learns known.borrow-lower_place_step.new known.args.types.new λ m.
+                (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (base : MirPlace)
+                → m.program.target ≡ wasm32
+                → Agrees m known.args.env.now me
+                → LowersPlace (record { declarations = m.program; environment = me })
+                    (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                    base (value_of m known.in_ok-next_ty.field-0.0) (instrs_of known.in_ok-next_ty.field-0.1)
+                → LowersPlace (record { declarations = m.program; environment = me })
+                    (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                    (project base known.borrow-next.new) (value_of m p.0) (instrs_of p.1))
+          → Goal r) [
+      RattleGenerated.Prelude.Ok p ↦ λ (own_p, lr_rec).
+        (own_p,
+         learns_weaken (λ m _ (f_step, f_rec) me fpv base tgt ag lp_base.
+           let lp1 = f_step me fpv base tgt ag lp_base in
+           let lp2 = f_rec me fpv (project base [ known.in-Some.field-0 ]) tgt ag lp1 in
+           subst (λ ps. LowersPlace (record { declarations = m.program; environment = me })
+               (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+               (project base ps) (value_of m p.0) (instrs_of p.1))
+             (sym eq_projs)
+             (subst (λ pl. LowersPlace (record { declarations = m.program; environment = me })
+                 (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                 pl (value_of m p.0) (instrs_of p.1))
+               (sym (project_cons base known.in-Some.field-0 known.borrow-next.new))
+               lp2))
+           (learns_trans lr_step lr_rec))
+    | RattleGenerated.Prelude.Err _ ↦ λ _. tt
+    ] known.lower_place_go.ensures.value
+
+pub lower_place-returns : goal.lower_place-returns-goal
+lower_place-returns known =
+    let lso_ok = subst (λ r. IfOk r λ p.
+        (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+        → IsMeaningOf m known.args.types.old
+        → m.program.target ≡ wasm32
+        → Agrees m known.args.env.now me
+        → LowersScalarOp (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (operand_of known.args.pl.pointer) (value_of m p.0) (instrs_of p.1))
+      known.in_ok-ins.is known.lower_scalar_op-ins.ensures.value in
+    let Goal : RattleGenerated.Prelude.Result (Rattle.layout.types.concrete-Concrete × Rattle.wasm_binary.types.Instrs) (Rattle.wasm_linear_types.types.LinearError) → Type 0 =
+      λ r. IfOk r λ p.
+        Owns known.args.types.new p.0
+        × Learns known.args.types.old known.args.types.new λ m.
+            (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+            → m.program.target ≡ wasm32
+            → Agrees m known.args.env.now me
+            → LowersPlace (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                (place_of known.args.pl) (value_of m p.0) (instrs_of p.1) in
+    elim known.lower_place_go.result
+      as (λ r.
+          (IfOk r λ p.
+            Owns known.args.types.new p.0
+            × Learns known.args.types.old known.args.types.new λ m.
+                (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (base : MirPlace)
+                → m.program.target ≡ wasm32
+                → Agrees m known.args.env.now me
+                → LowersPlace (record { declarations = m.program; environment = me })
+                    (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                    base (value_of m known.in-Ok.field-0) (instrs_of known.in_ok-ins.field-0.1)
+                → LowersPlace (record { declarations = m.program; environment = me })
+                    (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                    (project base known.args.pl.projections) (value_of m p.0) (instrs_of p.1))
+          → Goal r) [
+      RattleGenerated.Prelude.Ok p ↦ λ (own_p, lr_go).
+        (own_p,
+         record {
+           items = lr_go.items;
+           mode = lr_go.mode;
+           owns = lr_go.owns;
+           laid_out = lr_go.laid_out;
+           shows = lr_go.shows;
+           sizes = lr_go.sizes;
+           shapes = lr_go.shapes;
+           at = λ m hm_new.
+               let (hm_old, f_go) = lr_go.at m hm_new in
+               (hm_old, λ me fpv tgt ag.
+                 let gv = subst (λ r. Rattle.layout.specs.Errors.Gives r (value_of m) (concrete_type wasm32 me (ty_of known.args.pl.ty)))
+                   known.in-Ok.is (known.resolve_wasm32-cur_ty.ensures.agrees m me ag) in
+                 let c_eq : RattleDenotation.Context.concrete (record { declarations = m.program; environment = me }) (ty_of known.args.pl.ty)
+                     ≡ some (value_of m known.in-Ok.field-0) =
+                   subst (λ tg. concrete_type tg me (ty_of known.args.pl.ty) ≡ some (value_of m known.in-Ok.field-0))
+                     (sym tgt) gv in
+                 let lp_base =
+                   lp_deref (operand_of known.args.pl.pointer) (ty_of known.args.pl.ty)
+                     (value_of m known.in-Ok.field-0) (value_of m known.in_ok-ins.field-0.0)
+                     (instrs_of known.in_ok-ins.field-0.1)
+                     (lso_ok m me fpv hm_old tgt ag) c_eq in
+                 f_go me fpv (deref (operand_of known.args.pl.pointer) (ty_of known.args.pl.ty)) tgt ag lp_base);
+         })
+    | RattleGenerated.Prelude.Err _ ↦ λ _. tt
+    ] known.lower_place_go.ensures.value

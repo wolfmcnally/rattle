@@ -1,0 +1,368 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whole-program linear-memory module assembly: turns any closed linear-memory
+-- Wasm32 module (with `StaticsMatch` + per-function `Implements` over `linear_abi`)
+-- into a `BridgeModule`, discharging `WasmIsCompiledFrom` and `WasmIsBuiltFrom`
+-- through `RattleWasmRefinement.Bridge` (`functions_compose` + `ToMir`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Operations use Builtin
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use is_own, is_real, own_part
+from RattleFunction.Frames use call_frame
+from RattleFunction.Function use Implements, IsEntry, IsExit
+from RattleFunction.Operations use IsRoutine, resumed
+from RattleFunction.Processor use Routine, Setting, in_cache, program_in
+from RattleFunction.Simulation use IsCall, State
+from RattleGuarantees.Crates use CrateCode
+from RattleIntegers.Integer use pos
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value, fits, int, to_bits
+from RattleLanguage.Wasm32 use wasm32
+from RattleMemory.Memory use Block, Memory, static
+from RattleTrees.Tree use pure
+from RattleWasmModel.Binary use Bytes, EncodesAs
+from RattleWasmModel.Semantics use
+    IsStart, WFrame, WMemInBounds, WState, closed_host, expand_locals, func_body_of, func_type_of,
+    init_memory, mem_size, vi32, w_exited, w_running
+from RattleWasmModel.Syntax use
+    FuncBody, FuncType, WasmModule, icons, inil, vt_i32, w_call, w_unreachable
+from RattleWasmModel.Validate use HasMainExport, PAGE_SIZE, ValidModule
+from RattleWasmRefinement.Abi use
+    LinearCalleeTable, LinearCallEntry, LinearCallReturn, LinearValRel, RetRel, linear_abi,
+    linear_call_lent_end, linear_setting
+from RattleWasmRefinement.Bridge use
+    BridgeModule, bridge_module_is_built, bridge_module_is_compiled, empty_world,
+    main_call_site, main_invocation
+from RattleWasmRefinement.Executable use WasmIsCompiledFrom
+from RattleWasmRefinement.Lower.LinearStatics use
+    PlansOrdered, StaticPlan, StaticsMatch, block_of_match, init_mem_exposed_real, init_mem_of,
+    sm_cons, sm_nil, static_addr_of, static_mem_limits, static_segs, statics_in_sync,
+    statics_starts_in, statics_well_formed
+from RattleWasmRefinement.Platform use bare_wasm_calls, wasm_runtime_config
+from RattleWasmRefinement.Processor use
+    PC_FUNC_BASE, PC_OVERFLOW, PC_PANIC, cpu_of_wstate, to_wstate, wasm_processor
+from RattleWasmRefinement.Program use WasmIsBuiltFrom, wasm_program_of
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- 1. Helper lemmas on initial static memory and `u8` return word
+-- =============================================================================
+
+init_mem_no_own_part : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {all_plans ps : List StaticPlan} {sts : List RattleLanguage.Syntax.Static}
+    (setting : Setting)
+    (sm : StaticsMatch program tgt all_plans ps sts)
+    (id : ℕ) (blk : Block)
+    → own_part setting (init_mem_of sm) id ≡ some blk
+    → ⊥
+init_mem_no_own_part _ sm_nil zero _ bad = absurd (cc only bad)
+init_mem_no_own_part _ sm_nil (suc _) _ bad = absurd (cc only bad)
+init_mem_no_own_part _ (sm_cons _ _) zero _ bad = absurd (cc only bad)
+init_mem_no_own_part setting (sm_cons _ rest) (suc id) blk hit =
+    init_mem_no_own_part setting rest id blk hit
+
+write_bytes_limits : (m : RattleWasmModel.Semantics.WMem) (a : ℕ) (bs : List ℕ)
+    → ((RattleWasmModel.Semantics.write_bytes m a bs).pages ≡ m.pages)
+      × ((RattleWasmModel.Semantics.write_bytes m a bs).max_pages ≡ m.max_pages)
+write_bytes_limits _ _ [] = (refl, refl)
+write_bytes_limits m a (b ∷ bs) =
+    write_bytes_limits (RattleWasmModel.Semantics.write_byte m a b) (a + 1) bs
+
+apply_data_limits : (m : RattleWasmModel.Semantics.WMem) (ds : List RattleWasmModel.Syntax.DataSeg)
+    → ((RattleWasmModel.Semantics.apply_data m ds).pages ≡ m.pages)
+      × ((RattleWasmModel.Semantics.apply_data m ds).max_pages ≡ m.max_pages)
+apply_data_limits _ [] = (refl, refl)
+apply_data_limits m (d ∷ ds) =
+    let (p1, m1) = write_bytes_limits m d.offset d.bytes in
+    let (p2, m2) = apply_data_limits (RattleWasmModel.Semantics.write_bytes m d.offset d.bytes) ds in
+    (p2 ∙ p1, m2 ∙ m1)
+
+write_bytes_outside : (m : RattleWasmModel.Semantics.WMem) (off : ℕ) (bs : List ℕ) (a : ℕ)
+    → off + length bs ≤ a
+    → (RattleWasmModel.Semantics.write_bytes m off bs).bytes a ≡ m.bytes a
+write_bytes_outside _ _ [] _ _ = refl
+write_bytes_outside m off (_ ∷ bs) a le_a =
+    write_bytes_outside (RattleWasmModel.Semantics.write_byte m off _) (off + 1) bs a (omega le_a)
+    ∙ RattleWasmRefinement.Lower.LinearMemory.write_byte_other m off _ a (omega le_a)
+
+apply_static_segs_outside : (m : RattleWasmModel.Semantics.WMem) (lo hi : ℕ) (ps : List StaticPlan)
+    → PlansOrdered lo hi ps
+    → (a : ℕ) → hi ≤ a
+    → (RattleWasmModel.Semantics.apply_data m (static_segs ps)).bytes a ≡ m.bytes a
+apply_static_segs_outside _ _ _ [] _ _ _ = refl
+apply_static_segs_outside m lo hi (p ∷ ps) (_, _, _, end_le, len_eq, _, _, ord_r) a hi_le =
+    let m1 = RattleWasmModel.Semantics.write_bytes m p.addr p.bytes in
+    let eq_tail = apply_static_segs_outside m1 (p.addr + p.size) hi ps ord_r a hi_le in
+    let eq_head = write_bytes_outside m p.addr p.bytes a (omega (end_le, len_eq, hi_le)) in
+    eq_tail ∙ eq_head
+
+-- `linear_abi` leaves all non-function routines (`map_pages`, `unmap_pages`, ...) uninhabited.
+linear_no_routines : {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ}
+    {setting : Setting} {o : Builtin} {r : Routine} {args : List Value}
+    {now : State (wasm_processor m (linear_abi table) (some ov))}
+    → IsRoutine o r args
+    → IsCall (wasm_processor m (linear_abi table) (some ov)) setting r args now
+    → ⊥
+linear_no_routines RattleFunction.Operations.maps is_call = is_call.passes
+linear_no_routines RattleFunction.Operations.unmaps is_call = is_call.passes
+linear_no_routines RattleFunction.Operations.remaps is_call = is_call.passes
+linear_no_routines RattleFunction.Operations.spawns is_call = is_call.passes
+linear_no_routines RattleFunction.Operations.waits is_call = is_call.passes
+linear_no_routines RattleFunction.Operations.wakes is_call = is_call.passes
+linear_no_routines RattleFunction.Operations.calls_system is_call = is_call.passes
+linear_no_routines RattleFunction.Operations.calls_system_with_six is_call = is_call.passes
+
+-- =============================================================================
+-- 2. Whole-program linear-memory module certificate -> `BridgeModule`
+-- =============================================================================
+
+pub record LinearModuleSpec (config : RuntimeConfig) (program : Program) (main_id : FunctionId)
+    : Type 1 where
+  pub tgt : program.declarations.target ≡ wasm32
+  pub calls_bare : program.system_calls ≡ bare_wasm_calls
+  pub no_inputs : config.inputs ≡ none
+  pub min_pages : ℕ
+  pub ge2 : 2 ≤ min_pages
+  pub le_max : min_pages ≤ 65534
+  pub plans : List StaticPlan
+  pub plans_ord : PlansOrdered 131072 (min_pages * PAGE_SIZE) plans
+  pub sm : StaticsMatch program tgt plans plans program.statics
+  pub table : LinearCalleeTable
+  pub m_wasm : WasmModule
+  pub valid : ValidModule m_wasm
+  pub has_main : HasMainExport m_wasm
+  pub mem_eq : m_wasm.memory ≡ some (static_mem_limits min_pages)
+  pub data_eq : m_wasm.datas ≡ static_segs plans
+  pub ov : ℕ
+  pub ov_type : func_type_of m_wasm ov ≡ some (record { params = []; results = [] })
+  pub ov_body :
+      func_body_of m_wasm ov
+      ≡ some (record { locals = []; body = icons (w_call ov) (icons w_unreachable inil) })
+  pub main_sig : (f : Function)
+      → program.functions main_id ≡ some f
+      → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
+  pub main_idx : table.lookup (record { id = main_id; generic_args = [] }) ≡ some 0
+  pub main_ft : table.func_type 0 ≡ some (record { params = []; results = [ vt_i32 ] })
+  pub main_ft_m : func_type_of m_wasm 0 ≡ some (record { params = []; results = [ vt_i32 ] })
+  pub main_fb : FuncBody
+  pub main_fb_t : table.func_body 0 ≡ some main_fb
+  pub main_fb_m : func_body_of m_wasm 0 ≡ some main_fb
+  pub main_exports :
+      m_wasm.exports ≡ [ record { name = RattleWasmModel.Validate.name_main; kind = RattleWasmModel.Syntax.exp_func; idx = 0 } ]
+  pub main_params : table.param_types 0 ≡ []
+  pub main_res : table.result_type 0 ≡ some (scalar (Ty.int u8))
+  pub each_impl : (id : FunctionId)
+      → Implements (wasm_processor m_wasm (linear_abi table) (some ov))
+          (linear_setting program table (static_addr_of plans) min_pages) id
+
+pub linear_bridge_module : {config : RuntimeConfig} {program : Program} {main_id : FunctionId}
+    (lms : LinearModuleSpec config program main_id)
+    → BridgeModule config program main_id
+linear_bridge_module {config} {program} {main_id} lms =
+    let abi = linear_abi lms.table in
+    let setting = linear_setting program lms.table (static_addr_of lms.plans) lms.min_pages in
+    let proc = wasm_processor lms.m_wasm abi (some lms.ov) in
+    let m0 = init_memory (some (static_mem_limits lms.min_pages)) (static_segs lms.plans) in
+    let cache_bounds : (a : ℕ) → in_cache setting.image a ≡ true
+        → (lms.min_pages * PAGE_SIZE ≤ a) × (a + PAGE_SIZE < 4294967296) =
+      λ a ic. grind_qf only (ic, lms.ge2, lms.le_max) in
+    record {
+      m_wasm = lms.m_wasm;
+      abi = abi;
+      overflow_fn = some lms.ov;
+      setting = setting;
+      setting_prog = refl;
+      no_image_bytes = λ _. refl;
+      cache_disjoint_stack = λ a ic.
+          let (ge_mp, _) = cache_bounds a ic in
+          grind_qf only (ge_mp, lms.ge2);
+      cache_above_mem = λ w w_in mp_eq a ic.
+          let (ge_mp, _) = cache_bounds a ic in
+          let le_mx : w.mem.pages ≤ lms.min_pages = subst (λ x. w.mem.pages ≤ x) mp_eq w_in.0 in
+          omega (ge_mp, le_mx);
+      cache_no_update = λ bad. bad;
+      init_max_pages = lms.min_pages;
+      no_tls = λ _ _ _. refl;
+      no_instances_eq = refl;
+      has_panic = refl;
+      has_overflow = refl;
+      no_routines = linear_no_routines;
+      target_is_wasm32 = lms.tgt;
+      calls_are_bare = lms.calls_bare;
+      no_inputs = lms.no_inputs;
+      main_sig = lms.main_sig;
+      valid = lms.valid;
+      has_main = lms.has_main;
+      overflow_code = λ ov' eq_ov.
+          let eq : lms.ov ≡ ov' = grind_qf only eq_ov in
+          subst (λ k. (func_type_of lms.m_wasm k ≡ some (record { params = []; results = [] }))
+            × (func_body_of lms.m_wasm k ≡ some (record { locals = []; body = icons (w_call k) (icons w_unreachable inil) })))
+            eq (lms.ov_type, lms.ov_body);
+      start_sp = 131072;
+      init_mem = init_mem_of lms.sm;
+      init_starts = statics_starts_in main_id config lms.min_pages lms.no_inputs lms.le_max lms.plans_ord lms.sm;
+      init_entry = λ start0 is_start.
+          let idx0 = is_start.main_idx in
+          let fb0 = is_start.main_fb in
+          let idx0_zero : idx0 ≡ 0 =
+            let (e, k, ek_hit, _, _, e_idx) = is_start.main_export_idx in
+            let ek_hit' : get_elem? [ record { name = RattleWasmModel.Validate.name_main; kind = RattleWasmModel.Syntax.exp_func; idx = 0 } ] k ≡ some e =
+              subst (λ exs. get_elem? exs k ≡ some e) lms.main_exports ek_hit in
+            let eq_e : e ≡ record { name = RattleWasmModel.Validate.name_main; kind = RattleWasmModel.Syntax.exp_func; idx = 0 } =
+              elim k as (λ j. get_elem? [ record { name = RattleWasmModel.Validate.name_main; kind = RattleWasmModel.Syntax.exp_func; idx = 0 } ] j ≡ some e
+                  → e ≡ record { name = RattleWasmModel.Validate.name_main; kind = RattleWasmModel.Syntax.exp_func; idx = 0 }) [
+                zero ↦ λ h. sym (grind_qf only h)
+              | suc zero ↦ λ bad. absurd (cc only bad)
+              | suc (suc _) ↦ λ bad. absurd (cc only bad)
+              ] ek_hit' in
+            sym e_idx ∙ ap (λ (x : RattleWasmModel.Syntax.ExportDesc). x.idx) eq_e in
+          let fb0_eq : fb0 ≡ lms.main_fb =
+            let h0 : func_body_of lms.m_wasm 0 ≡ some fb0 = subst (λ k. func_body_of lms.m_wasm k ≡ some fb0) idx0_zero is_start.main_body in
+            grind_qf only (h0, lms.main_fb_m) in
+          let mem0_eq : start0.mem ≡ m0 =
+            is_start.initial_mem ∙ ap₂ init_memory lms.mem_eq lms.data_eq in
+          let bytes_eq : (cpu_of_wstate 131072 start0).bytes ≡ m0.bytes =
+            ap (λ m. m.bytes) mem0_eq in
+          let (m0_pg, m0_mx) = apply_data_limits (RattleWasmModel.Semantics.zero_mem lms.min_pages lms.min_pages) (static_segs lms.plans) in
+          let pages_eq : start0.mem.pages ≡ lms.min_pages =
+            ap (λ m. m.pages) mem0_eq ∙ m0_pg in
+          let max_eq : start0.mem.max_pages ≡ lms.min_pages =
+            ap (λ m. m.max_pages) mem0_eq ∙ m0_mx in
+          let w_in_bounds : WMemInBounds lms.m_wasm start0 =
+            (rw (pages_eq, max_eq) omega, rw max_eq (omega lms.le_max),
+             subst (λ om. elim om [ none ↦ start0.mem.max_pages ≡ 0 | some lim ↦ lim.min_pages ≤ start0.mem.pages ])
+               (sym lms.mem_eq)
+               (rw pages_eq omega)) in
+          let wf : RattleFunction.Agreement.IsWellFormedFor setting wasm32 (init_mem_of lms.sm)
+                (cpu_of_wstate 131072 start0).bytes =
+            subst (RattleFunction.Agreement.IsWellFormedFor setting wasm32 (init_mem_of lms.sm))
+              (sym bytes_eq)
+              (statics_well_formed setting lms.min_pages refl (λ _. refl) cache_bounds (λ _. refl)
+                lms.ge2 lms.le_max lms.plans_ord lms.sm) in
+          let holds_c : RattleFunction.Simulation.HoldsTables proc setting tt (cpu_of_wstate 131072 start0).bytes =
+            λ a ic.
+              let (ge_mp, _) = cache_bounds a ic in
+              ap (λ f. f a) bytes_eq
+              ∙ apply_static_segs_outside (RattleWasmModel.Semantics.zero_mem lms.min_pages lms.min_pages)
+                  131072 (lms.min_pages * PAGE_SIZE) lms.plans lms.plans_ord a ge_mp in
+          let er = init_mem_exposed_real lms.sm in
+          let sync =
+            subst (RattleFunction.Agreement.Agree (λ _. Unit {0}) (init_mem_of lms.sm))
+              (sym bytes_eq)
+              (statics_in_sync lms.min_pages lms.ge2 lms.le_max lms.plans_ord lms.sm) in
+          let fr0 : WFrame = RattleWasmModel.Semantics.init_frame idx0 is_start.main_ft fb0 [] in
+          let frs_eq : start0.frames ≡ [ fr0 ] = is_start.initial_frames in
+          let stat_eq : start0.status ≡ w_running = is_start.status_running in
+          let lent_end_eq :
+              linear_call_lent_end program.declarations (scalar (Ty.int u8)) (lms.table.param_types 0) 131072
+              ≡ 131072 =
+            rw lms.main_params refl in
+          let lce : LinearCallEntry setting lms.table (RattleFunction.Agreement.Encodes (λ _. Unit {0}) (init_mem_of lms.sm))
+                (RattleFunction.Agreement.is_private setting (init_mem_of lms.sm))
+                (record { id = main_id; generic_args = [] }) (scalar (Ty.int u8)) []
+                (cpu_of_wstate 131072 start0) =
+            record {
+              idx = 0;
+              ft = record { params = []; results = [ vt_i32 ] };
+              fb = lms.main_fb;
+              fr = fr0;
+              rest = [];
+              status_running = stat_eq;
+              sp_bounds = (omega, omega, refl);
+              mem_bounds = (rw (pages_eq, max_eq) omega, rw max_eq (omega lms.le_max),
+                  rw pages_eq (omega lms.ge2));
+              callee_hit = lms.main_idx;
+              ft_hit = lms.main_ft;
+              fb_hit = lms.main_fb_t;
+              res_hit = lms.main_res;
+              lent_bounds = rw lent_end_eq omega;
+              lent_private = λ a ge lt. absurd (omega (ge, rw lent_end_eq at lt));
+              frames_eq = frs_eq;
+              fn_idx_eq = idx0_zero;
+              ret_arity_eq = ap length is_start.main_sig.1;
+              stack_empty = refl;
+              labels_empty = refl;
+              code_eq = ap (λ (f : FuncBody). f.body) fb0_eq;
+              root_is_main = λ _. (refl, refl);
+              inner_has_caller_sp = λ _ _ bad. absurd (cc only bad);
+              params_rel = (refl, lms.main_params, ap (λ (f : FuncBody). expand_locals f.locals) fb0_eq);
+            } in
+          let ov_ne_zero : RattleWasmRefinement.Processor.wasm_pc (some lms.ov) (cpu_of_wstate 131072 start0).registers ≡ PC_FUNC_BASE =
+            let ne_ov : lms.ov ≢ 0 = λ e.
+              let clash = sym (subst (λ k. func_type_of lms.m_wasm k ≡ some (record { params = []; results = [] })) e lms.ov_type) ∙ lms.main_ft_m in
+              cc only clash in
+            let ne_b : native.Bool.eqb 0 lms.ov ≡ false = grind only ne_ov in
+            rw (stat_eq, frs_eq, idx0_zero, ne_b) refl in
+          let entry : IsEntry proc setting (main_call_site main_id) _ =
+            record {
+              has_entered = refl;
+              is_call = record {
+                is_at = rw (lms.main_idx, ov_ne_zero) refl;
+                in_sync = sync;
+                passes = lce;
+                stack_is_free = λ id blk hit. absurd (init_mem_no_own_part setting lms.sm id blk hit);
+              };
+              has_frame = refl;
+            } in
+          (w_in_bounds, max_eq, wf, holds_c, er, entry);
+      main_exit_word = λ start0 is_start now ex.
+          let frs0 : start0.frames ≡ [ RattleWasmModel.Semantics.init_frame is_start.main_idx is_start.main_ft is_start.main_fb [] ] =
+            is_start.initial_frames in
+          let enc_now = RattleFunction.Agreement.Encodes (λ _. Unit {0}) now.memory in
+          let ret : LinearCallReturn setting enc_now (scalar (Ty.int u8)) (cpu_of_wstate 131072 start0) ex.result now.cpu =
+            ex.is_return.returns in
+          let fr_rest = subst (λ fs. elim fs [ [] ↦ ⊥
+              | _ ∷ [] ↦ (w : ℕ) × (ret.pushed ≡ [ vi32 w ]) × (now.cpu.registers.status ≡ w_exited (w % 256)) × (now.cpu.registers.frames ≡ [])
+              | _ ∷ c ∷ o ↦ (now.cpu.registers.status ≡ w_running) × (now.cpu.registers.frames ≡ record c { stack = ret.pushed ++ c.stack } ∷ o) ])
+            frs0 ret.frame_restored in
+          let (w, pushed_eq, stat_ex, _) = fr_rest in
+          let rrel : RetRel program.declarations enc_now (scalar (Ty.int u8))
+                (RattleWasmRefinement.Abi.linear_lent_range program.declarations (scalar (Ty.int u8)) 131072).start
+                ex.result now.cpu.bytes [ vi32 w ] =
+            subst (RetRel program.declarations enc_now (scalar (Ty.int u8))
+                (RattleWasmRefinement.Abi.linear_lent_range program.declarations (scalar (Ty.int u8)) 131072).start
+                ex.result now.cpu.bytes) pushed_eq ret.ret_rel in
+          let rr_u8 : (w0 : ℕ) × ([ vi32 w ] ≡ [ vi32 w0 ]) × LinearValRel enc_now ex.result (vi32 w0) =
+            subst (λ t. RetRel (record program.declarations { target = t }) enc_now (scalar (Ty.int u8))
+                (RattleWasmRefinement.Abi.linear_lent_range program.declarations (scalar (Ty.int u8)) 131072).start
+                ex.result now.cpu.bytes [ vi32 w ]) lms.tgt rrel in
+          (w, stat_ex, λ k eq_res.
+            let eq_w : w ≡ rr_u8.0 = grind_qf only rr_u8.1 in
+            let lvr : LinearValRel enc_now (int u8 (pos k)) (vi32 w) =
+              subst (λ v. LinearValRel enc_now v (vi32 w)) eq_res
+                (subst (LinearValRel enc_now ex.result) (ap vi32 (sym eq_w)) rr_u8.2) in
+            let (fit_k, w_eq_bits) = lvr in
+            let k_lt : k < 256 = grind_qf only fit_k in
+            let bits_k : to_bits u8 (pos k) ≡ k = grind_qf only k_lt in
+            let w_eq_k : w ≡ k = w_eq_bits ∙ bits_k in
+            omega (w_eq_k, k_lt));
+    }
+
+pub linear_module_is_compiled :
+    {config : RuntimeConfig} {program : Program} {main_id : FunctionId}
+    (lms : LinearModuleSpec config program main_id)
+    (bytes : Bytes)
+    → EncodesAs lms.m_wasm bytes
+    → WasmIsCompiledFrom config program main_id bytes
+unfolding linear_bridge_module
+linear_module_is_compiled lms _ enc =
+    bridge_module_is_compiled (linear_bridge_module lms) lms.each_impl enc
+
+pub linear_module_is_built :
+    (limits : CompilationConfig) (stack_size : ℕ) (crates : List CrateCode) (main_id : FunctionId)
+    (lms : LinearModuleSpec (wasm_runtime_config stack_size) (wasm_program_of limits crates) main_id)
+    (bytes : Bytes)
+    → EncodesAs lms.m_wasm bytes
+    → WasmIsBuiltFrom limits (wasm_runtime_config stack_size) crates main_id bytes
+unfolding linear_bridge_module
+linear_module_is_built _ _ _ _ lms _ enc =
+    bridge_module_is_built (linear_bridge_module lms) lms.each_impl enc
