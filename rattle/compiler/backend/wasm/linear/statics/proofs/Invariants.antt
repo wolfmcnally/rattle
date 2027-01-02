@@ -7,19 +7,23 @@ from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, 
 from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
 from Rattle.layout.specs.Interpreting use Learns, Owns, OwnsAll
 use Rattle.wasm_linear_statics.crate.given {𝓁} as goal
-from Rattle.wasm_linear_types.specs use StaticAddrModel, static_addr_lookup
+from Rattle.wasm_linear_types.specs use
+    FnSlotAgrees, StaticAddrModel, VTableAgrees, static_addr_lookup
 from RattleDenotation.Context use concrete
 from RattleDenotation.Program use Program
 from RattleLanguage.Bytes use Bytes
 from RattleLanguage.Layout use Layout as MirLayout, layout_of
+from RattleLanguage.Options use traverse
 from RattleLanguage.Syntax use Static as MirStatic, StaticId
-from RattleLanguage.Types use Environment as MirEnv, instantiate
-from RattleLanguage.Value use Value
+from RattleLanguage.Types use Concrete as MirConcrete, Environment as MirEnv, instantiate, lookup
+from RattleLanguage.Value use Callee, Value
 from RattleLanguage.Wasm32 use wasm32
 from RattleMachine.Statics use position_of, value_of_constant
+from RattleUsable.Conditions use Each
+from RattleWasmRefinement.Abi use LinearCalleeTable
 from RattleWasmRefinement.Lower.LinearStatics use StaticByteOk, StaticPlan, static_addr_of, static_placement_for
 from native.List use get_elem?, get_or, length, take
-from std.List use List, [], ◌++◌
+from std.List use List, [], map, ◌++◌
 from std.Logic use ◌≢◌, ◌⊎◌
 from std.Option use some
 from std.Path use ◌≡◌
@@ -34,6 +38,17 @@ write_le_u64 = record {
           → get_or now.buf.old (now.args.off + j) 0 ≡ (now.args.val / 256 ^ j) % 256)
       × ((x : ℕ) → (x < now.args.off) ⊎ (now.args.off + now.i ≤ x)
           → get_or now.buf.old x 0 ≡ get_or now.args.buf.old x 0);
+}
+
+abbrev pub encode_fn_ptr : goal.encode_fn_ptr-given
+encode_fn_ptr = record {
+  loop-tidx = λ now.
+      Each (Owns now.args.types.now) now.gargs
+      × ((m : Meaning) (me : MirEnv) (ys : List MirConcrete)
+          → Rattle.layout.specs.Interpreting.IsMeaningOf m now.args.types.now
+          → Agrees m now.args.env.now me
+          → traverse (lookup me) now.tidx-iterator ≡ some ys
+          → traverse (lookup me) now.args.term_args ≡ some (map (value_of m) now.gargs ++ ys));
 }
 
 abbrev pub encode_constant : goal.encode_constant-given
@@ -94,6 +109,7 @@ plan_statics = record {
           → (seg.offset ≡ mt.addr) × (length seg.bytes ≡ mt.size)
             × ((j : ℕ) → j < mt.size → get_or seg.bytes j 0 < 256)
             × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+                (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                 (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout)
                 → program.declarations ≡ m.program
                 → Agrees m mt.env me
@@ -105,11 +121,15 @@ plan_statics = record {
                     → (position_of sid program.statics ≡ some pos)
                       × (static_addr_of plans sid ≡ addr)
                       × (pos < length plans))
+                → FnSlotAgrees m now.args.spec_keys.now table
+                → VTableAgrees m now.args.vtables.now table
+                → ((cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → fn_slot cal ≡ cidx)
+                → ((w : MirConcrete) (b : ℕ) → table.vtable_base w ≡ some b → vt_base w ≡ b)
                 → (v : Value) × (enc : Bytes)
-                  × (value_of_constant program (static_placement_for tgt plans) st.id
+                  × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) st.id
                        (record { declarations = program.declarations; environment = me }) st.initial
                        ≡ some v)
                   × (lay.encode 0 v ≡ some enc)
-                  × ((j : ℕ) → j < mt.size → StaticByteOk (length plans) (enc j) (get_or seg.bytes j 0)));
+                  × ((j : ℕ) → j < mt.size → StaticByteOk table (length plans) (enc j) (get_or seg.bytes j 0)));
   loop-z = λ now. (now.z ≤ now.sz) × (length now.bytes ≡ now.z);
 }

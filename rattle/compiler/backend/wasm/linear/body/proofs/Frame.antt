@@ -59,12 +59,13 @@ frame-build_copy_params-returns-then-pi-len known m me fpv _ _ =
       known.if-pi-len.is ∙ known.len.ensures.value ∙ ap length pt_eq ∙ sym (native.List.length-map known.args.sig.now.param_tys (value_of m)) in
     let dr_nil : drop known.args.pi (map (value_of m) known.args.sig.now.param_tys) ≡ [] =
       drop_all (map (value_of m) known.args.sig.now.param_tys) known.args.pi (omega pi_eq) in
-    subst (λ ts. RattleWasmRefinement.Lower.LinearBody.LowersCopyParams
-              (record { declarations = m.program; environment = me })
-              (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
-              (map (value_of m) known.args.sig.now.local_tys)
-              known.args.pi known.args.wpi ts RattleWasmModel.Syntax.inil)
-      (sym dr_nil) (lcp_nil known.args.pi known.args.wpi)
+    rw known.empty.ensures.value
+      (subst (λ ts. RattleWasmRefinement.Lower.LinearBody.LowersCopyParams
+                (record { declarations = m.program; environment = me })
+                (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                (map (value_of m) known.args.sig.now.local_tys)
+                known.args.pi known.args.wpi ts RattleWasmModel.Syntax.inil)
+        (sym dr_nil) (lcp_nil known.args.pi known.args.wpi))
 
 get_elem?_lt_some_f : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (x : A) × (get_elem? xs i ≡ some x)
 get_elem?_lt_some_f [] _ bad = absurd (omega bad)
@@ -214,13 +215,13 @@ frame-build_copy_params-returns known =
               extent_size_eq ml known.in-Some-get.field-0.now ext_eq ∙ sym w.size-in-ByAddress.ensures.value ∙ w.if-size-sz.is in
             let nw_eq : w.in-Some-checked_add-2.field-0 ≡ suc wpi = grind default_tactic in
             let h_rec = rw w.in_ok-rest.is at w.build_copy_params-rest.ensures.value in
-            let cp_eq : Rattle.wasm_binary.specs.instrs_of w.in_ok-cp.field-0 ≡ RattleWasmRefinement.Lower.LinearMemory.copy_bytes_at 0 sz wpi known.args.fp.now.tmp1 =
+            let cp_eq : Rattle.wasm_binary.specs.instrs_of w.copy_bytes_at_rt-cp.result ≡ RattleWasmRefinement.Lower.LinearMemory.copy_bytes_at sz wpi known.args.fp.now.tmp1 =
               grind default_tactic in
             let ins_eq : Rattle.wasm_binary.specs.instrs_of w.iappend_rt-in-ByAddress.result
                 ≡ RattleWasmRefinement.Lower.Types.iappend
                     (RattleWasmRefinement.Lower.LinearRvalue.set_sp_offset_instrs dst_off known.args.fp.now.tmp1)
                     (RattleWasmRefinement.Lower.Types.iappend
-                      (RattleWasmRefinement.Lower.LinearMemory.copy_bytes_at 0 sz wpi known.args.fp.now.tmp1)
+                      (RattleWasmRefinement.Lower.LinearMemory.copy_bytes_at sz wpi known.args.fp.now.tmp1)
                       (Rattle.wasm_binary.specs.instrs_of w.in_ok-rest.field-0)) =
               grind default_tactic in
             let nw_eq_fp : known.fields_of-fp.num_wlocals ≡ known.args.fp.now.num_wlocals = grind default_tactic in
@@ -240,7 +241,7 @@ frame-build_copy_params-returns known =
                   (RattleWasmRefinement.Lower.Types.iappend
                     (RattleWasmRefinement.Lower.LinearRvalue.set_sp_offset_instrs dst_off known.args.fp.now.tmp1)
                     (RattleWasmRefinement.Lower.Types.iappend
-                      (RattleWasmRefinement.Lower.LinearMemory.copy_bytes_at 0 sz wpi known.args.fp.now.tmp1)
+                      (RattleWasmRefinement.Lower.LinearMemory.copy_bytes_at sz wpi known.args.fp.now.tmp1)
                       (Rattle.wasm_binary.specs.instrs_of w.in_ok-rest.field-0))))
                 (sym dr_eq)
                 (lcp_by_addr pi wpi dst_off sz (value_of m pty) _ ml _

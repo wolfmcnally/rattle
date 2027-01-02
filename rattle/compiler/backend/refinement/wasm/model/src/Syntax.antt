@@ -83,6 +83,7 @@ mutual
     w_br_if : ℕ → Instr
     w_return : Instr
     w_call : ℕ → Instr
+    w_call_indirect : ℕ → Instr
     w_drop : Instr
     w_select : Instr
     w_local_get : ℕ → Instr
@@ -100,6 +101,8 @@ mutual
     w_i64_store : ℕ → ℕ → Instr
     w_memory_size : Instr
     w_memory_grow : Instr
+    w_memory_copy : Instr
+    w_memory_fill : Instr
     w_numeric : Numeric → Instr
     w_i32_const : ℕ → Instr
     w_i64_const : ℕ → Instr

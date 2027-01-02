@@ -9,15 +9,22 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
 from Rattle.wasm_binary.crate.needs {𝓁} use
     check_has_main-returns-then-idx-n_funcs-goal, check_unique-returns-goal, check_start-returns-goal,
     validate_and_encode_command-returns-goal
-from Rattle.wasm_binary.specs use export_of, import_of, funcbody_of, module_of
+from Rattle.wasm_binary.specs use
+    export_of, funcbody_of, iappend_s, import_of, instr_list_of, instr_of, instrs_of,
+    list_instrs_of, module_of
+from Rattle.wasm_binary.types use
+    Instr, Instr-list, Instr-list-back, Instr-list-cons, Instr-list-nil, Instr-list-view, Instrs
 from RattleLemmas.Proofs.Results use IfOk_weaken
-from RattleWasmModel.Binary use EncodesAs
+from RattleWasmModel.Binary use EncodesAs, instrs_empty
+from RattleWasmModel.Syntax use Instrs as SInstrs, icons, inil
 from RattleWasmRefinement.Command use CommandLoad
-from native.List use get_elem?, length-map
-from std.List use List, [], append-nil, append_assoc, map, ◌∷◌
+from native.Bool use eqb
+from native.List use get_elem?, length, length-map
+from std.Bool use false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, some
-from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 pub get_elem?_map : {A B : Type 0} (f : A → B) (xs : List A) (k : ℕ) (x : A)
     → get_elem? xs k ≡ some x
@@ -27,7 +34,36 @@ get_elem?_map _ [] (suc _) _ never = absurd (cc only never)
 get_elem?_map f (y ∷ _) zero x eq = grind_qf only eq
 get_elem?_map f (_ ∷ rest) (suc k) x eq = get_elem?_map f rest k x eq
 
-pub ruleset default_tactic = (auto, append-nil, append_assoc, get_elem?_map)
+pub instr_list_of_view : (xs : Instr-list) → instr_list_of xs ≡ list_instrs_of (Instr-list-view xs)
+instr_list_of_view Instr-list-nil = refl
+instr_list_of_view (Instr-list-cons i rest) = ap (icons (instr_of i)) (instr_list_of_view rest)
+
+pub instr_list_of_back : (xs : List Instr) → instr_list_of (Instr-list-back xs) ≡ list_instrs_of xs
+instr_list_of_back [] = refl
+instr_list_of_back (i ∷ rest) = ap (icons (instr_of i)) (instr_list_of_back rest)
+
+pub iappend_s_nil : (xs : SInstrs) → iappend_s xs inil ≡ xs
+iappend_s_nil inil = refl
+iappend_s_nil (icons x xs) = ap (icons x) (iappend_s_nil xs)
+
+pub iappend_s_assoc : (a b c : SInstrs) → iappend_s (iappend_s a b) c ≡ iappend_s a (iappend_s b c)
+iappend_s_assoc inil _ _ = refl
+iappend_s_assoc (icons x xs) b c = ap (icons x) (iappend_s_assoc xs b c)
+
+pub list_instrs_of_append : (xs ys : List Instr)
+    → list_instrs_of (xs ++ ys) ≡ iappend_s (list_instrs_of xs) (list_instrs_of ys)
+list_instrs_of_append [] _ = refl
+list_instrs_of_append (x ∷ xs) ys = ap (icons (instr_of x)) (list_instrs_of_append xs ys)
+
+pub instrs_empty_of_view : (xs : Instr-list)
+    → instrs_empty (instr_list_of xs) ≡ eqb (length (Instr-list-view xs)) 0
+instrs_empty_of_view Instr-list-nil = refl
+instrs_empty_of_view (Instr-list-cons _ _) = grind_qf
+
+pub ruleset default_tactic = (
+    auto, append-nil, append_assoc, get_elem?_map, instr_list_of_view, instr_list_of_back,
+    iappend_s_nil, iappend_s_assoc, list_instrs_of_append, instrs_empty_of_view
+)
 
 pub validate_and_encode_command-returns : validate_and_encode_command-returns-goal
 validate_and_encode_command-returns known =

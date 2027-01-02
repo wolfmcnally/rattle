@@ -34,7 +34,7 @@ from RattleLanguage.Value use Callee
 from RattleLanguage.Wasm32 use wasm32
 from RattleUsable.Conditions use Each
 from RattleUsable.Proofs.Deeper use is_found_deeper
-from RattleWasmModel.Semantics use func_body_of, func_type_of
+from RattleWasmModel.Semantics use W32, func_body_of, func_type_of
 from RattleWasmModel.Syntax use FuncBody, FuncType, WasmModule
 from RattleWasmRefinement.Abi use
     LinearCalleeTable, WasmPassKind, wasm_passing_of_linear, wp_by_address, wp_i32, wp_none
@@ -112,6 +112,19 @@ pub each_at : {A : Type 0} {P : A → Type 0} (xs : List A) (i : ℕ) (x : A)
     → Each P xs → get_elem? xs i ≡ some x → P x
 each_at _ i x all hit = all x (i, hit)
 
+pub each_snoc : {A : Type 0} {P : A → Type 0} (xs : List A) (x : A)
+    → Each P xs → P x → Each P (xs ++ [ x ])
+each_snoc {P} [] x _ px y (zero, hit) = subst P (grind_qf only hit) px
+each_snoc [] _ _ _ _ (suc _, bad) = absurd (cc only bad)
+each_snoc {P} (a ∷ xs) x all px y (zero, hit) = subst P (grind_qf only hit) (all a (0, refl))
+each_snoc (_ ∷ xs) x all px y (suc i, hit) =
+    each_snoc xs x (λ z (j, h). all z (suc j, h)) px y (i, hit)
+
+pub map_snoc : {A B : Type 0} (f : A → B) (xs : List A) (x : A)
+    → map f (xs ++ [ x ]) ≡ map f xs ++ [ f x ]
+map_snoc _ [] _ = refl
+map_snoc f (a ∷ xs) x = ap (λ tl. f a ∷ tl) (map_snoc f xs x)
+
 -- =============================================================================
 -- 2. Model records for linear-memory specs, statics, and frame plans
 -- =============================================================================
@@ -130,20 +143,29 @@ abbrev pub static_of_decl : Rattle.mir.specs.Types.Items.ItemDeclaration.Declara
 static_of_decl (Rattle.mir.types.item-Declaration.Static st) = static_of st
 static_of_decl _ = record { id = 0; terms = []; type = Ty.unit; initial = RattleLanguage.Syntax.scalar_constant Ty.unit 0; writable = false }
 
+pub record SpecKeyModel : Type 0 where
+  pub id : FunctionId
+  pub generic_args : List LayoutConcrete
+
+pub record VTableEntryModel : Type 0 where
+  pub witness : LayoutConcrete
+  pub base : ℕ
+
 pub record FramePlanModel : Type 0 where
   pub frame_size : ℕ
   pub scratch_size : ℕ
   pub locals_end : ℕ
   pub tmp0 : ℕ
   pub tmp1 : ℕ
+  pub tmp2 : ℕ
   pub num_wlocals : ℕ
   pub homes : List LocalHome
 
-abbrev pub HomesValid : (scratch locals_end tmp0 tmp1 num_wlocals : ℕ) → List LocalHome → Type 0
-HomesValid scratch locals_end tmp0 tmp1 num_wlocals homes =
+abbrev pub HomesValid : (scratch locals_end tmp0 tmp1 tmp2 num_wlocals : ℕ) → List LocalHome → Type 0
+HomesValid scratch locals_end tmp0 tmp1 tmp2 num_wlocals homes =
     (l : ℕ) → elim (get_or homes l lh_empty) [
       lh_empty ↦ ⊤
-    | lh_reg wloc ↦ (0 < wloc) × (wloc < num_wlocals) × (wloc ≢ tmp0) × (wloc ≢ tmp1)
+    | lh_reg wloc ↦ (0 < wloc) × (wloc < num_wlocals) × (wloc ≢ tmp0) × (wloc ≢ tmp1) × (wloc ≢ tmp2)
     | lh_slot off sz ↦ (scratch ≤ off) × (off + sz ≤ locals_end)
     ]
 
@@ -165,8 +187,8 @@ pub record FramePlanValid (fp : FramePlanModel) : Type 0 where
   pub frame_fits : fp.frame_size ≤ 65536
   pub scratch_le_locals : fp.scratch_size ≤ fp.locals_end
   pub locals_le_frame : fp.locals_end ≤ fp.frame_size
-  pub tmps_ok : (0 < fp.tmp0) × (fp.tmp0 < fp.tmp1) × (fp.tmp1 < fp.num_wlocals)
-  pub homes_valid : HomesValid fp.scratch_size fp.locals_end fp.tmp0 fp.tmp1 fp.num_wlocals fp.homes
+  pub tmps_ok : (0 < fp.tmp0) × (fp.tmp0 < fp.tmp1) × (fp.tmp1 < fp.tmp2) × (fp.tmp2 < fp.num_wlocals)
+  pub homes_valid : HomesValid fp.scratch_size fp.locals_end fp.tmp0 fp.tmp1 fp.tmp2 fp.num_wlocals fp.homes
   pub homes_apart : HomesApart fp.homes
 
 abbrev pub fp_of : (fp : FramePlanModel) → FramePlanValid fp → FramePlan
@@ -177,6 +199,7 @@ fp_of fp v = record {
   num_wlocals = fp.num_wlocals;
   tmp0 = fp.tmp0;
   tmp1 = fp.tmp1;
+  tmp2 = fp.tmp2;
   home = λ l. get_or fp.homes l lh_empty;
   scratch_le_locals = v.scratch_le_locals;
   locals_le_frame = v.locals_le_frame;
@@ -235,6 +258,35 @@ lookup_linear_spec_from idx (e ∷ rest) fid args =
 
 abbrev pub lookup_linear_spec : List LinearSpecModel → FunctionId → List LayoutConcrete → Option ℕ
 lookup_linear_spec = lookup_linear_spec_from 0
+
+abbrev pub spec_key_lookup_from : ℕ → List SpecKeyModel → FunctionId → List LayoutConcrete → Option ℕ
+spec_key_lookup_from _ [] _ _ = None
+spec_key_lookup_from idx (e ∷ rest) fid args =
+    cond (eqb e.id fid && eqb_handles e.generic_args args) (Some idx) (spec_key_lookup_from (suc idx) rest fid args)
+
+abbrev pub spec_key_lookup : List SpecKeyModel → FunctionId → List LayoutConcrete → Option ℕ
+spec_key_lookup = spec_key_lookup_from 0
+
+abbrev pub vtable_lookup : List VTableEntryModel → LayoutConcrete → Option ℕ
+vtable_lookup [] _ = None
+vtable_lookup (e ∷ rest) w =
+    cond (eqb e.witness.index w.index) (Some e.base) (vtable_lookup rest w)
+
+abbrev pub FnSlotAgrees : Meaning → List SpecKeyModel → LinearCalleeTable → Type 0
+FnSlotAgrees m keys table =
+    (fid : FunctionId) (gargs : List LayoutConcrete) (idx : ℕ)
+    → spec_key_lookup keys fid gargs ≡ Some idx
+    → 0 < idx
+    → (idx + 1 < W32)
+      × (table.lookup (record { id = fid; generic_args = map (value_of m) gargs }) ≡ some idx)
+      × (table.elem_slot idx ≡ some idx)
+
+abbrev pub VTableAgrees : Meaning → List VTableEntryModel → LinearCalleeTable → Type 0
+VTableAgrees m vtables table =
+    (w : LayoutConcrete) (base : ℕ)
+    → vtable_lookup vtables w ≡ Some base
+    → (0 < base) × (base + 1 < W32)
+      × (table.vtable_base (value_of m w) ≡ some base)
 
 pub eqb_handles_diff_len : (xs ys : List LayoutConcrete)
     → ¬ (length xs ≡ length ys)
@@ -736,25 +788,25 @@ div_256_pow_suc v i =
       sym (native.Nat.pow-suc 256 i) in
     native.Nat.div-div-eq-div-mul v (256 ^ i) 256 ∙ ap (λ d. v / d) p_eq
 
-pub static_byte_ok_overwrite : {n : ℕ} {r : Range} {a b : RattleLanguage.Bytes.Bytes} {i t : ℕ}
+pub static_byte_ok_overwrite : {table : LinearCalleeTable} {n : ℕ} {r : Range} {a b : RattleLanguage.Bytes.Bytes} {i t : ℕ}
     → (RattleLanguage.Bytes.in_range r i ≡ true
-        → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n (a (i - r.start)) t)
+        → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk table n (a (i - r.start)) t)
     → (RattleLanguage.Bytes.in_range r i ≡ false
-        → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n (b i) t)
-    → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n (RattleLanguage.Bytes.overwrite r a b i) t
-static_byte_ok_overwrite {n} {r} {a} {b} {i} {t} h_in h_out =
+        → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk table n (b i) t)
+    → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk table n (RattleLanguage.Bytes.overwrite r a b i) t
+static_byte_ok_overwrite {table} {n} {r} {a} {b} {i} {t} h_in h_out =
     elim (RattleLanguage.Bytes.in_range r i)
       as (λ c. RattleLanguage.Bytes.in_range r i ≡ c
-          → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n (RattleLanguage.Bytes.overwrite r a b i) t) [
+          → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk table n (RattleLanguage.Bytes.overwrite r a b i) t) [
       true ↦ λ hi.
         let eq_i : r.start + (i - r.start) ≡ i = grind_qf only hi in
         let eq_ow : RattleLanguage.Bytes.overwrite r a b i ≡ a (i - r.start) =
           ap (RattleLanguage.Bytes.overwrite r a b) (sym eq_i)
           ∙ RattleLanguage.Proofs.Bytes.overwrite_inside r a b (i - r.start) (grind_qf only hi) in
-        subst (λ by. RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n by t)
+        subst (λ by. RattleWasmRefinement.Lower.LinearStatics.StaticByteOk table n by t)
           (sym eq_ow) (h_in hi)
     | false ↦ λ ho.
-        subst (λ by. RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n by t)
+        subst (λ by. RattleWasmRefinement.Lower.LinearStatics.StaticByteOk table n by t)
           (sym (RattleLanguage.Proofs.Bytes.overwrite_outside r a b i ho)) (h_out ho)
     ] refl
 
@@ -768,13 +820,13 @@ digits_eq (suc i) val prov =
       native.Nat.div-div-eq-div-mul val 256 (256 ^ i) ∙ ap (λ d. val / d) p_eq in
     digits_eq i (val / 256) prov ∙ ap (λ x. RattleLanguage.Value.byte (x % 256) prov) d_eq
 
-pub static_byte_ok_number_bytes : {n k val i t : ℕ} {prov : RattleLanguage.Value.Provenance}
-    → RattleWasmRefinement.Lower.LinearStatics.StaticProvOk n prov
+pub static_byte_ok_number_bytes : {table : LinearCalleeTable} {n k val i t : ℕ} {prov : RattleLanguage.Value.Provenance}
+    → RattleWasmRefinement.Lower.LinearStatics.StaticProvOk table n prov
     → t ≡ (val / 256 ^ i) % 256
-    → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n
+    → RattleWasmRefinement.Lower.LinearStatics.StaticByteOk table n
         (RattleLanguage.Bytes.number_bytes RattleLanguage.Target.little_endian k val prov i) t
-static_byte_ok_number_bytes {n} {val} {i} {t} {prov} prov_ok t_eq =
-    subst (λ by. RattleWasmRefinement.Lower.LinearStatics.StaticByteOk n by t)
+static_byte_ok_number_bytes {table} {n} {val} {i} {t} {prov} prov_ok t_eq =
+    subst (λ by. RattleWasmRefinement.Lower.LinearStatics.StaticByteOk table n by t)
       (sym (digits_eq i val prov)) (omega, t_eq, prov_ok)
 
 pub lookup_from_to_position : (base : ℕ) (addrs : List StaticAddrModel)

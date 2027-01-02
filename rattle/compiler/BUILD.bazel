@@ -199,6 +199,8 @@ test_suite(
         "//compiler/backend/wasm/binary:wasm_binary_test",
         "//compiler/backend/wasm/build:wasm_build_test",
         "//compiler/backend/wasm/linear/body:wasm_linear_body_test",
+        "//compiler/backend/wasm/linear/bulk:wasm_linear_bulk_test",
+        "//compiler/backend/wasm/linear/indirect:wasm_linear_indirect_test",
         "//compiler/backend/wasm/linear/ops:wasm_linear_ops_test",
         "//compiler/backend/wasm/linear/rvalue:wasm_linear_rvalue_test",
         "//compiler/backend/wasm/linear/statics:wasm_linear_statics_test",

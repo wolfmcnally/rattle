@@ -19,16 +19,16 @@ ghost { from RattleLanguage.Syntax use Place as MirPlace, constant };
 ghost { from RattleLanguage.Types use Concrete as MirConcrete, Environment as MirEnv };
 ghost { from RattleLanguage.Wasm32 use wasm32 };
 ghost { from RattleLemmas.Results use IfOk };
-ghost { from RattleWasmModel.Semantics use W32 };
+ghost { from RattleWasmModel.Semantics use W32, sign_extend };
 ghost { from RattleWasmModel.Syntax use Instrs as MirInstrs, icons, inil };
 ghost { from RattleWasmRefinement.Lower.Codegen use bool_binop_instr, u32_binop_instr, u8_binop_instr };
 ghost { from RattleWasmRefinement.Lower.LinearBody use callee_overflow_check, callee_sp_sub, main_prologue };
-ghost { from RattleWasmRefinement.Lower.LinearControl use match_keys_instrs };
+ghost { from RattleWasmRefinement.Lower.LinearControl use match_keys_instrs, switch_norm_instrs };
 ghost { from RattleWasmRefinement.Lower.LinearMemory use copy_bytes_at };
 ghost {
     from RattleWasmRefinement.Lower.LinearOps use
-        all_tags_lt_w32, lin_u32_binop_instr, lin_u8_binop_instr, store_const_le, tag_decode_instrs,
-        tag_hit_sum, tag_match_sum
+        all_tags_lt_w32, lin_i8_cmp_instr, lin_u32_binop_instr, lin_u8_binop_instr, store_const_le,
+        tag_decode_instrs, tag_hit_sum, tag_match_sum
 };
 ghost {
     from RattleWasmRefinement.Lower.LinearPlace use
@@ -48,21 +48,22 @@ use wasm_binary::{BlockType, Instr, Instrs};
 
 use wasm_linear_types::{FramePlanRt, Home, LinearError};
 
-/// Append two Wasm instruction lists.
-pub fn iappend_rt(a: Instrs, b: Instrs) -> Instrs
+pub mod call_abi;
+pub use call_abi::{lower_call_args, lower_call_ret};
+
+/// Append two Wasm instruction lists iteratively in O(|b|) time and O(1) stack.
+pub fn iappend_rt(mut a: Instrs, b: Instrs) -> Instrs
     ensures { instrs_of result ≡ iappend (instrs_of a) (instrs_of b) }
 {
-    match a {
-        Instrs::Nil => b,
-        Instrs::Cons(x, xs) => Instrs::Cons(x, Box::new(iappend_rt(*xs, b))),
-    }
+    a.append(b);
+    a
 }
 
 /// Singleton Wasm instruction list.
 pub fn one_instr(i: Instr) -> Instrs
     ensures { instrs_of result ≡ icons (instr_of i) inil }
 {
-    Instrs::Cons(Box::new(i), Box::new(Instrs::Nil))
+    Instrs::one(i)
 }
 
 fn lower_u32_binop_instr(bop: BinaryOp) -> Option<Instr>
@@ -143,62 +144,42 @@ pub fn add_offset_rt(off: u32) -> Instrs
     ensures { instrs_of result ≡ add_offset_instrs off }
 {
     if off == 0 {
-        Instrs::Nil
+        Instrs::empty()
     } else {
-        Instrs::Cons(
-            Box::new(Instr::I32Const(off)),
-            Box::new(one_instr(Instr::I32Add)),
-        )
+        Instrs::cons(Instr::I32Const(off), one_instr(Instr::I32Add))
     }
 }
 
 pub fn add_scaled_rt(stride: u32) -> Instrs
     ensures { instrs_of result ≡ add_scaled_instrs stride }
 {
-    Instrs::Cons(
-        Box::new(Instr::I32Const(stride)),
-        Box::new(Instrs::Cons(
-            Box::new(Instr::I32Mul),
-            Box::new(one_instr(Instr::I32Add)),
-        )),
+    Instrs::cons(
+        Instr::I32Const(stride),
+        Instrs::cons(Instr::I32Mul, one_instr(Instr::I32Add)),
     )
 }
 
 pub fn set_sp_offset_rt(off: u32, r: u32) -> Instrs
     ensures { instrs_of result ≡ set_sp_offset_instrs off r }
 {
-    let base = Instrs::Cons(Box::new(Instr::LocalGet(0)), Box::new(add_offset_rt(off)));
+    let base = Instrs::cons(Instr::LocalGet(0), add_offset_rt(off));
     iappend_rt(base, one_instr(Instr::LocalSet(r)))
 }
 
-pub fn copy_bytes_at_rt(
-    off: u32,
-    n: u32,
-    src_reg: u32,
-    dst_reg: u32,
-) -> Result<Instrs, LinearError>
-    ensures { IfOk result λ ins. instrs_of ins ≡ copy_bytes_at off n src_reg dst_reg }
+pub fn copy_bytes_at_rt(n: u32, src_reg: u32, dst_reg: u32) -> Instrs
+    ensures { instrs_of result ≡ copy_bytes_at n src_reg dst_reg }
 {
     if n == 0 {
-        return Ok(Instrs::Nil);
+        Instrs::empty()
+    } else {
+        Instrs::cons(
+            Instr::LocalGet(dst_reg),
+            Instrs::cons(
+                Instr::LocalGet(src_reg),
+                Instrs::cons(Instr::I32Const(n), one_instr(Instr::MemoryCopy)),
+            ),
+        )
     }
-    let Some(next_off) = off.checked_add(1) else {
-        return Err(LinearError::UnsupportedBody);
-    };
-    let tail = copy_bytes_at_rt(next_off, n - 1, src_reg, dst_reg)?;
-    Ok(Instrs::Cons(
-        Box::new(Instr::LocalGet(dst_reg)),
-        Box::new(Instrs::Cons(
-            Box::new(Instr::LocalGet(src_reg)),
-            Box::new(Instrs::Cons(
-                Box::new(Instr::I32Load8U(0, off)),
-                Box::new(Instrs::Cons(
-                    Box::new(Instr::I32Store8(0, off)),
-                    Box::new(tail),
-                )),
-            )),
-        )),
-    ))
 }
 
 pub fn copy_slot_rt(
@@ -207,17 +188,16 @@ pub fn copy_slot_rt(
     src_off: u32,
     dst_off: u32,
     sz: u32,
-) -> Result<Instrs, LinearError>
+) -> Instrs
     ensures {
-        IfOk result λ ins.
-            instrs_of ins ≡ iappend (set_sp_offset_instrs src_off tmp0)
-              (iappend (set_sp_offset_instrs dst_off tmp1) (copy_bytes_at 0 sz tmp0 tmp1))
+        instrs_of result ≡ iappend (set_sp_offset_instrs src_off tmp0)
+          (iappend (set_sp_offset_instrs dst_off tmp1) (copy_bytes_at sz tmp0 tmp1))
     }
 {
     let s1 = set_sp_offset_rt(src_off, tmp0);
     let s2 = set_sp_offset_rt(dst_off, tmp1);
-    let cp = copy_bytes_at_rt(0, sz, tmp0, tmp1)?;
-    Ok(iappend_rt(s1, iappend_rt(s2, cp)))
+    let cp = copy_bytes_at_rt(sz, tmp0, tmp1);
+    iappend_rt(s1, iappend_rt(s2, cp))
 }
 
 pub fn store_const_le_rt(
@@ -229,21 +209,18 @@ pub fn store_const_le_rt(
     ensures { IfOk result λ ins. instrs_of ins ≡ store_const_le off n val base_reg }
 {
     if n == 0 {
-        return Ok(Instrs::Nil);
+        return Ok(Instrs::empty());
     }
     let Some(next_off) = off.checked_add(1) else {
         return Err(LinearError::UnsupportedBody);
     };
     let tail = store_const_le_rt(next_off, n - 1, val / 256, base_reg)?;
-    Ok(Instrs::Cons(
-        Box::new(Instr::LocalGet(base_reg)),
-        Box::new(Instrs::Cons(
-            Box::new(Instr::I32Const((val % 256) as u32)),
-            Box::new(Instrs::Cons(
-                Box::new(Instr::I32Store8(0, off)),
-                Box::new(tail),
-            )),
-        )),
+    Ok(Instrs::cons(
+        Instr::LocalGet(base_reg),
+        Instrs::cons(
+            Instr::I32Const((val % 256) as u32),
+            Instrs::cons(Instr::I32Store8(0, off), tail),
+        ),
     ))
 }
 
@@ -265,18 +242,15 @@ fn tag_match_sum_rt(reg: u32, shape: &Shape, idx: u32, count: u32) -> Result<Ins
             if tag_val >= 0x1_0000_0000 {
                 return Err(LinearError::UnsupportedBody);
             }
-            let head = Instrs::Cons(
-                Box::new(Instr::LocalGet(reg)),
-                Box::new(Instrs::Cons(
-                    Box::new(Instr::I32Const(tag_val as u32)),
-                    Box::new(Instrs::Cons(
-                        Box::new(Instr::I32Eq),
-                        Box::new(Instrs::Cons(
-                            Box::new(Instr::I32Const(idx)),
-                            Box::new(one_instr(Instr::I32Mul)),
-                        )),
-                    )),
-                )),
+            let head = Instrs::cons(
+                Instr::LocalGet(reg),
+                Instrs::cons(
+                    Instr::I32Const(tag_val as u32),
+                    Instrs::cons(
+                        Instr::I32Eq,
+                        Instrs::cons(Instr::I32Const(idx), one_instr(Instr::I32Mul)),
+                    ),
+                ),
             );
             Ok(iappend_rt(head, iappend_rt(rest, one_instr(Instr::I32Add))))
         }
@@ -300,12 +274,9 @@ fn tag_hit_sum_rt(reg: u32, shape: &Shape, idx: u32, count: u32) -> Result<Instr
             if tag_val >= 0x1_0000_0000 {
                 return Err(LinearError::UnsupportedBody);
             }
-            let head = Instrs::Cons(
-                Box::new(Instr::LocalGet(reg)),
-                Box::new(Instrs::Cons(
-                    Box::new(Instr::I32Const(tag_val as u32)),
-                    Box::new(one_instr(Instr::I32Eq)),
-                )),
+            let head = Instrs::cons(
+                Instr::LocalGet(reg),
+                Instrs::cons(Instr::I32Const(tag_val as u32), one_instr(Instr::I32Eq)),
             );
             Ok(iappend_rt(head, iappend_rt(rest, one_instr(Instr::I32Add))))
         }
@@ -327,14 +298,11 @@ pub fn tag_decode_rt(reg: u32, shape: &Shape) -> Result<Instrs, LinearError>
         None => Ok(msum),
         Some(u) => {
             let hsum = tag_hit_sum_rt(reg, shape, 0, vcount)?;
-            let tail = Instrs::Cons(
-                Box::new(Instr::I32Sub),
-                Box::new(Instrs::Cons(
-                    Box::new(Instr::I32Const(u)),
-                    Box::new(one_instr(Instr::I32Mul)),
-                )),
+            let tail = Instrs::cons(
+                Instr::I32Sub,
+                Instrs::cons(Instr::I32Const(u), one_instr(Instr::I32Mul)),
             );
-            let unk = Instrs::Cons(Box::new(Instr::I32Const(1)), Box::new(iappend_rt(hsum, tail)));
+            let unk = Instrs::cons(Instr::I32Const(1), iappend_rt(hsum, tail));
             Ok(iappend_rt(msum, iappend_rt(unk, one_instr(Instr::I32Add))))
         }
     }
@@ -353,12 +321,9 @@ pub fn match_keys_rt(loc: u32, mut keys: mir::List<'_, u128>) -> Result<Instrs, 
     if k >= 0x1_0000_0000 {
         return Err(LinearError::UnsupportedBody);
     }
-    let eq_k = Instrs::Cons(
-        Box::new(Instr::LocalGet(loc)),
-        Box::new(Instrs::Cons(
-            Box::new(Instr::I32Const(k as u32)),
-            Box::new(one_instr(Instr::I32Eq)),
-        )),
+    let eq_k = Instrs::cons(
+        Instr::LocalGet(loc),
+        Instrs::cons(Instr::I32Const(k as u32), one_instr(Instr::I32Eq)),
     );
     if keys.len() == 0 {
         Ok(eq_k)
@@ -368,14 +333,28 @@ pub fn match_keys_rt(loc: u32, mut keys: mir::List<'_, u128>) -> Result<Instrs, 
     }
 }
 
+pub fn switch_norm_rt(types: &Types<'_>, ty: Concrete) -> Instrs
+    requires { Owns types.now ty }
+    ensures {
+        (m : Meaning) → IsMeaningOf m types.now
+        → instrs_of result ≡ switch_norm_instrs (value_of m ty)
+    }
+{
+    if matches!(types.view(ty), View::Scalar(Ty::Int(IntTy::I8))) {
+        Instrs::cons(Instr::I32Const(255), one_instr(Instr::I32And))
+    } else {
+        Instrs::empty()
+    }
+}
+
 pub fn main_prologue_rt(frame_size: u32) -> Result<Instrs, LinearError>
     requires { frame_size ≤ 65536 }
     ensures { IfOk result λ ins. instrs_of ins ≡ main_prologue frame_size }
 {
     let sp0: u32 = 131_072 - frame_size;
-    Ok(Instrs::Cons(
-        Box::new(Instr::I32Const(sp0)),
-        Box::new(one_instr(Instr::LocalSet(0))),
+    Ok(Instrs::cons(
+        Instr::I32Const(sp0),
+        one_instr(Instr::LocalSet(0)),
     ))
 }
 
@@ -384,23 +363,16 @@ pub fn callee_overflow_check_rt(ov: u32, frame_size: u32) -> Result<Instrs, Line
     ensures { IfOk result λ ins. instrs_of ins ≡ callee_overflow_check ov frame_size }
 {
     let limit: u32 = 65_536 + frame_size;
-    let ov_body = Instrs::Cons(
-        Box::new(Instr::Call(ov)),
-        Box::new(one_instr(Instr::Unreachable)),
-    );
-    Ok(Instrs::Cons(
-        Box::new(Instr::LocalGet(0)),
-        Box::new(Instrs::Cons(
-            Box::new(Instr::I32Const(limit)),
-            Box::new(Instrs::Cons(
-                Box::new(Instr::I32LtU),
-                Box::new(one_instr(Instr::If(
-                    BlockType::Empty,
-                    Box::new(ov_body),
-                    Box::new(Instrs::Nil),
-                ))),
-            )),
-        )),
+    let ov_body = Instrs::cons(Instr::Call(ov), one_instr(Instr::Unreachable));
+    Ok(Instrs::cons(
+        Instr::LocalGet(0),
+        Instrs::cons(
+            Instr::I32Const(limit),
+            Instrs::cons(
+                Instr::I32LtU,
+                one_instr(Instr::If(BlockType::Empty, ov_body, Instrs::empty())),
+            ),
+        ),
     ))
 }
 
@@ -408,18 +380,34 @@ pub fn callee_sp_sub_rt(frame_size: u32) -> Instrs
     ensures { instrs_of result ≡ callee_sp_sub frame_size }
 {
     if frame_size == 0 {
-        Instrs::Nil
+        Instrs::empty()
     } else {
-        Instrs::Cons(
-            Box::new(Instr::LocalGet(0)),
-            Box::new(Instrs::Cons(
-                Box::new(Instr::I32Const(frame_size)),
-                Box::new(Instrs::Cons(
-                    Box::new(Instr::I32Sub),
-                    Box::new(one_instr(Instr::LocalSet(0))),
-                )),
-            )),
+        Instrs::cons(
+            Instr::LocalGet(0),
+            Instrs::cons(
+                Instr::I32Const(frame_size),
+                Instrs::cons(Instr::I32Sub, one_instr(Instr::LocalSet(0))),
+            ),
         )
+    }
+}
+
+pub fn lower_lin_i8_cmp(op: BinaryOp) -> Option<Instr>
+    ensures {
+        elim result [
+          None ↦ lin_i8_cmp_instr (binary_op_of op) ≡ none
+        | Some ins ↦ lin_i8_cmp_instr (binary_op_of op) ≡ some (instr_of ins)
+        ]
+    }
+{
+    match op {
+        BinaryOp::Eq => Some(Instr::I32Eq),
+        BinaryOp::Ne => Some(Instr::I32Ne),
+        BinaryOp::Lt => Some(Instr::I32LtS),
+        BinaryOp::Le => Some(Instr::I32LeS),
+        BinaryOp::Gt => Some(Instr::I32GtS),
+        BinaryOp::Ge => Some(Instr::I32GeS),
+        _ => None,
     }
 }
 
@@ -503,6 +491,14 @@ fn lower_scalar_const(
                 return Err(LinearError::UnsupportedBody);
             }
             Ok((ty, one_instr(Instr::I32Const(bits as u32))))
+        }
+        View::Scalar(Ty::Int(IntTy::I8)) => {
+            if bits >= 256 {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let b = bits as u32;
+            let se = if b < 128 { b } else { b + 0xffff_ff00 };
+            Ok((ty, one_instr(Instr::I32Const(se))))
         }
         View::Scalar(Ty::Int(IntTy::U32)) => {
             if bits >= 0x1_0000_0000 {

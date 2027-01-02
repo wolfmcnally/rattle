@@ -20,8 +20,8 @@ mod call;
 mod compile;
 mod frame;
 
-pub use call::resolve_call_target;
 pub use compile::compile_linear_program;
+pub use wasm_linear_types::resolve_call_target;
 
 #[derive(Clone, Copy)]
 pub enum LowerError {
@@ -43,6 +43,8 @@ pub enum LowerError {
 pub(crate) fn map_linear_error(e: LinearError) -> LowerError {
     match e {
         LinearError::UnsupportedBody => LowerError::UnsupportedBody,
+        LinearError::UnsupportedCall => LowerError::UnsupportedCall,
+        LinearError::UnsupportedGenerics => LowerError::UnsupportedGenerics,
         LinearError::UnsupportedStatic => LowerError::UnsupportedStatic,
         LinearError::InvalidFramePlan => LowerError::InvalidFramePlan,
         LinearError::NestingTooDeep => LowerError::NestingTooDeep,

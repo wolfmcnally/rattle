@@ -7,7 +7,7 @@ use RattleWasmModel.Syntax as S
 from RattleWasmModel.Syntax use
     BlockType, DataSeg, ExportDesc, FuncBody, FuncType, ImportDesc, Instr, Instrs, MemLimits,
     ValType, WasmModule, bt_empty, bt_val, exp_func, exp_mem, icons, imp_func, inil, vt_i32, vt_i64,
-    w_block, w_br, w_br_if, w_call, w_drop, w_i32_add, w_i32_and, w_i32_const, w_i32_div_s,
+    w_block, w_br, w_br_if, w_call, w_call_indirect, w_drop, w_i32_add, w_i32_and, w_i32_const, w_i32_div_s,
     w_i32_div_u, w_i32_eq, w_i32_eqz, w_i32_ge_s, w_i32_ge_u, w_i32_gt_s, w_i32_gt_u, w_i32_le_s,
     w_i32_le_u, w_i32_load, w_i32_load16_s, w_i32_load16_u, w_i32_load8_s, w_i32_load8_u,
     w_i32_lt_s, w_i32_lt_u, w_i32_mul, w_i32_ne, w_i32_or, w_i32_rem_s, w_i32_rem_u, w_i32_rotl,
@@ -16,9 +16,10 @@ from RattleWasmModel.Syntax use
     w_i64_extend_i32_s, w_i64_extend_i32_u, w_i64_ge_s, w_i64_ge_u, w_i64_gt_s, w_i64_gt_u,
     w_i64_le_s, w_i64_le_u, w_i64_load, w_i64_lt_s, w_i64_lt_u, w_i64_mul, w_i64_ne, w_i64_or,
     w_i64_rotl, w_i64_rotr, w_i64_shl, w_i64_shr_s, w_i64_shr_u, w_i64_store, w_i64_sub, w_i64_xor,
-    w_if, w_local_get, w_local_set, w_local_tee, w_loop, w_memory_grow, w_memory_size, w_nop,
+    w_if, w_local_get, w_local_set, w_local_tee, w_loop, w_memory_copy, w_memory_fill,
+    w_memory_grow, w_memory_size, w_nop,
     w_return, w_select, w_unreachable
-from native.Bool use eqb, ltb
+from native.Bool use ltb
 from native.List use length
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -213,6 +214,7 @@ abbrev mutual
   encode_instr (w_br_if d) = [ 0x0d ] ++ encode_u32 d
   encode_instr w_return = [ 0x0f ]
   encode_instr (w_call f) = [ 0x10 ] ++ encode_u32 f
+  encode_instr (w_call_indirect tidx) = [ 0x11 ] ++ encode_u32 tidx ++ [ 0x00 ]
   encode_instr w_drop = [ 0x1a ]
   encode_instr w_select = [ 0x1b ]
   encode_instr (w_local_get i) = [ 0x20 ] ++ encode_u32 i
@@ -230,6 +232,8 @@ abbrev mutual
   encode_instr (w_i32_store16 a o) = [ 0x3b ] ++ encode_memarg a o
   encode_instr w_memory_size = [ 0x3f, 0x00 ]
   encode_instr w_memory_grow = [ 0x40, 0x00 ]
+  encode_instr w_memory_copy = [ 0xfc, 0x0a, 0x00, 0x00 ]
+  encode_instr w_memory_fill = [ 0xfc, 0x0b, 0x00 ]
   encode_instr (w_i32_const n) = [ 0x41 ] ++ encode_s32 n
   encode_instr (w_i64_const n) = [ 0x42 ] ++ encode_s64 n
   encode_instr w_i32_eqz = [ 0x45 ]
@@ -388,3 +392,12 @@ encode_s64_min_bytes = refl
 
 pub encode_s64_neg_one_bytes : encode_s64 0xffffffffffffffff ≡ [ 0x7f ]
 encode_s64_neg_one_bytes = refl
+
+pub encode_call_indirect_bytes : encode_instr (w_call_indirect 3) ≡ [ 0x11, 0x03, 0x00 ]
+encode_call_indirect_bytes = refl
+
+pub encode_memory_copy_bytes : encode_instr w_memory_copy ≡ [ 0xfc, 0x0a, 0x00, 0x00 ]
+encode_memory_copy_bytes = refl
+
+pub encode_memory_fill_bytes : encode_instr w_memory_fill ≡ [ 0xfc, 0x0b, 0x00 ]
+encode_memory_fill_bytes = refl

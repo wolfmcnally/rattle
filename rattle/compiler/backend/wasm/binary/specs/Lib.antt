@@ -6,9 +6,10 @@
 from Prim.Native.Nat use ℕ
 from Rattle.wasm_binary.types use
     BlockType, Comparison, Convert, DataSeg, ExportDesc, ExportKind, FloatBinary, FloatCompare,
-    FloatUnary, FuncBody, FuncType, ImportDesc, ImportKind, Instr, Instrs, MemLimits, Numeric,
-    Rotation, ValType, WasmModule, Wide
+    FloatUnary, FuncBody, FuncType, ImportDesc, ImportKind, Instr, Instr-list, Instr-list-cons,
+    Instr-list-nil, Instr-list-view, Instrs, MemLimits, Numeric, Rotation, ValType, WasmModule, Wide
 use RattleWasmModel.Syntax as S
+from std.Bool use Bool, false, true
 from std.List use List, [], map, ◌∷◌
 from std.Option use Option, none, some
 
@@ -155,10 +156,17 @@ numeric_of (Numeric.Unary op) = S.w_numeric (float_unary_of op)
 numeric_of (Numeric.Binary op) = S.w_numeric (float_binary_of op)
 numeric_of (Numeric.Conversion op) = S.w_numeric (convert_of op)
 
+abbrev pub iappend_s : S.Instrs → S.Instrs → S.Instrs
+iappend_s S.inil ys = ys
+iappend_s (S.icons x xs) ys = S.icons x (iappend_s xs ys)
+
 abbrev mutual
+  pub instr_list_of : Instr-list → S.Instrs
+  instr_list_of Instr-list-nil = S.inil
+  instr_list_of (Instr-list-cons i rest) = S.icons (instr_of i) (instr_list_of rest)
+
   pub instrs_of : Instrs → S.Instrs
-  instrs_of Instrs.Nil = S.inil
-  instrs_of (Instrs.Cons i rest) = S.icons (instr_of i) (instrs_of rest)
+  instrs_of (Instrs.make xs) = instr_list_of xs
 
   pub instr_of : Instr → S.Instr
   instr_of Instr.Unreachable = S.w_unreachable
@@ -170,6 +178,7 @@ abbrev mutual
   instr_of (Instr.BrIf d) = S.w_br_if d
   instr_of Instr.Return = S.w_return
   instr_of (Instr.Call f) = S.w_call f
+  instr_of (Instr.CallIndirect tidx) = S.w_call_indirect tidx
   instr_of Instr.Drop = S.w_drop
   instr_of Instr.Select = S.w_select
   instr_of (Instr.LocalGet i) = S.w_local_get i
@@ -183,6 +192,8 @@ abbrev mutual
   instr_of (Instr.I64Store a o) = S.w_i64_store a o
   instr_of Instr.MemorySize = S.w_memory_size
   instr_of Instr.MemoryGrow = S.w_memory_grow
+  instr_of Instr.MemoryCopy = S.w_memory_copy
+  instr_of Instr.MemoryFill = S.w_memory_fill
   instr_of (Instr.Number op) = numeric_of op
   instr_of (Instr.I32Const n) = S.w_i32_const n
   instr_of (Instr.I64Const n) = S.w_i64_const n
@@ -222,6 +233,49 @@ abbrev mutual
   instr_of Instr.I32WrapI64 = S.w_i32_wrap_i64
   instr_of Instr.I64ExtendI32U = S.w_i64_extend_i32_u
   instr_of Instr.I64ExtendI32S = S.w_i64_extend_i32_s
+
+abbrev pub list_instrs_of : List Instr → S.Instrs
+list_instrs_of [] = S.inil
+list_instrs_of (i ∷ rest) = S.icons (instr_of i) (list_instrs_of rest)
+
+abbrev pub is_int_op : Instr → Bool
+is_int_op Instr.I32Eqz = true
+is_int_op Instr.I32Eq = true
+is_int_op Instr.I32Ne = true
+is_int_op Instr.I32LtU = true
+is_int_op Instr.I32LtS = true
+is_int_op Instr.I32GtU = true
+is_int_op Instr.I32GtS = true
+is_int_op Instr.I32LeU = true
+is_int_op Instr.I32LeS = true
+is_int_op Instr.I32GeU = true
+is_int_op Instr.I32GeS = true
+is_int_op Instr.I32Add = true
+is_int_op Instr.I32Sub = true
+is_int_op Instr.I32Mul = true
+is_int_op Instr.I32DivU = true
+is_int_op Instr.I32DivS = true
+is_int_op Instr.I32RemU = true
+is_int_op Instr.I32RemS = true
+is_int_op Instr.I32And = true
+is_int_op Instr.I32Or = true
+is_int_op Instr.I32Xor = true
+is_int_op Instr.I32Shl = true
+is_int_op Instr.I32ShrU = true
+is_int_op Instr.I32ShrS = true
+is_int_op Instr.I64Add = true
+is_int_op Instr.I64Sub = true
+is_int_op Instr.I64Mul = true
+is_int_op Instr.I64And = true
+is_int_op Instr.I64Or = true
+is_int_op Instr.I64Xor = true
+is_int_op Instr.I64Shl = true
+is_int_op Instr.I64ShrU = true
+is_int_op Instr.I64ShrS = true
+is_int_op Instr.I32WrapI64 = true
+is_int_op Instr.I64ExtendI32U = true
+is_int_op Instr.I64ExtendI32S = true
+is_int_op _ = false
 
 abbrev pub local_group_of : ℕ × ValType → ℕ × S.ValType
 local_group_of g = (g.0, valtype_of g.1)

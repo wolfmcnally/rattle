@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linear-memory Wasm32 `Statement::Bulk` lowering (`LowersBulk`):
+//! `CopyBytes`, `CopyNonoverlapping`, `FillBytes`, and `CompareBytes`.
+
+#![never_panics]
+
+ghost { from Prim.Native.Nat use ℕ, ◌%◌ };
+ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, value_of };
+ghost { from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, OwnsAll };
+ghost { from Rattle.mir.specs.Meaning use bulk_op_of, operand_of };
+ghost { from Rattle.wasm_binary.specs use instrs_of };
+ghost { from Rattle.wasm_linear_types.specs use FramePlanValid, fp_of };
+ghost { from RattleLanguage.Layout use Layout as MirLayout, layout_of };
+ghost { from RattleLanguage.Types use Environment as MirEnv };
+ghost { from RattleLanguage.Wasm32 use wasm32 };
+ghost { from RattleLemmas.Results use IfOk };
+ghost {
+    from RattleWasmRefinement.Lower.LinearBulk use
+        LowersBulk, bulk_compare_loop_body, bulk_compare_tail, bulk_copy_tail, bulk_eval_3_instrs,
+        bulk_fill_tail
+};
+ghost { from RattleWasmRefinement.Lower.LinearStep use lh_empty };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+use layout::{Concrete, Environment, Types, View};
+use mir::{BulkOp, IntTy, Local, Operand, Ty};
+use wasm_binary::{BlockType, Instr, Instrs, ValType};
+use wasm_linear_ops::{align_ok_32, iappend_rt, lower_scalar_op, one_instr};
+use wasm_linear_types::{FramePlanRt, Home, LinearError};
+
+fn bulk_eval_3_rt(fp: &FramePlanRt, ins0: Instrs, ins1: Instrs, ins2: Instrs) -> Instrs
+    ensures {
+        (fpv : FramePlanValid fp.now)
+        → instrs_of result
+          ≡ bulk_eval_3_instrs (fp_of fp.now fpv) (instrs_of ins0) (instrs_of ins1) (instrs_of ins2)
+    }
+{
+    iappend_rt(
+        ins0,
+        Instrs::cons(
+            Instr::LocalSet(fp.tmp0),
+            iappend_rt(
+                ins1,
+                Instrs::cons(
+                    Instr::LocalSet(fp.tmp1),
+                    iappend_rt(ins2, one_instr(Instr::LocalSet(fp.tmp2))),
+                ),
+            ),
+        ),
+    )
+}
+
+fn bulk_copy_tail_rt(fp: &FramePlanRt) -> Instrs
+    ensures { (fpv : FramePlanValid fp.now) → instrs_of result ≡ bulk_copy_tail (fp_of fp.now fpv) }
+{
+    let inner = Instrs::cons(
+        Instr::LocalGet(fp.tmp0),
+        Instrs::cons(
+            Instr::LocalGet(fp.tmp1),
+            Instrs::cons(Instr::LocalGet(fp.tmp2), one_instr(Instr::MemoryCopy)),
+        ),
+    );
+    Instrs::cons(
+        Instr::LocalGet(fp.tmp2),
+        one_instr(Instr::If(BlockType::Empty, inner, Instrs::empty())),
+    )
+}
+
+fn bulk_fill_tail_rt(fp: &FramePlanRt) -> Instrs
+    ensures { (fpv : FramePlanValid fp.now) → instrs_of result ≡ bulk_fill_tail (fp_of fp.now fpv) }
+{
+    let inner = Instrs::cons(
+        Instr::LocalGet(fp.tmp0),
+        Instrs::cons(
+            Instr::LocalGet(fp.tmp1),
+            Instrs::cons(Instr::LocalGet(fp.tmp2), one_instr(Instr::MemoryFill)),
+        ),
+    );
+    Instrs::cons(
+        Instr::LocalGet(fp.tmp2),
+        one_instr(Instr::If(BlockType::Empty, inner, Instrs::empty())),
+    )
+}
+
+fn bulk_compare_loop_body_rt(fp: &FramePlanRt) -> Instrs
+    ensures {
+        (fpv : FramePlanValid fp.now)
+        → instrs_of result ≡ bulk_compare_loop_body (fp_of fp.now fpv)
+    }
+{
+    let zero_exit = Instrs::cons(Instr::I32Const(0), one_instr(Instr::Br(2)));
+    let diff_exit = Instrs::cons(
+        Instr::I32Const(0xffff_ffff),
+        Instrs::cons(
+            Instr::I32Const(1),
+            Instrs::cons(
+                Instr::LocalGet(fp.tmp0),
+                Instrs::cons(
+                    Instr::I32Load8U(0, 0),
+                    Instrs::cons(
+                        Instr::LocalGet(fp.tmp1),
+                        Instrs::cons(
+                            Instr::I32Load8U(0, 0),
+                            Instrs::cons(
+                                Instr::I32LtU,
+                                Instrs::cons(Instr::Select, one_instr(Instr::Br(2))),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    );
+    let step_tail = Instrs::cons(
+        Instr::LocalGet(fp.tmp0),
+        Instrs::cons(
+            Instr::I32Const(1),
+            Instrs::cons(
+                Instr::I32Add,
+                Instrs::cons(
+                    Instr::LocalSet(fp.tmp0),
+                    Instrs::cons(
+                        Instr::LocalGet(fp.tmp1),
+                        Instrs::cons(
+                            Instr::I32Const(1),
+                            Instrs::cons(
+                                Instr::I32Add,
+                                Instrs::cons(
+                                    Instr::LocalSet(fp.tmp1),
+                                    Instrs::cons(
+                                        Instr::LocalGet(fp.tmp2),
+                                        Instrs::cons(
+                                            Instr::I32Const(1),
+                                            Instrs::cons(
+                                                Instr::I32Sub,
+                                                Instrs::cons(
+                                                    Instr::LocalSet(fp.tmp2),
+                                                    one_instr(Instr::Br(0)),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    );
+    Instrs::cons(
+        Instr::LocalGet(fp.tmp2),
+        Instrs::cons(
+            Instr::I32Eqz,
+            Instrs::cons(
+                Instr::If(BlockType::Empty, zero_exit, Instrs::empty()),
+                Instrs::cons(
+                    Instr::LocalGet(fp.tmp0),
+                    Instrs::cons(
+                        Instr::I32Load8U(0, 0),
+                        Instrs::cons(
+                            Instr::LocalGet(fp.tmp1),
+                            Instrs::cons(
+                                Instr::I32Load8U(0, 0),
+                                Instrs::cons(
+                                    Instr::I32Ne,
+                                    Instrs::cons(
+                                        Instr::If(BlockType::Empty, diff_exit, Instrs::empty()),
+                                        step_tail,
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+}
+
+fn bulk_compare_tail_rt(fp: &FramePlanRt, dst_wloc: u32) -> Instrs
+    ensures {
+        (fpv : FramePlanValid fp.now)
+        → instrs_of result ≡ bulk_compare_tail (fp_of fp.now fpv) dst_wloc
+    }
+{
+    let inner = Instrs::cons(
+        Instr::Loop(BlockType::Empty, bulk_compare_loop_body_rt(fp)),
+        one_instr(Instr::Unreachable),
+    );
+    Instrs::cons(
+        Instr::Block(BlockType::Val(ValType::I32), inner),
+        one_instr(Instr::LocalSet(dst_wloc)),
+    )
+}
+
+fn check_empty_dst<'a>(
+    types: &mut Types<'a>,
+    dst_ty: Concrete,
+    dst_home: Home,
+) -> Result<(), LinearError>
+    ensures {
+        IfOk result λ _.
+            (dst_home ≡ lh_empty)
+            × Learns types.old types.new λ m.
+                m.program.target ≡ wasm32
+                → (ml : MirLayout)
+                  × (layout_of m.program (value_of m dst_ty) ≡ some ml)
+                  × (ml.size ≡ 0)
+                  × ((sp : ℕ) → sp % 32 ≡ 0 → sp % ml.align ≡ 0)
+    }
+{
+    if !matches!(dst_home, Home::Empty) || !types.owns(dst_ty) {
+        return Err(LinearError::UnsupportedBody);
+    }
+    let Ok(lay) = types.layout(dst_ty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    if lay.size() != 0 || !align_ok_32(lay.align()) {
+        return Err(LinearError::UnsupportedBody);
+    }
+    Ok(())
+}
+
+/// Lowers `Statement::Bulk(dst, op, args)` into proved Wasm32 instructions.
+pub fn lower_bulk<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    dst: Local,
+    op: BulkOp,
+    mut args: mir::List<'_, Operand>,
+) -> Result<Instrs, LinearError>
+    requires { OwnsAll types.old env.now }
+    ensures {
+        IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (me : MirEnv) (fpv : FramePlanValid fp.now)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → LowersBulk (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    dst (bulk_op_of op) (map operand_of args) (instrs_of ins)
+    }
+{
+    let Some(op0) = args.next() else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Some(op1) = args.next() else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Some(op2) = args.next() else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    if args.next().is_some() {
+        return Err(LinearError::UnsupportedBody);
+    }
+    let Some(&dst_ty) = local_tys.get(dst as usize) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Some(&dst_home) = fp.homes.get(dst as usize) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let (_, ins0) = lower_scalar_op(types, env, fp, local_tys, op0)?;
+    let (_, ins1) = lower_scalar_op(types, env, fp, local_tys, op1)?;
+    let (_, ins2) = lower_scalar_op(types, env, fp, local_tys, op2)?;
+    let eval3 = bulk_eval_3_rt(fp, ins0, ins1, ins2);
+    match op {
+        BulkOp::CopyBytes => {
+            check_empty_dst(types, dst_ty, dst_home)?;
+            Ok(iappend_rt(eval3, bulk_copy_tail_rt(fp)))
+        }
+        BulkOp::CopyNonoverlapping => {
+            check_empty_dst(types, dst_ty, dst_home)?;
+            Ok(iappend_rt(eval3, bulk_copy_tail_rt(fp)))
+        }
+        BulkOp::FillBytes => {
+            check_empty_dst(types, dst_ty, dst_home)?;
+            Ok(iappend_rt(eval3, bulk_fill_tail_rt(fp)))
+        }
+        BulkOp::CompareBytes => {
+            let Home::Reg(dst_wloc) = dst_home else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if !types.owns(dst_ty) || !matches!(types.view(dst_ty), View::Scalar(Ty::Int(IntTy::I8))) {
+                return Err(LinearError::UnsupportedBody);
+            }
+            Ok(iappend_rt(eval3, bulk_compare_tail_rt(fp, dst_wloc)))
+        }
+    }
+}

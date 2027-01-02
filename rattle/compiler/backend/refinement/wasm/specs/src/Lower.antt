@@ -18,6 +18,8 @@ pub mod LinearEval
 pub mod LinearRvalueStep
 pub mod LinearAssignStore
 pub mod LinearCall
+pub mod LinearBulk
+pub mod LinearIndirect
 pub mod LinearControl
 pub mod LinearBody
 pub mod LinearModule

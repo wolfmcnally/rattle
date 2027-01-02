@@ -171,7 +171,7 @@ fn describe_lower_error(error: LowerError) -> &'static str {
             "local type is outside the proved wasm32 linear-memory subset (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
         }
         LowerError::UnsupportedCall => {
-            "call form is outside the proved wasm32 direct/method-call subset (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
+            "call form is outside the proved wasm32 call subset (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
         }
         LowerError::UnsupportedBody => {
             "body contains an unsupported statement or rvalue outside the proved wasm32 linear-memory subset (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
@@ -197,6 +197,7 @@ fn describe_encode_error(error: EncodeError) -> &'static str {
         EncodeError::InvalidMemLimits => "wasm encoding failed: invalid memory limits",
         EncodeError::InvalidExport => "wasm encoding failed: invalid export",
         EncodeError::InvalidDataBounds => "wasm encoding failed: invalid data bounds",
+        EncodeError::InvalidCallIndirect => "wasm encoding failed: invalid call_indirect target or type",
         EncodeError::MissingMainExport => "wasm encoding failed: missing main export",
         EncodeError::InvalidCommand => "wasm encoding failed: invalid command",
         EncodeError::TooManyLocals => "wasm encoding failed: function local count exceeds 2^32 - 1",

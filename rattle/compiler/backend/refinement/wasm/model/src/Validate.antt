@@ -7,11 +7,12 @@ from RattleWasmModel.Binary use Bytes, EncodesAs
 from RattleWasmModel.Syntax use
     BlockType, DataSeg, ExportDesc, FuncBody, ImportDesc, Instr, Instrs, MemLimits, ValType,
     WasmModule, bt_empty, bt_val, exp_func, exp_mem, icons, imp_func, inil, vt_i32, w_block, w_br,
-    w_br_if, w_call, w_drop, w_i32_add, w_i32_and, w_i32_const, w_i32_div_s, w_i32_div_u, w_i32_eq,
+    w_br_if, w_call, w_call_indirect, w_drop, w_i32_add, w_i32_and, w_i32_const, w_i32_div_s, w_i32_div_u, w_i32_eq,
     w_i32_eqz, w_i32_ge_s, w_i32_ge_u, w_i32_gt_s, w_i32_gt_u, w_i32_le_s, w_i32_le_u, w_i32_load,
     w_i32_load8_u, w_i32_lt_s, w_i32_lt_u, w_i32_mul, w_i32_ne, w_i32_or, w_i32_rem_s, w_i32_rem_u,
     w_i32_shl, w_i32_shr_s, w_i32_shr_u, w_i32_store, w_i32_store8, w_i32_sub, w_i32_xor, w_if,
-    w_local_get, w_local_set, w_local_tee, w_loop, w_nop, w_return, w_select, w_unreachable
+    w_local_get, w_local_set, w_local_tee, w_loop, w_memory_copy, w_memory_fill, w_nop, w_return,
+    w_select, w_unreachable
 from native.List use get_elem?, length
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -67,6 +68,7 @@ abbrev mutual
   InstrLocalI32Safe _ (w_br_if _) = Unit
   InstrLocalI32Safe _ w_return = Unit
   InstrLocalI32Safe _ (w_call _) = Unit
+  InstrLocalI32Safe _ (w_call_indirect _) = Unit
   InstrLocalI32Safe _ w_drop = Unit
   InstrLocalI32Safe _ w_select = Unit
   InstrLocalI32Safe bound (w_local_get idx) = idx < bound
@@ -76,6 +78,8 @@ abbrev mutual
   InstrLocalI32Safe _ (w_i32_load8_u _ _) = Unit
   InstrLocalI32Safe _ (w_i32_store _ _) = Unit
   InstrLocalI32Safe _ (w_i32_store8 _ _) = Unit
+  InstrLocalI32Safe _ w_memory_copy = Unit
+  InstrLocalI32Safe _ w_memory_fill = Unit
   InstrLocalI32Safe _ (w_i32_const _) = Unit
   InstrLocalI32Safe _ w_i32_eqz = Unit
   InstrLocalI32Safe _ w_i32_eq = Unit
@@ -111,6 +115,33 @@ AllImportTypesValid n_types (imp ∷ rest) =
 abbrev pub AllFuncTypesValid : ℕ → List ℕ → Type 0
 AllFuncTypesValid _ [] = Unit
 AllFuncTypesValid n_types (tidx ∷ rest) = (tidx < n_types) × AllFuncTypesValid n_types rest
+
+-- Structural validation of `call_indirect` immediates: every `w_call_indirect tidx`
+-- references a declared function type (`tidx < n_types`) and a non-empty funcref table.
+abbrev mutual
+  pub InstrsCallIndirectValid : ℕ → ℕ → Instrs → Type 0
+  InstrsCallIndirectValid _ _ inil = Unit
+  InstrsCallIndirectValid n_types table_len (icons ins rest) =
+      InstrCallIndirectValid n_types table_len ins
+      × InstrsCallIndirectValid n_types table_len rest
+
+  pub InstrCallIndirectValid : ℕ → ℕ → Instr → Type 0
+  InstrCallIndirectValid n_types table_len (w_block _ body) =
+      InstrsCallIndirectValid n_types table_len body
+  InstrCallIndirectValid n_types table_len (w_loop _ body) =
+      InstrsCallIndirectValid n_types table_len body
+  InstrCallIndirectValid n_types table_len (w_if _ thn els) =
+      InstrsCallIndirectValid n_types table_len thn
+      × InstrsCallIndirectValid n_types table_len els
+  InstrCallIndirectValid n_types table_len (w_call_indirect tidx) =
+      (tidx < n_types) × (0 < table_len)
+  InstrCallIndirectValid _ _ _ = Unit
+
+abbrev pub AllCallIndirectValid : ℕ → ℕ → List FuncBody → Type 0
+AllCallIndirectValid _ _ [] = Unit
+AllCallIndirectValid n_types table_len (fb ∷ rest) =
+    InstrsCallIndirectValid n_types table_len fb.body
+    × AllCallIndirectValid n_types table_len rest
 
 abbrev pub ValidMemLimits : Option MemLimits → Type 0
 ValidMemLimits none = Unit
@@ -152,6 +183,7 @@ pub record ValidModule (m : WasmModule) : Type 0 where
   pub imports_valid : AllImportTypesValid (length m.types) m.imports
   pub funcs_valid : AllFuncTypesValid (length m.types) m.funcs
   pub table_valid : AllFuncTypesValid (length m.imports + length m.funcs) m.table
+  pub call_indirect_valid : AllCallIndirectValid (length m.types) (length m.table) m.codes
   pub command_valid : ValidCommand m.command m.memory (length m.funcs)
   pub memory_valid : ValidMemLimits m.memory
   pub exports_valid :

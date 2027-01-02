@@ -6,38 +6,41 @@ mod Body {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
 from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, Owns, OwnsAll
-from Rattle.wasm_binary.specs use instrs_of
+from Rattle.wasm_binary.specs use functype_of, instrs_of
 from Rattle.wasm_linear_body.crate.needs {𝓁} use
     body-is_switch_int-returns-goal,
     body-lower_arms-lower_arms-ins_r-requires-goal,
     body-lower_arms-returns-else-next-goal,
     body-lower_arms-returns-goal,
-    body-lower_body-lower_body-ins_r-requires-goal,
-    body-lower_body-returns-else-next-goal,
+    body-lower_body-loop-body-init-goal,
+    body-lower_body-loop-body-preserved-goal,
+    body-lower_body-lower_stmt-ins_f-requires-goal,
     body-lower_body-returns-goal,
     body-lower_stmt-lower_body-ins_body-requires-goal,
     body-lower_stmt-lower_body-ins_e-requires-goal,
     body-lower_stmt-returns-goal
 from Rattle.wasm_linear_body.crate.proofs.Helpers {𝓁} use
-    default_tactic, extent_align_eq, extent_size_eq, get_or_some
+    default_tactic, extent_align_eq, extent_size_eq, get_elem?_map_pres, get_or_some, iappend_s_eq
 from Rattle.wasm_linear_body.specs use sigs_meta_weaken
 from Rattle.wasm_linear_types.specs use
     aligned_sp_32, aligned_sum_32, all_below_cons, all_below_disjoint, learns_owns_all,
     learns_refl, learns_trans, learns_weaken
-from RattleLanguage.Syntax use Ty as MirTy, i32, u16, u32, u8
-from RattleLanguage.Types use scalar
+from RattleLanguage.Syntax use Ty as MirTy, i32, i8, u16, u32, u8
+from RattleLanguage.Types use Concrete as MirConcrete, scalar
 from RattleLanguage.Wasm32 use wasm32
-from RattleWasmModel.Syntax use icons, inil
+from RattleWasmModel.Syntax use Instrs, icons, inil, w_i32_and, w_i32_const
 from RattleWasmRefinement.Lower.LinearControl use
-    IsSwitchInt, isi_i32, isi_isize, isi_u16, isi_u32, isi_u8, isi_usize, la_arm, la_otherwise,
-    lb_seq, lb_skip, ls_abort_overflow, ls_abort_panic, ls_assign, ls_block, ls_call, ls_cond,
-    ls_exit, ls_label, ls_loop, ls_return_by_addr, ls_return_empty_local, ls_return_empty_unit,
-    ls_return_i32, ls_store, ls_switch, ls_unreachable, ls_with_storage
+    IsSwitchInt, isi_i32, isi_i8, isi_isize, isi_u16, isi_u32, isi_u8, isi_usize, la_arm,
+    la_otherwise, lb_seq, lb_skip, ls_abort_overflow, ls_abort_panic, ls_assign, ls_block, ls_bulk,
+    ls_call, ls_cond, ls_exit, ls_indirect_call, ls_label, ls_loop, ls_return_by_addr,
+    ls_return_empty_local, ls_return_empty_unit, ls_return_i32, ls_store, ls_switch,
+    ls_unreachable, ls_with_storage, switch_norm_instrs
 from RattleWasmRefinement.Lower.LinearStep use lh_empty, lh_reg, lh_slot
+from RattleWasmRefinement.Lower.Types use iappend, iappend_assoc, iappend_nil
 from native.List use get_elem?, get_or, length, length-map
-from std.Bool use true
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], map, ◌∷◌
-from std.Logic use inl, inr
+from std.Logic use inl, inr, ◌≢◌
 from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -53,6 +56,22 @@ get_elem?_lt_b [] zero _ bad = absurd (cc only bad)
 get_elem?_lt_b [] (suc _) _ bad = absurd (cc only bad)
 get_elem?_lt_b (_ ∷ _) zero _ _ = omega
 get_elem?_lt_b (_ ∷ xs) (suc i) x h = omega (get_elem?_lt_b xs i x h)
+
+switch_norm_eq : (t : MirConcrete) (b : Bool)
+    → IsSwitchInt t
+    → (b ≡ true → t ≡ scalar (MirTy.int i8))
+    → (b ≡ false → t ≢ scalar (MirTy.int i8))
+    → cond b (icons (w_i32_const 255) (icons w_i32_and inil)) inil ≡ switch_norm_instrs t
+switch_norm_eq _ b isi ht hf =
+    elim isi as (λ t _. (b ≡ true → t ≡ scalar (MirTy.int i8)) → (b ≡ false → t ≢ scalar (MirTy.int i8)) → cond b (icons (w_i32_const 255) (icons w_i32_and inil)) inil ≡ switch_norm_instrs t) [
+      isi_u8 ↦ λ t8 _. elim b as (λ x. (x ≡ true → scalar (MirTy.int u8) ≡ scalar (MirTy.int i8)) → cond x (icons (w_i32_const 255) (icons w_i32_and inil)) inil ≡ inil) [ true ↦ λ h. absurd (cc only (h refl)) | false ↦ λ _. refl ] t8
+    | isi_i8 ↦ λ _ f8. elim b as (λ x. (x ≡ false → scalar (MirTy.int i8) ≢ scalar (MirTy.int i8)) → cond x (icons (w_i32_const 255) (icons w_i32_and inil)) inil ≡ icons (w_i32_const 255) (icons w_i32_and inil)) [ true ↦ λ _. refl | false ↦ λ h. absurd (h refl refl) ] f8
+    | isi_u16 ↦ λ t8 _. elim b as (λ x. (x ≡ true → scalar (MirTy.int u16) ≡ scalar (MirTy.int i8)) → cond x (icons (w_i32_const 255) (icons w_i32_and inil)) inil ≡ inil) [ true ↦ λ h. absurd (cc only (h refl)) | false ↦ λ _. refl ] t8
+    | isi_u32 ↦ λ t8 _. elim b as (λ x. (x ≡ true → scalar (MirTy.int u32) ≡ scalar (MirTy.int i8)) → cond x (icons (w_i32_const 255) (icons w_i32_and inil)) inil ≡ inil) [ true ↦ λ h. absurd (cc only (h refl)) | false ↦ λ _. refl ] t8
+    | isi_i32 ↦ λ t8 _. elim b as (λ x. (x ≡ true → scalar (MirTy.int i32) ≡ scalar (MirTy.int i8)) → cond x (icons (w_i32_const 255) (icons w_i32_and inil)) inil ≡ inil) [ true ↦ λ h. absurd (cc only (h refl)) | false ↦ λ _. refl ] t8
+    | isi_usize ↦ λ t8 _. elim b as (λ x. (x ≡ true → scalar MirTy.usize ≡ scalar (MirTy.int i8)) → cond x (icons (w_i32_const 255) (icons w_i32_and inil)) inil ≡ inil) [ true ↦ λ h. absurd (cc only (h refl)) | false ↦ λ _. refl ] t8
+    | isi_isize ↦ λ t8 _. elim b as (λ x. (x ≡ true → scalar MirTy.isize ≡ scalar (MirTy.int i8)) → cond x (icons (w_i32_const 255) (icons w_i32_and inil)) inil ≡ inil) [ true ↦ λ h. absurd (cc only (h refl)) | false ↦ λ _. refl ] t8
+    ] ht hf
 
 pub body-is_switch_int-returns : body-is_switch_int-returns-goal
 body-is_switch_int-returns known is_true =
@@ -70,9 +89,10 @@ body-is_switch_int-returns known is_true =
                 rw si.matches!in-Int.is at eq_s in
               elim si.matches!after-match-view-in-Int.branch [
                 inl c ↦ subst IsSwitchInt (sym (rw c.matches!in-U8.is at eq_i)) isi_u8
-              | inr (inl c) ↦ subst IsSwitchInt (sym (rw c.matches!in-U16.is at eq_i)) isi_u16
-              | inr (inr (inl c)) ↦ subst IsSwitchInt (sym (rw c.matches!in-U32.is at eq_i)) isi_u32
-              | inr (inr (inr c)) ↦ subst IsSwitchInt (sym (rw c.matches!in-I32.is at eq_i)) isi_i32
+              | inr (inl c) ↦ subst IsSwitchInt (sym (rw c.matches!in-I8.is at eq_i)) isi_i8
+              | inr (inr (inl c)) ↦ subst IsSwitchInt (sym (rw c.matches!in-U16.is at eq_i)) isi_u16
+              | inr (inr (inr (inl c))) ↦ subst IsSwitchInt (sym (rw c.matches!in-U32.is at eq_i)) isi_u32
+              | inr (inr (inr (inr c))) ↦ subst IsSwitchInt (sym (rw c.matches!in-I32.is at eq_i)) isi_i32
               ]
           | inr (inl su) ↦ subst IsSwitchInt (sym (rw su.matches!in-Usize.is at eq_s)) isi_usize
           | inr (inr si) ↦ subst IsSwitchInt (sym (rw si.matches!in-Isize.is at eq_s)) isi_isize
@@ -82,46 +102,55 @@ body-is_switch_int-returns known is_true =
 pub body-lower_arms-returns-else-next : body-lower_arms-returns-else-next-goal
 body-lower_arms-returns-else-next known =
     let arms_nil : known.args.arms ≡ [] = grind default_tactic in
-    let h = known.lower_body.ensures.value in
-    elim known.lower_body.result
-      as (λ r. known.lower_body.result ≡ r
-          → RattleLemmas.Results.IfOk r (λ ins. Learns known.args.types.old known.args.types.new (λ m.
-              (m_wasm : RattleWasmModel.Syntax.WasmModule) (table : RattleWasmRefinement.Abi.LinearCalleeTable)
-              (plans : List RattleWasmRefinement.Lower.LinearStatics.StaticPlan) (me : RattleLanguage.Types.Environment)
-              (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now) (z3 : List RattleLanguage.Bytes.Range)
-              → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-              → Rattle.wasm_linear_types.specs.TableAgrees m (Rattle.wasm_linear_body.specs.sig_models known.args.sigs.now) m_wasm table
-              → ((sid : ℕ) (pos addr : ℕ) → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.static_addrs.now sid ≡ some (pos, addr) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid ≡ addr)
-              → ((sid : ℕ) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid < RattleWasmModel.Semantics.W32)
-              → Rattle.wasm_linear_types.specs.AllBelow known.args.z3_cursor z3
-              → RattleWasmRefinement.Lower.LinearControl.LowersBody m_wasm table known.args.ov (value_of m known.args.res_ty)
-                  (record { declarations = m.program; environment = me })
-                  (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                  (RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans) z3 (length known.args.shift.now) known.args.shift.now
-                  (Rattle.mir.specs.Bodies.body_of known.args.otherwise) (instrs_of ins)))
-          → RattleLemmas.Results.IfOk r (λ ins. Learns known.args.types.old known.args.types.new (λ m.
-              (m_wasm : RattleWasmModel.Syntax.WasmModule) (table : RattleWasmRefinement.Abi.LinearCalleeTable)
-              (plans : List RattleWasmRefinement.Lower.LinearStatics.StaticPlan) (me : RattleLanguage.Types.Environment)
-              (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now) (z3 : List RattleLanguage.Bytes.Range)
-              → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-              → Rattle.wasm_linear_types.specs.TableAgrees m (Rattle.wasm_linear_body.specs.sig_models known.args.sigs.now) m_wasm table
-              → ((sid : ℕ) (pos addr : ℕ) → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.static_addrs.now sid ≡ some (pos, addr) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid ≡ addr)
-              → ((sid : ℕ) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid < RattleWasmModel.Semantics.W32)
-              → Rattle.wasm_linear_types.specs.AllBelow known.args.z3_cursor z3
-              → RattleWasmRefinement.Lower.LinearControl.LowersArms m_wasm table known.args.ov (value_of m known.args.res_ty)
-                  (record { declarations = m.program; environment = me })
-                  (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                  (RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans) z3 (length known.args.shift.now) known.args.shift.now
-                  (Rattle.mir.specs.Bodies.arms_with Rattle.mir.specs.Bodies.body_of known.args.arms known.args.otherwise) (instrs_of ins)))) [
-      RattleGenerated.Prelude.Err _ ↦ λ _ _. tt
-    | RattleGenerated.Prelude.Ok _ ↦ λ _ lb.
-        learns_weaken (λ m _ hb mw tb pl me fpv z3 tgt ag ta sa s32 ab.
-          rw arms_nil (la_otherwise _ _ (hb mw tb pl me fpv z3 tgt ag ta sa s32 ab))) lb
-    ] refl h
+    let (le_mt, pres_mt, ok_lb) = known.lower_body.ensures.value in
+    (le_mt, pres_mt,
+     elim known.lower_body.result
+       as (λ r. known.lower_body.result ≡ r
+           → RattleLemmas.Results.IfOk r (λ ins. Learns known.args.types.old known.args.types.new (λ m.
+               (m_wasm : RattleWasmModel.Syntax.WasmModule) (table : RattleWasmRefinement.Abi.LinearCalleeTable)
+               (plans : List RattleWasmRefinement.Lower.LinearStatics.StaticPlan) (me : RattleLanguage.Types.Environment)
+               (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now) (z3 : List RattleLanguage.Bytes.Range)
+               → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+               → Rattle.wasm_linear_types.specs.TableAgrees m (Rattle.wasm_linear_body.specs.sig_models known.args.sigs.now) m_wasm table
+               → Rattle.wasm_linear_types.specs.FnSlotAgrees m known.args.spec_keys.now table
+               → Rattle.wasm_linear_types.specs.VTableAgrees m known.args.vtables.now table
+               → (known.args.has_table ≡ true → 0 < length m_wasm.table)
+               → ((k : ℕ) (ft : RattleWasmModel.Syntax.FuncType) → get_elem? (map functype_of known.args.mod_types.new) k ≡ some ft → get_elem? m_wasm.types k ≡ some ft)
+               → ((sid : ℕ) (pos addr : ℕ) → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.static_addrs.now sid ≡ some (pos, addr) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid ≡ addr)
+               → ((sid : ℕ) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid < RattleWasmModel.Semantics.W32)
+               → Rattle.wasm_linear_types.specs.AllBelow known.args.z3_cursor z3
+               → RattleWasmRefinement.Lower.LinearControl.LowersBody m_wasm table known.args.ov (value_of m known.args.res_ty)
+                   (record { declarations = m.program; environment = me })
+                   (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                   (RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans) z3 (length known.args.shift.now) known.args.shift.now
+                   (Rattle.mir.specs.Bodies.body_of known.args.otherwise) (instrs_of ins)))
+           → RattleLemmas.Results.IfOk r (λ ins. Learns known.args.types.old known.args.types.new (λ m.
+               (m_wasm : RattleWasmModel.Syntax.WasmModule) (table : RattleWasmRefinement.Abi.LinearCalleeTable)
+               (plans : List RattleWasmRefinement.Lower.LinearStatics.StaticPlan) (me : RattleLanguage.Types.Environment)
+               (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now) (z3 : List RattleLanguage.Bytes.Range)
+               → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+               → Rattle.wasm_linear_types.specs.TableAgrees m (Rattle.wasm_linear_body.specs.sig_models known.args.sigs.now) m_wasm table
+               → Rattle.wasm_linear_types.specs.FnSlotAgrees m known.args.spec_keys.now table
+               → Rattle.wasm_linear_types.specs.VTableAgrees m known.args.vtables.now table
+               → (known.args.has_table ≡ true → 0 < length m_wasm.table)
+               → ((k : ℕ) (ft : RattleWasmModel.Syntax.FuncType) → get_elem? (map functype_of known.args.mod_types.new) k ≡ some ft → get_elem? m_wasm.types k ≡ some ft)
+               → ((sid : ℕ) (pos addr : ℕ) → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.static_addrs.now sid ≡ some (pos, addr) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid ≡ addr)
+               → ((sid : ℕ) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid < RattleWasmModel.Semantics.W32)
+               → Rattle.wasm_linear_types.specs.AllBelow known.args.z3_cursor z3
+               → RattleWasmRefinement.Lower.LinearControl.LowersArms m_wasm table known.args.ov (value_of m known.args.res_ty)
+                   (record { declarations = m.program; environment = me })
+                   (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                   (RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans) z3 (length known.args.shift.now) known.args.shift.now
+                   (Rattle.mir.specs.Bodies.arms_with Rattle.mir.specs.Bodies.body_of known.args.arms known.args.otherwise) (instrs_of ins)))) [
+       RattleGenerated.Prelude.Err _ ↦ λ _ _. tt
+     | RattleGenerated.Prelude.Ok _ ↦ λ _ lb.
+         learns_weaken (λ m _ hb mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab.
+           rw arms_nil (la_otherwise _ _ (hb mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab))) lb
+     ] refl ok_lb)
 
 pub body-lower_arms-lower_arms-ins_r-requires : body-lower_arms-lower_arms-ins_r-requires-goal
 body-lower_arms-lower_arms-ins_r-requires known =
-    let lb = rw known.in_ok-ins_b.is at known.lower_body-ins_b.ensures.value in
+    let lb = rw known.in_ok-ins_b.is at known.lower_body-ins_b.ensures.value.2 in
     (learns_owns_all lb known.requires.0,
      lb.owns _ known.requires.1,
      sigs_meta_weaken lb known.requires.2,
@@ -132,53 +161,84 @@ pub body-lower_arms-returns : body-lower_arms-returns-goal
 body-lower_arms-returns known =
     let arms_cons : known.args.arms ≡ known.in-Some.field-0 ∷ known.borrow-next.new = grind default_tactic in
     let sh_eq : known.in_ok-inner_shift.field-0 ≡ map suc known.args.shift.now = grind default_tactic in
-    let len_sh : length known.in_ok-inner_shift.field-0 ≡ length known.args.shift.now =
-      ap length sh_eq ∙ length-map known.args.shift.now suc in
     let (mk_ins, mk_all) : (instrs_of known.in_ok-mk.field-0 ≡ RattleWasmRefinement.Lower.LinearControl.match_keys_instrs known.args.fp.now.tmp0 known.in-Some.field-0.keys)
         × (RattleLanguage.Options.all (λ k. native.Bool.ltb k RattleWasmModel.Semantics.W32) known.in-Some.field-0.keys ≡ true) =
       grind default_tactic in
-    let lb = rw known.in_ok-ins_b.is at known.lower_body-ins_b.ensures.value in
-    let lr = rw known.in_ok-ins_r.is at known.lower_arms-ins_r.ensures.value in
+    let (le1, pres1, ok1) = known.lower_body-ins_b.ensures.value in
+    let (le2, pres2, ok2) = known.lower_arms-ins_r.ensures.value in
+    let lb = rw known.in_ok-ins_b.is at ok1 in
+    let lr = rw known.in_ok-ins_r.is at ok2 in
     let ins_eq : instrs_of known.iappend_rt.result
-        ≡ RattleWasmRefinement.Lower.Types.iappend
+        ≡ iappend
             (RattleWasmRefinement.Lower.LinearControl.match_keys_instrs known.args.fp.now.tmp0 known.in-Some.field-0.keys)
             (icons (RattleWasmModel.Syntax.w_if RattleWasmModel.Syntax.bt_empty (instrs_of known.in_ok-ins_b.field-0) (instrs_of known.in_ok-ins_r.field-0)) inil) =
       grind default_tactic in
-    learns_weaken (λ m _ (hb, hr) mw tb pl me fpv z3 tgt ag ta sa s32 ab.
-      let pb = hb mw tb pl me fpv z3 tgt ag ta sa s32 ab in
-      let pr = hr mw tb pl me fpv z3 tgt ag ta sa s32 ab in
-      let pb' = rw (known.as_slice.ensures.value, sh_eq, length-map known.args.shift.now suc) at pb in
-      let pr' = rw (known.as_slice-2.ensures.value, sh_eq, length-map known.args.shift.now suc) at pr in
-      rw (arms_cons, ins_eq) (la_arm _ _ _ _ _ mk_all pb' pr'))
-      (learns_trans lb lr)
+    (omega (le1, le2),
+     λ k lt. pres2 k (omega (lt, le1)) ∙ pres1 k lt,
+     learns_weaken (λ m _ (hb, hr) mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab.
+       let tyk_mid = λ (k : ℕ) (ft : RattleWasmModel.Syntax.FuncType) (h : get_elem? (map functype_of _) k ≡ some ft). tyk k ft (get_elem?_map_pres functype_of _ _ pres2 k ft h) in
+       let pb = hb mw tb pl me fpv z3 tgt ag ta fna vta htn tyk_mid sa s32 ab in
+       let pr = hr mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab in
+       let pb' = rw (known.as_slice.ensures.value, sh_eq, length-map known.args.shift.now suc) at pb in
+       let pr' = rw (known.as_slice-2.ensures.value, sh_eq, length-map known.args.shift.now suc) at pr in
+       rw (arms_cons, ins_eq) (la_arm _ _ _ _ _ mk_all pb' pr'))
+       (learns_trans lb lr))
 
-pub body-lower_body-returns-else-next : body-lower_body-returns-else-next-goal
-body-lower_body-returns-else-next known =
-    let b_nil : Rattle.mir.specs.Bodies.body_of known.args.body ≡ RattleLanguage.Syntax.skip = grind default_tactic in
-    let eq_t : known.args.types.old ≡ known.args.types.new = grind default_tactic in
-    rw (sym eq_t)
-      (learns_weaken (λ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _. rw b_nil lb_skip) learns_refl)
+pub body-lower_body-loop-body-init : body-lower_body-loop-body-init-goal
+body-lower_body-loop-body-init known =
+    (omega,
+     λ _ _. refl,
+     learns_weaken (λ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h.
+       rw known.empty-out.ensures.value h) learns_refl)
 
-pub body-lower_body-lower_body-ins_r-requires : body-lower_body-lower_body-ins_r-requires-goal
-body-lower_body-lower_body-ins_r-requires known =
-    let lf = rw known.in_ok-ins_f.is at known.lower_stmt-ins_f.ensures.value in
-    (learns_owns_all lf known.requires.0,
-     lf.owns _ known.requires.1,
-     sigs_meta_weaken lf known.requires.2,
+pub body-lower_body-lower_stmt-ins_f-requires : body-lower_body-lower_stmt-ins_f-requires-goal
+body-lower_body-lower_stmt-ins_f-requires known =
+    let lr = known.loop-body.invariant.2 in
+    (learns_owns_all lr known.requires.0,
+     lr.owns _ known.requires.1,
+     sigs_meta_weaken lr known.requires.2,
      known.requires.3,
-     λ m hm. known.requires.4 m (lf.at m hm).0)
+     λ m hm. known.requires.4 m (lr.at m hm).0)
+
+pub body-lower_body-loop-body-preserved : body-lower_body-loop-body-preserved-goal
+body-lower_body-loop-body-preserved known =
+    let (le1, pres1, lr1) = known.loop-body.invariant in
+    let (le2, pres2, ok2) = known.lower_stmt-ins_f.ensures.value in
+    let lf = rw known.in_ok-ins_f.is at ok2 in
+    let b_seq : Rattle.mir.specs.Bodies.body_of known.loop-body.body
+        ≡ RattleLanguage.Syntax.◌⨾◌ (Rattle.mir.specs.Bodies.statement_of known.in-Some.field-0) (Rattle.mir.specs.Bodies.body_of known.borrow-next.new) =
+      grind default_tactic in
+    let out_eq : instrs_of known.borrow-append.new ≡ iappend (instrs_of known.loop-body.out) (instrs_of known.in_ok-ins_f.field-0) =
+      known.append.ensures.value ∙ iappend_s_eq (instrs_of known.loop-body.out) (instrs_of known.in_ok-ins_f.field-0) in
+    (omega (le1, le2),
+     λ k lt. pres2 k (omega (lt, le1)) ∙ pres1 k lt,
+     learns_weaken (λ m _ (h_prev, hf) mw tb pl me fpv z3 tail_ins tgt ag ta fna vta htn tyk sa s32 ab h_tail.
+       let tyk_mid = λ (k : ℕ) (ft : RattleWasmModel.Syntax.FuncType) (h : get_elem? (map functype_of _) k ≡ some ft). tyk k ft (get_elem?_map_pres functype_of _ _ pres2 k ft h) in
+       let pf = hf mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab in
+       let p_seq = subst (λ b. RattleWasmRefinement.Lower.LinearControl.LowersBody mw tb known.args.ov (value_of m known.args.res_ty)
+           (record { declarations = m.program; environment = me })
+           (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+           (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
+           b (iappend (instrs_of known.in_ok-ins_f.field-0) tail_ins)) (sym b_seq) (lb_seq _ _ _ _ pf h_tail) in
+       let p_all = h_prev mw tb pl me fpv z3 (iappend (instrs_of known.in_ok-ins_f.field-0) tail_ins) tgt ag ta fna vta htn tyk_mid sa s32 ab p_seq in
+       let assoc : iappend (instrs_of known.loop-body.out) (iappend (instrs_of known.in_ok-ins_f.field-0) tail_ins)
+           ≡ iappend (instrs_of known.borrow-append.new) tail_ins =
+         sym (iappend_assoc (instrs_of known.loop-body.out) (instrs_of known.in_ok-ins_f.field-0) tail_ins)
+         ∙ ap (λ x. iappend x tail_ins) (sym out_eq) in
+       rw assoc at p_all)
+       (learns_trans lr1 lf))
 
 pub body-lower_body-returns : body-lower_body-returns-goal
 body-lower_body-returns known =
-    let b_seq : Rattle.mir.specs.Bodies.body_of known.args.body
-        ≡ RattleLanguage.Syntax.◌⨾◌ (Rattle.mir.specs.Bodies.statement_of known.in-Some.field-0) (Rattle.mir.specs.Bodies.body_of known.borrow-next.new) =
-      grind default_tactic in
-    let lf = rw known.in_ok-ins_f.is at known.lower_stmt-ins_f.ensures.value in
-    let lr = rw known.in_ok-ins_r.is at known.lower_body-ins_r.ensures.value in
-    learns_weaken (λ m _ (hf, hr) mw tb pl me fpv z3 tgt ag ta sa s32 ab.
-      rw (b_seq, known.iappend_rt.ensures.value)
-        (lb_seq _ _ _ _ (hf mw tb pl me fpv z3 tgt ag ta sa s32 ab) (hr mw tb pl me fpv z3 tgt ag ta sa s32 ab)))
-      (learns_trans lf lr)
+    let (le, pres, lr) = known.loop-body.invariant in
+    let b_nil : Rattle.mir.specs.Bodies.body_of known.loop-body.body ≡ RattleLanguage.Syntax.skip = grind default_tactic in
+    let eq_t : known.args.types.new ≡ known.loop-body.types = grind default_tactic in
+    let eq_mt : known.args.mod_types.new ≡ known.loop-body.mod_types = grind default_tactic in
+    rw (eq_t, eq_mt)
+      (le, pres,
+       learns_weaken (λ m _ h_prev mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab.
+         let p0 = h_prev mw tb pl me fpv z3 inil tgt ag ta fna vta htn tyk sa s32 ab (rw b_nil lb_skip) in
+         rw (iappend_nil (instrs_of known.loop-body.out)) at p0) lr)
 
 pub body-lower_stmt-lower_body-ins_body-requires : body-lower_stmt-lower_body-ins_body-requires-goal
 body-lower_stmt-lower_body-ins_body-requires known =
@@ -193,7 +253,7 @@ body-lower_stmt-lower_body-ins_body-requires known =
 
 pub body-lower_stmt-lower_body-ins_e-requires : body-lower_stmt-lower_body-ins_e-requires-goal
 body-lower_stmt-lower_body-ins_e-requires known =
-    let lt = rw known.in_ok-ins_t.is at known.lower_body-ins_t.ensures.value in
+    let lt = rw known.in_ok-ins_t.is at known.lower_body-ins_t.ensures.value.2 in
     (learns_owns_all lt known.requires.0,
      lt.owns _ known.requires.1,
      sigs_meta_weaken lt known.requires.2,
@@ -204,80 +264,166 @@ pub body-lower_stmt-returns : body-lower_stmt-returns-goal
 body-lower_stmt-returns known =
     elim known.after-match-stmt.branch [
       inl w ↦
+        let eq_mt : known.args.mod_types.old ≡ known.args.mod_types.new = grind default_tactic in
         rw w.value-is
-          (elim w.map_err.result as (λ r. w.map_err.result ≡ r → RattleLemmas.Results.IfOk r (λ ins. Learns known.args.types.old known.args.types.new (λ m.
-              (m_wasm : RattleWasmModel.Syntax.WasmModule) (table : RattleWasmRefinement.Abi.LinearCalleeTable)
-              (plans : List RattleWasmRefinement.Lower.LinearStatics.StaticPlan) (me : RattleLanguage.Types.Environment)
-              (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now) (z3 : List RattleLanguage.Bytes.Range)
-              → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-              → Rattle.wasm_linear_types.specs.TableAgrees m (Rattle.wasm_linear_body.specs.sig_models known.args.sigs.now) m_wasm table
-              → ((sid : ℕ) (pos addr : ℕ) → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.static_addrs.now sid ≡ some (pos, addr) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid ≡ addr)
-              → ((sid : ℕ) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid < RattleWasmModel.Semantics.W32)
-              → Rattle.wasm_linear_types.specs.AllBelow known.args.z3_cursor z3
-              → RattleWasmRefinement.Lower.LinearControl.LowersStmt m_wasm table known.args.ov (value_of m known.args.res_ty)
-                  (record { declarations = m.program; environment = me })
-                  (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                  (RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans) z3 (length known.args.shift.now) known.args.shift.now
-                  (Rattle.mir.specs.Bodies.statement_of known.args.stmt) (instrs_of ins)))) [
-            RattleGenerated.Prelude.Err _ ↦ λ _. tt
-          | RattleGenerated.Prelude.Ok ins ↦ λ ok_eq.
-              let lr_ok : w.lower_rvalue.result ≡ RattleGenerated.Prelude.Ok ins = grind default_tactic in
-              let h = rw lr_ok at w.lower_rvalue.ensures.value in
-              learns_weaken (λ m _ hrv mw tb pl me fpv z3 tgt ag _ sa s32 _.
-                rw w.in-Assign.is (ls_assign _ _ _
-                  (hrv me fpv (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) tgt ag
-                    (λ sid pos addr h_lu.
-                      let e = sa sid pos addr h_lu in
-                      (e, subst (λ x. x < RattleWasmModel.Semantics.W32) e (s32 sid)))))) h
-          ] refl)
+          (omega (ap length eq_mt),
+           λ k _. ap (λ xs. get_elem? xs k) (sym eq_mt),
+           elim w.map_err.result as (λ r. w.map_err.result ≡ r → RattleLemmas.Results.IfOk r (λ ins. Learns known.args.types.old known.args.types.new (λ m.
+               (m_wasm : RattleWasmModel.Syntax.WasmModule) (table : RattleWasmRefinement.Abi.LinearCalleeTable)
+               (plans : List RattleWasmRefinement.Lower.LinearStatics.StaticPlan) (me : RattleLanguage.Types.Environment)
+               (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now) (z3 : List RattleLanguage.Bytes.Range)
+               → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+               → Rattle.wasm_linear_types.specs.TableAgrees m (Rattle.wasm_linear_body.specs.sig_models known.args.sigs.now) m_wasm table
+               → Rattle.wasm_linear_types.specs.FnSlotAgrees m known.args.spec_keys.now table
+               → Rattle.wasm_linear_types.specs.VTableAgrees m known.args.vtables.now table
+               → (known.args.has_table ≡ true → 0 < length m_wasm.table)
+               → ((k : ℕ) (ft : RattleWasmModel.Syntax.FuncType) → get_elem? (map functype_of known.args.mod_types.new) k ≡ some ft → get_elem? m_wasm.types k ≡ some ft)
+               → ((sid : ℕ) (pos addr : ℕ) → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.static_addrs.now sid ≡ some (pos, addr) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid ≡ addr)
+               → ((sid : ℕ) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid < RattleWasmModel.Semantics.W32)
+               → Rattle.wasm_linear_types.specs.AllBelow known.args.z3_cursor z3
+               → RattleWasmRefinement.Lower.LinearControl.LowersStmt m_wasm table known.args.ov (value_of m known.args.res_ty)
+                   (record { declarations = m.program; environment = me })
+                   (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                   (RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans) z3 (length known.args.shift.now) known.args.shift.now
+                   (Rattle.mir.specs.Bodies.statement_of known.args.stmt) (instrs_of ins)))) [
+             RattleGenerated.Prelude.Err _ ↦ λ _. tt
+           | RattleGenerated.Prelude.Ok ins ↦ λ ok_eq.
+               let lr_ok : w.lower_rvalue.result ≡ RattleGenerated.Prelude.Ok ins = grind default_tactic in
+               let h = rw lr_ok at w.lower_rvalue.ensures.value in
+               learns_weaken (λ m _ hrv mw tb pl me fpv z3 tgt ag _ fna vta _ _ sa s32 _.
+                 rw w.in-Assign.is (ls_assign _ _ _
+                   (hrv tb me fpv (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) tgt ag
+                     (λ sid pos addr h_lu.
+                       let e = sa sid pos addr h_lu in
+                       (e, subst (λ x. x < RattleWasmModel.Semantics.W32) e (s32 sid)))
+                     fna vta))) h
+           ] refl)
     | inr (inl w) ↦
+        let eq_mt : known.args.mod_types.old ≡ known.args.mod_types.new = grind default_tactic in
         rw w.value-is
-          (elim w.map_err-in-Store.result as (λ r. w.map_err-in-Store.result ≡ r → RattleLemmas.Results.IfOk r (λ ins. Learns known.args.types.old known.args.types.new (λ m.
-              (m_wasm : RattleWasmModel.Syntax.WasmModule) (table : RattleWasmRefinement.Abi.LinearCalleeTable)
-              (plans : List RattleWasmRefinement.Lower.LinearStatics.StaticPlan) (me : RattleLanguage.Types.Environment)
-              (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now) (z3 : List RattleLanguage.Bytes.Range)
-              → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-              → Rattle.wasm_linear_types.specs.TableAgrees m (Rattle.wasm_linear_body.specs.sig_models known.args.sigs.now) m_wasm table
-              → ((sid : ℕ) (pos addr : ℕ) → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.static_addrs.now sid ≡ some (pos, addr) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid ≡ addr)
-              → ((sid : ℕ) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid < RattleWasmModel.Semantics.W32)
-              → Rattle.wasm_linear_types.specs.AllBelow known.args.z3_cursor z3
-              → RattleWasmRefinement.Lower.LinearControl.LowersStmt m_wasm table known.args.ov (value_of m known.args.res_ty)
-                  (record { declarations = m.program; environment = me })
-                  (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                  (RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans) z3 (length known.args.shift.now) known.args.shift.now
-                  (Rattle.mir.specs.Bodies.statement_of known.args.stmt) (instrs_of ins)))) [
-            RattleGenerated.Prelude.Err _ ↦ λ _. tt
-          | RattleGenerated.Prelude.Ok ins ↦ λ ok_eq.
-              let st_ok : w.lower_store.result ≡ RattleGenerated.Prelude.Ok ins = grind default_tactic in
-              let h = rw st_ok at w.lower_store.ensures.value in
-              learns_weaken (λ m _ hst mw tb pl me fpv z3 tgt ag _ _ _ _.
-                rw w.in-Store.is (ls_store _ _ _ (hst me fpv tgt ag))) h
-          ] refl)
+          (omega (ap length eq_mt),
+           λ k _. ap (λ xs. get_elem? xs k) (sym eq_mt),
+           elim w.map_err-in-Store.result as (λ r. w.map_err-in-Store.result ≡ r → RattleLemmas.Results.IfOk r (λ ins. Learns known.args.types.old known.args.types.new (λ m.
+               (m_wasm : RattleWasmModel.Syntax.WasmModule) (table : RattleWasmRefinement.Abi.LinearCalleeTable)
+               (plans : List RattleWasmRefinement.Lower.LinearStatics.StaticPlan) (me : RattleLanguage.Types.Environment)
+               (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now) (z3 : List RattleLanguage.Bytes.Range)
+               → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+               → Rattle.wasm_linear_types.specs.TableAgrees m (Rattle.wasm_linear_body.specs.sig_models known.args.sigs.now) m_wasm table
+               → Rattle.wasm_linear_types.specs.FnSlotAgrees m known.args.spec_keys.now table
+               → Rattle.wasm_linear_types.specs.VTableAgrees m known.args.vtables.now table
+               → (known.args.has_table ≡ true → 0 < length m_wasm.table)
+               → ((k : ℕ) (ft : RattleWasmModel.Syntax.FuncType) → get_elem? (map functype_of known.args.mod_types.new) k ≡ some ft → get_elem? m_wasm.types k ≡ some ft)
+               → ((sid : ℕ) (pos addr : ℕ) → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.static_addrs.now sid ≡ some (pos, addr) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid ≡ addr)
+               → ((sid : ℕ) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid < RattleWasmModel.Semantics.W32)
+               → Rattle.wasm_linear_types.specs.AllBelow known.args.z3_cursor z3
+               → RattleWasmRefinement.Lower.LinearControl.LowersStmt m_wasm table known.args.ov (value_of m known.args.res_ty)
+                   (record { declarations = m.program; environment = me })
+                   (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                   (RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans) z3 (length known.args.shift.now) known.args.shift.now
+                   (Rattle.mir.specs.Bodies.statement_of known.args.stmt) (instrs_of ins)))) [
+             RattleGenerated.Prelude.Err _ ↦ λ _. tt
+           | RattleGenerated.Prelude.Ok ins ↦ λ ok_eq.
+               let st_ok : w.lower_store.result ≡ RattleGenerated.Prelude.Ok ins = grind default_tactic in
+               let h = rw st_ok at w.lower_store.ensures.value in
+               learns_weaken (λ m _ hst mw tb pl me fpv z3 tgt ag _ _ _ _ _ _ _ _.
+                 rw w.in-Store.is (ls_store _ _ _ (hst me fpv tgt ag))) h
+           ] refl)
     | inr (inr (inl w)) ↦
+        let eq_mt : known.args.mod_types.old ≡ known.args.mod_types.new = grind default_tactic in
         rw w.value-is
-          (elim w.lower_call.result as (λ r. w.lower_call.result ≡ r → RattleLemmas.Results.IfOk r (λ ins. Learns known.args.types.old known.args.types.new (λ m.
-              (m_wasm : RattleWasmModel.Syntax.WasmModule) (table : RattleWasmRefinement.Abi.LinearCalleeTable)
-              (plans : List RattleWasmRefinement.Lower.LinearStatics.StaticPlan) (me : RattleLanguage.Types.Environment)
-              (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now) (z3 : List RattleLanguage.Bytes.Range)
-              → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-              → Rattle.wasm_linear_types.specs.TableAgrees m (Rattle.wasm_linear_body.specs.sig_models known.args.sigs.now) m_wasm table
-              → ((sid : ℕ) (pos addr : ℕ) → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.static_addrs.now sid ≡ some (pos, addr) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid ≡ addr)
-              → ((sid : ℕ) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid < RattleWasmModel.Semantics.W32)
-              → Rattle.wasm_linear_types.specs.AllBelow known.args.z3_cursor z3
-              → RattleWasmRefinement.Lower.LinearControl.LowersStmt m_wasm table known.args.ov (value_of m known.args.res_ty)
-                  (record { declarations = m.program; environment = me })
-                  (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                  (RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans) z3 (length known.args.shift.now) known.args.shift.now
-                  (Rattle.mir.specs.Bodies.statement_of known.args.stmt) (instrs_of ins)))) [
-            RattleGenerated.Prelude.Err _ ↦ λ _. tt
-          | RattleGenerated.Prelude.Ok ins ↦ λ ok_eq.
-              let h = rw ok_eq at w.lower_call.ensures.value in
-              learns_weaken (λ m _ hcl mw tb pl me fpv z3 tgt ag ta _ _ _.
-                rw w.in-Call.is (ls_call _ _ _ _ (hcl mw tb me fpv tgt ag ta))) h
-          ] refl)
+          (omega (ap length eq_mt),
+           λ k _. ap (λ xs. get_elem? xs k) (sym eq_mt),
+           elim w.map_err-in-Bulk.result as (λ r. w.map_err-in-Bulk.result ≡ r → RattleLemmas.Results.IfOk r (λ ins. Learns known.args.types.old known.args.types.new (λ m.
+               (m_wasm : RattleWasmModel.Syntax.WasmModule) (table : RattleWasmRefinement.Abi.LinearCalleeTable)
+               (plans : List RattleWasmRefinement.Lower.LinearStatics.StaticPlan) (me : RattleLanguage.Types.Environment)
+               (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now) (z3 : List RattleLanguage.Bytes.Range)
+               → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+               → Rattle.wasm_linear_types.specs.TableAgrees m (Rattle.wasm_linear_body.specs.sig_models known.args.sigs.now) m_wasm table
+               → Rattle.wasm_linear_types.specs.FnSlotAgrees m known.args.spec_keys.now table
+               → Rattle.wasm_linear_types.specs.VTableAgrees m known.args.vtables.now table
+               → (known.args.has_table ≡ true → 0 < length m_wasm.table)
+               → ((k : ℕ) (ft : RattleWasmModel.Syntax.FuncType) → get_elem? (map functype_of known.args.mod_types.new) k ≡ some ft → get_elem? m_wasm.types k ≡ some ft)
+               → ((sid : ℕ) (pos addr : ℕ) → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.static_addrs.now sid ≡ some (pos, addr) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid ≡ addr)
+               → ((sid : ℕ) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid < RattleWasmModel.Semantics.W32)
+               → Rattle.wasm_linear_types.specs.AllBelow known.args.z3_cursor z3
+               → RattleWasmRefinement.Lower.LinearControl.LowersStmt m_wasm table known.args.ov (value_of m known.args.res_ty)
+                   (record { declarations = m.program; environment = me })
+                   (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                   (RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans) z3 (length known.args.shift.now) known.args.shift.now
+                   (Rattle.mir.specs.Bodies.statement_of known.args.stmt) (instrs_of ins)))) [
+             RattleGenerated.Prelude.Err _ ↦ λ _. tt
+           | RattleGenerated.Prelude.Ok ins ↦ λ ok_eq.
+               let bk_ok : w.lower_bulk.result ≡ RattleGenerated.Prelude.Ok ins = grind default_tactic in
+               let h = rw bk_ok at w.lower_bulk.ensures.value in
+               learns_weaken (λ m _ hbk mw tb pl me fpv z3 tgt ag _ _ _ _ _ _ _ _.
+                 rw w.in-Bulk.is (ls_bulk _ _ _ _ (hbk me fpv tgt ag))) h
+           ] refl)
     | inr (inr (inr (inl w))) ↦
+        rw w.value-is
+          (elim w.after-match-callee-in-Call.branch [
+            inl wi ↦
+              let (le_mt, pres_mt, ok_ic) = wi.lower_indirect_call.ensures.value in
+              rw wi.value-is
+                (le_mt, pres_mt,
+                 elim wi.map_err-in-FromTable.result as (λ r. wi.map_err-in-FromTable.result ≡ r → RattleLemmas.Results.IfOk r (λ ins. Learns known.args.types.old known.args.types.new (λ m.
+                     (m_wasm : RattleWasmModel.Syntax.WasmModule) (table : RattleWasmRefinement.Abi.LinearCalleeTable)
+                     (plans : List RattleWasmRefinement.Lower.LinearStatics.StaticPlan) (me : RattleLanguage.Types.Environment)
+                     (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now) (z3 : List RattleLanguage.Bytes.Range)
+                     → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+                     → Rattle.wasm_linear_types.specs.TableAgrees m (Rattle.wasm_linear_body.specs.sig_models known.args.sigs.now) m_wasm table
+                     → Rattle.wasm_linear_types.specs.FnSlotAgrees m known.args.spec_keys.now table
+                     → Rattle.wasm_linear_types.specs.VTableAgrees m known.args.vtables.now table
+                     → (known.args.has_table ≡ true → 0 < length m_wasm.table)
+                     → ((k : ℕ) (ft : RattleWasmModel.Syntax.FuncType) → get_elem? (map functype_of known.args.mod_types.new) k ≡ some ft → get_elem? m_wasm.types k ≡ some ft)
+                     → ((sid : ℕ) (pos addr : ℕ) → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.static_addrs.now sid ≡ some (pos, addr) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid ≡ addr)
+                     → ((sid : ℕ) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid < RattleWasmModel.Semantics.W32)
+                     → Rattle.wasm_linear_types.specs.AllBelow known.args.z3_cursor z3
+                     → RattleWasmRefinement.Lower.LinearControl.LowersStmt m_wasm table known.args.ov (value_of m known.args.res_ty)
+                         (record { declarations = m.program; environment = me })
+                         (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                         (RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans) z3 (length known.args.shift.now) known.args.shift.now
+                         (Rattle.mir.specs.Bodies.statement_of known.args.stmt) (instrs_of ins)))) [
+                   RattleGenerated.Prelude.Err _ ↦ λ _. tt
+                 | RattleGenerated.Prelude.Ok ins ↦ λ ok_eq.
+                     let ic_ok : wi.lower_indirect_call.result ≡ RattleGenerated.Prelude.Ok ins = grind default_tactic in
+                     let h = rw ic_ok at ok_ic in
+                     learns_weaken (λ m _ hic mw tb pl me fpv z3 tgt ag _ _ _ htn tyk _ _ _.
+                       rw w.in-Call.is (ls_indirect_call _ _ _ _ (hic mw tb me fpv tgt ag htn tyk))) h
+                 ] refl)
+          | inr wd ↦
+              let eq_mt : known.args.mod_types.old ≡ known.args.mod_types.new = grind default_tactic in
+              rw wd.value-is
+                (omega (ap length eq_mt),
+                 λ k _. ap (λ xs. get_elem? xs k) (sym eq_mt),
+                 elim wd.lower_call.result as (λ r. wd.lower_call.result ≡ r → RattleLemmas.Results.IfOk r (λ ins. Learns known.args.types.old known.args.types.new (λ m.
+                     (m_wasm : RattleWasmModel.Syntax.WasmModule) (table : RattleWasmRefinement.Abi.LinearCalleeTable)
+                     (plans : List RattleWasmRefinement.Lower.LinearStatics.StaticPlan) (me : RattleLanguage.Types.Environment)
+                     (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now) (z3 : List RattleLanguage.Bytes.Range)
+                     → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+                     → Rattle.wasm_linear_types.specs.TableAgrees m (Rattle.wasm_linear_body.specs.sig_models known.args.sigs.now) m_wasm table
+                     → Rattle.wasm_linear_types.specs.FnSlotAgrees m known.args.spec_keys.now table
+                     → Rattle.wasm_linear_types.specs.VTableAgrees m known.args.vtables.now table
+                     → (known.args.has_table ≡ true → 0 < length m_wasm.table)
+                     → ((k : ℕ) (ft : RattleWasmModel.Syntax.FuncType) → get_elem? (map functype_of known.args.mod_types.new) k ≡ some ft → get_elem? m_wasm.types k ≡ some ft)
+                     → ((sid : ℕ) (pos addr : ℕ) → Rattle.wasm_linear_types.specs.static_addr_lookup known.args.static_addrs.now sid ≡ some (pos, addr) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid ≡ addr)
+                     → ((sid : ℕ) → RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans sid < RattleWasmModel.Semantics.W32)
+                     → Rattle.wasm_linear_types.specs.AllBelow known.args.z3_cursor z3
+                     → RattleWasmRefinement.Lower.LinearControl.LowersStmt m_wasm table known.args.ov (value_of m known.args.res_ty)
+                         (record { declarations = m.program; environment = me })
+                         (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                         (RattleWasmRefinement.Lower.LinearStatics.static_addr_of plans) z3 (length known.args.shift.now) known.args.shift.now
+                         (Rattle.mir.specs.Bodies.statement_of known.args.stmt) (instrs_of ins)))) [
+                   RattleGenerated.Prelude.Err _ ↦ λ _. tt
+                 | RattleGenerated.Prelude.Ok ins ↦ λ ok_eq.
+                     let h = rw ok_eq at wd.lower_call.ensures.value in
+                     learns_weaken (λ m _ hcl mw tb pl me fpv z3 tgt ag ta _ _ _ _ _ _ _.
+                       rw w.in-Call.is (ls_call _ _ _ _ (hcl mw tb me fpv tgt ag ta))) h
+                 ] refl)
+          ])
+    | inr (inr (inr (inr (inl w)))) ↦
         let l1 = w.layout-lay.ensures.value in
-        let l2 = rw w.in_ok-ins_body.is at w.lower_body-ins_body.ensures.value in
+        let (le_mt, pres_mt, ok_lb) = w.lower_body-ins_body.ensures.value in
+        let l2 = rw w.in_ok-ins_body.is at ok_lb in
         let (al_pos, al_le, al_div) = w.align_ok_32.ensures.value w.if-not-align_ok_32.is in
         let (z3_eq, z3_ge, z3_mod) = rw w.in-Some-align_up_u32.is at w.align_up_u32-z3_off.ensures.value in
         let nxt_eq : w.in-Some-checked_add.field-0 ≡ w.in-Some-align_up_u32.field-0 + w.size-sz.result =
@@ -288,40 +434,43 @@ body-lower_stmt-returns known =
         let hm_reg : get_or known.args.fp.now.homes w.in-WithStorage.field-0 lh_empty ≡ lh_reg w.in-Reg.field-0 =
           get_or_some known.args.fp.now.homes w.in-WithStorage.field-0 lh_empty (lh_reg w.in-Reg.field-0) hm_at in
         rw w.value-is
-          (learns_weaken (λ m hm (h_lay, h_body) mw tb pl me fpv z3 tgt ag ta sa s32 ab.
-            let (h_old, _) = l2.at m hm in
-            let (h_orig, _) = l1.at m h_old in
-            let c_eq : RattleDenotation.Context.concrete (record { declarations = m.program; environment = me }) (Rattle.mir.specs.Meaning.ty_of w.in-WithStorage.field-1)
-                       ≡ some (value_of m w.in-Ok.field-0) =
-              grind default_tactic in
-            let (ml, hl, ext_eq) : (ml : RattleLanguage.Layout.Layout) × (RattleLanguage.Layout.layout_of m.program (value_of m w.in-Ok.field-0) ≡ some ml) × (RattleLanguage.Layout.extent_of ml ≡ Rattle.layout.specs.Shape.as_extent w.in-Ok-layout.field-0) =
-              grind default_tactic in
-            let al_eq : ml.align ≡ w.align-al.result =
-              extent_align_eq ml w.in-Ok-layout.field-0 ext_eq ∙ sym w.align-al.ensures.value in
-            let sz_eq : ml.size ≡ w.size-sz.result =
-              extent_size_eq ml w.in-Ok-layout.field-0 ext_eq ∙ sym w.size-sz.ensures.value in
-            let ab_next : Rattle.wasm_linear_types.specs.AllBelow w.in-Some-checked_add.field-0 (RattleLanguage.Bytes.range w.in-Some-align_up_u32.field-0 w.size-sz.result ∷ z3) =
-              subst (λ c. Rattle.wasm_linear_types.specs.AllBelow c (RattleLanguage.Bytes.range w.in-Some-align_up_u32.field-0 w.size-sz.result ∷ z3)) (sym nxt_eq)
-                (all_below_cons known.args.z3_cursor w.in-Some-align_up_u32.field-0 w.size-sz.result z3 ab z3_ge) in
-            let disj = all_below_disjoint known.args.z3_cursor w.in-Some-align_up_u32.field-0 w.size-sz.result z3 ab z3_ge in
-            let pb = h_body mw tb pl me fpv (RattleLanguage.Bytes.range w.in-Some-align_up_u32.field-0 w.size-sz.result ∷ z3) tgt ag ta sa s32 ab_next in
-            let ins_eq : instrs_of w.iappend_rt.result
-                ≡ RattleWasmRefinement.Lower.Types.iappend
-                    (RattleWasmRefinement.Lower.LinearRvalue.set_sp_offset_instrs w.in-Some-align_up_u32.field-0 w.in-Reg.field-0)
-                    (instrs_of w.in_ok-ins_body.field-0) =
-              grind default_tactic in
-            rw (w.in-WithStorage.is, ins_eq)
-              (ls_with_storage w.in-WithStorage.field-0 (Rattle.mir.specs.Meaning.ty_of w.in-WithStorage.field-1) (value_of m w.in-Ok.field-0) ml w.in-Some-align_up_u32.field-0 w.size-sz.result w.in-Reg.field-0 (Rattle.mir.specs.Bodies.body_of w.in-WithStorage.field-2) (instrs_of w.in_ok-ins_body.field-0)
-                c_eq hl sz_eq hm_reg (omega (w.if-z3_off-locals_end.is, le_eq))
-                (omega (nxt_eq, w.if-next_cursor-frame_size.is, fs_eq)) (omega (w.if-frame_size-eq0.is, fs_eq))
-                (λ sp sp32. subst (λ a. (sp + w.in-Some-align_up_u32.field-0) % a ≡ 0) (sym al_eq)
-                  (aligned_sum_32 sp w.in-Some-align_up_u32.field-0 w.align-al.result al_pos al_div sp32 (z3_mod al_pos)))
-                disj pb))
-            (learns_trans l1 l2))
-    | inr (inr (inr (inr (inl w)))) ↦
+          (le_mt, pres_mt,
+           learns_weaken (λ m hm (h_lay, h_body) mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab.
+             let (h_old, _) = l2.at m hm in
+             let (h_orig, _) = l1.at m h_old in
+             let c_eq : RattleDenotation.Context.concrete (record { declarations = m.program; environment = me }) (Rattle.mir.specs.Meaning.ty_of w.in-WithStorage.field-1)
+                        ≡ some (value_of m w.in-Ok.field-0) =
+               grind default_tactic in
+             let (ml, hl, ext_eq) : (ml : RattleLanguage.Layout.Layout) × (RattleLanguage.Layout.layout_of m.program (value_of m w.in-Ok.field-0) ≡ some ml) × (RattleLanguage.Layout.extent_of ml ≡ Rattle.layout.specs.Shape.as_extent w.in-Ok-layout.field-0) =
+               grind default_tactic in
+             let al_eq : ml.align ≡ w.align-al.result =
+               extent_align_eq ml w.in-Ok-layout.field-0 ext_eq ∙ sym w.align-al.ensures.value in
+             let sz_eq : ml.size ≡ w.size-sz.result =
+               extent_size_eq ml w.in-Ok-layout.field-0 ext_eq ∙ sym w.size-sz.ensures.value in
+             let ab_next : Rattle.wasm_linear_types.specs.AllBelow w.in-Some-checked_add.field-0 (RattleLanguage.Bytes.range w.in-Some-align_up_u32.field-0 w.size-sz.result ∷ z3) =
+               subst (λ c. Rattle.wasm_linear_types.specs.AllBelow c (RattleLanguage.Bytes.range w.in-Some-align_up_u32.field-0 w.size-sz.result ∷ z3)) (sym nxt_eq)
+                 (all_below_cons known.args.z3_cursor w.in-Some-align_up_u32.field-0 w.size-sz.result z3 ab z3_ge) in
+             let disj = all_below_disjoint known.args.z3_cursor w.in-Some-align_up_u32.field-0 w.size-sz.result z3 ab z3_ge in
+             let pb = h_body mw tb pl me fpv (RattleLanguage.Bytes.range w.in-Some-align_up_u32.field-0 w.size-sz.result ∷ z3) tgt ag ta fna vta htn tyk sa s32 ab_next in
+             let ins_eq : instrs_of w.iappend_rt.result
+                 ≡ iappend
+                     (RattleWasmRefinement.Lower.LinearRvalue.set_sp_offset_instrs w.in-Some-align_up_u32.field-0 w.in-Reg.field-0)
+                     (instrs_of w.in_ok-ins_body.field-0) =
+               grind default_tactic in
+             rw (w.in-WithStorage.is, ins_eq)
+               (ls_with_storage w.in-WithStorage.field-0 (Rattle.mir.specs.Meaning.ty_of w.in-WithStorage.field-1) (value_of m w.in-Ok.field-0) ml w.in-Some-align_up_u32.field-0 w.size-sz.result w.in-Reg.field-0 (Rattle.mir.specs.Bodies.body_of w.in-WithStorage.field-2) (instrs_of w.in_ok-ins_body.field-0)
+                 c_eq hl sz_eq hm_reg (omega (w.if-z3_off-locals_end.is, le_eq))
+                 (omega (nxt_eq, w.if-next_cursor-frame_size.is, fs_eq)) (omega (w.if-frame_size-eq0.is, fs_eq))
+                 (λ sp sp32. subst (λ a. (sp + w.in-Some-align_up_u32.field-0) % a ≡ 0) (sym al_eq)
+                   (aligned_sum_32 sp w.in-Some-align_up_u32.field-0 w.align-al.result al_pos al_div sp32 (z3_mod al_pos)))
+                 disj pb))
+             (learns_trans l1 l2))
+    | inr (inr (inr (inr (inr (inl w))))) ↦
         let sh_eq : w.in_ok-inner_shift.field-0 ≡ map suc known.args.shift.now = grind default_tactic in
-        let lt = rw w.in_ok-ins_t.is at w.lower_body-ins_t.ensures.value in
-        let le = rw w.in_ok-ins_e.is at w.lower_body-ins_e.ensures.value in
+        let (le1, pres1, ok1) = w.lower_body-ins_t.ensures.value in
+        let (le2, pres2, ok2) = w.lower_body-ins_e.ensures.value in
+        let lt = rw w.in_ok-ins_t.is at ok1 in
+        let le = rw w.in_ok-ins_e.is at ok2 in
         let h_c : (m : Meaning) (me : RattleLanguage.Types.Environment) (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now)
             → IsMeaningOf m known.args.types.old → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
             → RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp (record { declarations = m.program; environment = me })
@@ -329,26 +478,30 @@ body-lower_stmt-returns known =
                 (Rattle.mir.specs.Meaning.operand_of w.in-Cond.field-0) (value_of m w.in_ok-c_ty.field-0.0) (instrs_of w.in_ok-c_ty.field-0.1) =
           grind default_tactic in
         rw w.value-is
-          (learns_weaken (λ m hm (ht, he) mw tb pl me fpv z3 tgt ag ta sa s32 ab.
-            let (hm_t, _) = le.at m hm in
-            let (hm_0, _) = lt.at m hm_t in
-            let c_bool : value_of m w.in_ok-c_ty.field-0.0 ≡ scalar MirTy.bool = grind default_tactic in
-            let lso_c = subst (λ t. RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp
-                (record { declarations = m.program; environment = me })
-                (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
-                (map (value_of m) known.args.local_tys.now)
-                (Rattle.mir.specs.Meaning.operand_of w.in-Cond.field-0) t (instrs_of w.in_ok-c_ty.field-0.1)) c_bool (h_c m me fpv hm_0 tgt ag) in
-            let pt = rw (w.as_slice.ensures.value, sh_eq, length-map known.args.shift.now suc) at (ht mw tb pl me fpv z3 tgt ag ta sa s32 ab) in
-            let pe = rw (w.as_slice-in-Cond.ensures.value, sh_eq, length-map known.args.shift.now suc) at (he mw tb pl me fpv z3 tgt ag ta sa s32 ab) in
-            let ins_eq : instrs_of w.iappend_rt-in-Cond.result
-                ≡ RattleWasmRefinement.Lower.Types.iappend (instrs_of w.in_ok-c_ty.field-0.1)
-                    (icons (RattleWasmModel.Syntax.w_if RattleWasmModel.Syntax.bt_empty (instrs_of w.in_ok-ins_t.field-0) (instrs_of w.in_ok-ins_e.field-0)) inil) =
-              grind default_tactic in
-            rw (w.in-Cond.is, ins_eq)
-              (ls_cond _ _ _ _ _ _ lso_c pt pe))
-            (learns_trans lt le))
-    | inr (inr (inr (inr (inr (inl w))))) ↦
-        let la = rw w.in_ok-ins_arms.is at w.lower_arms-ins_arms.ensures.value in
+          (omega (le1, le2),
+           λ k ltk. pres2 k (omega (ltk, le1)) ∙ pres1 k ltk,
+           learns_weaken (λ m hm (ht, he) mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab.
+             let (hm_t, _) = le.at m hm in
+             let (hm_0, _) = lt.at m hm_t in
+             let c_bool : value_of m w.in_ok-c_ty.field-0.0 ≡ scalar MirTy.bool = grind default_tactic in
+             let lso_c = subst (λ t. RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp
+                 (record { declarations = m.program; environment = me })
+                 (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                 (map (value_of m) known.args.local_tys.now)
+                 (Rattle.mir.specs.Meaning.operand_of w.in-Cond.field-0) t (instrs_of w.in_ok-c_ty.field-0.1)) c_bool (h_c m me fpv hm_0 tgt ag) in
+             let tyk_mid = λ (k : ℕ) (ft : RattleWasmModel.Syntax.FuncType) (h : get_elem? (map functype_of _) k ≡ some ft). tyk k ft (get_elem?_map_pres functype_of _ _ pres2 k ft h) in
+             let pt = rw (w.as_slice.ensures.value, sh_eq, length-map known.args.shift.now suc) at (ht mw tb pl me fpv z3 tgt ag ta fna vta htn tyk_mid sa s32 ab) in
+             let pe = rw (w.as_slice-in-Cond.ensures.value, sh_eq, length-map known.args.shift.now suc) at (he mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab) in
+             let ins_eq : instrs_of w.iappend_rt-in-Cond.result
+                 ≡ iappend (instrs_of w.in_ok-c_ty.field-0.1)
+                     (icons (RattleWasmModel.Syntax.w_if RattleWasmModel.Syntax.bt_empty (instrs_of w.in_ok-ins_t.field-0) (instrs_of w.in_ok-ins_e.field-0)) inil) =
+               grind default_tactic in
+             rw (w.in-Cond.is, ins_eq)
+               (ls_cond _ _ _ _ _ _ lso_c pt pe))
+             (learns_trans lt le))
+    | inr (inr (inr (inr (inr (inr (inl w)))))) ↦
+        let (le_mt, pres_mt, ok_la) = w.lower_arms-ins_arms.ensures.value in
+        let la = rw w.in_ok-ins_arms.is at ok_la in
         let h_s : (m : Meaning) (me : RattleLanguage.Types.Environment) (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now)
             → IsMeaningOf m known.args.types.old → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
             → RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp (record { declarations = m.program; environment = me })
@@ -356,181 +509,213 @@ body-lower_stmt-returns known =
                 (Rattle.mir.specs.Meaning.operand_of w.in-Switch.field-0) (value_of m w.in_ok-src_ty.field-0.0) (instrs_of w.in_ok-src_ty.field-0.1) =
           grind default_tactic in
         rw w.value-is
-          (learns_weaken (λ m hm ha mw tb pl me fpv z3 tgt ag ta sa s32 ab.
-            let (hm_0, _) = la.at m hm in
-            let lso_s = h_s m me fpv hm_0 tgt ag in
-            let isi = (w.is_switch_int.ensures.value w.if-not-is_switch_int.is).1 m hm_0 in
-            let pa = ha mw tb pl me fpv z3 tgt ag ta sa s32 ab in
-            let ins_eq : instrs_of w.iappend_rt-in-Switch.result
-                ≡ RattleWasmRefinement.Lower.Types.iappend (instrs_of w.in_ok-src_ty.field-0.1)
-                    (icons (RattleWasmModel.Syntax.w_local_set known.args.fp.now.tmp0) (instrs_of w.in_ok-ins_arms.field-0)) =
-              grind default_tactic in
-            rw (w.in-Switch.is, ins_eq)
-              (ls_switch _ _ _ _ _ lso_s isi pa)) la)
-    | inr (inr (inr (inr (inr (inr (inl w)))))) ↦
-        let sh_eq : w.in_ok-inner_shift-2.field-0 ≡ 0 ∷ map suc known.args.shift.now = grind default_tactic in
-        let lb = rw w.in_ok-ins_b.is at w.lower_body-ins_b.ensures.value in
-        rw w.value-is
-          (learns_weaken (λ m _ hb mw tb pl me fpv z3 tgt ag ta sa s32 ab.
-            let pb = rw (w.as_slice-in-Block.ensures.value, sh_eq, length-map known.args.shift.now suc) at (hb mw tb pl me fpv z3 tgt ag ta sa s32 ab) in
-            let ins_eq : instrs_of w.one_instr-in-Block.result ≡ icons (RattleWasmModel.Syntax.w_block RattleWasmModel.Syntax.bt_empty (instrs_of w.in_ok-ins_b.field-0)) inil =
-              grind default_tactic in
-            rw (w.in-Block.is, ins_eq) (ls_block _ _ pb)) lb)
+          (le_mt, pres_mt,
+           learns_weaken (λ m hm ha mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab.
+             let (hm_0, _) = la.at m hm in
+             let lso_s = h_s m me fpv hm_0 tgt ag in
+             let isi = (w.is_switch_int.ensures.value w.if-not-is_switch_int.is).1 m hm_0 in
+             let norm_eq : instrs_of w.switch_norm_rt-ins_norm.result ≡ switch_norm_instrs (value_of m w.in_ok-src_ty.field-0.0) =
+               w.switch_norm_rt-ins_norm.ensures.value m hm_0 in
+             let pa = ha mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab in
+             let ins_eq : instrs_of w.iappend_rt-in-Switch-2.result
+                 ≡ iappend (instrs_of w.in_ok-src_ty.field-0.1)
+                     (iappend (switch_norm_instrs (value_of m w.in_ok-src_ty.field-0.0))
+                       (icons (RattleWasmModel.Syntax.w_local_set known.args.fp.now.tmp0) (instrs_of w.in_ok-ins_arms.field-0))) =
+               grind (default_tactic, norm_eq) in
+             rw (w.in-Switch.is, ins_eq)
+               (ls_switch _ _ _ _ _ lso_s isi pa)) la)
     | inr (inr (inr (inr (inr (inr (inr (inl w))))))) ↦
-        let sh_eq : w.in_ok-inner_shift-3.field-0 ≡ 0 ∷ map suc known.args.shift.now = grind default_tactic in
-        let lb = rw w.in_ok-ins_b-2.is at w.lower_body-ins_b-in-Loop.ensures.value in
+        let sh_eq : w.in_ok-inner_shift-2.field-0 ≡ 0 ∷ map suc known.args.shift.now = grind default_tactic in
+        let (le_mt, pres_mt, ok_lb) = w.lower_body-ins_b.ensures.value in
+        let lb = rw w.in_ok-ins_b.is at ok_lb in
         rw w.value-is
-          (learns_weaken (λ m _ hb mw tb pl me fpv z3 tgt ag ta sa s32 ab.
-            let pb = rw (w.as_slice-in-Loop.ensures.value, sh_eq, length-map known.args.shift.now suc) at (hb mw tb pl me fpv z3 tgt ag ta sa s32 ab) in
-            rw w.in-Loop.is
-              (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
-                  (record { declarations = m.program; environment = me })
-                  (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                  (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
-                  (RattleLanguage.Syntax.loop (Rattle.mir.specs.Bodies.body_of w.in-Loop.field-0)) ins)
-                (grind default_tactic) (ls_loop _ _ pb))) lb)
+          (le_mt, pres_mt,
+           learns_weaken (λ m _ hb mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab.
+             let pb = rw (w.as_slice-in-Block.ensures.value, sh_eq, length-map known.args.shift.now suc) at (hb mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab) in
+             let ins_eq : instrs_of w.one_instr-in-Block.result ≡ icons (RattleWasmModel.Syntax.w_block RattleWasmModel.Syntax.bt_empty (instrs_of w.in_ok-ins_b.field-0)) inil =
+               grind default_tactic in
+             rw (w.in-Block.is, ins_eq) (ls_block _ _ pb)) lb)
     | inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))) ↦
+        let sh_eq : w.in_ok-inner_shift-3.field-0 ≡ 0 ∷ map suc known.args.shift.now = grind default_tactic in
+        let (le_mt, pres_mt, ok_lb) = w.lower_body-ins_b-in-Loop.ensures.value in
+        let lb = rw w.in_ok-ins_b-2.is at ok_lb in
+        rw w.value-is
+          (le_mt, pres_mt,
+           learns_weaken (λ m _ hb mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab.
+             let pb = rw (w.as_slice-in-Loop.ensures.value, sh_eq, length-map known.args.shift.now suc) at (hb mw tb pl me fpv z3 tgt ag ta fna vta htn tyk sa s32 ab) in
+             rw w.in-Loop.is
+               (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
+                   (record { declarations = m.program; environment = me })
+                   (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                   (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
+                   (RattleLanguage.Syntax.loop (Rattle.mir.specs.Bodies.body_of w.in-Loop.field-0)) ins)
+                 (grind default_tactic) (ls_loop _ _ pb))) lb)
+    | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))) ↦
         let hit : get_elem? known.args.shift.now w.in-Exit.field-0 ≡ some w.in-Some-get.field-0.now = grind default_tactic in
         let lt : w.in-Exit.field-0 < length known.args.shift.now = get_elem?_lt_b known.args.shift.now w.in-Exit.field-0 _ hit in
         let eq_t : known.args.types.old ≡ known.args.types.new = grind default_tactic in
+        let eq_mt : known.args.mod_types.old ≡ known.args.mod_types.new = grind default_tactic in
         rw (w.value-is, sym eq_t)
-          (learns_weaken (λ m _ _ mw tb pl me fpv z3 _ _ _ _ _ _.
-            rw w.in-Exit.is
-              (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
-                  (record { declarations = m.program; environment = me })
-                  (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                  (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
-                  (RattleLanguage.Syntax.exit w.in-Exit.field-0) ins)
-                (grind default_tactic) (ls_exit _ _ lt hit))) learns_refl)
-    | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))) ↦
-        let eq_t : known.args.types.old ≡ known.args.types.new = grind default_tactic in
-        rw (w.value-is, sym eq_t)
-          (elim w.match-res_passing.branch [
-            inl wn ↦
-              rw wn.value-is
-                (elim wn.after-match-src.branch [
-                  inl wc ↦
-                    let (al_pos, al_le, al_div) = wc.align_ok_32-else-size-ne0.ensures.value wc.if-not-align_ok_32-else-size-ne0.is in
-                    let l_hit : get_elem? known.args.local_tys.now wc.in-Copy.field-0 ≡ some known.args.res_ty = grind default_tactic in
-                    let hm_at : get_elem? known.args.fp.now.homes wc.in-Copy.field-0 ≡ some lh_empty = grind default_tactic in
-                    let hm_emp : get_or known.args.fp.now.homes wc.in-Copy.field-0 lh_empty ≡ lh_empty =
-                      get_or_some known.args.fp.now.homes wc.in-Copy.field-0 lh_empty lh_empty hm_at in
-                    rw wc.value-is
-                      (learns_weaken (λ m hm _ mw tb pl me fpv z3 tgt _ _ _ _ _.
-                        let (rl, hl, ext_eq, pk_eq) = known.requires.4 m hm tgt in
-                        let al_eq : rl.align ≡ wc.align.result =
-                          extent_align_eq rl known.args.res_layout ext_eq ∙ sym wc.align.ensures.value in
-                        let sz_eq : rl.size ≡ 0 =
-                          extent_size_eq rl known.args.res_layout ext_eq ∙ sym wc.size.ensures.value ∙ wc.if-size-ne0.is in
-                        let l_map' = get_elem?_map_b (value_of m) known.args.local_tys.now wc.in-Copy.field-0 _ l_hit in
-                        rw (w.in-Return.is, wc.in-Copy.is)
-                          (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
-                              (record { declarations = m.program; environment = me })
-                              (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                              (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
-                              (RattleLanguage.Syntax.return (RattleLanguage.Syntax.copy wc.in-Copy.field-0)) ins)
-                            (grind default_tactic)
-                            (ls_return_empty_local _ rl (pk_eq ∙ ap some wn.in-None-res_passing.is) hl sz_eq l_map' hm_emp
-                              (λ sp sp32. subst (λ a. sp % a ≡ 0) (sym al_eq) (aligned_sp_32 sp wc.align.result al_pos al_div sp32)))))
-                        learns_refl)
-                | inr (inl wu) ↦
-                    rw wu.value-is
-                      (learns_weaken (λ m hm _ mw tb pl me fpv z3 _ _ _ _ _ _.
-                        let u_eq : value_of m known.args.res_ty ≡ scalar MirTy.unit = grind default_tactic in
-                        let c0_eq : wu.in-Constant.field-1 ≡ 0 = grind default_tactic in
-                        rw (w.in-Return.is, wu.in-Constant.is, wu.in-Unit.is, c0_eq)
-                          (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
-                              (record { declarations = m.program; environment = me })
-                              (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                              (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
-                              (RattleLanguage.Syntax.return (RattleLanguage.Syntax.constant MirTy.unit 0)) ins)
-                            (grind default_tactic)
-                            (ls_return_empty_unit u_eq)))
-                        learns_refl)
-                | inr (inr we) ↦ rw we.value-is tt
-                ])
-          | inr (inl wi) ↦
-              let h_s : (m : Meaning) (me : RattleLanguage.Types.Environment) (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now)
-                  → IsMeaningOf m known.args.types.old → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-                  → RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp (record { declarations = m.program; environment = me })
-                      (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                      (Rattle.mir.specs.Meaning.operand_of w.in-Return.field-0) (value_of m wi.in_ok-op_ty.field-0.0) (instrs_of wi.in_ok-op_ty.field-0.1) =
-                grind default_tactic in
-              rw wi.value-is
-                (learns_weaken (λ m hm _ mw tb pl me fpv z3 tgt ag _ _ _ _.
-                  let (_, _, _, pk_eq) = known.requires.4 m hm tgt in
-                  let eq_ty : wi.in_ok-op_ty.field-0.0 ≡ known.args.res_ty = grind default_tactic in
-                  let lso = subst (λ t. RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp
-                      (record { declarations = m.program; environment = me })
-                      (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
-                      (map (value_of m) known.args.local_tys.now)
-                      (Rattle.mir.specs.Meaning.operand_of w.in-Return.field-0) t (instrs_of wi.in_ok-op_ty.field-0.1))
-                    (ap (value_of m) eq_ty) (h_s m me fpv hm tgt ag) in
-                  rw w.in-Return.is
-                    (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
-                        (record { declarations = m.program; environment = me })
-                        (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                        (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
-                        (RattleLanguage.Syntax.return (Rattle.mir.specs.Meaning.operand_of w.in-Return.field-0)) ins)
-                      (grind default_tactic)
-                      (ls_return_i32 _ _ (pk_eq ∙ ap some wi.in-I32.is) lso)))
-                  learns_refl)
-          | inr (inr wb) ↦
-              let l_hit : get_elem? known.args.local_tys.now wb.in-Copy-src.field-0 ≡ some known.args.res_ty = grind default_tactic in
-              let hm_at : get_elem? known.args.fp.now.homes wb.in-Copy-src.field-0 ≡ some (lh_slot wb.in-Slot.field-0 wb.in-Slot.field-1) = grind default_tactic in
-              let hm_sl : get_or known.args.fp.now.homes wb.in-Copy-src.field-0 lh_empty ≡ lh_slot wb.in-Slot.field-0 wb.in-Slot.field-1 =
-                get_or_some known.args.fp.now.homes wb.in-Copy-src.field-0 lh_empty (lh_slot wb.in-Slot.field-0 wb.in-Slot.field-1) hm_at in
-              let cp_eq : instrs_of wb.in_ok-cp.field-0 ≡ RattleWasmRefinement.Lower.LinearMemory.copy_bytes_at 0 wb.in-Slot.field-1 known.args.fp.now.tmp0 1 =
-                grind default_tactic in
-              rw wb.value-is
-                (learns_weaken (λ m hm _ mw tb pl me fpv z3 tgt _ _ _ _ _.
-                  let (rl, hl, ext_eq, pk_eq) = known.requires.4 m hm tgt in
-                  let sz_eq : rl.size ≡ wb.in-Slot.field-1 =
-                    extent_size_eq rl known.args.res_layout ext_eq ∙ (grind default_tactic) in
-                  let l_map = get_elem?_map_b (value_of m) known.args.local_tys.now wb.in-Copy-src.field-0 _ l_hit in
-                  rw (w.in-Return.is, wb.in-Copy-src.is)
-                    (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
-                        (record { declarations = m.program; environment = me })
-                        (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                        (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
-                        (RattleLanguage.Syntax.return (RattleLanguage.Syntax.copy wb.in-Copy-src.field-0)) ins)
-                      (grind (default_tactic, cp_eq))
-                      (ls_return_by_addr _ wb.in-Slot.field-0 wb.in-Slot.field-1 rl
-                        (pk_eq ∙ ap some wb.in-ByAddress.is) hl sz_eq l_map hm_sl (grind default_tactic) (grind default_tactic))))
-                  learns_refl)
-          ])
+          (omega (ap length eq_mt),
+           λ k _. ap (λ xs. get_elem? xs k) (sym eq_mt),
+           learns_weaken (λ m _ _ mw tb pl me fpv z3 _ _ _ _ _ _ _ _ _ _.
+             rw w.in-Exit.is
+               (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
+                   (record { declarations = m.program; environment = me })
+                   (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                   (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
+                   (RattleLanguage.Syntax.exit w.in-Exit.field-0) ins)
+                 (grind default_tactic) (ls_exit _ _ lt hit))) learns_refl)
     | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))) ↦
         let eq_t : known.args.types.old ≡ known.args.types.new = grind default_tactic in
-        rw (w.value-is, sym eq_t) (learns_weaken (λ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _. rw w.in-Label.is (ls_label _)) learns_refl)
+        let eq_mt : known.args.mod_types.old ≡ known.args.mod_types.new = grind default_tactic in
+        rw (w.value-is, sym eq_t)
+          (omega (ap length eq_mt),
+           λ k _. ap (λ xs. get_elem? xs k) (sym eq_mt),
+           elim w.match-res_passing.branch [
+             inl wn ↦
+               rw wn.value-is
+                 (elim wn.after-match-src.branch [
+                   inl wc ↦
+                     let (al_pos, al_le, al_div) = wc.align_ok_32-else-size-ne0.ensures.value wc.if-not-align_ok_32-else-size-ne0.is in
+                     let l_hit : get_elem? known.args.local_tys.now wc.in-Copy.field-0 ≡ some known.args.res_ty = grind default_tactic in
+                     let hm_at : get_elem? known.args.fp.now.homes wc.in-Copy.field-0 ≡ some lh_empty = grind default_tactic in
+                     let hm_emp : get_or known.args.fp.now.homes wc.in-Copy.field-0 lh_empty ≡ lh_empty =
+                       get_or_some known.args.fp.now.homes wc.in-Copy.field-0 lh_empty lh_empty hm_at in
+                     rw wc.value-is
+                       (learns_weaken (λ m hm _ mw tb pl me fpv z3 tgt _ _ _ _ _ _ _ _ _.
+                         let (rl, hl, ext_eq, pk_eq) = known.requires.4 m hm tgt in
+                         let al_eq : rl.align ≡ wc.align.result =
+                           extent_align_eq rl known.args.res_layout ext_eq ∙ sym wc.align.ensures.value in
+                         let sz_eq : rl.size ≡ 0 =
+                           extent_size_eq rl known.args.res_layout ext_eq ∙ sym wc.size.ensures.value ∙ wc.if-size-ne0.is in
+                         let l_map' = get_elem?_map_b (value_of m) known.args.local_tys.now wc.in-Copy.field-0 _ l_hit in
+                         rw (w.in-Return.is, wc.in-Copy.is)
+                           (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
+                               (record { declarations = m.program; environment = me })
+                               (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                               (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
+                               (RattleLanguage.Syntax.return (RattleLanguage.Syntax.copy wc.in-Copy.field-0)) ins)
+                             (grind default_tactic)
+                             (ls_return_empty_local _ rl (pk_eq ∙ ap some wn.in-None-res_passing.is) hl sz_eq l_map' hm_emp
+                               (λ sp sp32. subst (λ a. sp % a ≡ 0) (sym al_eq) (aligned_sp_32 sp wc.align.result al_pos al_div sp32)))))
+                         learns_refl)
+                 | inr (inl wu) ↦
+                     rw wu.value-is
+                       (learns_weaken (λ m hm _ mw tb pl me fpv z3 _ _ _ _ _ _ _ _ _ _.
+                         let u_eq : value_of m known.args.res_ty ≡ scalar MirTy.unit = grind default_tactic in
+                         let c0_eq : wu.in-Constant.field-1 ≡ 0 = grind default_tactic in
+                         rw (w.in-Return.is, wu.in-Constant.is, wu.in-Unit.is, c0_eq)
+                           (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
+                               (record { declarations = m.program; environment = me })
+                               (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                               (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
+                               (RattleLanguage.Syntax.return (RattleLanguage.Syntax.constant MirTy.unit 0)) ins)
+                             (grind default_tactic)
+                             (ls_return_empty_unit u_eq)))
+                         learns_refl)
+                 | inr (inr we) ↦ rw we.value-is tt
+                 ])
+           | inr (inl wi) ↦
+               let h_s : (m : Meaning) (me : RattleLanguage.Types.Environment) (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now)
+                   → IsMeaningOf m known.args.types.old → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+                   → RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp (record { declarations = m.program; environment = me })
+                       (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                       (Rattle.mir.specs.Meaning.operand_of w.in-Return.field-0) (value_of m wi.in_ok-op_ty.field-0.0) (instrs_of wi.in_ok-op_ty.field-0.1) =
+                 grind default_tactic in
+               rw wi.value-is
+                 (learns_weaken (λ m hm _ mw tb pl me fpv z3 tgt ag _ _ _ _ _ _ _ _.
+                   let (_, _, _, pk_eq) = known.requires.4 m hm tgt in
+                   let eq_ty : wi.in_ok-op_ty.field-0.0 ≡ known.args.res_ty = grind default_tactic in
+                   let lso = subst (λ t. RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp
+                       (record { declarations = m.program; environment = me })
+                       (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                       (map (value_of m) known.args.local_tys.now)
+                       (Rattle.mir.specs.Meaning.operand_of w.in-Return.field-0) t (instrs_of wi.in_ok-op_ty.field-0.1))
+                     (ap (value_of m) eq_ty) (h_s m me fpv hm tgt ag) in
+                   rw w.in-Return.is
+                     (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
+                         (record { declarations = m.program; environment = me })
+                         (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                         (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
+                         (RattleLanguage.Syntax.return (Rattle.mir.specs.Meaning.operand_of w.in-Return.field-0)) ins)
+                       (grind default_tactic)
+                       (ls_return_i32 _ _ (pk_eq ∙ ap some wi.in-I32.is) lso)))
+                   learns_refl)
+           | inr (inr wb) ↦
+               let l_hit : get_elem? known.args.local_tys.now wb.in-Copy-src.field-0 ≡ some known.args.res_ty = grind default_tactic in
+               let hm_at : get_elem? known.args.fp.now.homes wb.in-Copy-src.field-0 ≡ some (lh_slot wb.in-Slot.field-0 wb.in-Slot.field-1) = grind default_tactic in
+               let hm_sl : get_or known.args.fp.now.homes wb.in-Copy-src.field-0 lh_empty ≡ lh_slot wb.in-Slot.field-0 wb.in-Slot.field-1 =
+                 get_or_some known.args.fp.now.homes wb.in-Copy-src.field-0 lh_empty (lh_slot wb.in-Slot.field-0 wb.in-Slot.field-1) hm_at in
+               let cp_eq : instrs_of wb.copy_bytes_at_rt-cp.result ≡ RattleWasmRefinement.Lower.LinearMemory.copy_bytes_at wb.in-Slot.field-1 known.args.fp.now.tmp0 1 =
+                 grind default_tactic in
+               rw wb.value-is
+                 (learns_weaken (λ m hm _ mw tb pl me fpv z3 tgt _ _ _ _ _ _ _ _ _.
+                   let (rl, hl, ext_eq, pk_eq) = known.requires.4 m hm tgt in
+                   let sz_eq : rl.size ≡ wb.in-Slot.field-1 =
+                     extent_size_eq rl known.args.res_layout ext_eq ∙ (grind default_tactic) in
+                   let l_map = get_elem?_map_b (value_of m) known.args.local_tys.now wb.in-Copy-src.field-0 _ l_hit in
+                   rw (w.in-Return.is, wb.in-Copy-src.is)
+                     (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
+                         (record { declarations = m.program; environment = me })
+                         (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                         (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
+                         (RattleLanguage.Syntax.return (RattleLanguage.Syntax.copy wb.in-Copy-src.field-0)) ins)
+                       (grind (default_tactic, cp_eq))
+                       (ls_return_by_addr _ wb.in-Slot.field-0 wb.in-Slot.field-1 rl
+                         (pk_eq ∙ ap some wb.in-ByAddress.is) hl sz_eq l_map hm_sl (grind default_tactic) (grind default_tactic))))
+                   learns_refl)
+           ])
     | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))) ↦
         let eq_t : known.args.types.old ≡ known.args.types.new = grind default_tactic in
-        rw (w.value-is, sym eq_t) (learns_weaken (λ m _ _ mw tb pl me fpv z3 _ _ _ _ _ _.
-          rw (w.in-Abort.is, w.in-UserAbort.is)
-            (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
-                (record { declarations = m.program; environment = me })
-                (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
-                (RattleLanguage.Syntax.abort RattleLanguage.Syntax.user_abort) ins)
-              (grind default_tactic) ls_abort_panic)) learns_refl)
+        let eq_mt : known.args.mod_types.old ≡ known.args.mod_types.new = grind default_tactic in
+        rw (w.value-is, sym eq_t)
+          (omega (ap length eq_mt),
+           λ k _. ap (λ xs. get_elem? xs k) (sym eq_mt),
+           learns_weaken (λ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _. rw (w.in-Label.is, w.empty.ensures.value) (ls_label _)) learns_refl)
     | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))))) ↦
         let eq_t : known.args.types.old ≡ known.args.types.new = grind default_tactic in
-        rw (w.value-is, sym eq_t) (learns_weaken (λ m _ _ mw tb pl me fpv z3 _ _ _ _ _ _.
-          rw (w.in-Abort.is, w.in-StackOverflow.is)
-            (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
-                (record { declarations = m.program; environment = me })
-                (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
-                (RattleLanguage.Syntax.abort RattleLanguage.Syntax.stack_overflow) ins)
-              (grind default_tactic) ls_abort_overflow)) learns_refl)
+        let eq_mt : known.args.mod_types.old ≡ known.args.mod_types.new = grind default_tactic in
+        rw (w.value-is, sym eq_t)
+          (omega (ap length eq_mt),
+           λ k _. ap (λ xs. get_elem? xs k) (sym eq_mt),
+           learns_weaken (λ m _ _ mw tb pl me fpv z3 _ _ _ _ _ _ _ _ _ _.
+             rw (w.in-Abort.is, w.in-UserAbort.is)
+               (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
+                   (record { declarations = m.program; environment = me })
+                   (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                   (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
+                   (RattleLanguage.Syntax.abort RattleLanguage.Syntax.user_abort) ins)
+                 (grind default_tactic) ls_abort_panic)) learns_refl)
     | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))))) ↦
         let eq_t : known.args.types.old ≡ known.args.types.new = grind default_tactic in
-        rw (w.value-is, sym eq_t) (learns_weaken (λ m _ _ mw tb pl me fpv z3 _ _ _ _ _ _.
-          rw w.in-Unreachable.is
-            (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
-                (record { declarations = m.program; environment = me })
-                (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
-                RattleLanguage.Syntax.unreachable ins)
-              (grind default_tactic) ls_unreachable)) learns_refl)
-    | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr we))))))))))))) ↦ rw we.value-is tt
+        let eq_mt : known.args.mod_types.old ≡ known.args.mod_types.new = grind default_tactic in
+        rw (w.value-is, sym eq_t)
+          (omega (ap length eq_mt),
+           λ k _. ap (λ xs. get_elem? xs k) (sym eq_mt),
+           learns_weaken (λ m _ _ mw tb pl me fpv z3 _ _ _ _ _ _ _ _ _ _.
+             rw (w.in-Abort.is, w.in-StackOverflow.is)
+               (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
+                   (record { declarations = m.program; environment = me })
+                   (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                   (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
+                   (RattleLanguage.Syntax.abort RattleLanguage.Syntax.stack_overflow) ins)
+                 (grind default_tactic) ls_abort_overflow)) learns_refl)
+    | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))))))) ↦
+        let eq_t : known.args.types.old ≡ known.args.types.new = grind default_tactic in
+        let eq_mt : known.args.mod_types.old ≡ known.args.mod_types.new = grind default_tactic in
+        rw (w.value-is, sym eq_t)
+          (omega (ap length eq_mt),
+           λ k _. ap (λ xs. get_elem? xs k) (sym eq_mt),
+           learns_weaken (λ m _ _ mw tb pl me fpv z3 _ _ _ _ _ _ _ _ _ _.
+             rw w.in-Unreachable.is
+               (subst (λ ins. RattleWasmRefinement.Lower.LinearControl.LowersStmt mw tb known.args.ov (value_of m known.args.res_ty)
+                   (record { declarations = m.program; environment = me })
+                   (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                   (RattleWasmRefinement.Lower.LinearStatics.static_addr_of pl) z3 (length known.args.shift.now) known.args.shift.now
+                   RattleLanguage.Syntax.unreachable ins)
+                 (grind default_tactic) ls_unreachable)) learns_refl)
+    | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr we)))))))))))))) ↦
+        let eq_mt : known.args.mod_types.old ≡ known.args.mod_types.new = grind default_tactic in
+        rw we.value-is (omega (ap length eq_mt), λ k _. ap (λ xs. get_elem? xs k) (sym eq_mt), tt)
     ]

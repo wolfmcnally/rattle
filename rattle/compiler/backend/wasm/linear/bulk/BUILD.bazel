@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("//compiler/backend/wasm:defs.bzl", "wasm_library")
+load("//tests:defs.bzl", "theorem_test")
+
+wasm_library(
+    name = "wasm_linear_bulk",
+    needs_type_depth = 10,
+    proofs = glob(["proofs/**/*.antt"], allow_empty = False),
+    visibility = ["//compiler:__subpackages__"],
+    deps = [
+        "//library/std",
+        "//compiler/backend/abi/layout",
+        "//compiler/backend/wasm/binary:wasm_binary",
+        "//compiler/backend/wasm/linear/ops:wasm_linear_ops",
+        "//compiler/backend/wasm/linear/types:wasm_linear_types",
+        "//compiler/mir",
+    ],
+)
+
+theorem_test(
+    name = "wasm_linear_bulk_test",
+    size = "small",
+    tags = ["manual"],
+    visibility = ["//compiler:__pkg__"],
+    crate = ":wasm_linear_bulk",
+)

@@ -1,0 +1,174 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Concrete positive and negative semantic/validation witnesses for Core Wasm 3.0
+-- bulk-memory (`memory.copy`, `memory.fill`) and indirect-call (`call_indirect`) rules.
+
+from Prim.Native.Nat use ℕ
+from RattleWasmModel.Semantics use
+    WFrame, WMem, WState, WStep, closed_host, init_frame, read_bytes, step_call_indirect_defined,
+    step_call_indirect_trap, step_memory_copy, step_memory_copy_trap, step_memory_fill,
+    step_memory_fill_trap, vi32, w_running, w_trapped, write_bytes, zero_mem
+from RattleWasmModel.Syntax use
+    FuncBody, FuncType, WasmModule, icons, inil, vt_i32, vt_i64, w_call_indirect, w_i32_const,
+    w_memory_copy, w_memory_fill
+from RattleWasmModel.Validate use AllCallIndirectValid
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- Bulk memory: overlapping forward/backward copy, fill, and OOB trap witnesses
+-- ---------------------------------------------------------------------------
+
+abbrev seed_mem : WMem
+seed_mem = write_bytes (zero_mem 1 1) 10 [ 1, 2, 3, 4 ]
+
+-- Overlapping backward copy (`dst = 11 > src = 10`, `len = 3`):
+-- snapshot `[1, 2, 3]` written to `[11, 12, 13]` yields `[1, 1, 2, 3]` at `[10..13]`.
+pub overlap_backward_bytes :
+    let m' = write_bytes seed_mem 11 (read_bytes seed_mem 10 3) in
+    read_bytes m' 10 4 ≡ [ 1, 1, 2, 3 ]
+overlap_backward_bytes = refl
+
+-- Overlapping forward copy (`dst = 9 < src = 10`, `len = 3`):
+-- snapshot `[1, 2, 3]` written to `[9, 10, 11]` yields `[1, 2, 3, 3, 4]` at `[9..13]`.
+pub overlap_forward_bytes :
+    let m' = write_bytes seed_mem 9 (read_bytes seed_mem 10 3) in
+    read_bytes m' 9 5 ≡ [ 1, 2, 3, 3, 4 ]
+overlap_forward_bytes = refl
+
+-- Fill 3 bytes at offset 11 with `0xab`: `[1, 0xab, 0xab, 0xab]` at `[10..13]`.
+pub fill_bytes_witness :
+    let m' = write_bytes seed_mem 11 [ 0xab, 0xab, 0xab ] in
+    read_bytes m' 10 4 ≡ [ 1, 0xab, 0xab, 0xab ]
+fill_bytes_witness = refl
+
+-- ---------------------------------------------------------------------------
+-- Indirect calls: valid dispatch, null slot 0 trap, OOB trap, sig mismatch trap
+-- ---------------------------------------------------------------------------
+
+abbrev sig_i32 : FuncType
+sig_i32 = record { params = [ vt_i32 ]; results = [ vt_i32 ] }
+
+abbrev sig_i64 : FuncType
+sig_i64 = record { params = [ vt_i64 ]; results = [ vt_i32 ] }
+
+abbrev body_ret7 : FuncBody
+body_ret7 = record { locals = []; body = icons (w_i32_const 7) inil }
+
+abbrev indirect_mod : WasmModule
+indirect_mod = record {
+  types = [ sig_i32, sig_i64 ];
+  imports = [];
+  funcs = [ 0, 1 ];
+  table = [ 0, 1 ];
+  memory = some (record { min_pages = 1; max_pages = some 1 });
+  command = none;
+  exports = [];
+  codes = [ body_ret7, body_ret7 ];
+  datas = [];
+}
+
+abbrev frame_ci : ℕ → ℕ → WFrame
+frame_ci tidx elem_idx = record {
+  fn_idx = 0;
+  ret_arity = 1;
+  locals = [];
+  stack = [ vi32 elem_idx, vi32 99 ];
+  labels = [];
+  code = icons (w_call_indirect tidx) inil;
+}
+
+abbrev state_ci : ℕ → ℕ → WState closed_host
+state_ci tidx elem_idx = record {
+  status = w_running;
+  frames = [ frame_ci tidx elem_idx ];
+  mem = seed_mem;
+  host_state = tt;
+  trace = [];
+}
+
+-- Slot 1 holds func 0 (type 0 = sig_i32): succeeds and pushes callee frame.
+pub call_indirect_valid_step :
+    WStep indirect_mod closed_host (state_ci 0 1)
+      (record (state_ci 0 1) {
+        frames = [
+          init_frame 0 sig_i32 body_ret7 [ vi32 99 ],
+          record (frame_ci 0 1) { stack = []; code = inil }
+        ];
+      })
+call_indirect_valid_step =
+    step_call_indirect_defined refl refl refl refl refl refl refl refl omega
+
+-- Slot 0 is reserved null: traps.
+pub call_indirect_null_traps :
+    WStep indirect_mod closed_host (state_ci 0 0)
+      (record (state_ci 0 0) { status = w_trapped })
+call_indirect_null_traps =
+    step_call_indirect_trap refl refl refl refl refl (inl refl)
+
+-- Slot 3 is out of bounds (`table.len = 2`, valid slots 1..2): traps.
+pub call_indirect_oob_traps :
+    WStep indirect_mod closed_host (state_ci 0 3)
+      (record (state_ci 0 3) { status = w_trapped })
+call_indirect_oob_traps =
+    step_call_indirect_trap refl refl refl refl refl (inl refl)
+
+-- Slot 2 holds func 1 (type 1 = sig_i64 != sig_i32): traps on signature mismatch.
+pub call_indirect_sig_mismatch_traps :
+    WStep indirect_mod closed_host (state_ci 0 2)
+      (record (state_ci 0 2) { status = w_trapped })
+call_indirect_sig_mismatch_traps =
+    step_call_indirect_trap refl refl refl refl refl
+      (inr (1, sig_i64, refl, refl, λ eq. cc only eq))
+
+-- Bulk memory step and OOB trap witnesses on `state_mem`.
+abbrev state_bulk : RattleWasmModel.Syntax.Instr → List RattleWasmModel.Semantics.WVal → WState closed_host
+state_bulk ins stk = record {
+  status = w_running;
+  frames = [ record { fn_idx = 0; ret_arity = 0; locals = []; stack = stk; labels = []; code = icons ins inil } ];
+  mem = seed_mem;
+  host_state = tt;
+  trace = [];
+}
+
+pub memory_copy_step_witness :
+    WStep indirect_mod closed_host
+      (state_bulk w_memory_copy [ vi32 3, vi32 10, vi32 11 ])
+      (record (state_bulk w_memory_copy [ vi32 3, vi32 10, vi32 11 ]) {
+        frames = [ record { fn_idx = 0; ret_arity = 0; locals = []; stack = []; labels = []; code = inil } ];
+        mem = write_bytes seed_mem 11 (read_bytes seed_mem 10 3);
+      })
+memory_copy_step_witness = step_memory_copy refl refl refl refl omega omega
+
+pub memory_copy_oob_trap_witness :
+    WStep indirect_mod closed_host
+      (state_bulk w_memory_copy [ vi32 1, vi32 65536, vi32 0 ])
+      (record (state_bulk w_memory_copy [ vi32 1, vi32 65536, vi32 0 ]) { status = w_trapped })
+memory_copy_oob_trap_witness = step_memory_copy_trap refl refl refl refl (inr omega)
+
+pub memory_fill_step_witness :
+    WStep indirect_mod closed_host
+      (state_bulk w_memory_fill [ vi32 3, vi32 0xab, vi32 11 ])
+      (record (state_bulk w_memory_fill [ vi32 3, vi32 0xab, vi32 11 ]) {
+        frames = [ record { fn_idx = 0; ret_arity = 0; locals = []; stack = []; labels = []; code = inil } ];
+        mem = write_bytes seed_mem 11 [ 0xab, 0xab, 0xab ];
+      })
+unfolding native.List.replicate
+memory_fill_step_witness = step_memory_fill refl refl refl refl omega
+
+pub memory_fill_oob_trap_witness :
+    WStep indirect_mod closed_host
+      (state_bulk w_memory_fill [ vi32 1, vi32 0, vi32 65536 ])
+      (record (state_bulk w_memory_fill [ vi32 1, vi32 0, vi32 65536 ]) { status = w_trapped })
+memory_fill_oob_trap_witness = step_memory_fill_trap refl refl refl refl omega
+
+-- Validation witness: `call_indirect` with empty table or OOB type index is rejected.
+pub bad_call_indirect_empty_table :
+    AllCallIndirectValid 1 0 [ record { locals = []; body = icons (w_call_indirect 0) inil } ] → ⊥
+bad_call_indirect_empty_table (((_, pos_tbl), _), _) = omega pos_tbl
+
+pub bad_call_indirect_oob_type :
+    AllCallIndirectValid 1 1 [ record { locals = []; body = icons (w_call_indirect 1) inil } ] → ⊥
+bad_call_indirect_oob_type (((lt_ty, _), _), _) = omega lt_ty

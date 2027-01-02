@@ -5,36 +5,41 @@
 #![never_panics]
 
 ghost { from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌ };
-ghost { from Rattle.layout.specs.Handles use Meaning, value_of };
-ghost { from Rattle.layout.specs.Interpreting use IsMeaningOf, Known, Learns, Owns };
+ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, value_of };
+ghost { from Rattle.layout.specs.Interpreting use IsMeaningOf, Known, Learns, Owns, OwnsAll };
 ghost { from Rattle.layout.specs.Shape use Matches, as_extent, types_in };
 ghost { from Rattle.mir.specs.Items use function_of, static_of };
+ghost { from Rattle.mir.specs.Meaning use function_ref_of };
 ghost { from Rattle.mir.specs.Types.Items.ItemStatic use Static as MirItemStatic };
 ghost { from Rattle.mir.types use item-Declaration as DeclVariants };
 ghost {
     from Rattle.wasm_linear_types.specs use
-        FramePlanModel, FramePlanValid, LinearSpecModel, StaticAddrModel, eqb_handles,
-        lookup_linear_spec, static_addr_lookup, static_of_decl
+        FramePlanModel, FramePlanValid, LinearSpecModel, SpecKeyModel, StaticAddrModel,
+        VTableEntryModel, eqb_handles, lookup_linear_spec, spec_key_lookup, static_addr_lookup,
+        static_of_decl, vtable_lookup
 };
+ghost { from RattleDenotation.Expressions use Locals, callee_too_deep, read_callee, read_pointee };
+ghost { from RattleDenotation.Tables use if_late, late_method };
 ghost { from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of, shape_of };
 ghost { from RattleLanguage.Layout.Shapes use Shape as MirShape, aggregate_layout, tags_differ };
 ghost { from RattleLanguage.Proofs.Layout use GoodShape };
-ghost { from RattleLanguage.Syntax use Static as MirStatic };
-ghost { from RattleLanguage.Types use variants_of };
+ghost { from RattleLanguage.Syntax use Operand as MirOperand, Static as MirStatic, Statement };
+ghost { from RattleLanguage.Types use Environment as MirEnv, variants_of };
 ghost { from RattleLanguage.Wasm32 use wasm32 };
 ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleUsable.Conditions use Each };
 ghost { from RattleWasmRefinement.Abi use WasmPassKind, align_up, wasm_passing_of_linear, wp_by_address, wp_i32, wp_none };
 ghost { from RattleWasmRefinement.Lower.LinearRvalue use NoNanLayout };
 ghost { from RattleWasmRefinement.Lower.LinearStep use LocalHome, lh_empty, lh_reg, lh_slot };
 ghost { from native.List use get_elem?, get_or, length };
-ghost { from std.Bool use true };
-ghost { from std.List use map };
-ghost { from std.Option use some };
+ghost { from std.Bool use false, true };
+ghost { from std.List use List, map };
+ghost { from std.Option use none, some };
 
 use base::ItemId;
-use layout::{Concrete, Layout, Shape, Types, View};
-use mir::{Declaration, IntTy, PackedDeclaration, PackedFunction, Ty};
+use layout::{Concrete, Environment, Layout, Shape, Types, View};
+use mir::{Declaration, FunctionRef, GenericArg, IntTy, PackedDeclaration, PackedFunction, Ty};
 use std::marker::Model;
 
 /// Shared compiler-subset limits for proved linear-memory Wasm32 lowering.
@@ -46,6 +51,8 @@ pub const MAX_FRAME_BYTES: u32 = 65_536;
 pub enum LinearError {
     UnsupportedBody,
     UnsupportedStatic,
+    UnsupportedCall,
+    UnsupportedGenerics,
     InvalidFramePlan,
     NestingTooDeep,
 }
@@ -196,6 +203,36 @@ impl Model for StaticAddr {
     };
 }
 
+/// Specialization key `(id, generic_args)` used for function-pointer table slot lookup.
+#[derive(Drop)]
+pub struct SpecKey {
+    pub id: ItemId,
+    pub generic_args: Vec<Concrete>,
+}
+
+impl Model for SpecKey {
+    ghost Value = { SpecKeyModel };
+
+    ghost SpecKey = {
+        λ id generic_args. record { id = id; generic_args = generic_args }
+    };
+}
+
+/// Assigned 1-based Wasm table base for one `&dyn Trait` witness table.
+#[derive(Clone, Copy)]
+pub struct VTableEntry {
+    pub witness: Concrete,
+    pub base: u32,
+}
+
+impl Model for VTableEntry {
+    ghost Value = { VTableEntryModel };
+
+    ghost VTableEntry = {
+        λ witness base. record { witness = witness; base = base }
+    };
+}
+
 /// Concrete three-zone frame layout for one lowered linear-memory function.
 #[derive(Drop)]
 pub struct FramePlanRt {
@@ -204,6 +241,7 @@ pub struct FramePlanRt {
     pub locals_end: u32,
     pub tmp0: u32,
     pub tmp1: u32,
+    pub tmp2: u32,
     pub num_wlocals: u32,
     pub homes: Vec<Home>,
 }
@@ -212,12 +250,13 @@ impl Model for FramePlanRt {
     ghost Value = { FramePlanModel };
 
     ghost FramePlanRt = {
-        λ frame_size scratch_size locals_end tmp0 tmp1 num_wlocals homes. record {
+        λ frame_size scratch_size locals_end tmp0 tmp1 tmp2 num_wlocals homes. record {
           frame_size = frame_size;
           scratch_size = scratch_size;
           locals_end = locals_end;
           tmp0 = tmp0;
           tmp1 = tmp1;
+          tmp2 = tmp2;
           num_wlocals = num_wlocals;
           homes = homes;
         }
@@ -268,6 +307,103 @@ pub fn lookup_linear_spec_rt(
         idx += 1;
     }
     None
+}
+
+pub fn lookup_spec_key(keys: &[SpecKey], fid: ItemId, gargs: &[Concrete]) -> Option<usize>
+    ensures { result ≡ spec_key_lookup keys.now fid gargs.now }
+{
+    let mut idx: usize = 0;
+    for entry in keys {
+        if entry.id.to_bits() == fid.to_bits()
+            && eq_handles(entry.generic_args.as_slice(), gargs)
+        {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+pub fn lookup_vtable(vtables: &[VTableEntry], witness: Concrete) -> Option<u32>
+    ensures { result ≡ vtable_lookup vtables.now witness }
+{
+    for entry in vtables {
+        if entry.witness == witness {
+            return Some(entry.base);
+        }
+    }
+    None
+}
+
+/// Resolves a static direct or known-witness trait-method `FunctionRef` to `(callee_id, generic_args)`.
+pub fn resolve_call_target<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    callee: FunctionRef<'_>,
+) -> Result<(ItemId, Vec<Concrete>), LinearError>
+    requires { OwnsAll types.old env.now }
+    ensures {
+        IfOk result λ p.
+            Each (Owns types.new) p.1
+            × Learns types.old types.new λ m.
+                (me : MirEnv) (dst : ℕ) (args : List MirOperand)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → (late_method (Statement.call dst (function_ref_of callee) args) ≡ none)
+                  × (if_late (function_ref_of callee) ≡ none)
+                  × ((ml : Locals) → callee_too_deep (record { declarations = m.program; environment = me }) ml (function_ref_of callee) ≡ false)
+                  × ((ml : Locals) → read_callee (record { declarations = m.program; environment = me }) ml (function_ref_of callee)
+                      ≡ some (record { id = p.0; generic_args = map (value_of m) p.1 }))
+                  × ((ml : Locals) → read_pointee (record { declarations = m.program; environment = me }) ml (function_ref_of callee)
+                      ≡ some (record { id = p.0; generic_args = map (value_of m) p.1 }))
+    }
+{
+    match callee {
+        FunctionRef::Function(fid, gargs) => {
+            let mut out: Vec<Concrete> = Vec::new();
+            for ga in gargs {
+                let GenericArg::Known(idx) = ga else {
+                    return Err(LinearError::UnsupportedCall);
+                };
+                let Ok(ch) = env.lookup(idx) else {
+                    return Err(LinearError::UnsupportedGenerics);
+                };
+                if !types.owns(ch) {
+                    return Err(LinearError::UnsupportedGenerics);
+                }
+                out.push(ch);
+            }
+            Ok((fid, out))
+        }
+        FunctionRef::Method(wit_arg, trait_id, method_idx, extra_args) => {
+            let GenericArg::Known(w_idx) = wit_arg else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            let Ok(wit) = env.lookup(w_idx) else {
+                return Err(LinearError::UnsupportedGenerics);
+            };
+            if !types.owns(wit) {
+                return Err(LinearError::UnsupportedGenerics);
+            }
+            let Ok((fid, mut out)) = types.method(wit, trait_id, method_idx) else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            for ga in extra_args {
+                let GenericArg::Known(idx) = ga else {
+                    return Err(LinearError::UnsupportedCall);
+                };
+                let Ok(ch) = env.lookup(idx) else {
+                    return Err(LinearError::UnsupportedGenerics);
+                };
+                if !types.owns(ch) {
+                    return Err(LinearError::UnsupportedGenerics);
+                }
+                out.push(ch);
+            }
+            Ok((fid, out))
+        }
+        _ => Err(LinearError::UnsupportedCall),
+    }
 }
 
 pub fn align_up_u32(val: u32, align: u32) -> Option<u32>
@@ -419,7 +555,8 @@ pub fn validate_frame_plan(fp: &FramePlanRt) -> Result<(), LinearError>
         || fp.locals_end > fp.frame_size
         || fp.tmp0 == 0
         || fp.tmp0 >= fp.tmp1
-        || fp.tmp1 >= fp.num_wlocals
+        || fp.tmp1 >= fp.tmp2
+        || fp.tmp2 >= fp.num_wlocals
     {
         return Err(LinearError::InvalidFramePlan);
     }
@@ -429,7 +566,12 @@ pub fn validate_frame_plan(fp: &FramePlanRt) -> Result<(), LinearError>
         match fp.homes[i] {
             Home::Empty => {}
             Home::Reg(wloc) => {
-                if wloc == 0 || wloc >= fp.num_wlocals || wloc == fp.tmp0 || wloc == fp.tmp1 {
+                if wloc == 0
+                    || wloc >= fp.num_wlocals
+                    || wloc == fp.tmp0
+                    || wloc == fp.tmp1
+                    || wloc == fp.tmp2
+                {
                     return Err(LinearError::InvalidFramePlan);
                 }
             }

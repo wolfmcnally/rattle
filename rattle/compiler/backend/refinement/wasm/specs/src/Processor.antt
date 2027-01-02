@@ -19,7 +19,7 @@ from RattleWasmModel.Semantics use
 from RattleWasmModel.Syntax use
     Instr, Instrs, WasmModule, icons, inil, w_call, w_i32_load, w_i32_load16_s, w_i32_load16_u,
     w_i32_load8_s, w_i32_load8_u, w_i32_store, w_i32_store16, w_i32_store8, w_i64_load,
-    w_i64_store, w_local_set, w_nop, w_unreachable
+    w_i64_store, w_local_set, w_memory_copy, w_memory_fill, w_nop, w_unreachable
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
@@ -127,6 +127,8 @@ instr_load_footprint (w_i32_load8_s _ off) (vi32 base ∷ _) = some (range (base
 instr_load_footprint (w_i32_load16_u _ off) (vi32 base ∷ _) = some (range (base % W32 + off) 2)
 instr_load_footprint (w_i32_load16_s _ off) (vi32 base ∷ _) = some (range (base % W32 + off) 2)
 instr_load_footprint (w_i64_load _ off) (vi32 base ∷ _) = some (range (base % W32 + off) 8)
+instr_load_footprint w_memory_copy (vi32 len ∷ vi32 src ∷ vi32 _ ∷ _) =
+    some (range (src % W32) (len % W32))
 instr_load_footprint _ _ = none
 
 -- Linear-memory byte footprint written by the next instruction (even when overwriting with the same byte).
@@ -136,6 +138,10 @@ instr_store_footprint (w_i32_store _ off) (_ ∷ vi32 base ∷ _) = some (range 
 instr_store_footprint (w_i32_store8 _ off) (_ ∷ vi32 base ∷ _) = some (range (base % W32 + off) 1)
 instr_store_footprint (w_i32_store16 _ off) (_ ∷ vi32 base ∷ _) = some (range (base % W32 + off) 2)
 instr_store_footprint (w_i64_store _ off) (_ ∷ vi32 base ∷ _) = some (range (base % W32 + off) 8)
+instr_store_footprint w_memory_copy (vi32 len ∷ vi32 _ ∷ vi32 dst ∷ _) =
+    some (range (dst % W32) (len % W32))
+instr_store_footprint w_memory_fill (vi32 len ∷ vi32 _ ∷ vi32 dst ∷ _) =
+    some (range (dst % W32) (len % W32))
 instr_store_footprint _ _ = none
 
 abbrev pub state_load_footprint : WState closed_host → Option Range
@@ -290,6 +296,10 @@ empty_stack_local_set_cannot_run _ _ _ _ fr rest _ _ frs_init fstk fcode (_, (_,
     | RattleWasmModel.Semantics.step_memory_size _ frs' c_eq ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
     | RattleWasmModel.Semantics.step_memory_grow_ok _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
     | RattleWasmModel.Semantics.step_memory_grow_fail _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_memory_copy _ frs' c_eq _ _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_memory_copy_trap _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_memory_fill _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_memory_fill_trap _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
     | RattleWasmModel.Semantics.step_block _ frs' c_eq ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
     | RattleWasmModel.Semantics.step_loop _ frs' c_eq ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
     | RattleWasmModel.Semantics.step_if _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
@@ -302,6 +312,9 @@ empty_stack_local_set_cannot_run _ _ _ _ fr rest _ _ frs_init fstk fcode (_, (_,
     | RattleWasmModel.Semantics.step_call_defined _ frs' c_eq _ _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
     | RattleWasmModel.Semantics.step_call_import _ frs' c_eq _ _ _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
     | RattleWasmModel.Semantics.step_stack_overflow _ frs' c_eq ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_call_indirect_defined _ frs' c_eq _ _ _ _ _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_call_indirect_overflow _ frs' c_eq _ _ _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
+    | RattleWasmModel.Semantics.step_call_indirect_trap _ frs' c_eq _ _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
     | RattleWasmModel.Semantics.step_return_inner _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
     | RattleWasmModel.Semantics.step_return_main _ frs' c_eq _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))
     | RattleWasmModel.Semantics.step_end_frame_inner _ frs' c_eq _ _ ↦ λ frs. absurd (grind_qf only (frs, frs', fcode, c_eq))

@@ -2,22 +2,24 @@
 
 //! Whole-program linear-memory Wasm32 compilation entry point (`compile_linear_program`).
 
-ghost { from Prim.Native.Nat use ℕ, ◌<◌ };
+ghost { from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌ };
 ghost { from Rattle.layout.specs.Handles use Meaning, value_of };
 ghost { from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, Owns };
 ghost { from Rattle.mir.specs.Meaning use ty_of };
 ghost { from Rattle.wasm_binary.specs use functype_of, valtype_of };
 ghost {
     from Rattle.wasm_linear_body.specs use
-        SigMatchesSpec, SigsDistinct, SigsMetaOk, SpecSigFullModel
+        SigMatchesSpec, SigsDistinct, SigsMetaOk, SpecSigFullModel, VTableEntryOk, VTablesDistinct
 };
-ghost { from Rattle.wasm_linear_types.specs use LinearSpecModel };
+ghost { from Rattle.wasm_linear_types.specs use LinearSpecModel, SpecKeyModel, VTableEntryModel };
+ghost { from Rattle.wasm_linear_types.types use MAX_LINEAR_SPECS };
 ghost { from RattleBehavior.Budget use RuntimeConfig };
 ghost { from RattleDenotation.Program use Program };
 ghost { from RattleLanguage.Syntax use FunctionId };
 ghost { from RattleLanguage.Wasm32 use wasm32 };
 ghost { from RattleLemmas.Results use IfOk };
 ghost { from RattleUsable.Conditions use Each };
+ghost { from RattleWasmModel.Semantics use W32 };
 ghost { from RattleWasmModel.Validate use AllValTypesI32 };
 ghost { from RattleWasmRefinement.Executable use WasmIsCompiledFrom };
 ghost { from RattleWasmRefinement.Platform use bare_wasm_calls };
@@ -29,7 +31,7 @@ ghost { from std.Logic use ◌≢◌ };
 ghost { from std.Option use none, some };
 
 use layout::{Concrete, Layout, Types, View};
-use mir::{Entry, Format, IntTy, Ty};
+use mir::{Declaration, Entry, Format, IntTy, Ty};
 use wasm_binary::{
     ExportDesc, ExportKind, FuncBody, FuncType, Instr, Instrs, MemLimits, ValType, WasmModule,
     validate_and_encode,
@@ -38,9 +40,12 @@ use wasm_linear_ops::{
     callee_overflow_check_rt, callee_sp_sub_rt, iappend_rt, main_prologue_rt, one_instr,
 };
 use wasm_linear_statics::plan_statics;
-use wasm_linear_types::{LinearSpec, MAX_LINEAR_SPECS, PassKind, StaticEntry, classify_passing};
+use wasm_linear_types::{
+    LinearSpec, MAX_LINEAR_SPECS, PassKind, SpecKey, StaticEntry, VTableEntry, classify_passing,
+};
 
 use crate::body::lower_body;
+use crate::call::find_sig;
 use crate::frame::plan_frame;
 use crate::{LowerError, SpecSig, map_linear_error};
 
@@ -418,12 +423,147 @@ fn build_spec_sigs<'a>(
     Ok(sigs)
 }
 
+fn build_spec_keys(sigs: &[SpecSig]) -> Vec<SpecKey>
+    ensures {
+        (length result ≡ length sigs.now)
+        × ((i : ℕ) (sk : SpecKeyModel) → get_elem? result i ≡ some sk
+            → (s : SpecSigFullModel) × (get_elem? sigs.now i ≡ some s)
+              × (sk.id ≡ s.id) × (sk.generic_args ≡ s.generic_args))
+    }
+{
+    let mut keys: Vec<SpecKey> = Vec::new();
+    let mut i: usize = 0;
+    while i < sigs.len() {
+        let mut gargs: Vec<Concrete> = Vec::new();
+        for &g in sigs[i].generic_args.as_slice() {
+            gargs.push(g);
+        }
+        keys.push(SpecKey {
+            id: sigs[i].id,
+            generic_args: gargs,
+        });
+        i += 1;
+    }
+    keys
+}
+
+fn build_table_and_vtables<'a>(
+    types: &mut Types<'a>,
+    sigs: &[SpecSig],
+    vtables_in: &[Concrete],
+    ov: u32,
+) -> Result<(Vec<u32>, Vec<VTableEntry>), LowerError>
+    requires {
+        (0 < ov)
+        × (length sigs.now ≡ ov)
+        × (ov ≤ MAX_LINEAR_SPECS)
+    }
+    ensures {
+        IfOk result λ p.
+            (0 < length p.0)
+            × Each (λ x. 0 < x) p.0
+            × ((i : ℕ) → 0 < i → i < ov → get_elem? p.0 (i - 1) ≡ some i)
+            × Learns types.old types.new λ m.
+                VTablesDistinct m p.1
+                × Each (VTableEntryOk m sigs.now p.0) p.1
+    }
+{
+    let mut mod_table: Vec<u32> = Vec::new();
+    let mut k: usize = 1;
+    while k < sigs.len() {
+        mod_table.push(k as u32);
+        k += 1;
+    }
+
+    let mut vtables: Vec<VTableEntry> = Vec::new();
+    let mut vi: usize = 0;
+    while vi < vtables_in.len() {
+        let w = vtables_in[vi];
+        if !types.owns(w) {
+            return Err(LowerError::UnsupportedCall);
+        }
+        let mut pj: usize = 0;
+        while pj < vtables.len() {
+            if !concrete_differs(types, vtables[pj].witness, w, MAX_DIFF_DEPTH) {
+                return Err(LowerError::UnsupportedCall);
+            }
+            pj += 1;
+        }
+        let View::Witness(impl_id) = types.view(w) else {
+            return Err(LowerError::UnsupportedCall);
+        };
+        let Some(Declaration::Impl(im)) = types.declaration(impl_id) else {
+            return Err(LowerError::UnsupportedCall);
+        };
+        let Some(base_usize) = mod_table.len().checked_add(1) else {
+            return Err(LowerError::UnsupportedCall);
+        };
+        if base_usize >= 0xffff_fffe {
+            return Err(LowerError::UnsupportedCall);
+        }
+        let m_count = im.methods.len();
+        let Some(end_slot) = base_usize.checked_add(m_count) else {
+            return Err(LowerError::UnsupportedCall);
+        };
+        if m_count > 0xffff_ffff || end_slot >= 0xffff_fffe {
+            return Err(LowerError::UnsupportedCall);
+        }
+        let base = base_usize as u32;
+        let mut mi: usize = 0;
+        while mi < m_count {
+            let Ok((fid, gargs)) = types.method(w, im.trait_id, mi as u32) else {
+                return Err(LowerError::UnsupportedCall);
+            };
+            let Some(cidx) = find_sig(sigs, fid, gargs.as_slice()) else {
+                return Err(LowerError::MissingFunction);
+            };
+            if cidx == 0 || cidx > 0xffff_ffff {
+                return Err(LowerError::UnsupportedCall);
+            }
+            mod_table.push(cidx as u32);
+            mi += 1;
+        }
+        vtables.push(VTableEntry { witness: w, base });
+        vi += 1;
+    }
+
+    if mod_table.len() == 0 {
+        mod_table.push(ov);
+    }
+
+    Ok((mod_table, vtables))
+}
+
+fn init_mod_types(sigs: &[SpecSig]) -> Vec<FuncType>
+    ensures {
+        (length result ≡ suc (length sigs.now))
+        × ((i : ℕ) (s : SpecSigFullModel) → get_elem? sigs.now i ≡ some s
+            → get_elem? (map functype_of result) i ≡ some s.ft)
+        × (get_elem? (map functype_of result) (length sigs.now)
+            ≡ some (record { params = []; results = [] }))
+    }
+{
+    let mut mod_types: Vec<FuncType> = Vec::new();
+    let mut i: usize = 0;
+    while i < sigs.len() {
+        mod_types.push(clone_functype(&sigs[i].ft));
+        i += 1;
+    }
+    mod_types.push(FuncType {
+        params: Vec::new(),
+        results: Vec::new(),
+    });
+    mod_types
+}
+
 /// Compiles a closed freestanding MIR specialization table and statics list using
 /// linear-memory stack frames, proving `WasmIsCompiledFrom`.
 pub fn compile_linear_program<'a>(
     types: &mut Types<'a>,
     statics: &[StaticEntry<'a>],
     specs: &[LinearSpec<'a>],
+    vtables_in: &[Concrete],
+    has_table_use: bool,
 ) -> Result<Vec<u8>, LowerError>
     ensures {
         IfOk result λ bs.
@@ -450,10 +590,26 @@ pub fn compile_linear_program<'a>(
     }
     let sigs = build_spec_sigs(types, specs)?;
     check_sigs_distinct(types, sigs.as_slice())?;
-    let planned = plan_statics(types, statics).map_err(map_linear_error)?;
     let ov: u32 = specs.len() as u32;
 
-    let mut mod_types: Vec<FuncType> = Vec::new();
+    let use_table = has_table_use || vtables_in.len() > 0;
+    let (spec_keys, mod_table, vtables) = if use_table {
+        let sk = build_spec_keys(sigs.as_slice());
+        let (mt, vt) = build_table_and_vtables(types, sigs.as_slice(), vtables_in, ov)?;
+        (sk, mt, vt)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+
+    let planned = plan_statics(
+        types,
+        statics,
+        spec_keys.as_slice(),
+        vtables.as_slice(),
+    )
+    .map_err(map_linear_error)?;
+
+    let mut mod_types = init_mod_types(sigs.as_slice());
     let mut mod_funcs: Vec<u32> = Vec::new();
     let mut mod_codes: Vec<FuncBody> = Vec::new();
 
@@ -482,6 +638,10 @@ pub fn compile_linear_program<'a>(
             &fp,
             sig.local_tys.as_slice(),
             planned.addrs.as_slice(),
+            spec_keys.as_slice(),
+            vtables.as_slice(),
+            use_table,
+            &mut mod_types,
             fp.locals_end,
             &[],
             f.body,
@@ -509,7 +669,6 @@ pub fn compile_linear_program<'a>(
         if extra > 0 {
             locals.push((extra, ValType::I32));
         }
-        mod_types.push(clone_functype(&sig.ft));
         mod_funcs.push(idx as u32);
         mod_codes.push(FuncBody {
             locals,
@@ -519,17 +678,10 @@ pub fn compile_linear_program<'a>(
     }
 
     // Append `$overflow` helper at index `ov = specs.len()`: `() -> () { call ov; unreachable }`.
-    mod_types.push(FuncType {
-        params: Vec::new(),
-        results: Vec::new(),
-    });
     mod_funcs.push(ov);
     mod_codes.push(FuncBody {
         locals: Vec::new(),
-        body: Instrs::Cons(
-            Box::new(Instr::Call(ov)),
-            Box::new(one_instr(Instr::Unreachable)),
-        ),
+        body: Instrs::cons(Instr::Call(ov), one_instr(Instr::Unreachable)),
     });
 
     let mut main_name: Vec<u8> = Vec::new();
@@ -548,7 +700,7 @@ pub fn compile_linear_program<'a>(
         types: mod_types,
         imports: Vec::new(),
         funcs: mod_funcs,
-        table: Vec::new(),
+        table: mod_table,
         memory: Some(MemLimits {
             min_pages: planned.min_pages,
             max_pages: Some(planned.min_pages),

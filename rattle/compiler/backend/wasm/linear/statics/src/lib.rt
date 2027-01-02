@@ -12,7 +12,10 @@ ghost { from Rattle.mir.specs.Constants use constant_of, constants_of, element_o
 ghost { from Rattle.mir.specs.Items use static_of };
 ghost { from Rattle.mir.specs.Meaning use ty_of };
 ghost { from Rattle.wasm_binary.specs use dataseg_of };
-ghost { from Rattle.wasm_linear_types.specs use StaticAddrModel, static_addr_lookup };
+ghost {
+    from Rattle.wasm_linear_types.specs use
+        FnSlotAgrees, StaticAddrModel, VTableAgrees, static_addr_lookup
+};
 ghost { from RattleDenotation.Context use Context };
 ghost { from RattleDenotation.Program use Program };
 ghost { from RattleLanguage.Bytes use Bytes };
@@ -23,15 +26,20 @@ ghost {
         encode_fields
 };
 ghost { from RattleLanguage.Options use repeat };
-ghost { from RattleLanguage.Syntax use Static as MirStatic, StaticId, scalar_constant, static_constant };
-ghost { from RattleLanguage.Types use Environment as MirEnv, array_of, variants_of };
-ghost { from RattleLanguage.Value use Value, Values, to_values };
+ghost {
+    from RattleLanguage.Syntax use
+        Static as MirStatic, StaticId, function_constant, scalar_constant, static_constant,
+        table_constant
+};
+ghost { from RattleLanguage.Types use Concrete as MirConcrete, Environment as MirEnv, array_of, variants_of };
+ghost { from RattleLanguage.Value use Callee, Value, Values, to_values };
 ghost { from RattleLanguage.Wasm32 use wasm32 };
 ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Results use IfOk };
 ghost { from RattleMachine.Statics use position_of, value_of_constant, values_of_constants };
 ghost { from RattleWasmModel.Semantics use W32 };
 ghost { from RattleWasmModel.Validate use PAGE_SIZE };
+ghost { from RattleWasmRefinement.Abi use LinearCalleeTable };
 ghost {
     from RattleWasmRefinement.Lower.LinearStatics use
         PlansOrdered, StaticByteOk, StaticPlan, StaticsMatch, static_addr_of, static_placement_for,
@@ -43,11 +51,12 @@ ghost { from std.Option use some };
 
 use base::ItemId;
 use layout::{Concrete, Environment, Layout, Types, View};
-use mir::{Constant, Constants, Generics, IntTy, Repeated, Ty};
+use mir::{Constant, Constants, Generics, IntTy, Repeated, TermIndex, Ty};
 use wasm_binary::DataSeg;
 
 use wasm_linear_types::{
-    LinearError, StaticAddr, StaticEntry, align_up_u32, lookup_static_addr, plain_agg_shape,
+    LinearError, SpecKey, StaticAddr, StaticEntry, VTableEntry, align_up_u32, lookup_spec_key,
+    lookup_static_addr, lookup_vtable, plain_agg_shape,
 };
 
 const STATIC_BASE: u32 = 131_072;
@@ -118,6 +127,7 @@ fn encode_scalar(
             (length buf.new ≡ length buf.old)
             × ((x : ℕ) → (x < off) ⊎ (off + size ≤ x) → get_or buf.new x 0 ≡ get_or buf.old x 0)
             × ((m : Meaning) (program : Program) (tgt : program.declarations.target ≡ wasm32)
+                (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                 (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (inside : StaticId)
                 → IsMeaningOf m types.now
                 → program.declarations ≡ m.program
@@ -125,11 +135,11 @@ fn encode_scalar(
                 → layout_of m.program (value_of m expected_ty) ≡ some lay
                 → lay.size ≡ size
                 → (v : Value) × (enc : Bytes)
-                  × (value_of_constant program (static_placement_for tgt plans) inside
+                  × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                        (record { declarations = program.declarations; environment = me })
                        (scalar_constant (ty_of raw_ty) bits) ≡ some v)
                   × (lay.encode 0 v ≡ some enc)
-                  × ((i : ℕ) → i < size → StaticByteOk (length plans) (enc i) (get_or buf.new (off + i) 0)))
+                  × ((i : ℕ) → i < size → StaticByteOk table (length plans) (enc i) (get_or buf.new (off + i) 0)))
     }
 {
     let Ok(cty) = env.resolve_wasm32(raw_ty) else {
@@ -193,6 +203,7 @@ fn encode_static_ptr(
             (length buf.new ≡ length buf.old)
             × ((x : ℕ) → (x < off) ⊎ (off + size ≤ x) → get_or buf.new x 0 ≡ get_or buf.old x 0)
             × ((m : Meaning) (program : Program) (tgt : program.declarations.target ≡ wasm32)
+                (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                 (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (inside : StaticId)
                 → IsMeaningOf m types.now
                 → program.declarations ≡ m.program
@@ -205,11 +216,11 @@ fn encode_static_ptr(
                       × (static_addr_of plans sid ≡ addr)
                       × (pos < length plans))
                 → (v : Value) × (enc : Bytes)
-                  × (value_of_constant program (static_placement_for tgt plans) inside
+                  × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                        (record { declarations = program.declarations; environment = me })
                        (static_constant target_id delta) ≡ some v)
                   × (lay.encode 0 v ≡ some enc)
-                  × ((i : ℕ) → i < size → StaticByteOk (length plans) (enc i) (get_or buf.new (off + i) 0)))
+                  × ((i : ℕ) → i < size → StaticByteOk table (length plans) (enc i) (get_or buf.new (off + i) 0)))
     }
 {
     if size != 4 {
@@ -235,10 +246,135 @@ fn encode_static_ptr(
     write_le_u64(buf, off, 4, addr as u64)
 }
 
+fn encode_fn_ptr(
+    types: &Types<'_>,
+    env: &Environment,
+    spec_keys: &[SpecKey],
+    fid: ItemId,
+    term_args: mir::List<'_, TermIndex>,
+    expected_ty: Concrete,
+    buf: &mut [u8],
+    off: usize,
+    size: usize,
+) -> Result<(), LinearError>
+    requires {
+        Owns types.now expected_ty
+        × OwnsAll types.now env.now
+        × (off + size ≤ length buf.old)
+    }
+    ensures {
+        IfOk result λ _.
+            (length buf.new ≡ length buf.old)
+            × ((x : ℕ) → (x < off) ⊎ (off + size ≤ x) → get_or buf.new x 0 ≡ get_or buf.old x 0)
+            × ((m : Meaning) (program : Program) (tgt : program.declarations.target ≡ wasm32)
+                (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
+                (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (inside : StaticId)
+                → IsMeaningOf m types.now
+                → program.declarations ≡ m.program
+                → Agrees m env.now me
+                → layout_of m.program (value_of m expected_ty) ≡ some lay
+                → lay.size ≡ size
+                → FnSlotAgrees m spec_keys.now table
+                → ((cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → fn_slot cal ≡ cidx)
+                → (v : Value) × (enc : Bytes)
+                  × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
+                       (record { declarations = program.declarations; environment = me })
+                       (function_constant fid term_args) ≡ some v)
+                  × (lay.encode 0 v ≡ some enc)
+                  × ((i : ℕ) → i < size → StaticByteOk table (length plans) (enc i) (get_or buf.new (off + i) 0)))
+    }
+{
+    if size != 4 {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    match types.view(expected_ty) {
+        View::Scalar(Ty::RawPointer | Ty::NonNull) => {}
+        _ => return Err(LinearError::UnsupportedStatic),
+    }
+    let mut gargs: Vec<Concrete> = Vec::new();
+    for tidx in term_args {
+        let Ok(ch) = env.lookup(tidx) else {
+            return Err(LinearError::UnsupportedStatic);
+        };
+        if !types.owns(ch) {
+            return Err(LinearError::UnsupportedStatic);
+        }
+        gargs.push(ch);
+    }
+    let Some(slot) = lookup_spec_key(spec_keys, fid, gargs.as_slice()) else {
+        return Err(LinearError::UnsupportedStatic);
+    };
+    if slot == 0 || slot >= 0xffff_fffe {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    write_le_u64(buf, off, 4, slot as u64)
+}
+
+fn encode_table_ptr(
+    types: &Types<'_>,
+    env: &Environment,
+    vtables: &[VTableEntry],
+    term_idx: TermIndex,
+    expected_ty: Concrete,
+    buf: &mut [u8],
+    off: usize,
+    size: usize,
+) -> Result<(), LinearError>
+    requires {
+        Owns types.now expected_ty
+        × OwnsAll types.now env.now
+        × (off + size ≤ length buf.old)
+    }
+    ensures {
+        IfOk result λ _.
+            (length buf.new ≡ length buf.old)
+            × ((x : ℕ) → (x < off) ⊎ (off + size ≤ x) → get_or buf.new x 0 ≡ get_or buf.old x 0)
+            × ((m : Meaning) (program : Program) (tgt : program.declarations.target ≡ wasm32)
+                (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
+                (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (inside : StaticId)
+                → IsMeaningOf m types.now
+                → program.declarations ≡ m.program
+                → Agrees m env.now me
+                → layout_of m.program (value_of m expected_ty) ≡ some lay
+                → lay.size ≡ size
+                → VTableAgrees m vtables.now table
+                → ((w : MirConcrete) (b : ℕ) → table.vtable_base w ≡ some b → vt_base w ≡ b)
+                → (v : Value) × (enc : Bytes)
+                  × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
+                       (record { declarations = program.declarations; environment = me })
+                       (table_constant term_idx) ≡ some v)
+                  × (lay.encode 0 v ≡ some enc)
+                  × ((i : ℕ) → i < size → StaticByteOk table (length plans) (enc i) (get_or buf.new (off + i) 0)))
+    }
+{
+    if size != 4 {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    match types.view(expected_ty) {
+        View::Scalar(Ty::RawPointer | Ty::NonNull) => {}
+        _ => return Err(LinearError::UnsupportedStatic),
+    }
+    let Ok(wit) = env.lookup(term_idx) else {
+        return Err(LinearError::UnsupportedStatic);
+    };
+    if !types.owns(wit) {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    let Some(base) = lookup_vtable(vtables, wit) else {
+        return Err(LinearError::UnsupportedStatic);
+    };
+    if base == 0 || base >= 0xffff_fffe {
+        return Err(LinearError::UnsupportedStatic);
+    }
+    write_le_u64(buf, off, 4, base as u64)
+}
+
 fn encode_agg_fields<'a>(
     types: &mut Types<'a>,
     env: &Environment,
     addrs: &[StaticAddr],
+    spec_keys: &[SpecKey],
+    vtables: &[VTableEntry],
     cty: Concrete,
     variant: u32,
     idx: u64,
@@ -261,6 +397,7 @@ fn encode_agg_fields<'a>(
                 × ((x : ℕ) → (x < off) ⊎ (off + size ≤ x)
                     → get_or buf.new x 0 ≡ get_or buf.old x 0)
                 × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+                    (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                     (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (sh : MirShape)
                     (all_fs : List MirField) (inside : StaticId)
                     → program.declarations ≡ m.program
@@ -277,12 +414,16 @@ fn encode_agg_fields<'a>(
                         → (position_of sid program.statics ≡ some pos)
                           × (static_addr_of plans sid ≡ addr)
                           × (pos < length plans))
+                    → FnSlotAgrees m spec_keys.now table
+                    → VTableAgrees m vtables.now table
+                    → ((cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → fn_slot cal ≡ cidx)
+                    → ((w : MirConcrete) (b : ℕ) → table.vtable_base w ≡ some b → vt_base w ≡ b)
                     → (vs : Values) × (enc : Bytes)
-                      × (values_of_constants program (static_placement_for tgt plans) inside
+                      × (values_of_constants program (static_placement_for tgt fn_slot vt_base plans) inside
                            (record { declarations = program.declarations; environment = me })
                            (constants_of fields) ≡ some vs)
                       × (encode_fields 0 (drop idx all_fs) vs ≡ some enc)
-                      × ((i : ℕ) → i < size → StaticByteOk (length plans) (enc i) (get_or buf.new (off + i) 0)))
+                      × ((i : ℕ) → i < size → StaticByteOk table (length plans) (enc i) (get_or buf.new (off + i) 0)))
     }
 {
     let Some(fc) = fields.next() else {
@@ -324,6 +465,8 @@ fn encode_agg_fields<'a>(
         types,
         env,
         addrs,
+        spec_keys,
+        vtables,
         cty,
         variant,
         idx + 1,
@@ -334,13 +477,15 @@ fn encode_agg_fields<'a>(
         size,
         fuel,
     )?;
-    encode_constant(types, env, addrs, fc, fty, buf, abs_off, fsz as usize, fuel - 1)
+    encode_constant(types, env, addrs, spec_keys, vtables, fc, fty, buf, abs_off, fsz as usize, fuel - 1)
 }
 
 fn encode_repeat_go<'a>(
     types: &mut Types<'a>,
     env: &Environment,
     addrs: &[StaticAddr],
+    spec_keys: &[SpecKey],
+    vtables: &[VTableEntry],
     elem: Repeated<'_>,
     elem_ty: Concrete,
     esz: usize,
@@ -365,6 +510,7 @@ fn encode_repeat_go<'a>(
                 × ((x : ℕ) → (x < off) ⊎ (off + total_size ≤ x)
                     → get_or buf.new x 0 ≡ get_or buf.old x 0)
                 × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+                    (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                     (plans : List StaticPlan) (me : MirEnv) (elay : MirLayout)
                     (inside : StaticId)
                     → program.declarations ≡ m.program
@@ -377,12 +523,16 @@ fn encode_repeat_go<'a>(
                         → (position_of sid program.statics ≡ some pos)
                           × (static_addr_of plans sid ≡ addr)
                           × (pos < length plans))
+                    → FnSlotAgrees m spec_keys.now table
+                    → VTableAgrees m vtables.now table
+                    → ((cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → fn_slot cal ≡ cidx)
+                    → ((w : MirConcrete) (b : ℕ) → table.vtable_base w ≡ some b → vt_base w ≡ b)
                     → (ev : Value) × (enc : Bytes)
-                      × (value_of_constant program (static_placement_for tgt plans) inside
+                      × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                            (record { declarations = program.declarations; environment = me })
                            (element_of elem) ≡ some ev)
                       × (encode_fields 0 (shape_elements elay start_off rem) (to_values (repeat rem ev)) ≡ some enc)
-                      × ((i : ℕ) → i < total_size → StaticByteOk (length plans) (enc i) (get_or buf.new (off + i) 0)))
+                      × ((i : ℕ) → i < total_size → StaticByteOk table (length plans) (enc i) (get_or buf.new (off + i) 0)))
     }
 {
     if fuel == 0 {
@@ -392,7 +542,7 @@ fn encode_repeat_go<'a>(
         return Err(LinearError::UnsupportedStatic);
     };
     if rem == 1 {
-        return encode_constant(types, env, addrs, elem.get(), elem_ty, buf, abs_off, esz, fuel - 1);
+        return encode_constant(types, env, addrs, spec_keys, vtables, elem.get(), elem_ty, buf, abs_off, esz, fuel - 1);
     }
     let Some(next_start) = start_off.checked_add(esz) else {
         return Err(LinearError::UnsupportedStatic);
@@ -401,6 +551,8 @@ fn encode_repeat_go<'a>(
         types,
         env,
         addrs,
+        spec_keys,
+        vtables,
         elem.copy(),
         elem_ty,
         esz,
@@ -411,13 +563,15 @@ fn encode_repeat_go<'a>(
         total_size,
         fuel,
     )?;
-    encode_constant(types, env, addrs, elem.get(), elem_ty, buf, abs_off, esz, fuel - 1)
+    encode_constant(types, env, addrs, spec_keys, vtables, elem.get(), elem_ty, buf, abs_off, esz, fuel - 1)
 }
 
 fn encode_constant<'a>(
     types: &mut Types<'a>,
     env: &Environment,
     addrs: &[StaticAddr],
+    spec_keys: &[SpecKey],
+    vtables: &[VTableEntry],
     c: Constant<'_>,
     expected_ty: Concrete,
     buf: &mut [u8],
@@ -437,6 +591,7 @@ fn encode_constant<'a>(
                 × ((x : ℕ) → (x < off) ⊎ (off + size ≤ x)
                     → get_or buf.new x 0 ≡ get_or buf.old x 0)
                 × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+                    (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                     (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout)
                     (inside : StaticId)
                     → program.declarations ≡ m.program
@@ -449,12 +604,16 @@ fn encode_constant<'a>(
                         → (position_of sid program.statics ≡ some pos)
                           × (static_addr_of plans sid ≡ addr)
                           × (pos < length plans))
+                    → FnSlotAgrees m spec_keys.now table
+                    → VTableAgrees m vtables.now table
+                    → ((cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → fn_slot cal ≡ cidx)
+                    → ((w : MirConcrete) (b : ℕ) → table.vtable_base w ≡ some b → vt_base w ≡ b)
                     → (v : Value) × (enc : Bytes)
-                      × (value_of_constant program (static_placement_for tgt plans) inside
+                      × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                            (record { declarations = program.declarations; environment = me })
                            (constant_of c) ≡ some v)
                       × (lay.encode 0 v ≡ some enc)
-                      × ((i : ℕ) → i < size → StaticByteOk (length plans) (enc i) (get_or buf.new (off + i) 0)))
+                      × ((i : ℕ) → i < size → StaticByteOk table (length plans) (enc i) (get_or buf.new (off + i) 0)))
     }
 {
     if fuel == 0 {
@@ -466,6 +625,12 @@ fn encode_constant<'a>(
         }
         Constant::Static(target_id, delta) => {
             encode_static_ptr(types, addrs, target_id, delta, expected_ty, buf, off, size)
+        }
+        Constant::Function(fid, term_args) => {
+            encode_fn_ptr(types, env, spec_keys, fid, term_args, expected_ty, buf, off, size)
+        }
+        Constant::Table(term_idx) => {
+            encode_table_ptr(types, env, vtables, term_idx, expected_ty, buf, off, size)
         }
         Constant::Aggregate(raw_ty, variant, fields) => {
             let Ok(cty) = env.resolve_wasm32(raw_ty) else {
@@ -500,7 +665,7 @@ fn encode_constant<'a>(
                 return Err(LinearError::UnsupportedStatic);
             }
             encode_agg_fields(
-                types, env, addrs, cty, variant, 0, fcount, fields, buf, off, size, fuel,
+                types, env, addrs, spec_keys, vtables, cty, variant, 0, fcount, fields, buf, off, size, fuel,
             )?;
             match tag_opt {
                 Some(tag_val) => {
@@ -567,6 +732,8 @@ fn encode_constant<'a>(
                     types,
                     env,
                     addrs,
+                    spec_keys,
+                    vtables,
                     elem.get(),
                     elem_ty,
                     scratch.as_mut_slice(),
@@ -583,6 +750,8 @@ fn encode_constant<'a>(
                 types,
                 env,
                 addrs,
+                spec_keys,
+                vtables,
                 elem,
                 elem_ty,
                 esz as usize,
@@ -594,7 +763,6 @@ fn encode_constant<'a>(
                 fuel,
             )
         }
-        _ => Err(LinearError::UnsupportedStatic),
     }
 }
 
@@ -602,17 +770,24 @@ fn encode_constant<'a>(
 pub fn plan_statics<'a>(
     types: &mut Types<'a>,
     statics: &[StaticEntry<'a>],
+    spec_keys: &[SpecKey],
+    vtables: &[VTableEntry],
 ) -> Result<PlannedStatics, LinearError>
     ensures {
         IfOk result λ ps.
             Learns types.old types.new λ m.
                 (2 ≤ ps.min_pages) × (ps.min_pages ≤ 65534)
                 × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+                    (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                     → program.declarations ≡ m.program
                     → program.statics ≡ statics.now
+                    → FnSlotAgrees m spec_keys.now table
+                    → VTableAgrees m vtables.now table
+                    → ((cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → fn_slot cal ≡ cidx)
+                    → ((w : MirConcrete) (b : ℕ) → table.vtable_base w ≡ some b → vt_base w ≡ b)
                     → (plans : List StaticPlan)
                       × PlansOrdered 131072 (ps.min_pages * PAGE_SIZE) plans
-                      × StaticsMatch program tgt plans plans program.statics
+                      × StaticsMatch program tgt table fn_slot vt_base plans plans program.statics
                       × (map dataseg_of ps.segs ≡ static_segs plans)
                       × ((sid : StaticId) (pos addr : ℕ)
                           → static_addr_lookup ps.addrs sid ≡ Some (pos, addr)
@@ -707,6 +882,8 @@ pub fn plan_statics<'a>(
             types,
             &meta.env,
             addrs.as_slice(),
+            spec_keys,
+            vtables,
             st.initial,
             meta.ty,
             bytes.as_mut_slice(),

@@ -230,6 +230,19 @@ write_le_lt_256 mem addr val (suc k) prev a =
     write_le_lt_256 (RattleWasmModel.Semantics.write_byte mem addr (val % 256)) (addr + 1) (val / 256) k
       (write_byte_lt_256 mem addr (val % 256) prev) a
 
+write_bytes_lt_256 : (mem : RattleWasmModel.Semantics.WMem) (addr : ℕ) (bs : Bytes)
+    → ((a : ℕ) → mem.bytes a < 256)
+    → (a : ℕ) → (RattleWasmModel.Semantics.write_bytes mem addr bs).bytes a < 256
+write_bytes_lt_256 _ _ [] prev a = prev a
+write_bytes_lt_256 mem addr (b ∷ rest) prev a =
+    write_bytes_lt_256 (RattleWasmModel.Semantics.write_byte mem addr b) (addr + 1) rest
+      (write_byte_lt_256 mem addr b prev) a
+
+length_read_bytes : (mem : RattleWasmModel.Semantics.WMem) (addr n : ℕ)
+    → length (RattleWasmModel.Semantics.read_bytes mem addr n) ≡ n
+length_read_bytes _ _ zero = refl
+length_read_bytes mem addr (suc k) = ap suc (length_read_bytes mem (addr + 1) k)
+
 pub wstep_preserves_bytes_lt_256 : {m : WasmModule} {st st' : WState closed_host}
     → ((a : ℕ) → st.mem.bytes a < 256)
     → WStep m closed_host st st'
@@ -240,6 +253,12 @@ wstep_preserves_bytes_lt_256 prev (RattleWasmModel.Semantics.step_store8 {st} {o
     write_byte_lt_256 st.mem (base % RattleWasmModel.Semantics.W32 + off) (val % 256) prev
 wstep_preserves_bytes_lt_256 prev (RattleWasmModel.Semantics.step_store_i64 {st} {off} {base} {val} _ _ _ _ _) =
     write_le_lt_256 st.mem (base % RattleWasmModel.Semantics.W32 + off) (val % RattleWasmModel.Semantics.W64) 8 prev
+wstep_preserves_bytes_lt_256 prev (RattleWasmModel.Semantics.step_memory_copy {st} {dst} {src} {len} _ _ _ _ _ _) =
+    write_bytes_lt_256 st.mem (dst % RattleWasmModel.Semantics.W32)
+      (RattleWasmModel.Semantics.read_bytes st.mem (src % RattleWasmModel.Semantics.W32) (len % RattleWasmModel.Semantics.W32)) prev
+wstep_preserves_bytes_lt_256 prev (RattleWasmModel.Semantics.step_memory_fill {st} {dst} {val} {len} _ _ _ _ _) =
+    write_bytes_lt_256 st.mem (dst % RattleWasmModel.Semantics.W32)
+      (native.List.replicate (len % RattleWasmModel.Semantics.W32) (val % 256)) prev
 wstep_preserves_bytes_lt_256 prev (RattleWasmModel.Semantics.step_call_import _ _ _ _ _ _ imp) = absurd imp
 wstep_preserves_bytes_lt_256 prev _ = prev
 
@@ -256,6 +275,13 @@ write_le_above mem addr val (suc k) a le =
     write_le_above (RattleWasmModel.Semantics.write_byte mem addr (val % 256)) (addr + 1) (val / 256) k a (omega le)
     ∙ write_byte_above mem addr (val % 256) a (omega le)
 
+write_bytes_above : (mem : RattleWasmModel.Semantics.WMem) (addr : ℕ) (bs : Bytes) (a : ℕ)
+    → addr + length bs ≤ a → (RattleWasmModel.Semantics.write_bytes mem addr bs).bytes a ≡ mem.bytes a
+write_bytes_above _ _ [] _ _ = refl
+write_bytes_above mem addr (b ∷ rest) a le =
+    write_bytes_above (RattleWasmModel.Semantics.write_byte mem addr b) (addr + 1) rest a (omega le)
+    ∙ write_byte_above mem addr b a (omega le)
+
 pub wstep_preserves_above_mem : {m : WasmModule} {st st' : WState closed_host}
     → WStep m closed_host st st'
     → (a : ℕ) → mem_size st.mem ≤ a → st'.mem.bytes a ≡ st.mem.bytes a
@@ -265,6 +291,14 @@ wstep_preserves_above_mem (RattleWasmModel.Semantics.step_store8 {st} {off} {bas
     write_byte_above st.mem (base % RattleWasmModel.Semantics.W32 + off) (val % 256) a (omega (inb, ge))
 wstep_preserves_above_mem (RattleWasmModel.Semantics.step_store_i64 {st} {off} {base} {val} _ _ _ _ inb) a ge =
     write_le_above st.mem (base % RattleWasmModel.Semantics.W32 + off) (val % RattleWasmModel.Semantics.W64) 8 a (omega (inb, ge))
+wstep_preserves_above_mem (RattleWasmModel.Semantics.step_memory_copy {st} {dst} {src} {len} _ _ _ _ inb _) a ge =
+    let bs = RattleWasmModel.Semantics.read_bytes st.mem (src % RattleWasmModel.Semantics.W32) (len % RattleWasmModel.Semantics.W32) in
+    let l_eq = length_read_bytes st.mem (src % RattleWasmModel.Semantics.W32) (len % RattleWasmModel.Semantics.W32) in
+    write_bytes_above st.mem (dst % RattleWasmModel.Semantics.W32) bs a (omega (inb, ge, l_eq))
+wstep_preserves_above_mem (RattleWasmModel.Semantics.step_memory_fill {st} {dst} {val} {len} _ _ _ _ inb) a ge =
+    let bs = native.List.replicate (len % RattleWasmModel.Semantics.W32) (val % 256) in
+    let l_eq = native.List.length-replicate (len % RattleWasmModel.Semantics.W32) (val % 256) in
+    write_bytes_above st.mem (dst % RattleWasmModel.Semantics.W32) bs a (omega (inb, ge, l_eq))
 wstep_preserves_above_mem (RattleWasmModel.Semantics.step_call_import _ _ _ _ _ _ imp) _ _ = absurd imp
 wstep_preserves_above_mem _ _ _ = refl
 
@@ -286,6 +320,12 @@ wstep_preserves_max_pages (RattleWasmModel.Semantics.step_store_i64 {st} {off} {
         → (RattleWasmModel.Semantics.write_le wm ad vl k).max_pages ≡ wm.max_pages
     write_le_mp _ _ _ zero = refl
     write_le_mp wm ad vl (suc k) = write_le_mp (RattleWasmModel.Semantics.write_byte wm ad (vl % 256)) (ad + 1) (vl / 256) k
+wstep_preserves_max_pages (RattleWasmModel.Semantics.step_memory_copy {st} {dst} {src} {len} _ _ _ _ _ _) =
+    RattleWasmModel.Semantics.write_bytes_max_pages st.mem (dst % RattleWasmModel.Semantics.W32)
+      (RattleWasmModel.Semantics.read_bytes st.mem (src % RattleWasmModel.Semantics.W32) (len % RattleWasmModel.Semantics.W32))
+wstep_preserves_max_pages (RattleWasmModel.Semantics.step_memory_fill {st} {dst} {val} {len} _ _ _ _ _) =
+    RattleWasmModel.Semantics.write_bytes_max_pages st.mem (dst % RattleWasmModel.Semantics.W32)
+      (native.List.replicate (len % RattleWasmModel.Semantics.W32) (val % 256))
 wstep_preserves_max_pages (RattleWasmModel.Semantics.step_call_import _ _ _ _ _ _ imp) = absurd imp
 wstep_preserves_max_pages _ = refl
 

@@ -4,28 +4,33 @@ from RattleGenerated.Prelude use ThisTarget, ⊤
 mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
-from Rattle.layout.specs.Handles use Meaning, value_of
-from Rattle.layout.specs.Interpreting use IsMeaningOf
+from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
+from Rattle.layout.specs.Interpreting use IsMeaningOf, Owns
 from Rattle.layout.specs.Shape use at_field, offsets_in, types_in
+from Rattle.mir.specs.Meaning use generic_arg_of
 use Rattle.wasm_linear_types.crate.given {𝓁} as goal
 from Rattle.wasm_linear_types.specs use
-    eqb_handles, lookup_linear_spec, lookup_linear_spec_from, static_addr_lookup,
-    static_addr_lookup_from
+    eqb_handles, lookup_linear_spec, lookup_linear_spec_from, spec_key_lookup, spec_key_lookup_from,
+    static_addr_lookup, static_addr_lookup_from, vtable_lookup
+from RattleDenotation.Expressions use Locals, read_known
 from RattleLanguage.Layout use Layout as MirLayout, layout_of
+from RattleLanguage.Options use traverse
+from RattleLanguage.Types use Concrete as MirConcrete, Environment as MirEnv
 from RattleLanguage.Wasm32 use wasm32
+from RattleUsable.Conditions use Each
 from RattleWasmRefinement.Lower.LinearRvalue use NoNanLayout
 from RattleWasmRefinement.Lower.LinearStep use LocalHome, lh_empty, lh_reg, lh_slot
 from native.List use drop, get_or, length
-from std.List use List
+from std.List use List, map, ◌++◌
 from std.Logic use ◌≢◌, ◌⊎◌
 from std.Option use some
 from std.Path use ◌≡◌
 
-abbrev pub HomeValidAt : (scratch locals_end tmp0 tmp1 num_wlocals : ℕ) → List LocalHome → ℕ → Type 0
-HomeValidAt scratch locals_end tmp0 tmp1 num_wlocals homes l =
+abbrev pub HomeValidAt : (scratch locals_end tmp0 tmp1 tmp2 num_wlocals : ℕ) → List LocalHome → ℕ → Type 0
+HomeValidAt scratch locals_end tmp0 tmp1 tmp2 num_wlocals homes l =
     elim (get_or homes l lh_empty) [
       lh_empty ↦ ⊤
-    | lh_reg wloc ↦ (0 < wloc) × (wloc < num_wlocals) × (wloc ≢ tmp0) × (wloc ≢ tmp1)
+    | lh_reg wloc ↦ (0 < wloc) × (wloc < num_wlocals) × (wloc ≢ tmp0) × (wloc ≢ tmp1) × (wloc ≢ tmp2)
     | lh_slot off sz ↦ (scratch ≤ off) × (off + sz ≤ locals_end)
     ]
 
@@ -63,6 +68,46 @@ lookup_linear_spec_rt = record {
       (now.idx + length now.entry-iterator ≡ length now.args.specs.now)
       × (lookup_linear_spec_from now.idx now.entry-iterator now.args.fid now.args.gargs.now
          ≡ lookup_linear_spec now.args.specs.now now.args.fid now.args.gargs.now);
+}
+
+abbrev pub lookup_spec_key : goal.lookup_spec_key-given
+lookup_spec_key = record {
+  loop-entry = λ now.
+      (now.idx + length now.entry-iterator ≡ length now.args.keys.now)
+      × (spec_key_lookup_from now.idx now.entry-iterator now.args.fid now.args.gargs.now
+         ≡ spec_key_lookup now.args.keys.now now.args.fid now.args.gargs.now);
+}
+
+abbrev pub lookup_vtable : goal.lookup_vtable-given
+lookup_vtable = record {
+  loop-entry = λ now.
+      vtable_lookup now.entry-iterator now.args.witness
+      ≡ vtable_lookup now.args.vtables.now now.args.witness;
+}
+
+abbrev pub resolve_call_target : goal.resolve_call_target-given
+resolve_call_target = record {
+  loop-ga = λ now.
+      Each (Owns now.args.types.old) now.out
+      × ((m : Meaning) (me : MirEnv) (ml : Locals) (ys : List MirConcrete)
+          → IsMeaningOf m now.args.types.old
+          → Agrees m now.args.env.now me
+          → traverse (read_known (record { declarations = m.program; environment = me }) ml)
+              (map generic_arg_of now.ga-iterator) ≡ some ys
+          → traverse (read_known (record { declarations = m.program; environment = me }) ml)
+              (map generic_arg_of now.ga-iterator-initial)
+              ≡ some (map (value_of m) now.out ++ ys));
+  loop-ga-in-Method = λ now.
+      Each (Owns now.types.old) now.out
+      × ((m : Meaning) (me : MirEnv) (ml : Locals) (ys : List MirConcrete)
+          → IsMeaningOf m now.types.old
+          → Agrees m now.args.env.now me
+          → traverse (read_known (record { declarations = m.program; environment = me }) ml)
+              (map generic_arg_of now.ga-iterator) ≡ some ys
+          → (more : List MirConcrete)
+            × (traverse (read_known (record { declarations = m.program; environment = me }) ml)
+                (map generic_arg_of now.ga-iterator-initial) ≡ some more)
+            × (map (value_of m) now.out ++ ys ≡ map (value_of m) now.out-initial ++ more));
 }
 
 abbrev pub check_no_nan : goal.check_no_nan-given
@@ -104,8 +149,8 @@ validate_frame_plan = record {
       (now.i ≤ length now.args.fp.now.homes)
       × ((l : ℕ) → l < now.i
           → HomeValidAt now.args.fp.now.scratch_size now.args.fp.now.locals_end
-              now.args.fp.now.tmp0 now.args.fp.now.tmp1 now.args.fp.now.num_wlocals
-              now.args.fp.now.homes l);
+              now.args.fp.now.tmp0 now.args.fp.now.tmp1 now.args.fp.now.tmp2
+              now.args.fp.now.num_wlocals now.args.fp.now.homes l);
   loop-a = λ now.
       (now.a ≤ length now.args.fp.now.homes)
       × ((x y : ℕ) → x < now.a → x < y → y < length now.args.fp.now.homes

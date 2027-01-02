@@ -32,32 +32,38 @@ pub from Rattle.wasm_linear_body.crate.proofs.Body {𝓁} use
     body-lower_arms-lower_arms-ins_r-requires,
     body-lower_arms-returns,
     body-lower_arms-returns-else-next,
-    body-lower_body-lower_body-ins_r-requires,
+    body-lower_body-loop-body-init,
+    body-lower_body-loop-body-preserved,
+    body-lower_body-lower_stmt-ins_f-requires,
     body-lower_body-returns,
-    body-lower_body-returns-else-next,
     body-lower_stmt-lower_body-ins_body-requires,
     body-lower_stmt-lower_body-ins_e-requires,
     body-lower_stmt-returns
 
 pub from Rattle.wasm_linear_body.crate.proofs.Call {𝓁} use
-    call-lower_call-lower_call_args-ins_stage-requires,
-    call-lower_call-returns,
-    call-lower_call_args-matches!view-requires,
-    call-lower_call_args-returns,
-    call-lower_call_args-returns-then-cur_off-scratch_size,
-    call-resolve_call_target-loop-ga-in-Method-init,
-    call-resolve_call_target-loop-ga-in-Method-preserved,
-    call-resolve_call_target-loop-ga-preserved,
-    call-resolve_call_target-returns
+    call-lower_call-lower_call_args-requires,
+    call-lower_call-returns
 
 pub from Rattle.wasm_linear_body.crate.proofs.Compile {𝓁} use
+    compile-build_spec_keys-loop-i-preserved,
+    compile-build_spec_keys-returns,
     compile-build_spec_sigs-classify_passing-ppk-requires,
     compile-build_spec_sigs-classify_passing-vpk-requires,
     compile-build_spec_sigs-loop-idx-preserved,
     compile-build_spec_sigs-loop-p_raw-preserved,
     compile-build_spec_sigs-loop-v_raw-init,
     compile-build_spec_sigs-loop-v_raw-preserved,
+    compile-build_table_and_vtables-concrete_differs-requires,
+    compile-build_table_and_vtables-loop-k-preserved,
+    compile-build_table_and_vtables-loop-mi-init,
+    compile-build_table_and_vtables-loop-mi-preserved,
+    compile-build_table_and_vtables-loop-pj-preserved,
+    compile-build_table_and_vtables-loop-vi-init,
+    compile-build_table_and_vtables-loop-vi-preserved,
+    compile-build_table_and_vtables-returns,
     compile-compile_linear_program-loop-idx-init,
     compile-compile_linear_program-loop-idx-preserved,
     compile-compile_linear_program-lower_body-ins_body-requires,
-    compile-compile_linear_program-returns
+    compile-compile_linear_program-returns-2,
+    compile-init_mod_types-loop-i-preserved,
+    compile-init_mod_types-returns

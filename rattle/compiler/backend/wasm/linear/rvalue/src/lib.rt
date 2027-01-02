@@ -13,7 +13,7 @@ ghost { from Rattle.mir.specs.Meaning use operand_of, place_of, rvalue_of };
 ghost { from Rattle.wasm_binary.specs use instrs_of };
 ghost {
     from Rattle.wasm_linear_types.specs use
-        FramePlanValid, fp_of, static_addr_lookup
+        FnSlotAgrees, FramePlanValid, VTableAgrees, fp_of, static_addr_lookup
 };
 ghost { from RattleLanguage.Layout use layout_of, shape_of };
 ghost { from RattleLanguage.Layout.Shapes use Field as MirField, Shape as MirShape, aggregate_layout };
@@ -24,6 +24,7 @@ ghost { from RattleLanguage.Wasm32 use wasm32 };
 ghost { from RattleLemmas.Results use IfOk };
 ghost { from RattleWasmModel.Semantics use W32 };
 ghost { from RattleWasmModel.Syntax use icons, inil, w_i32_and, w_i32_const };
+ghost { from RattleWasmRefinement.Abi use LinearCalleeTable };
 ghost { from RattleWasmRefinement.Lower.LinearRvalue use LowersFields, LowersRvalue, LowersStore };
 ghost { from native.List use drop, get_elem?, length };
 ghost { from std.Bool use true };
@@ -37,11 +38,12 @@ use wasm_binary::{Instr, Instrs};
 
 use wasm_linear_ops::{
     add_offset_rt, align_ok_32, copy_bytes_at_rt, copy_slot_rt, iappend_rt, lower_bool_binop,
-    lower_lin_u8_binop, lower_lin_u32_binop, lower_place, lower_scalar_op, one_instr,
-    set_sp_offset_rt, store_const_le_rt, tag_decode_rt,
+    lower_lin_i8_cmp, lower_lin_u8_binop, lower_lin_u32_binop, lower_place, lower_scalar_op,
+    one_instr, set_sp_offset_rt, store_const_le_rt, tag_decode_rt,
 };
 use wasm_linear_types::{
-    FramePlanRt, Home, LinearError, StaticAddr, check_no_nan, lookup_static_addr, plain_agg_shape,
+    FramePlanRt, Home, LinearError, SpecKey, StaticAddr, VTableEntry, check_no_nan,
+    lookup_spec_key, lookup_static_addr, lookup_vtable, plain_agg_shape, resolve_call_target,
 };
 
 const MAX_NO_NAN_DEPTH: u32 = 32;
@@ -82,10 +84,7 @@ fn is_i32_or_ptr(types: &Types<'_>, ty: Concrete) -> bool
 fn mask_u8_rt() -> Instrs
     ensures { instrs_of result ≡ icons (w_i32_const 255) (icons w_i32_and inil) }
 {
-    Instrs::Cons(
-        Box::new(Instr::I32Const(255)),
-        Box::new(one_instr(Instr::I32And)),
-    )
+    Instrs::cons(Instr::I32Const(255), one_instr(Instr::I32And))
 }
 
 fn lower_fields<'a>(
@@ -120,7 +119,7 @@ fn lower_fields<'a>(
 {
     let Some(op) = ops.next() else {
         if idx == fcount {
-            return Ok(Instrs::Nil);
+            return Ok(Instrs::empty());
         }
         return Err(LinearError::UnsupportedBody);
     };
@@ -180,10 +179,7 @@ fn lower_fields<'a>(
         if op_ty != fty {
             return Err(LinearError::UnsupportedBody);
         }
-        let addr_ins = Instrs::Cons(
-            Box::new(Instr::LocalGet(0)),
-            Box::new(add_offset_rt(abs_off)),
-        );
+        let addr_ins = Instrs::cons(Instr::LocalGet(0), add_offset_rt(abs_off));
         let one = iappend_rt(addr_ins, iappend_rt(ins_op, one_instr(Instr::I32Store8(0, 0))));
         return Ok(iappend_rt(one, rest));
     }
@@ -195,10 +191,7 @@ fn lower_fields<'a>(
         if op_ty != fty {
             return Err(LinearError::UnsupportedBody);
         }
-        let addr_ins = Instrs::Cons(
-            Box::new(Instr::LocalGet(0)),
-            Box::new(add_offset_rt(abs_off)),
-        );
+        let addr_ins = Instrs::cons(Instr::LocalGet(0), add_offset_rt(abs_off));
         let one = iappend_rt(addr_ins, iappend_rt(ins_op, one_instr(Instr::I32Store(0, 0))));
         return Ok(iappend_rt(one, rest));
     }
@@ -219,7 +212,7 @@ fn lower_fields<'a>(
             if src_sz != fsz || !check_no_nan(types, fty, MAX_NO_NAN_DEPTH) {
                 return Err(LinearError::UnsupportedBody);
             }
-            let cp = copy_slot_rt(fp.tmp0, fp.tmp1, src_off, abs_off, fsz)?;
+            let cp = copy_slot_rt(fp.tmp0, fp.tmp1, src_off, abs_off, fsz);
             Ok(iappend_rt(cp, rest))
         }
         _ => Err(LinearError::UnsupportedBody),
@@ -244,10 +237,10 @@ fn lower_rvalue_operand<'a>(
     ensures {
         IfOk result λ ins.
             Learns types.old types.new λ m.
-                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
                 → m.program.target ≡ wasm32
                 → Agrees m env.now me
-                → LowersRvalue (record { declarations = m.program; environment = me })
+                → LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of fp.now fpv) (map (value_of m) local_tys.now)
                     static_addr dst (RattleLanguage.Syntax.operand (operand_of op)) (instrs_of ins)
     }
@@ -267,12 +260,12 @@ fn lower_rvalue_operand<'a>(
             if lay.size() != 0 || !align_ok_32(lay.align()) {
                 return Err(LinearError::UnsupportedBody);
             }
-            Ok(Instrs::Nil)
+            Ok(Instrs::empty())
         }
         Home::Slot(dst_off, dst_sz) => match op {
             Operand::Copy(src) => {
                 if src == dst {
-                    return Ok(Instrs::Nil);
+                    return Ok(Instrs::empty());
                 }
                 let Some(&src_ty) = local_tys.get(src as usize) else {
                     return Err(LinearError::UnsupportedBody);
@@ -292,7 +285,7 @@ fn lower_rvalue_operand<'a>(
                 if !align_ok_32(lay.align()) || (dst_off as u64) % lay.align() != 0 {
                     return Err(LinearError::UnsupportedBody);
                 }
-                copy_slot_rt(fp.tmp0, fp.tmp1, src_off, dst_off, dst_sz)
+                Ok(copy_slot_rt(fp.tmp0, fp.tmp1, src_off, dst_off, dst_sz))
             }
             _ => Err(LinearError::UnsupportedBody),
         },
@@ -315,11 +308,11 @@ fn lower_rvalue_not_bool(
     }
     ensures {
         IfOk result λ ins.
-            (m : Meaning) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+            (table : LinearCalleeTable) (m : Meaning) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
             → IsMeaningOf m types.now
             → m.program.target ≡ wasm32
             → Agrees m env.now me
-            → LowersRvalue (record { declarations = m.program; environment = me })
+            → LowersRvalue table (record { declarations = m.program; environment = me })
                 (fp_of fp.now fpv) (map (value_of m) local_tys.now)
                 static_addr dst
                 (RattleLanguage.Syntax.unary RattleLanguage.Syntax.not (MirMeaning.ty_of raw_ty) (operand_of src))
@@ -341,10 +334,7 @@ fn lower_rvalue_not_bool(
     }
     Ok(iappend_rt(
         ins_s,
-        Instrs::Cons(
-            Box::new(Instr::I32Eqz),
-            Box::new(one_instr(Instr::LocalSet(wloc))),
-        ),
+        Instrs::cons(Instr::I32Eqz, one_instr(Instr::LocalSet(wloc))),
     ))
 }
 
@@ -366,11 +356,11 @@ fn lower_rvalue_binary(
     }
     ensures {
         IfOk result λ ins.
-            (m : Meaning) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+            (table : LinearCalleeTable) (m : Meaning) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
             → IsMeaningOf m types.now
             → m.program.target ≡ wasm32
             → Agrees m env.now me
-            → LowersRvalue (record { declarations = m.program; environment = me })
+            → LowersRvalue table (record { declarations = m.program; environment = me })
                 (fp_of fp.now fpv) (map (value_of m) local_tys.now)
                 static_addr dst
                 (RattleLanguage.Syntax.binary (MirMeaning.binary_op_of bop)
@@ -401,7 +391,7 @@ fn lower_rvalue_binary(
                 ins_l,
                 iappend_rt(
                     ins_r,
-                    Instrs::Cons(Box::new(w_op), Box::new(one_instr(Instr::LocalSet(wloc)))),
+                    Instrs::cons(w_op, one_instr(Instr::LocalSet(wloc))),
                 ),
             ))
         }
@@ -415,13 +405,30 @@ fn lower_rvalue_binary(
                 return Err(LinearError::UnsupportedBody);
             }
             let tail = if masked {
-                Instrs::Cons(Box::new(w_op), Box::new(mask_u8_rt()))
+                Instrs::cons(w_op, mask_u8_rt())
             } else {
                 one_instr(w_op)
             };
             Ok(iappend_rt(
                 ins_l,
                 iappend_rt(ins_r, iappend_rt(tail, one_instr(Instr::LocalSet(wloc)))),
+            ))
+        }
+        View::Scalar(Ty::Int(IntTy::I8)) => {
+            let Some(w_op) = lower_lin_i8_cmp(bop) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let (lt, ins_l) = lower_scalar_op(types, env, fp, local_tys, lhs)?;
+            let (rt, ins_r) = lower_scalar_op(types, env, fp, local_tys, rhs)?;
+            if lt != cty || rt != cty {
+                return Err(LinearError::UnsupportedBody);
+            }
+            Ok(iappend_rt(
+                ins_l,
+                iappend_rt(
+                    ins_r,
+                    Instrs::cons(w_op, one_instr(Instr::LocalSet(wloc))),
+                ),
             ))
         }
         View::Scalar(Ty::Bool) => {
@@ -437,7 +444,7 @@ fn lower_rvalue_binary(
                 ins_l,
                 iappend_rt(
                     ins_r,
-                    Instrs::Cons(Box::new(w_op), Box::new(one_instr(Instr::LocalSet(wloc)))),
+                    Instrs::cons(w_op, one_instr(Instr::LocalSet(wloc))),
                 ),
             ))
         }
@@ -462,11 +469,11 @@ fn lower_rvalue_cast(
     }
     ensures {
         IfOk result λ ins.
-            (m : Meaning) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+            (table : LinearCalleeTable) (m : Meaning) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
             → IsMeaningOf m types.now
             → m.program.target ≡ wasm32
             → Agrees m env.now me
-            → LowersRvalue (record { declarations = m.program; environment = me })
+            → LowersRvalue table (record { declarations = m.program; environment = me })
                 (fp_of fp.now fpv) (map (value_of m) local_tys.now)
                 static_addr dst
                 (RattleLanguage.Syntax.cast (MirMeaning.ty_of from_ty)
@@ -519,11 +526,11 @@ fn lower_rvalue_trunc_cast(
     }
     ensures {
         IfOk result λ ins.
-            (m : Meaning) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+            (table : LinearCalleeTable) (m : Meaning) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
             → IsMeaningOf m types.now
             → m.program.target ≡ wasm32
             → Agrees m env.now me
-            → LowersRvalue (record { declarations = m.program; environment = me })
+            → LowersRvalue table (record { declarations = m.program; environment = me })
                 (fp_of fp.now fpv) (map (value_of m) local_tys.now)
                 static_addr dst
                 (RattleLanguage.Syntax.truncating_cast (MirMeaning.ty_of from_ty)
@@ -584,10 +591,10 @@ fn lower_rvalue_load<'a>(
     ensures {
         IfOk result λ ins.
             Learns types.old types.new λ m.
-                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
                 → m.program.target ≡ wasm32
                 → Agrees m env.now me
-                → LowersRvalue (record { declarations = m.program; environment = me })
+                → LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of fp.now fpv) (map (value_of m) local_tys.now)
                     static_addr dst (MirRvalue.load (place_of pl)) (instrs_of ins)
     }
@@ -604,24 +611,18 @@ fn lower_rvalue_load<'a>(
             if lay.size() != 0 || !align_ok_32(lay.align()) {
                 return Err(LinearError::UnsupportedBody);
             }
-            Ok(Instrs::Nil)
+            Ok(Instrs::empty())
         }
         Home::Reg(wloc) => {
             if is_u8_or_bool(types, dst_ty) {
                 Ok(iappend_rt(
                     ins_pl,
-                    Instrs::Cons(
-                        Box::new(Instr::I32Load8U(0, 0)),
-                        Box::new(one_instr(Instr::LocalSet(wloc))),
-                    ),
+                    Instrs::cons(Instr::I32Load8U(0, 0), one_instr(Instr::LocalSet(wloc))),
                 ))
             } else if is_i32_or_ptr(types, dst_ty) {
                 Ok(iappend_rt(
                     ins_pl,
-                    Instrs::Cons(
-                        Box::new(Instr::I32Load(0, 0)),
-                        Box::new(one_instr(Instr::LocalSet(wloc))),
-                    ),
+                    Instrs::cons(Instr::I32Load(0, 0), one_instr(Instr::LocalSet(wloc))),
                 ))
             } else {
                 Err(LinearError::UnsupportedBody)
@@ -638,7 +639,7 @@ fn lower_rvalue_load<'a>(
             {
                 return Err(LinearError::UnsupportedBody);
             }
-            let cp = copy_bytes_at_rt(0, dst_sz, fp.tmp0, fp.tmp1)?;
+            let cp = copy_bytes_at_rt(dst_sz, fp.tmp0, fp.tmp1);
             Ok(iappend_rt(
                 ins_pl,
                 iappend_rt(
@@ -662,9 +663,9 @@ fn lower_rvalue_variant_of<'a>(
     ensures {
         IfOk result λ ins.
             Learns types.old types.new λ m.
-                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
                 → m.program.target ≡ wasm32
-                → LowersRvalue (record { declarations = m.program; environment = me })
+                → LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of fp.now fpv) (map (value_of m) local_tys.now)
                     static_addr dst (RattleLanguage.Syntax.variant_of (operand_of src_op)) (instrs_of ins)
     }
@@ -709,12 +710,12 @@ fn lower_rvalue_variant_of<'a>(
         one_instr(Instr::I32Const(0))
     } else if tsz == 1 {
         iappend_rt(
-            Instrs::Cons(Box::new(Instr::LocalGet(0)), Box::new(add_offset_rt(tag_abs))),
+            Instrs::cons(Instr::LocalGet(0), add_offset_rt(tag_abs)),
             one_instr(Instr::I32Load8U(0, 0)),
         )
     } else {
         iappend_rt(
-            Instrs::Cons(Box::new(Instr::LocalGet(0)), Box::new(add_offset_rt(tag_abs))),
+            Instrs::cons(Instr::LocalGet(0), add_offset_rt(tag_abs)),
             one_instr(Instr::I32Load(0, 0)),
         )
     };
@@ -744,10 +745,10 @@ fn lower_rvalue_variant_at<'a>(
     ensures {
         IfOk result λ ins.
             Learns types.old types.new λ m.
-                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
                 → m.program.target ≡ wasm32
                 → Agrees m env.now me
-                → LowersRvalue (record { declarations = m.program; environment = me })
+                → LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of fp.now fpv) (map (value_of m) local_tys.now)
                     static_addr dst (RattleLanguage.Syntax.variant_at (place_of pl)) (instrs_of ins)
     }
@@ -815,9 +816,9 @@ fn lower_rvalue_extract<'a>(
     ensures {
         IfOk result λ ins.
             Learns types.old types.new λ m.
-                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
                 → m.program.target ≡ wasm32
-                → LowersRvalue (record { declarations = m.program; environment = me })
+                → LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of fp.now fpv) (map (value_of m) local_tys.now)
                     static_addr dst (RattleLanguage.Syntax.extract (operand_of src_op) variant idx)
                     (instrs_of ins)
@@ -834,7 +835,7 @@ fn lower_rvalue_extract<'a>(
             if lay.size() != 0 || !align_ok_32(lay.align()) {
                 return Err(LinearError::UnsupportedBody);
             }
-            Ok(Instrs::Nil)
+            Ok(Instrs::empty())
         }
         Home::Reg(wloc) => {
             let Operand::Copy(src) = src_op else {
@@ -876,17 +877,11 @@ fn lower_rvalue_extract<'a>(
             let Some(abs_off) = src_off.checked_add(foff as u32) else {
                 return Err(LinearError::UnsupportedBody);
             };
-            let addr_ins = Instrs::Cons(
-                Box::new(Instr::LocalGet(0)),
-                Box::new(add_offset_rt(abs_off)),
-            );
+            let addr_ins = Instrs::cons(Instr::LocalGet(0), add_offset_rt(abs_off));
             if is_u8_or_bool(types, dst_ty) {
                 Ok(iappend_rt(
                     addr_ins,
-                    Instrs::Cons(
-                        Box::new(Instr::I32Load8U(0, 0)),
-                        Box::new(one_instr(Instr::LocalSet(wloc))),
-                    ),
+                    Instrs::cons(Instr::I32Load8U(0, 0), one_instr(Instr::LocalSet(wloc))),
                 ))
             } else if is_i32_or_ptr(types, dst_ty) {
                 if !align_ok_32(flay.align()) || (abs_off as u64) % flay.align() != 0 {
@@ -894,10 +889,7 @@ fn lower_rvalue_extract<'a>(
                 }
                 Ok(iappend_rt(
                     addr_ins,
-                    Instrs::Cons(
-                        Box::new(Instr::I32Load(0, 0)),
-                        Box::new(one_instr(Instr::LocalSet(wloc))),
-                    ),
+                    Instrs::cons(Instr::I32Load(0, 0), one_instr(Instr::LocalSet(wloc))),
                 ))
             } else {
                 Err(LinearError::UnsupportedBody)
@@ -956,7 +948,7 @@ fn lower_rvalue_extract<'a>(
             {
                 return Err(LinearError::UnsupportedBody);
             }
-            copy_slot_rt(fp.tmp0, fp.tmp1, abs_src, dst_off, dst_sz)
+            Ok(copy_slot_rt(fp.tmp0, fp.tmp1, abs_src, dst_off, dst_sz))
         }
     }
 }
@@ -981,10 +973,10 @@ fn lower_rvalue_construct<'a>(
     ensures {
         IfOk result λ ins.
             Learns types.old types.new λ m.
-                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
                 → m.program.target ≡ wasm32
                 → Agrees m env.now me
-                → LowersRvalue (record { declarations = m.program; environment = me })
+                → LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of fp.now fpv) (map (value_of m) local_tys.now)
                     static_addr dst
                     (RattleLanguage.Syntax.construct (MirMeaning.ty_of raw_ty) variant (map operand_of ops))
@@ -1005,7 +997,7 @@ fn lower_rvalue_construct<'a>(
             if lay.size() != 0 || !align_ok_32(lay.align()) {
                 return Err(LinearError::UnsupportedBody);
             }
-            Ok(Instrs::Nil)
+            Ok(Instrs::empty())
         }
         Home::Slot(dst_off, dst_sz) => {
             if lay.size() != dst_sz as u64
@@ -1067,10 +1059,10 @@ fn lower_rvalue_intrinsic<'a>(
     ensures {
         IfOk result λ ins.
             Learns types.old types.new λ m.
-                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
                 → m.program.target ≡ wasm32
                 → Agrees m env.now me
-                → LowersRvalue (record { declarations = m.program; environment = me })
+                → LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of fp.now fpv) (map (value_of m) local_tys.now)
                     static_addr dst
                     (RattleLanguage.Syntax.intrinsic (MirMeaning.intrinsic_of intr) (map operand_of args))
@@ -1127,10 +1119,7 @@ fn lower_rvalue_intrinsic<'a>(
                 ins_p,
                 iappend_rt(
                     ins_d,
-                    Instrs::Cons(
-                        Box::new(Instr::I32Add),
-                        Box::new(one_instr(Instr::LocalSet(wloc))),
-                    ),
+                    Instrs::cons(Instr::I32Add, one_instr(Instr::LocalSet(wloc))),
                 ),
             ))
         }
@@ -1165,10 +1154,7 @@ fn lower_rvalue_intrinsic<'a>(
                     ins_b,
                     iappend_rt(
                         ins_c,
-                        Instrs::Cons(
-                            Box::new(Instr::Select),
-                            Box::new(one_instr(Instr::LocalSet(wloc))),
-                        ),
+                        Instrs::cons(Instr::Select, one_instr(Instr::LocalSet(wloc))),
                     ),
                 ),
             ))
@@ -1195,7 +1181,7 @@ fn lower_rvalue_intrinsic<'a>(
                     if lay.size() != 0 || !align_ok_32(lay.align()) {
                         return Err(LinearError::UnsupportedBody);
                     }
-                    Ok(Instrs::Nil)
+                    Ok(Instrs::empty())
                 }
                 Home::Slot(_, _) => Err(LinearError::UnsupportedBody),
             }
@@ -1210,6 +1196,8 @@ pub fn lower_rvalue<'a>(
     fp: &FramePlanRt,
     local_tys: &[Concrete],
     static_addrs: &[StaticAddr],
+    spec_keys: &[SpecKey],
+    vtables: &[VTableEntry],
     dst: Local,
     rv: Rvalue<'_>,
 ) -> Result<Instrs, LinearError>
@@ -1217,13 +1205,15 @@ pub fn lower_rvalue<'a>(
     ensures {
         IfOk result λ ins.
             Learns types.old types.new λ m.
-                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
                 → m.program.target ≡ wasm32
                 → Agrees m env.now me
                 → ((sid : StaticId) (pos addr : ℕ)
                     → static_addr_lookup static_addrs.now sid ≡ Some (pos, addr)
                     → (static_addr sid ≡ addr) × (addr < W32))
-                → LowersRvalue (record { declarations = m.program; environment = me })
+                → FnSlotAgrees m spec_keys.now table
+                → VTableAgrees m vtables.now table
+                → LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of fp.now fpv) (map (value_of m) local_tys.now)
                     static_addr dst (rvalue_of rv) (instrs_of ins)
     }
@@ -1288,9 +1278,9 @@ pub fn lower_rvalue<'a>(
             if lay.size() >= 0x1_0000_0000 {
                 return Err(LinearError::UnsupportedBody);
             }
-            Ok(Instrs::Cons(
-                Box::new(Instr::I32Const(lay.size() as u32)),
-                Box::new(one_instr(Instr::LocalSet(wloc))),
+            Ok(Instrs::cons(
+                Instr::I32Const(lay.size() as u32),
+                one_instr(Instr::LocalSet(wloc)),
             ))
         }
         Rvalue::AlignOf(raw_ty) => {
@@ -1309,9 +1299,9 @@ pub fn lower_rvalue<'a>(
             if lay.align() >= 0x1_0000_0000 {
                 return Err(LinearError::UnsupportedBody);
             }
-            Ok(Instrs::Cons(
-                Box::new(Instr::I32Const(lay.align() as u32)),
-                Box::new(one_instr(Instr::LocalSet(wloc))),
+            Ok(Instrs::cons(
+                Instr::I32Const(lay.align() as u32),
+                one_instr(Instr::LocalSet(wloc)),
             ))
         }
         Rvalue::ConstValue(idx) => {
@@ -1330,9 +1320,9 @@ pub fn lower_rvalue<'a>(
             if val >= 0x1_0000_0000 {
                 return Err(LinearError::UnsupportedBody);
             }
-            Ok(Instrs::Cons(
-                Box::new(Instr::I32Const(val as u32)),
-                Box::new(one_instr(Instr::LocalSet(wloc))),
+            Ok(Instrs::cons(
+                Instr::I32Const(val as u32),
+                one_instr(Instr::LocalSet(wloc)),
             ))
         }
         Rvalue::StaticPointer(sid) => {
@@ -1342,9 +1332,46 @@ pub fn lower_rvalue<'a>(
             let Some((_, addr)) = lookup_static_addr(static_addrs, sid) else {
                 return Err(LinearError::UnsupportedStatic);
             };
-            Ok(Instrs::Cons(
-                Box::new(Instr::I32Const(addr)),
-                Box::new(one_instr(Instr::LocalSet(wloc))),
+            Ok(Instrs::cons(
+                Instr::I32Const(addr),
+                one_instr(Instr::LocalSet(wloc)),
+            ))
+        }
+        Rvalue::FunctionPointer(target) => {
+            let Home::Reg(wloc) = dst_home else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let (fid, gargs) = resolve_call_target(types, env, target)?;
+            let Some(slot) = lookup_spec_key(spec_keys, fid, gargs.as_slice()) else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            if slot == 0 || slot >= 0xffff_fffe {
+                return Err(LinearError::UnsupportedCall);
+            }
+            Ok(Instrs::cons(
+                Instr::I32Const(slot as u32),
+                one_instr(Instr::LocalSet(wloc)),
+            ))
+        }
+        Rvalue::TablePointer(term_idx) => {
+            let Home::Reg(wloc) = dst_home else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Ok(wit) = env.lookup(term_idx) else {
+                return Err(LinearError::UnsupportedGenerics);
+            };
+            if !types.owns(wit) {
+                return Err(LinearError::UnsupportedGenerics);
+            }
+            let Some(base) = lookup_vtable(vtables, wit) else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            if base == 0 || base >= 0xffff_fffe {
+                return Err(LinearError::UnsupportedCall);
+            }
+            Ok(Instrs::cons(
+                Instr::I32Const(base as u32),
+                one_instr(Instr::LocalSet(wloc)),
             ))
         }
         Rvalue::Intrinsic(intr, args) => {
@@ -1379,7 +1406,7 @@ pub fn lower_store<'a>(
         return Err(LinearError::UnsupportedBody);
     };
     if lay.size() == 0 {
-        return Ok(Instrs::Nil);
+        return Ok(Instrs::empty());
     }
     if is_u8_or_bool(types, pl_ty) {
         let (op_ty, ins_s) = lower_scalar_op(types, env, fp, local_tys, src)?;
@@ -1415,7 +1442,7 @@ pub fn lower_store<'a>(
             if lay.size() != s_sz as u64 {
                 return Err(LinearError::UnsupportedBody);
             }
-            let cp = copy_bytes_at_rt(0, s_sz, fp.tmp0, fp.tmp1)?;
+            let cp = copy_bytes_at_rt(s_sz, fp.tmp0, fp.tmp1);
             Ok(iappend_rt(
                 ins_pl,
                 iappend_rt(

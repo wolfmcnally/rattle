@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linear-memory Wasm32 indirect (`FunctionRef::Indirect`) and single-trait `&dyn Trait`
+//! (`FunctionRef::Method(GenericArg::FromTable(_), _, _, [])`) call lowering
+//! (`LowersIndirectCall`), call-site `FuncType` interning, and scratch-size pre-scanning.
+
+#![never_panics]
+
+ghost { from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌ };
+ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, value_of };
+ghost { from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, Owns, OwnsAll };
+ghost { from Rattle.layout.specs.Shape use as_extent };
+ghost { from Rattle.layout.types use concrete-Concrete as LayoutConcrete, layout-Layout as OwnLayout };
+ghost { from Rattle.mir.specs.Meaning use function_ref_of, operand_of };
+ghost { from Rattle.wasm_binary.specs use functype_of, instrs_of, valtype_of };
+ghost { from Rattle.wasm_linear_types.specs use FramePlanValid, fp_of };
+ghost { from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of };
+ghost { from RattleLanguage.Types use Environment as MirEnv };
+ghost { from RattleLanguage.Wasm32 use wasm32 };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleUsable.Conditions use Each };
+ghost { from RattleWasmModel.Syntax use FuncType as MirFuncType, WasmModule };
+ghost { from RattleWasmModel.Validate use AllValTypesI32 };
+ghost { from RattleWasmRefinement.Abi use LinearCalleeTable, WasmPassKind, wasm_passing_of_linear };
+ghost { from RattleWasmRefinement.Lower.LinearBody use count_wparams };
+ghost { from RattleWasmRefinement.Lower.LinearIndirect use LowersIndirectCall };
+ghost { from native.List use get_elem?, length };
+ghost { from std.Bool use Bool, cond, true };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+use layout::{Concrete, Environment, Layout, Types};
+use mir::{FunctionRef, GenericArg, Local, Operand};
+use wasm_binary::{FuncType, Instr, Instrs, ValType};
+use wasm_linear_ops::{
+    add_offset_rt, align_ok_32, iappend_rt, lower_call_args, lower_call_ret, lower_scalar_op,
+    one_instr,
+};
+use wasm_linear_types::{
+    FramePlanRt, LinearError, MAX_FRAME_BYTES, PassKind, align_up_u32, classify_passing,
+};
+
+fn all_i32_slice(xs: &[ValType]) -> bool
+    ensures { result ≡ true → AllValTypesI32 (map valtype_of xs.now) }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if !matches!(xs[i], ValType::I32) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn make_i32_vec(n: usize) -> Vec<ValType>
+    ensures {
+        (length result ≡ n)
+        × AllValTypesI32 (map valtype_of result)
+    }
+{
+    let mut out: Vec<ValType> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        out.push(ValType::I32);
+        i += 1;
+    }
+    out
+}
+
+/// Finds or appends an all-`i32` Wasm `FuncType` with `n_params` parameters and
+/// `if has_i32_res { 1 } else { 0 }` results in the append-only `mod_types` table.
+pub fn intern_indirect_functype(
+    mod_types: &mut Vec<FuncType>,
+    n_params: usize,
+    has_i32_res: bool,
+) -> Result<u32, LinearError>
+    ensures {
+        (length mod_types.old ≤ length mod_types.new)
+        × ((k : ℕ) → k < length mod_types.old
+            → get_elem? mod_types.new k ≡ get_elem? mod_types.old k)
+        × IfOk result λ tidx.
+            (ft : MirFuncType)
+            × (get_elem? (map functype_of mod_types.new) tidx ≡ some ft)
+            × AllValTypesI32 ft.params
+            × AllValTypesI32 ft.results
+            × (length ft.params ≡ n_params)
+            × (length ft.results ≡ cond has_i32_res 1 0)
+    }
+{
+    let want_res: usize = if has_i32_res { 1 } else { 0 };
+    let mut i: usize = 0;
+    while i < mod_types.len() {
+        if mod_types[i].params.len() == n_params
+            && mod_types[i].results.len() == want_res
+            && all_i32_slice(mod_types[i].params.as_slice())
+            && all_i32_slice(mod_types[i].results.as_slice())
+        {
+            if i > 0xffff_ffff {
+                return Err(LinearError::UnsupportedCall);
+            }
+            return Ok(i as u32);
+        }
+        i += 1;
+    }
+    let idx = mod_types.len();
+    if idx > 0xffff_ffff {
+        return Err(LinearError::UnsupportedCall);
+    }
+    let results = make_i32_vec(want_res);
+    mod_types.push(FuncType {
+        params: make_i32_vec(n_params),
+        results,
+    });
+    Ok(idx as u32)
+}
+
+fn operand_concrete_ty(
+    env: &Environment,
+    local_tys: &[Concrete],
+    op: Operand,
+) -> Result<Concrete, LinearError> {
+    match op {
+        Operand::Copy(src) => {
+            let Some(&ty) = local_tys.get(src as usize) else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            Ok(ty)
+        }
+        Operand::Constant(raw_ty, _) => {
+            let Ok(ty) = env.resolve_wasm32(raw_ty) else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            Ok(ty)
+        }
+        _ => Err(LinearError::UnsupportedCall),
+    }
+}
+
+/// Computes the Zone 1 scratch bytes required for an indirect or `&dyn Trait` call site.
+pub fn scan_indirect_call_scratch<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    local_tys: &[Concrete],
+    dst: Local,
+    mut args: mir::List<'_, Operand>,
+) -> Result<u32, LinearError>
+    requires { OwnsAll types.old env.now }
+    ensures { IfOk result λ _. Learns types.old types.new λ _. ⊤ }
+{
+    let Some(&res_ty) = local_tys.get(dst as usize) else {
+        return Err(LinearError::UnsupportedCall);
+    };
+    if !types.owns(res_ty) {
+        return Err(LinearError::UnsupportedCall);
+    }
+    let Ok(res_lay) = types.layout(res_ty) else {
+        return Err(LinearError::UnsupportedCall);
+    };
+    let Some(res_pk) = classify_passing(types, res_ty, res_lay) else {
+        return Err(LinearError::UnsupportedCall);
+    };
+    let mut cur: u32 = match res_pk {
+        PassKind::ByAddress => {
+            if res_lay.size() > MAX_FRAME_BYTES as u64 {
+                return Err(LinearError::UnsupportedCall);
+            }
+            res_lay.size() as u32
+        }
+        _ => 0,
+    };
+    while let Some(arg) = args.next() {
+        let pty = operand_concrete_ty(env, local_tys, arg)?;
+        if !types.owns(pty) {
+            return Err(LinearError::UnsupportedCall);
+        }
+        let Ok(play) = types.layout(pty) else {
+            return Err(LinearError::UnsupportedCall);
+        };
+        let Some(ppk) = classify_passing(types, pty, play) else {
+            return Err(LinearError::UnsupportedCall);
+        };
+        if matches!(ppk, PassKind::ByAddress) {
+            if !align_ok_32(play.align()) || play.size() > MAX_FRAME_BYTES as u64 {
+                return Err(LinearError::UnsupportedCall);
+            }
+            let Some(off) = align_up_u32(cur, play.align() as u32) else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            let Some(end) = off.checked_add(play.size() as u32) else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            cur = end;
+        }
+    }
+    Ok(cur)
+}
+
+#[derive(Drop)]
+struct SiteParams {
+    tys: Vec<Concrete>,
+    passings: Vec<PassKind>,
+    layouts: Vec<Layout>,
+    n_wparams: usize,
+}
+
+fn collect_site_params<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    local_tys: &[Concrete],
+    mut args: mir::List<'_, Operand>,
+) -> Result<SiteParams, LinearError>
+    requires { OwnsAll types.old env.now }
+    ensures {
+        IfOk result λ sp.
+            Each (Owns types.new) sp.tys
+            × (length sp.passings ≡ length sp.tys)
+            × (length sp.layouts ≡ length sp.tys)
+            × Learns types.old types.new λ m.
+                m.program.target ≡ wasm32
+                → (sp.n_wparams ≡ count_wparams m.program (map (value_of m) sp.tys))
+                  × ((i : ℕ) (cty : LayoutConcrete) (pk : WasmPassKind) (lay : OwnLayout)
+                      → get_elem? sp.tys i ≡ some cty
+                      → get_elem? sp.passings i ≡ some pk
+                      → get_elem? sp.layouts i ≡ some lay
+                      → (ml : MirLayout) × (layout_of m.program (value_of m cty) ≡ some ml)
+                        × (extent_of ml ≡ as_extent lay)
+                        × (wasm_passing_of_linear m.program (value_of m cty) ≡ some pk))
+    }
+{
+    let mut tys: Vec<Concrete> = Vec::new();
+    let mut passings: Vec<PassKind> = Vec::new();
+    let mut layouts: Vec<Layout> = Vec::new();
+    let mut n_wparams: usize = 0;
+
+    while let Some(arg) = args.next() {
+        let pty = operand_concrete_ty(env, local_tys, arg)?;
+        if !types.owns(pty) {
+            return Err(LinearError::UnsupportedCall);
+        }
+        let Ok(play) = types.layout(pty) else {
+            return Err(LinearError::UnsupportedCall);
+        };
+        let Some(ppk) = classify_passing(types, pty, play) else {
+            return Err(LinearError::UnsupportedCall);
+        };
+        if !matches!(ppk, PassKind::None) {
+            let Some(next_wp) = n_wparams.checked_add(1) else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            n_wparams = next_wp;
+        }
+        tys.push(pty);
+        passings.push(ppk);
+        layouts.push(play);
+    }
+
+    Ok(SiteParams {
+        tys,
+        passings,
+        layouts,
+        n_wparams,
+    })
+}
+
+/// Lowers `FunctionRef::Indirect(fn_op)` or `FunctionRef::Method(GenericArg::FromTable(tbl_op), trait_id, method_idx, [])`
+/// into proved `call_indirect` instructions, interning the call-site `FuncType` in `mod_types`.
+pub fn lower_indirect_call<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    has_table: bool,
+    mod_types: &mut Vec<FuncType>,
+    dst: Local,
+    callee: FunctionRef<'_>,
+    args: mir::List<'_, Operand>,
+) -> Result<Instrs, LinearError>
+    requires { OwnsAll types.old env.now }
+    ensures {
+        (length mod_types.old ≤ length mod_types.new)
+        × ((k : ℕ) → k < length mod_types.old
+            → get_elem? mod_types.new k ≡ get_elem? mod_types.old k)
+        × IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (m_wasm : WasmModule) (table : LinearCalleeTable)
+                (me : MirEnv) (fpv : FramePlanValid fp.now)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → (has_table ≡ true → 0 < length m_wasm.table)
+                → ((k : ℕ) (ft : MirFuncType)
+                    → get_elem? (map functype_of mod_types.new) k ≡ some ft
+                    → get_elem? m_wasm.types k ≡ some ft)
+                → LowersIndirectCall m_wasm table
+                    (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    dst (function_ref_of callee) (map operand_of args) (instrs_of ins)
+    }
+{
+    if !has_table {
+        return Err(LinearError::UnsupportedCall);
+    }
+    let ins_slot = match callee {
+        FunctionRef::Indirect(fn_op) => {
+            let (_, ins_fn) = lower_scalar_op(types, env, fp, local_tys, fn_op)?;
+            ins_fn
+        }
+        FunctionRef::Method(GenericArg::FromTable(tbl_op), _, method_idx, mut extra_args) => {
+            if extra_args.next().is_some() {
+                return Err(LinearError::UnsupportedCall);
+            }
+            let (_, ins_tbl) = lower_scalar_op(types, env, fp, local_tys, tbl_op)?;
+            iappend_rt(ins_tbl, add_offset_rt(method_idx))
+        }
+        _ => return Err(LinearError::UnsupportedCall),
+    };
+
+    let Some(&res_ty) = local_tys.get(dst as usize) else {
+        return Err(LinearError::UnsupportedCall);
+    };
+    if !types.owns(res_ty) {
+        return Err(LinearError::UnsupportedCall);
+    }
+    let Ok(res_layout) = types.layout(res_ty) else {
+        return Err(LinearError::UnsupportedCall);
+    };
+    let Some(res_passing) = classify_passing(types, res_ty, res_layout) else {
+        return Err(LinearError::UnsupportedCall);
+    };
+
+    let (ret_end, push_ret, ins_ret) =
+        lower_call_ret(fp, local_tys, dst, res_ty, res_passing, res_layout)?;
+
+    let sp = collect_site_params(types, env, local_tys, args.clone())?;
+
+    let (ins_stage, ins_push) = lower_call_args(
+        types,
+        env,
+        fp,
+        local_tys,
+        sp.tys.as_slice(),
+        sp.passings.as_slice(),
+        sp.layouts.as_slice(),
+        0,
+        ret_end,
+        args,
+    )?;
+
+    let n_ret_params: usize = if matches!(res_passing, PassKind::ByAddress) {
+        1
+    } else {
+        0
+    };
+    let Some(n_rp_ap) = n_ret_params.checked_add(sp.n_wparams) else {
+        return Err(LinearError::UnsupportedCall);
+    };
+    let Some(total_wparams) = n_rp_ap.checked_add(1) else {
+        return Err(LinearError::UnsupportedCall);
+    };
+    let has_i32_res = matches!(res_passing, PassKind::I32);
+    let type_idx = intern_indirect_functype(mod_types, total_wparams, has_i32_res)?;
+
+    let push_all = iappend_rt(
+        one_instr(Instr::LocalGet(0)),
+        iappend_rt(push_ret, iappend_rt(ins_push, ins_slot)),
+    );
+    let call_and_ret = Instrs::cons(Instr::CallIndirect(type_idx), ins_ret);
+    Ok(iappend_rt(ins_stage, iappend_rt(push_all, call_and_ret)))
+}

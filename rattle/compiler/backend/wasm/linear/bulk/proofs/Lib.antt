@@ -1,0 +1,174 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
+from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.wasm_binary.specs use iappend_s, instrs_of
+use Rattle.wasm_linear_bulk.crate.needs {𝓁} as goal
+from Rattle.wasm_linear_types.specs use
+    FramePlanValid, aligned_sp_32, fp_of, learns_refl, learns_weaken
+from RattleLanguage.Syntax use Ty as MirTy, i8
+from RattleLanguage.Types use Environment as MirEnv, scalar
+from RattleLanguage.Wasm32 use wasm32
+from RattleWasmModel.Syntax use icons, inil
+from RattleWasmRefinement.Lower.LinearBulk use
+    lb_compare_bytes, lb_copy_bytes, lb_copy_nonoverlapping, lb_fill_bytes
+from RattleWasmRefinement.Lower.LinearStep use lh_empty, lh_reg
+from native.List use get_elem?, get_or
+from std.List use List, [], append-nil, append_assoc, map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub iappend_s_eq : (a b : RattleWasmModel.Syntax.Instrs)
+    → iappend_s a b ≡ RattleWasmRefinement.Lower.Types.iappend a b
+iappend_s_eq inil _ = refl
+iappend_s_eq (icons x xs) ys = ap (icons x) (iappend_s_eq xs ys)
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, iappend_s_eq)
+
+get_elem?_map_b : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x → get_elem? (map f xs) i ≡ some (f x)
+get_elem?_map_b _ [] zero _ bad = absurd (cc only bad)
+get_elem?_map_b _ [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_map_b f (a ∷ _) zero _ hit = ap (λ z. some (f z)) (grind_qf only hit)
+get_elem?_map_b f (_ ∷ xs) (suc i) x hit = get_elem?_map_b f xs i x hit
+
+get_or_some_b : {A : Type 0} (xs : List A) (i : ℕ) (d x : A)
+    → get_elem? xs i ≡ some x → get_or xs i d ≡ x
+get_or_some_b [] zero _ _ bad = absurd (cc only bad)
+get_or_some_b [] (suc _) _ _ bad = absurd (cc only bad)
+get_or_some_b (a ∷ _) zero _ _ hit = grind_qf only hit
+get_or_some_b (_ ∷ xs) (suc i) d x hit = get_or_some_b xs i d x hit
+
+pub check_empty_dst-returns : goal.check_empty_dst-returns-goal
+check_empty_dst-returns known =
+    let l_lay = known.layout-lay.ensures.value in
+    let (al_pos, _, al_div) = known.align_ok_32.ensures.value known.if-not-align_ok_32.is in
+    let eq_h : known.args.dst_home ≡ lh_empty =
+      elim known.matches!match-dst_home.branch [
+        inl e ↦ e.matches!in-Empty.is
+      | inr e ↦ absurd (grind_qf only (e.value-is, known.if-not-matches.is))
+      ] in
+    (eq_h,
+     learns_weaken (λ m _ h_lay _.
+       let (ml, hl, ext_eq) = rw known.in-Ok.is at h_lay in
+       let al_eq : ml.align ≡ known.align.result =
+         ap (λ (e : RattleLanguage.Layout.Rules.Extent). e.align) ext_eq ∙ sym known.align.ensures.value in
+       let sz_eq : ml.size ≡ 0 =
+         ap (λ (e : RattleLanguage.Layout.Rules.Extent). e.size) ext_eq ∙ sym known.size.ensures.value ∙ known.if-size-ne0.is in
+       (ml, hl, sz_eq,
+        λ sp sp32. subst (λ a. sp % a ≡ 0) (sym al_eq) (aligned_sp_32 sp known.align.result al_pos al_div sp32)))
+       l_lay)
+
+pub lower_bulk-returns : goal.lower_bulk-returns-goal
+lower_bulk-returns known =
+    let args_eq : known.args.args ≡ [ known.in-Some.field-0, known.in-Some-next.field-0, known.in-Some-next-2.field-0 ] =
+      grind default_tactic in
+    let dst_ty_at : get_elem? known.args.local_tys.now known.args.dst ≡ some known.in-Some-get.field-0.now =
+      grind default_tactic in
+    let dst_hm_at : get_elem? known.args.fp.now.homes known.args.dst ≡ some known.in-Some-get-2.field-0.now =
+      grind default_tactic in
+    let lso0 : (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+        → IsMeaningOf m known.args.types.old → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+        → RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (operand_of known.in-Some.field-0) (value_of m known.in_ok-ins0.field-0.0) (instrs_of known.in_ok-ins0.field-0.1) =
+      grind default_tactic in
+    let lso1 : (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+        → IsMeaningOf m known.args.types.old → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+        → RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (operand_of known.in-Some-next.field-0) (value_of m known.in_ok-ins1.field-0.0) (instrs_of known.in_ok-ins1.field-0.1) =
+      grind default_tactic in
+    let lso2 : (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+        → IsMeaningOf m known.args.types.old → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+        → RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (operand_of known.in-Some-next-2.field-0) (value_of m known.in_ok-ins2.field-0.0) (instrs_of known.in_ok-ins2.field-0.1) =
+      grind default_tactic in
+    elim known.match-op.branch [
+      inl w ↦
+        let (eq_h, l_chk) = rw w.in_ok-check_empty_dst.is at w.check_empty_dst.ensures.value in
+        let hm_e : get_or known.args.fp.now.homes known.args.dst lh_empty ≡ lh_empty =
+          get_or_some_b known.args.fp.now.homes known.args.dst lh_empty lh_empty (dst_hm_at ∙ ap some eq_h) in
+        rw (w.value-is, w.in-CopyBytes.is)
+          (learns_weaken (λ m hm h_chk me fpv tgt ag.
+            let (hm0, _) = l_chk.at m hm in
+            let (ml, hl, sz_eq, al_ok) = h_chk tgt in
+            let dst_map = get_elem?_map_b (value_of m) known.args.local_tys.now known.args.dst _ dst_ty_at in
+            let ins_eq = w.iappend_rt.ensures.value
+              ∙ ap (λ a. RattleWasmRefinement.Lower.Types.iappend a (instrs_of w.bulk_copy_tail_rt.result)) (known.bulk_eval_3_rt-eval3.ensures.value fpv)
+              ∙ ap (RattleWasmRefinement.Lower.Types.iappend _) (w.bulk_copy_tail_rt.ensures.value fpv) in
+            rw (args_eq, ins_eq)
+              (lb_copy_bytes known.args.dst (value_of m known.in-Some-get.field-0.now) ml _ _ _ _ _ _ _ _ _
+                dst_map hm_e hl sz_eq al_ok
+                (lso0 m me fpv hm0 tgt ag)
+                (lso1 m me fpv hm0 tgt ag)
+                (lso2 m me fpv hm0 tgt ag))) l_chk)
+    | inr (inl w) ↦
+        let (eq_h, l_chk) = rw w.in_ok-check_empty_dst-2.is at w.check_empty_dst-in-CopyNonoverlapping.ensures.value in
+        let hm_e : get_or known.args.fp.now.homes known.args.dst lh_empty ≡ lh_empty =
+          get_or_some_b known.args.fp.now.homes known.args.dst lh_empty lh_empty (dst_hm_at ∙ ap some eq_h) in
+        rw (w.value-is, w.in-CopyNonoverlapping.is)
+          (learns_weaken (λ m hm h_chk me fpv tgt ag.
+            let (hm0, _) = l_chk.at m hm in
+            let (ml, hl, sz_eq, al_ok) = h_chk tgt in
+            let dst_map = get_elem?_map_b (value_of m) known.args.local_tys.now known.args.dst _ dst_ty_at in
+            let ins_eq = w.iappend_rt-in-CopyNonoverlapping.ensures.value
+              ∙ ap (λ a. RattleWasmRefinement.Lower.Types.iappend a (instrs_of w.bulk_copy_tail_rt-in-CopyNonoverlapping.result)) (known.bulk_eval_3_rt-eval3.ensures.value fpv)
+              ∙ ap (RattleWasmRefinement.Lower.Types.iappend _) (w.bulk_copy_tail_rt-in-CopyNonoverlapping.ensures.value fpv) in
+            rw (args_eq, ins_eq)
+              (lb_copy_nonoverlapping known.args.dst (value_of m known.in-Some-get.field-0.now) ml _ _ _ _ _ _ _ _ _
+                dst_map hm_e hl sz_eq al_ok
+                (lso0 m me fpv hm0 tgt ag)
+                (lso1 m me fpv hm0 tgt ag)
+                (lso2 m me fpv hm0 tgt ag))) l_chk)
+    | inr (inr (inl w)) ↦
+        let (eq_h, l_chk) = rw w.in_ok-check_empty_dst-3.is at w.check_empty_dst-in-FillBytes.ensures.value in
+        let hm_e : get_or known.args.fp.now.homes known.args.dst lh_empty ≡ lh_empty =
+          get_or_some_b known.args.fp.now.homes known.args.dst lh_empty lh_empty (dst_hm_at ∙ ap some eq_h) in
+        rw (w.value-is, w.in-FillBytes.is)
+          (learns_weaken (λ m hm h_chk me fpv tgt ag.
+            let (hm0, _) = l_chk.at m hm in
+            let (ml, hl, sz_eq, al_ok) = h_chk tgt in
+            let dst_map = get_elem?_map_b (value_of m) known.args.local_tys.now known.args.dst _ dst_ty_at in
+            let ins_eq = w.iappend_rt-in-FillBytes.ensures.value
+              ∙ ap (λ a. RattleWasmRefinement.Lower.Types.iappend a (instrs_of w.bulk_fill_tail_rt.result)) (known.bulk_eval_3_rt-eval3.ensures.value fpv)
+              ∙ ap (RattleWasmRefinement.Lower.Types.iappend _) (w.bulk_fill_tail_rt.ensures.value fpv) in
+            rw (args_eq, ins_eq)
+              (lb_fill_bytes known.args.dst (value_of m known.in-Some-get.field-0.now) ml _ _ _ _ _ _ _ _ _
+                dst_map hm_e hl sz_eq al_ok
+                (lso0 m me fpv hm0 tgt ag)
+                (lso1 m me fpv hm0 tgt ag)
+                (lso2 m me fpv hm0 tgt ag))) l_chk)
+    | inr (inr (inr w)) ↦
+        let hm_r : get_or known.args.fp.now.homes known.args.dst lh_empty ≡ lh_reg w.in-Reg.field-0 =
+          get_or_some_b known.args.fp.now.homes known.args.dst lh_empty (lh_reg w.in-Reg.field-0) (dst_hm_at ∙ ap some w.in-Reg.is) in
+        let eq_t : known.args.types.old ≡ known.args.types.new = grind default_tactic in
+        rw (w.value-is, w.in-CompareBytes.is, sym eq_t)
+          (learns_weaken (λ m hm _ me fpv tgt ag.
+            let vm : value_of m known.in-Some-get.field-0.now ≡ scalar (MirTy.int i8) =
+              elim w.matches!after-match-view.branch [
+                inl e ↦
+                  subst (Rattle.layout.specs.Interpreting.IsViewOf m (value_of m known.in-Some-get.field-0.now))
+                    (e.matches!in-Scalar.is ∙ ap Rattle.layout.types.types-View.Scalar (e.matches!in-Int.is ∙ ap Rattle.mir.types.ty-Ty.Int e.matches!in-I8.is))
+                    (w.matches!view.ensures.value m hm)
+              | inr e ↦ absurd (grind_qf only (e.value-is, w.if-not-matches.is))
+              ] in
+            let dst_map = rw vm at (get_elem?_map_b (value_of m) known.args.local_tys.now known.args.dst _ dst_ty_at) in
+            let ins_eq = w.iappend_rt-in-CompareBytes.ensures.value
+              ∙ ap (λ a. RattleWasmRefinement.Lower.Types.iappend a (instrs_of w.bulk_compare_tail_rt.result)) (known.bulk_eval_3_rt-eval3.ensures.value fpv)
+              ∙ ap (RattleWasmRefinement.Lower.Types.iappend _) (w.bulk_compare_tail_rt.ensures.value fpv) in
+            rw (args_eq, ins_eq)
+              (lb_compare_bytes known.args.dst w.in-Reg.field-0 _ _ _ _ _ _ _ _ _
+                dst_map hm_r
+                (lso0 m me fpv hm tgt ag)
+                (lso1 m me fpv hm tgt ag)
+                (lso2 m me fpv hm tgt ag))) learns_refl)
+    ]

@@ -11,25 +11,40 @@ from Rattle.layout.types use concrete-Concrete as LayoutConcrete, layout-Layout 
 from Rattle.mir.specs.Meaning use ty_of
 from Rattle.wasm_binary.specs use dataseg_of, funcbody_of, functype_of, instrs_of, module_of, valtype_of
 from Rattle.wasm_linear_body.crate.needs {𝓁} use
+    compile-build_spec_keys-loop-i-preserved-goal,
+    compile-build_spec_keys-returns-goal,
     compile-build_spec_sigs-classify_passing-ppk-requires-goal,
     compile-build_spec_sigs-classify_passing-vpk-requires-goal,
     compile-build_spec_sigs-loop-idx-preserved-goal,
     compile-build_spec_sigs-loop-p_raw-preserved-goal,
     compile-build_spec_sigs-loop-v_raw-init-goal,
     compile-build_spec_sigs-loop-v_raw-preserved-goal,
+    compile-build_table_and_vtables-concrete_differs-requires-goal,
+    compile-build_table_and_vtables-loop-k-preserved-goal,
+    compile-build_table_and_vtables-loop-mi-init-goal,
+    compile-build_table_and_vtables-loop-mi-preserved-goal,
+    compile-build_table_and_vtables-loop-pj-preserved-goal,
+    compile-build_table_and_vtables-loop-vi-init-goal,
+    compile-build_table_and_vtables-loop-vi-preserved-goal,
+    compile-build_table_and_vtables-returns-goal,
     compile-compile_linear_program-loop-idx-init-goal,
     compile-compile_linear_program-loop-idx-preserved-goal,
     compile-compile_linear_program-lower_body-ins_body-requires-goal,
-    compile-compile_linear_program-returns-goal
+    compile-compile_linear_program-returns-2-goal,
+    compile-init_mod_types-loop-i-preserved-goal,
+    compile-init_mod_types-returns-goal
 from Rattle.wasm_linear_body.crate.proofs.Helpers {𝓁} use
     all_is_some_of_agrees, all_type_layout_of_pointwise, count_wparams_snoc, default_tactic,
-    drop_cons_head, drop_nil_le, each_snoc, get_elem?_lt, get_elem?_snoc_cases, map_snoc
+    drop_cons_head, drop_nil_le, each_snoc, get_elem?_lt, get_elem?_map_pres, get_elem?_snoc_cases,
+    map_snoc
 from Rattle.wasm_linear_body.specs use
-    LoweredSlot, SigMatchesSpec, SigMetaOk, SpecSigFullModel, assemble_linear_compiled,
-    get_elem?_snoc_end, get_elem?_snoc_lt, sig_matches_weaken, sig_meta_weaken, sigs_meta_weaken
+    LoweredSlot, SigMatchesSpec, SigMetaOk, SpecSigFullModel, VTableEntryOk, VTablesDistinct,
+    assemble_linear_compiled, eqb_handles_eq, get_elem?_snoc_end, get_elem?_snoc_lt,
+    lowered_slot_weaken_types, sig_lookup_hit, sig_matches_weaken, sig_meta_weaken,
+    sigs_meta_weaken, vtable_entry_ok_extend
 from Rattle.wasm_linear_types.specs use
-    FramePlanValid, LinearSpecModel, fp_of, learns_owns_all, learns_refl, learns_trans,
-    learns_weaken
+    FramePlanValid, LinearSpecModel, SpecKeyModel, VTableEntryModel, fp_of, learns_owns_all,
+    learns_refl, learns_trans, learns_weaken
 from RattleDenotation.Context use concrete
 from RattleDenotation.Denotation use can_start, context_of
 from RattleGenerated.Prelude use ⊤
@@ -37,6 +52,7 @@ from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of
 from RattleLanguage.Syntax use Ty as MirTy, local_types, u8
 from RattleLanguage.Types use Concrete as MirConcrete, Environment as MirEnv, instantiate, scalar
 from RattleLanguage.Wasm32 use wasm32
+from RattleUsable.Conditions use Each
 from RattleWasmModel.Semantics use expand_locals
 from RattleWasmModel.Syntax use FuncBody, FuncType, icons, inil, vt_i32, w_call, w_unreachable
 from RattleWasmModel.Validate use AllLocalGroupsI32, AllValTypesI32, W32_LIMIT
@@ -48,7 +64,7 @@ from native.Bool use eqb
 from native.List use drop, get_elem?, length, length-append, length-map, replicate
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
-from std.Logic use inl, inr, ◌⊎◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -440,49 +456,337 @@ compile-build_spec_sigs-loop-idx-preserved known =
        ],
      learns_weaken (λ _ _ _. tt) (learns_trans lr_idx l_step))
 
+pub compile-build_spec_keys-loop-i-preserved : compile-build_spec_keys-loop-i-preserved-goal
+compile-build_spec_keys-loop-i-preserved known =
+    let (le_i, len_k, at_k) = known.loop-i.invariant in
+    let g_eq : known.loop-g.gargs ≡ known.into_iter.result =
+      let it_g : known.loop-g.g-iterator ≡ [] = grind default_tactic in
+      sym (append-nil known.loop-g.gargs) ∙ rw it_g at known.loop-g.invariant in
+    let (s_cur, s_at) = get_elem?_lt_co known.args.sigs.now known.loop-i.i (omega (known.loop-i-test.is, known.len.ensures.value)) in
+    let new_sk : SpecKeyModel = record { id = s_cur.id; generic_args = s_cur.generic_args } in
+    let k_push : known.borrow-push-2.new ≡ known.loop-i.keys ++ [ new_sk ] =
+      grind (default_tactic, g_eq, s_at) in
+    (omega (known.loop-i-test.is, known.len.ensures.value),
+     rw k_push (length-append known.loop-i.keys [ new_sk ] ∙ omega len_k),
+     λ j sk hit.
+       elim (get_elem?_snoc_cases known.loop-i.keys new_sk j sk (rw k_push at hit)) [
+         inl (_, h0) ↦ at_k j sk h0
+       | inr (eq_j, eq_sk) ↦
+           let eq_ji : j ≡ known.loop-i.i = eq_j ∙ len_k in
+           (s_cur, rw eq_ji s_at, ap (λ (x : SpecKeyModel). x.id) (sym eq_sk), ap (λ (x : SpecKeyModel). x.generic_args) (sym eq_sk))
+       ])
+
+pub compile-build_spec_keys-returns : compile-build_spec_keys-returns-goal
+compile-build_spec_keys-returns known =
+    let (le_i, len_k, at_k) = known.loop-i.invariant in
+    (len_k ∙ omega (le_i, known.loop-i-test.is, known.len.ensures.value), at_k)
+
+pub compile-build_table_and_vtables-loop-k-preserved : compile-build_table_and_vtables-loop-k-preserved-goal
+compile-build_table_and_vtables-loop-k-preserved known =
+    let (ge1, le_k, len_t, all_pos, at_i) = known.loop-k.invariant in
+    let t_push : known.borrow-push.new ≡ known.loop-k.mod_table ++ [ known.loop-k.k ] = grind default_tactic in
+    (omega ge1,
+     omega (known.loop-k-test.is, known.len.ensures.value),
+     rw t_push (length-append known.loop-k.mod_table [ known.loop-k.k ] ∙ omega (len_t, ge1)),
+     rw t_push (each_snoc known.loop-k.mod_table known.loop-k.k all_pos (omega ge1)),
+     λ i i_pos i_lt.
+       elim (native.Bool.ltb i known.loop-k.k)
+         as (λ b. native.Bool.ltb i known.loop-k.k ≡ b → get_elem? known.borrow-push.new (i - 1) ≡ some i) [
+         true ↦ λ bt.
+           let lt_old : i < known.loop-k.k = grind only bt in
+           rw t_push (get_elem?_snoc_lt known.loop-k.mod_table known.loop-k.k (i - 1) (omega (lt_old, i_pos, len_t)) ∙ at_i i i_pos lt_old)
+       | false ↦ λ bf.
+           let eq_i : i ≡ known.loop-k.k = grind only (i_lt, bf, known.k.is) in
+           rw (t_push, eq_i)
+             (subst (λ n. get_elem? (known.loop-k.mod_table ++ [ known.loop-k.k ]) n ≡ some known.loop-k.k) len_t
+               (get_elem?_snoc_end known.loop-k.mod_table known.loop-k.k))
+       ] refl)
+
+pub compile-build_table_and_vtables-loop-vi-init : compile-build_table_and_vtables-loop-vi-init-goal
+compile-build_table_and_vtables-loop-vi-init known =
+    let (_, le_k, _, all_pos, at_i) = known.loop-k.invariant in
+    let k_eq : known.loop-k.k ≡ known.args.ov = omega (le_k, known.loop-k-test.is, known.len.ensures.value, known.requires.1) in
+    (omega,
+     all_pos,
+     λ i i_pos i_lt. at_i i i_pos (omega (i_lt, k_eq)),
+     λ _ (_, bad). absurd (cc only (rw known.new-vtables.ensures.value at bad)),
+     learns_weaken (λ _ _ _.
+       (λ _ _ _ _ bad. absurd (cc only (rw known.new-vtables.ensures.value at bad)),
+        λ _ (_, bad). absurd (cc only (rw known.new-vtables.ensures.value at bad)))) learns_refl)
+
+pub compile-build_table_and_vtables-concrete_differs-requires : compile-build_table_and_vtables-concrete_differs-requires-goal
+compile-build_table_and_vtables-concrete_differs-requires known =
+    let own_vts = known.loop-vi.invariant.3 in
+    let own_w = known.owns.ensures.owned known.if-not-owns.is in
+    let lt_pj : known.loop-pj.pj < length known.loop-vi.vtables = omega (known.loop-pj-test.is, known.len-3.ensures.value) in
+    let (vt, vt_at) = get_elem?_lt_co known.loop-vi.vtables known.loop-pj.pj lt_pj in
+    (subst (Owns known.loop-vi.types) (grind default_tactic) (own_vts vt (known.loop-pj.pj, vt_at)), own_w)
+
+pub compile-build_table_and_vtables-loop-pj-preserved : compile-build_table_and_vtables-loop-pj-preserved-goal
+compile-build_table_and_vtables-loop-pj-preserved known =
+    let (le_pj, diff_lt) = known.loop-pj.invariant in
+    (omega (known.loop-pj-test.is, known.len-3.ensures.value),
+     λ m hm j vt j_lt vt_at.
+       elim (native.Bool.ltb j known.loop-pj.pj)
+         as (λ b. native.Bool.ltb j known.loop-pj.pj ≡ b → value_of m vt.witness ≢ value_of m known.element-vtables_in.value) [
+         true ↦ λ bt. diff_lt m hm j vt (grind only bt) vt_at
+       | false ↦ λ bf.
+           let eq_j : j ≡ known.loop-pj.pj = grind only (j_lt, bf, known.pj.is) in
+           let h_diff = known.concrete_differs.ensures.value known.if-not-concrete_differs.is m hm in
+           subst (λ x. value_of m x ≢ value_of m known.element-vtables_in.value) (grind (default_tactic, eq_j, vt_at)) h_diff
+       ] refl)
+
+pub compile-build_table_and_vtables-loop-mi-init : compile-build_table_and_vtables-loop-mi-init-goal
+compile-build_table_and_vtables-loop-mi-init known =
+    let all_pos = known.loop-vi.invariant.1 in
+    let b_eq : known.in-Some-checked_add.field-0 ≡ length known.loop-vi.mod_table + 1 = grind default_tactic in
+    (omega,
+     omega b_eq,
+     all_pos,
+     λ _ _ h. h,
+     learns_weaken (λ _ _ _ _ bad. absurd (omega bad)) learns_refl)
+
+pub compile-build_table_and_vtables-loop-mi-preserved : compile-build_table_and_vtables-loop-mi-preserved-goal
+compile-build_table_and_vtables-loop-mi-preserved known =
+    let (le_mi, len_t, all_pos, pres_t, lr_mi) = known.loop-mi.invariant in
+    let l_meth = known.method-fid.ensures.value in
+    let cidx = known.in-Some-find_sig.field-0 in
+    let cidx_pos : 0 < cidx = omega known.if-cidx-eq0.is in
+    let (_, s_hit, hit_at0, id_eq, ga_b) = sig_lookup_hit 0 known.args.sigs.now known.in-Ok.field-0.0 known.in-Ok.field-0.1 cidx (grind default_tactic) in
+    let hit_at : get_elem? known.args.sigs.now cidx ≡ some s_hit = subst (λ n. get_elem? known.args.sigs.now n ≡ some s_hit) omega hit_at0 in
+    let ga_eq : s_hit.generic_args ≡ known.in-Ok.field-0.1 = eqb_handles_eq s_hit.generic_args known.in-Ok.field-0.1 ga_b in
+    let t_push : known.borrow-push-2.new ≡ known.loop-mi.mod_table ++ [ cidx ] = grind default_tactic in
+    let b_eq : known.in-Some-checked_add.field-0 ≡ length known.loop-vi.mod_table + 1 = grind default_tactic in
+    (omega (known.loop-mi-test.is, known.len-m_count.ensures.value),
+     rw t_push (length-append known.loop-mi.mod_table [ cidx ] ∙ omega (len_t, b_eq)),
+     rw t_push (each_snoc known.loop-mi.mod_table cidx all_pos cidx_pos),
+     λ k v h.
+       let h_cur = pres_t k v h in
+       rw t_push (get_elem?_snoc_lt known.loop-mi.mod_table cidx k (get_elem?_lt known.loop-mi.mod_table k v h_cur) ∙ h_cur),
+     learns_weaken (λ m _ (h_prev, h_m) j j_lt.
+       elim (native.Bool.ltb j known.loop-mi.mi)
+         as (λ b. native.Bool.ltb j known.loop-mi.mi ≡ b
+             → (cal : RattleLanguage.Value.Callee) × (ci : ℕ) × (0 < ci) × (known.base.result + j < RattleWasmModel.Semantics.W32)
+               × (RattleDenotation.Expressions.method_of m.program (value_of m known.element-vtables_in.value) known.in-Impl.field-0.trait_id j [] ≡ some cal)
+               × (s : SpecSigFullModel) × (get_elem? known.args.sigs.now ci ≡ some s)
+               × (s.id ≡ cal.id) × (map (value_of m) s.generic_args ≡ cal.generic_args)
+               × (get_elem? known.borrow-push-2.new (known.base.result - 1 + j) ≡ some ci)) [
+         true ↦ λ bt.
+           let lt_old : j < known.loop-mi.mi = grind only bt in
+           let (cal, ci, cp, slt, mo, s, sh, sid, sga, th) = h_prev j lt_old in
+           (cal, ci, cp, slt, mo, s, sh, sid, sga,
+            rw t_push (get_elem?_snoc_lt known.loop-mi.mod_table cidx _ (get_elem?_lt known.loop-mi.mod_table _ ci th) ∙ th))
+       | false ↦ λ bf.
+           let eq_j : j ≡ known.loop-mi.mi = grind only (j_lt, bf, known.mi.is) in
+           let mo_cur : RattleDenotation.Expressions.method_of m.program (value_of m known.element-vtables_in.value) known.in-Impl.field-0.trait_id known.loop-mi.mi []
+               ≡ some (record { id = known.in-Ok.field-0.0; generic_args = map (value_of m) known.in-Ok.field-0.1 }) =
+             rw known.in-Ok.is at h_m in
+           let th_end : get_elem? (known.loop-mi.mod_table ++ [ cidx ]) (known.base.result - 1 + known.loop-mi.mi) ≡ some cidx =
+             subst (λ n. get_elem? (known.loop-mi.mod_table ++ [ cidx ]) n ≡ some cidx) len_t
+               (get_elem?_snoc_end known.loop-mi.mod_table cidx) in
+           let end_eq : known.in-Some-checked_add-2.field-0 ≡ known.in-Some-checked_add.field-0 + known.len-m_count.result = grind default_tactic in
+           rw eq_j
+             (record { id = known.in-Ok.field-0.0; generic_args = map (value_of m) known.in-Ok.field-0.1 },
+              cidx, cidx_pos,
+              omega (known.if-end_slot-ge4294967294.is, end_eq, known.loop-mi-test.is, known.base.is),
+              mo_cur, s_hit, hit_at, id_eq, ap (map (value_of m)) ga_eq, rw t_push th_end)
+       ] refl)
+       (learns_trans lr_mi l_meth))
+
+pub compile-build_table_and_vtables-loop-vi-preserved : compile-build_table_and_vtables-loop-vi-preserved-goal
+compile-build_table_and_vtables-loop-vi-preserved known =
+    let (le_vi, _, at_ov, own_vts, lr_vi) = known.loop-vi.invariant in
+    let (le_pj, diff_lt) = known.loop-pj.invariant in
+    let (le_mi, _, all_pos_m, pres_t, lr_mi) = known.loop-mi.invariant in
+    let pj_eq : known.loop-pj.pj ≡ length known.loop-vi.vtables = omega (le_pj, known.loop-pj-test.is, known.len-3.ensures.value) in
+    let mi_eq : known.loop-mi.mi ≡ length known.in-Impl.field-0.methods = omega (le_mi, known.loop-mi-test.is, known.len-m_count.ensures.value) in
+    let own_w = lr_mi.owns _ (known.owns.ensures.owned known.if-not-owns.is) in
+    let new_vt : VTableEntryModel = record { witness = known.element-vtables_in.value; base = known.base.result } in
+    let vt_push : known.borrow-push-3.new ≡ known.loop-vi.vtables ++ [ new_vt ] = grind default_tactic in
+    let b_eq : known.in-Some-checked_add.field-0 ≡ length known.loop-vi.mod_table + 1 = grind default_tactic in
+    (omega (known.loop-vi-test.is, known.len-2.ensures.value),
+     all_pos_m,
+     λ i i_pos i_lt. pres_t (i - 1) i (at_ov i i_pos i_lt),
+     rw vt_push (each_snoc known.loop-vi.vtables new_vt (λ vt h. lr_mi.owns vt.witness (own_vts vt h)) own_w),
+     learns_weaken (λ m hm ((dist_old, ok_old), methods_cur).
+       let (hm_pre, _) = lr_mi.at m hm in
+       let vw = rw known.in-Witness.is at (known.view-impl_id.ensures.value m hm_pre) in
+       let (w_args, is_wit) : (wa : RattleLanguage.Types.GenericArgs) × (value_of m known.element-vtables_in.value ≡ RattleLanguage.Types.witness_of known.in-Witness.field-0 wa) =
+         grind default_tactic in
+       let decl_im : m.program.impls known.in-Witness.field-0 ≡ some (Rattle.mir.specs.Items.impl_of known.in-Impl.field-0) =
+         grind default_tactic in
+       let vok_new : VTableEntryOk m known.args.sigs.now known.loop-mi.mod_table new_vt = record {
+         impl_id = known.in-Witness.field-0;
+         w_args = w_args;
+         im = Rattle.mir.specs.Items.impl_of known.in-Impl.field-0;
+         is_wit = is_wit;
+         decl_im = decl_im;
+         base_pos = omega (b_eq, known.base.is);
+         base_lt = omega (known.if-base_usize-ge4294967294.is, known.base.is);
+         methods_ok = λ mi mi_lt.
+           let mi_lt' : mi < known.loop-mi.mi =
+             omega (mi_lt, mi_eq, native.List.length-map known.in-Impl.field-0.methods _) in
+           methods_cur mi mi_lt';
+       } in
+       let dist_new : VTablesDistinct m known.borrow-push-3.new =
+         λ a b va vb ha hb neq.
+           elim (get_elem?_snoc_cases known.loop-vi.vtables new_vt a va (rw vt_push at ha)) [
+             inl (lta, ha0) ↦
+               elim (get_elem?_snoc_cases known.loop-vi.vtables new_vt b vb (rw vt_push at hb)) [
+                 inl (_, hb0) ↦ dist_old a b va vb ha0 hb0 neq
+               | inr (_, eq_vb) ↦
+                   let d = diff_lt m hm_pre a va (omega (lta, pj_eq)) ha0 in
+                   subst (λ x. value_of m va.witness ≢ value_of m x.witness) eq_vb d
+               ]
+           | inr (eq_a, eq_va) ↦
+               elim (get_elem?_snoc_cases known.loop-vi.vtables new_vt b vb (rw vt_push at hb)) [
+                 inl (ltb, hb0) ↦
+                   let d = diff_lt m hm_pre b vb (omega (ltb, pj_eq)) hb0 in
+                   λ eq_w. d (sym (subst (λ x. value_of m x.witness ≡ value_of m vb.witness) (sym eq_va) eq_w))
+               | inr (eq_b, _) ↦ absurd (neq (eq_a ∙ sym eq_b))
+               ]
+           ] in
+       let ok_new : Each (VTableEntryOk m known.args.sigs.now known.loop-mi.mod_table) known.borrow-push-3.new =
+         rw vt_push (each_snoc known.loop-vi.vtables new_vt (λ vt h. vtable_entry_ok_extend pres_t (ok_old vt h)) vok_new) in
+       (dist_new, ok_new))
+       (learns_trans lr_vi lr_mi))
+
+pub compile-build_table_and_vtables-returns : compile-build_table_and_vtables-returns-goal
+compile-build_table_and_vtables-returns known =
+    let (_, all_pos, at_ov, _, lr_vi) = known.loop-vi.invariant in
+    let mt_end = known.if-len-eq0.mod_table in
+    let eq_t : known.args.types.new ≡ known.loop-vi.types = grind default_tactic in
+    rw eq_t
+      (elim known.if-len-eq0.branch [
+        inl wt ↦
+          let t_push : mt_end ≡ known.loop-vi.mod_table ++ [ known.args.ov ] = grind default_tactic in
+          let ext : (k v : ℕ) → get_elem? known.loop-vi.mod_table k ≡ some v → get_elem? mt_end k ≡ some v =
+            λ k v h. rw t_push (get_elem?_snoc_lt known.loop-vi.mod_table known.args.ov k (get_elem?_lt known.loop-vi.mod_table k v h) ∙ h) in
+          (rw t_push (omega (length-append known.loop-vi.mod_table [ known.args.ov ])),
+           rw t_push (each_snoc known.loop-vi.mod_table known.args.ov all_pos known.requires.0),
+           λ i i_pos i_lt. ext (i - 1) i (at_ov i i_pos i_lt),
+           learns_weaken (λ _ _ (d, ok). (d, λ vt h. vtable_entry_ok_extend ext (ok vt h))) lr_vi)
+      | inr wf ↦
+          let t_eq : mt_end ≡ known.loop-vi.mod_table = grind default_tactic in
+          rw t_eq (omega (wf.if-len-eq0.is, known.len-5.ensures.value), all_pos, at_ov, lr_vi)
+      ])
+
+pub compile-init_mod_types-loop-i-preserved : compile-init_mod_types-loop-i-preserved-goal
+compile-init_mod_types-loop-i-preserved known =
+    let (le_i, len_mt, at_j) = known.loop-i.invariant in
+    let (s_cur, s_at) = get_elem?_lt_co known.args.sigs.now known.loop-i.i (omega (known.loop-i-test.is, known.len.ensures.value)) in
+    let ft_eq : functype_of known.clone_functype.result ≡ s_cur.ft = grind (default_tactic, s_at) in
+    let mt_push : map functype_of known.borrow-push.new ≡ map functype_of known.loop-i.mod_types ++ [ s_cur.ft ] =
+      grind (default_tactic, ft_eq) in
+    (omega (known.loop-i-test.is, known.len.ensures.value),
+     rw known.push.ensures.value (length-append known.loop-i.mod_types [ known.clone_functype.result ] ∙ omega len_mt),
+     λ j s j_lt s_hit.
+       elim (native.Bool.ltb j known.loop-i.i)
+         as (λ b. native.Bool.ltb j known.loop-i.i ≡ b → get_elem? (map functype_of known.borrow-push.new) j ≡ some s.ft) [
+         true ↦ λ bt.
+           let lt_old : j < known.loop-i.i = grind only bt in
+           rw mt_push (get_elem?_snoc_lt (map functype_of known.loop-i.mod_types) s_cur.ft j (omega (lt_old, len_mt, length-map known.loop-i.mod_types functype_of)) ∙ at_j j s lt_old s_hit)
+       | false ↦ λ bf.
+           let eq_j : j ≡ known.loop-i.i = grind only (j_lt, bf, known.i.is) in
+           let eq_s : s_cur ≡ s = grind_qf only (s_at, rw eq_j at s_hit) in
+           let len_m : length (map functype_of known.loop-i.mod_types) ≡ known.loop-i.i = length-map known.loop-i.mod_types functype_of ∙ len_mt in
+           rw (mt_push, eq_j, sym eq_s)
+             (subst (λ n. get_elem? (map functype_of known.loop-i.mod_types ++ [ s_cur.ft ]) n ≡ some s_cur.ft) len_m
+               (get_elem?_snoc_end (map functype_of known.loop-i.mod_types) s_cur.ft))
+       ] refl)
+
+pub compile-init_mod_types-returns : compile-init_mod_types-returns-goal
+compile-init_mod_types-returns known =
+    let (le_i, len_mt, at_j) = known.loop-i.invariant in
+    let i_eq : known.loop-i.i ≡ length known.args.sigs.now = omega (le_i, known.loop-i-test.is, known.len.ensures.value) in
+    let len_m : length (map functype_of known.loop-i.mod_types) ≡ length known.args.sigs.now =
+      length-map known.loop-i.mod_types functype_of ∙ len_mt ∙ i_eq in
+    let ft_ov : FuncType = record { params = []; results = [] } in
+    let mt_push : map functype_of known.borrow-push-2.new ≡ map functype_of known.loop-i.mod_types ++ [ ft_ov ] =
+      grind default_tactic in
+    (rw known.push-2.ensures.value (length-append known.loop-i.mod_types _ ∙ omega (len_mt, i_eq)),
+     λ i s s_hit.
+       let lt_i : i < length known.args.sigs.now = get_elem?_lt known.args.sigs.now i s s_hit in
+       rw mt_push (get_elem?_snoc_lt (map functype_of known.loop-i.mod_types) ft_ov i (omega (lt_i, len_m)) ∙ at_j i s (omega (lt_i, i_eq)) s_hit),
+     rw mt_push (subst (λ n. get_elem? (map functype_of known.loop-i.mod_types ++ [ ft_ov ]) n ≡ some ft_ov) len_m
+       (get_elem?_snoc_end (map functype_of known.loop-i.mod_types) ft_ov)))
+
 pub compile-compile_linear_program-loop-idx-init : compile-compile_linear_program-loop-idx-init-goal
 compile-compile_linear_program-loop-idx-init known =
-    let (_, sm_sigs, _, _) = rw known.in_ok-sigs.is at known.build_spec_sigs-sigs.ensures.value in
+    let (len_sigs, sm_sigs, _, _) = rw known.in_ok-sigs.is at known.build_spec_sigs-sigs.ensures.value in
+    let l_tbl : Learns known.borrow-build_spec_sigs.new known.if-use_table.types (λ _. ⊤) =
+      elim known.if-use_table.branch [
+        inl wt ↦ rw wt.types-is (learns_weaken (λ _ _ _. tt) (rw wt.in_ok-mt.is at wt.build_table_and_vtables-mt.ensures.value).3)
+      | inr wf ↦ rw wf.types-is learns_refl
+      ] in
     let ps_ok : known.plan_statics.result ≡ RattleGenerated.Prelude.Ok known.in_ok-planned.field-0 = grind default_tactic in
     let l_stat = rw ps_ok at known.plan_statics.ensures.value in
+    let (len_mt, sig_ty, ov_ty) = known.init_mod_types-mod_types.ensures.value in
+    let sig_ty' : (i : ℕ) (s : SpecSigFullModel) → get_elem? known.in_ok-sigs.field-0 i ≡ some s
+        → get_elem? (map functype_of known.init_mod_types-mod_types.result) i ≡ some s.ft =
+      λ i s h. sig_ty i s (rw known.as_slice-4.ensures.value h) in
+    let ov_ty' : get_elem? (map functype_of known.init_mod_types-mod_types.result) (length known.args.specs.now)
+        ≡ some (record { params = []; results = [] }) =
+      subst (λ n. get_elem? (map functype_of known.init_mod_types-mod_types.result) n ≡ some (record { params = []; results = [] }))
+        (ap length known.as_slice-4.ensures.value ∙ len_sigs) ov_ty in
     (omega,
-     sigs_meta_weaken l_stat sm_sigs,
+     sigs_meta_weaken (learns_trans l_tbl l_stat) sm_sigs,
+     omega (len_mt, ap length known.as_slice-4.ensures.value, len_sigs),
+     sig_ty',
+     ov_ty',
      learns_weaken (λ _ _ _ _ _ _ _ _ _ _.
-       rw (known.new-mod_types.ensures.value, known.new-mod_funcs.ensures.value, known.new-mod_codes.ensures.value)
-         (refl, refl, refl, λ _ lt. absurd (omega lt))) learns_refl)
+       rw (known.new-mod_funcs.ensures.value, known.new-mod_codes.ensures.value)
+         (refl, refl, omega (len_mt, length-map known.init_mod_types-mod_types.result functype_of, ap length known.as_slice-4.ensures.value, len_sigs),
+          sig_ty', ov_ty', λ _ lt. absurd (omega lt))) learns_refl)
 
 pub compile-compile_linear_program-lower_body-ins_body-requires : compile-compile_linear_program-lower_body-ins_body-requires-goal
 compile-compile_linear_program-lower_body-ins_body-requires known =
-    let (_, sm_all, _) = known.loop-idx.invariant in
+    let (_, sm_all, _, _, _, _) = known.loop-idx.invariant in
     let (_, _, l_fp) = rw known.in_ok-fp.is at known.plan_frame-fp.ensures.value in
     let sm_cur = sig_meta_weaken l_fp (sm_all known.loop-idx.idx known.in-Some-get.field-0.now (grind default_tactic)) in
     let sm_f = rw known.fields_of-sig.is at sm_cur in
     let le_eq : known.fields_of-fp.locals_end ≡ known.in_ok-fp.field-0.0.locals_end = grind default_tactic in
-    (sm_f.env_owned, sm_f.res_owned, rw known.as_slice-3.ensures.value (sigs_meta_weaken l_fp sm_all), omega le_eq, sm_f.res_meaning)
+    (sm_f.env_owned, sm_f.res_owned, rw known.as_slice-6.ensures.value (sigs_meta_weaken l_fp sm_all), omega le_eq, sm_f.res_meaning)
 
 pub compile-compile_linear_program-loop-idx-preserved : compile-compile_linear_program-loop-idx-preserved-goal
 compile-compile_linear_program-loop-idx-preserved known =
-    let (le_idx, sm_all, lr_loop) = known.loop-idx.invariant in
+    let (le_idx, sm_all, mt_ge, sig_ty, ov_ty, lr_loop) = known.loop-idx.invariant in
     let (fpv, nw_lt, l_fp) = rw known.in_ok-fp.is at known.plan_frame-fp.ensures.value in
-    let l_body = rw known.in_ok-ins_body.is at known.lower_body-ins_body.ensures.value in
+    let (le_mt, pres_mt, ok_lb) = known.lower_body-ins_body.ensures.value in
+    let l_body = rw known.in_ok-ins_body.is at ok_lb in
     let l_step = learns_trans l_fp l_body in
-    let (_, _, mat_sigs, _) = rw known.in_ok-sigs.is at known.build_spec_sigs-sigs.ensures.value in
+    let (len_sigs, _, mat_sigs, _) = rw known.in_ok-sigs.is at known.build_spec_sigs-sigs.ensures.value in
+    let l_tbl : Learns known.borrow-build_spec_sigs.new known.if-use_table.types (λ _. ⊤) =
+      elim known.if-use_table.branch [
+        inl wt ↦ rw wt.types-is (learns_weaken (λ _ _ _. tt) (rw wt.in_ok-mt.is at wt.build_table_and_vtables-mt.ensures.value).3)
+      | inr wf ↦ rw wf.types-is learns_refl
+      ] in
     let ps_ok : known.plan_statics.result ≡ RattleGenerated.Prelude.Ok known.in_ok-planned.field-0 = grind default_tactic in
     let l_stat = rw ps_ok at known.plan_statics.ensures.value in
     let spec_hit : get_elem? known.args.specs.now known.loop-idx.idx ≡ some known.in-Some.field-0.now = grind default_tactic in
     let sig_hit : get_elem? known.in_ok-sigs.field-0 known.loop-idx.idx ≡ some known.in-Some-get.field-0.now = grind default_tactic in
     let sm_cur = sig_meta_weaken l_step (sm_all known.loop-idx.idx known.in-Some-get.field-0.now sig_hit) in
-    let mat_cur = sig_matches_weaken (learns_trans (learns_trans l_stat lr_loop) l_step) (mat_sigs known.loop-idx.idx known.in-Some.field-0.now known.in-Some-get.field-0.now spec_hit sig_hit) in
-    let ft_cur = functype_of known.clone_functype.result in
-    let ft_eq : ft_cur ≡ known.in-Some-get.field-0.now.ft = grind default_tactic in
+    let mat_cur = sig_matches_weaken (learns_trans (learns_trans (learns_trans l_tbl l_stat) lr_loop) l_step) (mat_sigs known.loop-idx.idx known.in-Some.field-0.now known.in-Some-get.field-0.now spec_hit sig_hit) in
+    let ft_cur = known.in-Some-get.field-0.now.ft in
     let fb_cur : FuncBody = record { locals = map (λ p. (p.0, valtype_of p.1)) known.if-extra-gt0.locals; body = instrs_of known.if-is_main.full_body } in
-    let ty_push : map functype_of known.borrow-push-2.new ≡ map functype_of known.loop-idx.mod_types ++ [ ft_cur ] = grind default_tactic in
-    let fn_push : known.borrow-push-3.new ≡ known.loop-idx.mod_funcs ++ [ known.loop-idx.idx ] = grind default_tactic in
-    let cd_push : map funcbody_of known.borrow-push-4.new ≡ map funcbody_of known.loop-idx.mod_codes ++ [ fb_cur ] = grind default_tactic in
+    let mt_new = known.borrow-lower_body.new in
+    let ext_mt : (ti : ℕ) (ft0 : FuncType) → get_elem? (map functype_of known.loop-idx.mod_types) ti ≡ some ft0 → get_elem? (map functype_of mt_new) ti ≡ some ft0 =
+      get_elem?_map_pres functype_of known.loop-idx.mod_types mt_new pres_mt in
+    let sig_ty_new : (i : ℕ) (s : SpecSigFullModel) → get_elem? known.in_ok-sigs.field-0 i ≡ some s
+        → get_elem? (map functype_of mt_new) i ≡ some s.ft =
+      λ i s h. ext_mt i s.ft (sig_ty i s h) in
+    let ov_ty_new : get_elem? (map functype_of mt_new) (length known.args.specs.now)
+        ≡ some (record { params = []; results = [] }) =
+      ext_mt (length known.args.specs.now) (record { params = []; results = [] }) ov_ty in
+    let fn_push : known.borrow-push-2.new ≡ known.loop-idx.mod_funcs ++ [ known.loop-idx.idx ] = grind default_tactic in
+    let cd_push : map funcbody_of known.borrow-push-3.new ≡ map funcbody_of known.loop-idx.mod_codes ++ [ fb_cur ] = grind default_tactic in
     (omega,
      sigs_meta_weaken l_step sm_all,
+     omega (mt_ge, le_mt),
+     sig_ty_new,
+     ov_ty_new,
      learns_weaken (λ m hm (h_prev, (h_fp, h_body)) program tgt plans decls_eq all_fns sa_ok sa_w32.
-       let (l_ty, l_fn, l_cd, at_k) = h_prev program tgt plans decls_eq all_fns sa_ok sa_w32 in
+       let (l_fn, l_cd, _, _, _, at_k) = h_prev program tgt plans decls_eq all_fns sa_ok sa_w32 in
        let tgt_m : m.program.target ≡ wasm32 = subst (λ d. d.target ≡ wasm32) decls_eq tgt in
        let (me, inst_eq, ag, can_st, res_c, locs_c) = mat_cur.spec_meaning m hm tgt_m in
        let (_, _, _, pk_res) = sm_cur.res_meaning m hm tgt_m in
@@ -493,27 +797,32 @@ compile-compile_linear_program-loop-idx-preserved known =
        let wlocs_len : length ft_cur.params + length (expand_locals fb_cur.locals) ≡ known.in_ok-fp.field-0.0.num_wlocals =
          grind default_tactic in
        let locs_i32 : AllLocalGroupsI32 fb_cur.locals = grind default_tactic in
-       let slot_cur : LoweredSlot m program known.args.specs.now known.in_ok-sigs.field-0 plans (length known.args.specs.now) ft_cur fb_cur known.loop-idx.idx = record {
+       let slot_cur : LoweredSlot m program known.args.specs.now known.in_ok-sigs.field-0 known.if-use_table.value-field-0 known.if-use_table.value-field-2 known.after-if-has_table_use.use_table (map functype_of mt_new) plans (length known.args.specs.now) ft_cur fb_cur known.loop-idx.idx = record {
          spec = known.in-Some.field-0.now;
          sig = known.in-Some-get.field-0.now;
          spec_hit = spec_hit;
          sig_hit = sig_hit;
          id_eq = mat_cur.id_eq;
          gargs_eq = mat_cur.gargs_eq;
-         ft_eq = ft_eq;
-         llf_for = λ m_wasm table ta.
+         ft_eq = refl;
+         llf_for = λ m_wasm table ta fn_ag vt_ag tbl_ne ty_ok.
            let ag_f = rw known.fields_of-sig.is at ag in
-           let ta_s = subst (λ xs. Rattle.wasm_linear_types.specs.TableAgrees m (Rattle.wasm_linear_body.specs.sig_models xs) m_wasm table) (sym known.as_slice-3.ensures.value) ta in
-           let sa_ok' = λ (sid pos addr : ℕ) (h : Rattle.wasm_linear_types.specs.static_addr_lookup known.as_slice-5.result.now sid ≡ some (pos, addr)). sa_ok sid pos addr (rw known.as_slice-5.ensures.value at h) in
-           let body_raw = h_body m_wasm table plans me fpv [] tgt_m ag_f ta_s sa_ok' sa_w32 tt in
+           let ta_s = subst (λ xs. Rattle.wasm_linear_types.specs.TableAgrees m (Rattle.wasm_linear_body.specs.sig_models xs) m_wasm table) (sym known.as_slice-6.ensures.value) ta in
+           let fn_s = subst (λ xs. Rattle.wasm_linear_types.specs.FnSlotAgrees m xs table) (sym known.as_slice-9.ensures.value) fn_ag in
+           let vt_s = subst (λ xs. Rattle.wasm_linear_types.specs.VTableAgrees m xs table) (sym known.as_slice-10.ensures.value) vt_ag in
+           let sa_ok' = λ (sid pos addr : ℕ) (h : Rattle.wasm_linear_types.specs.static_addr_lookup known.as_slice-8.result.now sid ≡ some (pos, addr)). sa_ok sid pos addr (rw known.as_slice-8.ensures.value at h) in
+           let body_raw = h_body m_wasm table plans me fpv [] tgt_m ag_f ta_s fn_s vt_s tbl_ne ty_ok sa_ok' sa_w32 tt in
            let ov_eq : known.ov.result ≡ length known.args.specs.now = grind default_tactic in
            let fn_eq : Rattle.mir.specs.Items.function_of known.get-f.result ≡ known.in-Some.field-0.now.func = grind default_tactic in
            let body_eq : Rattle.mir.specs.Bodies.body_of known.get-f.result.body ≡ known.in-Some.field-0.now.func.body =
              grind_qf (fn_eq, known.matches!match-entry.branch, known.if-not-matches.is) in
            let rty_eq : known.fields_of-sig.res_ty ≡ known.in-Some-get.field-0.now.res_ty = grind default_tactic in
-           let ltys_eq : known.as_slice-4.result.now ≡ known.in-Some-get.field-0.now.local_tys = grind default_tactic in
+           let ltys_eq : known.as_slice-7.result.now ≡ known.in-Some-get.field-0.now.local_tys = grind default_tactic in
            let body_ok : RattleWasmRefinement.Lower.LinearControl.LowersBody m_wasm table (length known.args.specs.now) (value_of m known.in-Some-get.field-0.now.res_ty) ctx (fp_of known.in_ok-fp.field-0.0 fpv) (map (value_of m) known.in-Some-get.field-0.now.local_tys) (static_addr_of plans) [] 0 [] known.in-Some.field-0.now.func.body (instrs_of known.in_ok-ins_body.field-0) =
-             rw (ov_eq, body_eq, rty_eq, ltys_eq) at body_raw in
+             subst (λ b. RattleWasmRefinement.Lower.LinearControl.LowersBody m_wasm table (length known.args.specs.now) (value_of m known.in-Some-get.field-0.now.res_ty) ctx (fp_of known.in_ok-fp.field-0.0 fpv) (map (value_of m) known.in-Some-get.field-0.now.local_tys) (static_addr_of plans) [] 0 [] b (instrs_of known.in_ok-ins_body.field-0)) body_eq
+               (subst (λ lt. RattleWasmRefinement.Lower.LinearControl.LowersBody m_wasm table (length known.args.specs.now) (value_of m known.in-Some-get.field-0.now.res_ty) ctx (fp_of known.in_ok-fp.field-0.0 fpv) (map (value_of m) lt) (static_addr_of plans) [] 0 [] (Rattle.mir.specs.Bodies.body_of known.get-f.result.body) (instrs_of known.in_ok-ins_body.field-0)) ltys_eq
+                 (subst (λ rt. RattleWasmRefinement.Lower.LinearControl.LowersBody m_wasm table (length known.args.specs.now) (value_of m rt) ctx (fp_of known.in_ok-fp.field-0.0 fpv) (map (value_of m) known.as_slice-7.result.now) (static_addr_of plans) [] 0 [] (Rattle.mir.specs.Bodies.body_of known.get-f.result.body) (instrs_of known.in_ok-ins_body.field-0)) rty_eq
+                   (subst (λ o. RattleWasmRefinement.Lower.LinearControl.LowersBody m_wasm table o (value_of m known.fields_of-sig.res_ty) ctx (fp_of known.in_ok-fp.field-0.0 fpv) (map (value_of m) known.as_slice-7.result.now) (static_addr_of plans) [] 0 [] (Rattle.mir.specs.Bodies.body_of known.get-f.result.body) (instrs_of known.in_ok-ins_body.field-0)) ov_eq body_raw))) in
            let sm_hit = get_elem?_map_co Rattle.wasm_linear_body.specs.spec_sig_summary known.in_ok-sigs.field-0 known.loop-idx.idx known.in-Some-get.field-0.now sig_hit in
            record {
              func = known.in-Some.field-0.now.func;
@@ -549,13 +858,10 @@ compile-compile_linear_program-loop-idx-preserved known =
                let eq_t : eqb known.loop-idx.idx 0 ≡ true = grind_qf only e0 in
                let (_, rp_i32) = rw eq_t at (sm_cur.ft_params_len m hm tgt_m) in
                pk_res ∙ ap some rp_i32;
-             ret_arity_ok =
-               rw pk_res
-                 (subst (λ ft0. elim known.in-Some-get.field-0.now.res_passing [ wp_i32 ↦ length ft0.results ≡ 1 | _ ↦ length ft0.results ≡ 0 ])
-                   (sym ft_eq) sm_cur.ret_arity);
+             ret_arity_ok = rw pk_res sm_cur.ret_arity;
              wlocals_len = wlocs_len;
-             params_i32 = subst (λ ft0. AllValTypesI32 ft0.params) (sym ft_eq) sm_cur.params_i32;
-             results_i32 = subst (λ ft0. AllValTypesI32 ft0.results) (sym ft_eq) sm_cur.results_i32;
+             params_i32 = sm_cur.params_i32;
+             results_i32 = sm_cur.results_i32;
              locals_i32 = locs_i32;
              wlocals_lt_w32 = nw_lt;
              body_ok = body_ok;
@@ -575,68 +881,109 @@ compile-compile_linear_program-loop-idx-preserved known =
                zero ↦ λ e0.
                  let eq_t : eqb known.loop-idx.idx 0 ≡ true = grind_qf only e0 in
                  let (ft0_eq, _) = rw eq_t at (sm_cur.ft_params_len m hm tgt_m) in
-                 (ap (λ x. x.params) (ft_eq ∙ ft0_eq), grind default_tactic)
+                 (ap (λ x. x.params) ft0_eq, grind default_tactic)
              | suc _ ↦ λ es.
                  let eq_f : eqb known.loop-idx.idx 0 ≡ false = grind_qf only es in
                  let im_f : known.is_main.result ≡ false = grind default_tactic in
                  let ft_len0 = rw eq_f at (sm_cur.ft_params_len m hm tgt_m) in
-                 (ap (λ x. length x.params) ft_eq ∙ ft_len0 ∙ ap (λ k. cond (is_by_address_pass k) 2 1 + RattleWasmRefinement.Lower.LinearBody.count_wparams ctx.declarations (map (value_of m) known.in-Some-get.field-0.now.param_tys)) (sym pk_res),
+                 (ft_len0 ∙ ap (λ k. cond (is_by_address_pass k) 2 1 + RattleWasmRefinement.Lower.LinearBody.count_wparams ctx.declarations (map (value_of m) known.in-Some-get.field-0.now.param_tys)) (sym pk_res),
                   copy_m im_f,
                   grind default_tactic)
              ] refl;
            };
        } in
-       (rw ty_push (length-append (map functype_of known.loop-idx.mod_types) [ ft_cur ] ∙ omega l_ty),
-        rw fn_push (length-append known.loop-idx.mod_funcs [ known.loop-idx.idx ] ∙ omega l_fn),
+       (rw fn_push (length-append known.loop-idx.mod_funcs [ known.loop-idx.idx ] ∙ omega l_fn),
         rw cd_push (length-append (map funcbody_of known.loop-idx.mod_codes) [ fb_cur ] ∙ omega l_cd),
+        omega (mt_ge, le_mt, length-map mt_new functype_of),
+        sig_ty_new,
+        ov_ty_new,
         λ k lt_k.
           elim (native.Bool.ltb k known.loop-idx.idx)
             as (λ b. native.Bool.ltb k known.loop-idx.idx ≡ b
                 → (ft : FuncType) × (fb : FuncBody)
-                  × (get_elem? (map functype_of known.borrow-push-2.new) k ≡ some ft)
-                  × (get_elem? known.borrow-push-3.new k ≡ some k)
-                  × (get_elem? (map funcbody_of known.borrow-push-4.new) k ≡ some fb)
-                  × LoweredSlot m program known.args.specs.now known.in_ok-sigs.field-0 plans (length known.args.specs.now) ft fb k) [
+                  × (get_elem? (map functype_of mt_new) k ≡ some ft)
+                  × (get_elem? known.borrow-push-2.new k ≡ some k)
+                  × (get_elem? (map funcbody_of known.borrow-push-3.new) k ≡ some fb)
+                  × LoweredSlot m program known.args.specs.now known.in_ok-sigs.field-0 known.if-use_table.value-field-0 known.if-use_table.value-field-2 known.after-if-has_table_use.use_table (map functype_of mt_new) plans (length known.args.specs.now) ft fb k) [
             true ↦ λ bt.
               let lt_old : k < known.loop-idx.idx = grind only bt in
               let (ft_o, fb_o, ty_o, fn_o, cd_o, sl_o) = at_k k lt_old in
               (ft_o, fb_o,
-               rw ty_push (get_elem?_snoc_lt _ _ k (omega (lt_old, l_ty)) ∙ ty_o),
+               ext_mt k ft_o ty_o,
                rw fn_push (get_elem?_snoc_lt _ _ k (omega (lt_old, l_fn)) ∙ fn_o),
                rw cd_push (get_elem?_snoc_lt _ _ k (omega (lt_old, l_cd)) ∙ cd_o),
-               sl_o)
+               lowered_slot_weaken_types ext_mt sl_o)
           | false ↦ λ bf.
               let eq_k : k ≡ known.loop-idx.idx = grind only (lt_k, bf, known.idx.is) in
               rw eq_k
                 (ft_cur, fb_cur,
-                 rw ty_push (subst (λ n. get_elem? (map functype_of known.loop-idx.mod_types ++ [ ft_cur ]) n ≡ some ft_cur) l_ty (get_elem?_snoc_end (map functype_of known.loop-idx.mod_types) ft_cur)),
+                 sig_ty_new known.loop-idx.idx known.in-Some-get.field-0.now sig_hit,
                  rw fn_push (subst (λ n. get_elem? (known.loop-idx.mod_funcs ++ [ known.loop-idx.idx ]) n ≡ some known.loop-idx.idx) l_fn (get_elem?_snoc_end known.loop-idx.mod_funcs known.loop-idx.idx)),
                  rw cd_push (subst (λ n. get_elem? (map funcbody_of known.loop-idx.mod_codes ++ [ fb_cur ]) n ≡ some fb_cur) l_cd (get_elem?_snoc_end (map funcbody_of known.loop-idx.mod_codes) fb_cur)),
                  slot_cur)
           ] refl))
        (learns_trans lr_loop l_step))
 
-pub compile-compile_linear_program-returns : compile-compile_linear_program-returns-goal
-compile-compile_linear_program-returns known =
+pub compile-compile_linear_program-returns-2 : compile-compile_linear_program-returns-2-goal
+compile-compile_linear_program-returns-2 known =
     let (len_sigs, sm_sigs, mat_sigs, l_bss) = rw known.in_ok-sigs.is at known.build_spec_sigs-sigs.ensures.value in
     let dist_at = rw known.in_ok-check_sigs_distinct.is at known.check_sigs_distinct.ensures.value in
+    let l_tbl : Learns known.borrow-build_spec_sigs.new known.if-use_table.types (λ m.
+        Each (λ x. 0 < x) known.if-use_table.value-field-1
+        × (known.after-if-has_table_use.use_table ≡ true → 0 < length known.if-use_table.value-field-1)
+        × ((i : ℕ) (sk : SpecKeyModel) → get_elem? known.if-use_table.value-field-0 i ≡ some sk
+            → (s : SpecSigFullModel) × (get_elem? known.in_ok-sigs.field-0 i ≡ some s)
+              × (sk.id ≡ s.id) × (sk.generic_args ≡ s.generic_args)
+              × (0 < i → (i + 1 < RattleWasmModel.Semantics.W32) × (get_elem? known.if-use_table.value-field-1 (i - 1) ≡ some i)))
+        × VTablesDistinct m known.if-use_table.value-field-2
+        × Each (VTableEntryOk m known.in_ok-sigs.field-0 known.if-use_table.value-field-1) known.if-use_table.value-field-2) =
+      elim known.if-use_table.branch [
+        inl wt ↦
+          let (len_sk, sk_at) = wt.build_spec_keys-sk.ensures.value in
+          let (t_ne, t_pos, t_ov, l_bt) = rw wt.in_ok-mt.is at wt.build_table_and_vtables-mt.ensures.value in
+          rw wt.types-is
+            (learns_weaken (λ m _ (vt_d, vt_ok).
+              (rw wt.value-field-1-is t_pos,
+               λ _. rw wt.value-field-1-is t_ne,
+               λ i sk h_sk.
+                 let (s, s_hit0, sid, sga) = sk_at i sk (rw wt.value-field-0-is at h_sk) in
+                 let s_hit : get_elem? known.in_ok-sigs.field-0 i ≡ some s = rw wt.as_slice-then-use_table.ensures.value at s_hit0 in
+                 let lt_ov : i < known.ov.result =
+                   omega (get_elem?_lt known.in_ok-sigs.field-0 i s s_hit, len_sigs, known.ov.is, known.len-3.ensures.value) in
+                 (s, s_hit, sid, sga,
+                  λ i_pos.
+                    (omega (lt_ov, known.if-len-gt4096.is, known.len-2.ensures.value, known.ov.is, known.len-3.ensures.value),
+                     rw wt.value-field-1-is (t_ov i i_pos lt_ov))),
+               rw wt.value-field-2-is vt_d,
+               rw (wt.value-field-1-is, wt.value-field-2-is, ← wt.as_slice-then-use_table-2.ensures.value) vt_ok)) l_bt)
+      | inr wf ↦
+          let sk_nil : known.if-use_table.value-field-0 ≡ [] = wf.value-field-0-is ∙ wf.new.ensures.value in
+          let mt_nil : known.if-use_table.value-field-1 ≡ [] = wf.value-field-1-is ∙ wf.new-else-use_table.ensures.value in
+          let vt_nil : known.if-use_table.value-field-2 ≡ [] = wf.value-field-2-is ∙ wf.new-else-use_table-2.ensures.value in
+          rw wf.types-is
+            (learns_weaken (λ _ _ _.
+              (λ _ (_, bad). absurd (cc only (rw mt_nil at bad)),
+               λ bt. absurd (grind_qf only (wf.if-use_table.is, bt)),
+               λ _ _ bad. absurd (cc only (rw sk_nil at bad)),
+               λ _ _ _ _ bad. absurd (cc only (rw vt_nil at bad)),
+               λ _ (_, bad). absurd (cc only (rw vt_nil at bad)))) learns_refl)
+      ] in
     let ps_ok : known.plan_statics.result ≡ RattleGenerated.Prelude.Ok known.in_ok-planned.field-0 = grind default_tactic in
     let l_stat = rw ps_ok at known.plan_statics.ensures.value in
-    let (le_end, _, lr_loop) = known.loop-idx.invariant in
+    let (le_end, _, _, _, _, lr_loop) = known.loop-idx.invariant in
     let idx_eq : known.loop-idx.idx ≡ length known.args.specs.now = omega (le_end, known.loop-idx-test.is, known.len-4.ensures.value) in
-    let l_all = learns_trans (learns_trans l_bss l_stat) lr_loop in
+    let l_all = learns_trans (learns_trans (learns_trans l_bss l_tbl) l_stat) lr_loop in
     elim known.match-validate_and_encode.branch [
       inl w_ok ↦
         let (_, _, enc_m, valid_m, has_m) = rw w_ok.in-Ok.is at known.validate_and_encode.ensures.value in
         let eq_t : known.loop-idx.types ≡ known.args.types.new = grind default_tactic in
         rw (w_ok.value-is, sym eq_t)
-          (learns_weaken (λ m hm ((_, h_stat), h_loop) config program main_id decls_eq tgt calls_bare no_in stat_eq sp_pos e0_main all_fns.
+          (learns_weaken (λ m hm (((_, h_tbl), h_stat), h_loop) config program main_id decls_eq tgt calls_bare no_in stat_eq sp_pos e0_main all_fns.
             let (hm_stat, _) = lr_loop.at m hm in
-            let (hm_bss, _) = l_stat.at m hm_stat in
+            let (hm_tbl, _) = l_stat.at m hm_stat in
+            let (hm_bss, _) = l_tbl.at m hm_tbl in
+            let (tbl_pos, tbl_ne, sk_ok, vt_dist, vt_all_ok) = h_tbl in
             let (ge2, le_max, stat_mk) = h_stat in
-            let (plans, p_ord, sm_st, segs_eq, sa_ok, sa_w32) = stat_mk program tgt decls_eq stat_eq in
-            let pref0 = h_loop program tgt plans decls_eq all_fns sa_ok sa_w32 in
-            let pref = rw idx_eq at pref0 in
             let dist = dist_at m hm_bss in
             let dist' : Rattle.wasm_linear_body.specs.SigsDistinct m known.in_ok-sigs.field-0 =
               rw known.as_slice.ensures.value at dist in
@@ -668,10 +1015,25 @@ compile-compile_linear_program-returns known =
                 subst (λ x. (x.generics.parameter_count ≡ 0) × (x.parameters ≡ []) × (x.result ≡ MirTy.int u8)) f_eq
                   ((mat_sigs 0 e0 s0 e0_hit s0_hit).main_spec refl) in
             assemble_linear_compiled {m = m} {k_end = known.loop-idx.types}
-              tgt decls_eq calls_bare no_in ge2 le_max p_ord sm_st sp_pos refl len_sigs dist'
-              e0_main all_fns s0_main main_sig pref
+              tgt decls_eq calls_bare no_in ge2 le_max sp_pos refl len_sigs dist'
+              e0_main all_fns s0_main main_sig
+              (grind (default_tactic, tbl_pos))
+              (λ bt. grind (default_tactic, tbl_ne bt))
+              (λ i sk h_sk.
+                let (s, sh, sid, sga, pos_ok) = sk_ok i sk h_sk in
+                (s, sh, sid, sga, λ ip. let (lt, th) = pos_ok ip in (lt, grind (default_tactic, th))))
+              vt_dist
+              (grind (default_tactic, vt_all_ok))
+              (λ table fn_slot vt_base fn_ag vt_ag h_fn h_vt.
+                let fn_ag' = subst (λ xs. Rattle.wasm_linear_types.specs.FnSlotAgrees m xs table) (sym known.as_slice-2.ensures.value) fn_ag in
+                let vt_ag' = subst (λ xs. Rattle.wasm_linear_types.specs.VTableAgrees m xs table) (sym known.as_slice-3.ensures.value) vt_ag in
+                let (plans, p_ord, sm_st, segs_eq, sa_ok, sa_w32) =
+                  stat_mk program tgt table fn_slot vt_base decls_eq stat_eq fn_ag' vt_ag' h_fn h_vt in
+                let pref0 = h_loop program tgt plans decls_eq all_fns sa_ok sa_w32 in
+                let pref = rw idx_eq at pref0 in
+                (plans, p_ord, sm_st, grind (default_tactic, segs_eq), pref))
               (grind default_tactic) (grind default_tactic) (grind default_tactic) (grind default_tactic)
-              (grind default_tactic) (grind default_tactic) (grind default_tactic)
+              (grind default_tactic) (grind default_tactic)
               valid_m has_m enc_m) l_all)
     | inr w_err ↦ rw w_err.value-is tt
     ]

@@ -122,11 +122,11 @@ build-returns known =
         (rw mode_eq refl) in
     let hm : IsMeaningOf m t_end = (hm_inc, hm_expl, hm_tgt) in
     let (_, compiled_fn) = l_compile.at m hm in
-    let stat_eq : prog.statics ≡ known.as_slice.result.now =
-      sym known.collect_statics-statics.ensures.value ∙ sym known.as_slice.ensures.value in
+    let stat_eq : prog.statics ≡ known.as_slice-2.result.now =
+      sym known.collect_statics-statics.ensures.value ∙ sym known.as_slice-2.ensures.value in
     let compiled = compiled_fn (wasm_runtime_config known.args.program.stack_size) prog known.args.program.main
       (sym hm_prog) refl refl refl stat_eq
-      (rw known.as_slice-2.ensures.value sp_pos)
-      (λ e0 h0. e0_main e0 (rw known.as_slice-2.ensures.value at h0))
-      (λ i e hi. all_fns i e (rw known.as_slice-2.ensures.value at hi)) in
+      (rw known.as_slice-3.ensures.value sp_pos)
+      (λ e0 h0. e0_main e0 (rw known.as_slice-3.ensures.value at h0))
+      (λ i e hi. all_fns i e (rw known.as_slice-3.ensures.value at hi)) in
     mk_wasm_is_built_from compiled

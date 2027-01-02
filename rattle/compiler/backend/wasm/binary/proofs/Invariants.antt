@@ -5,20 +5,24 @@ mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.wasm_binary.crate.given {𝓁} use
+    check_call_indirect_codes-given, check_call_indirect_instrs-given,
     check_code_locals-given, check_datas-given, check_exports-given, check_funcs-given,
     check_has_main-given, check_imports-given, check_local_groups-given, check_unique-given,
+    impl-Instrs-append-given,
     push_code_section-given, push_data_section-given, push_export_section-given,
-    push_func_body-given, push_indices-given, push_names-given, push_import_section-given,
-    push_type_section-given, push_valtypes-given
+    push_func_body-given, push_indices-given, push_instrs-given, push_names-given,
+    push_import_section-given, push_type_section-given, push_valtypes-given
 from Rattle.wasm_binary.specs use
-    dataseg_of, export_of, funcbody_of, functype_of, import_of, local_group_of,
-    opt_memlimits_of, valtype_of
+    dataseg_of, export_of, funcbody_of, functype_of, iappend_s, import_of, instrs_of,
+    list_instrs_of, local_group_of, opt_memlimits_of, valtype_of
+from Rattle.wasm_binary.types use Instr-list-view
 from RattleWasmModel.Binary use
     encode_data_seg, encode_export, encode_func_body, encode_functype, encode_import,
-    encode_list, encode_names, encode_local_group, encode_u32, encode_valtypes, encode_vec
+    encode_instrs, encode_list, encode_names, encode_local_group, encode_u32, encode_valtypes,
+    encode_vec
 from RattleWasmModel.Validate use
-    AllCodeLocalsBounded, AllDataInBounds, AllExportsValid, AllFuncTypesValid, AllImportTypesValid,
-    local_groups_count
+    AllCallIndirectValid, AllCodeLocalsBounded, AllDataInBounds, AllExportsValid,
+    AllFuncTypesValid, AllImportTypesValid, InstrsCallIndirectValid, local_groups_count
 from native.List use get_elem?, length
 from RattleWasmRefinement.Command use is_exit
 from RattleWasmModel.Syntax use ImportDesc
@@ -143,4 +147,32 @@ check_code_locals = record {
   loop-fb = λ now.
       AllCodeLocalsBounded (map funcbody_of now.fb-iterator)
       → AllCodeLocalsBounded (map funcbody_of now.args.codes.now);
+}
+
+abbrev pub impl-Instrs-append : impl-Instrs-append-given
+impl-Instrs-append = record {
+  loop-ins = λ now.
+      iappend_s (instrs_of now.self.old) (list_instrs_of now.ins-iterator)
+      ≡ iappend_s (instrs_of now.args.self.old) (instrs_of now.args.other);
+}
+
+abbrev pub push_instrs : push_instrs-given
+push_instrs = record {
+  loop-ins = λ now.
+      now.out.old ++ encode_instrs (list_instrs_of now.ins-iterator)
+      ≡ now.args.out.old ++ encode_instrs (instrs_of now.args.instrs.now);
+}
+
+abbrev pub check_call_indirect_instrs : check_call_indirect_instrs-given
+check_call_indirect_instrs = record {
+  loop-ins = λ now.
+      InstrsCallIndirectValid now.args.n_types now.args.table_len (list_instrs_of now.ins-iterator)
+      → InstrsCallIndirectValid now.args.n_types now.args.table_len (instrs_of now.args.instrs.now);
+}
+
+abbrev pub check_call_indirect_codes : check_call_indirect_codes-given
+check_call_indirect_codes = record {
+  loop-fb = λ now.
+      AllCallIndirectValid now.args.n_types now.args.table_len (map funcbody_of now.fb-iterator)
+      → AllCallIndirectValid now.args.n_types now.args.table_len (map funcbody_of now.args.codes.now);
 }

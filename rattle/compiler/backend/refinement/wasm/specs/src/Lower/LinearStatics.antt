@@ -19,8 +19,10 @@ from RattleLanguage.Layout use Layout
 from RattleLanguage.Options use all, any
 from RattleLanguage.Syntax use FunctionId, Static, StaticId
 from RattleLanguage.Target use Target, address_space
-from RattleLanguage.Types use instantiate
-from RattleLanguage.Value use BlockId, Byte, Provenance, Value, byte, no_provenance, to_block, uninit
+from RattleLanguage.Types use Concrete, instantiate
+from RattleLanguage.Value use
+    BlockId, Byte, Callee, Provenance, Value, byte, no_provenance, to_block, to_c_function,
+    to_function, to_table, uninit
 from RattleLanguage.Wasm32 use wasm32
 from RattleMachine.History use empty_history
 from RattleMachine.Machine use running, start
@@ -35,6 +37,7 @@ from RattleTrees.Node use Choice
 from RattleWasmModel.Semantics use W32, WMem, apply_data, init_memory, write_byte, write_bytes, zero_mem
 from RattleWasmModel.Syntax use DataSeg, MemLimits
 from RattleWasmModel.Validate use AllDataInBounds, MAX_WASM_PAGES, PAGE_SIZE, ValidMemLimits
+from RattleWasmRefinement.Abi use LinearCalleeTable, LinearDescribes
 from RattleWasmRefinement.Bridge use ExposedReal, main_invocation
 from RattleWasmRefinement.Memory use
     Clear, Image as MemImage, Placed, Supplies, initialize as mem_initialize
@@ -62,16 +65,25 @@ abbrev pub static_addr_of : List StaticPlan → StaticId → ℕ
 static_addr_of [] _ = 0
 static_addr_of (p ∷ rest) sid = cond (eqb p.id sid) p.addr (static_addr_of rest sid)
 
-abbrev pub static_placement_for : {target : Target} → target ≡ wasm32 → List StaticPlan → Placement target
-static_placement_for {target} tgt plans = record {
+abbrev pub choice_of_slot : ℕ → Choice (nonzero_addresses wasm32)
+choice_of_slot s = go (ltb 0 s && ltb s (W32 - 1)) refl
+  where
+    go : (b : Bool) → (ltb 0 s && ltb s (W32 - 1)) ≡ b → Choice (nonzero_addresses wasm32)
+    go true h = (s - 1, grind only h)
+    go false _ = (0, omega)
+
+abbrev pub static_placement_for : {target : Target} → target ≡ wasm32
+    → (fn_slot : Callee → ℕ) → (vt_base : Concrete → ℕ)
+    → List StaticPlan → Placement target
+static_placement_for {target} tgt fn_slot vt_base plans = record {
   of_static = static_addr_of plans;
   of_nans = λ _. 0;
-  of_function = λ _ _. subst (λ t. Choice (nonzero_addresses t)) (sym tgt) (0, omega);
-  of_table = λ _ _. subst (λ t. Choice (nonzero_addresses t)) (sym tgt) (0, omega);
+  of_function = λ _ callee. subst (λ t. Choice (nonzero_addresses t)) (sym tgt) (choice_of_slot (fn_slot callee));
+  of_table = λ _ witness. subst (λ t. Choice (nonzero_addresses t)) (sym tgt) (choice_of_slot (vt_base witness));
 }
 
-abbrev pub static_placement_of : List StaticPlan → Placement wasm32
-static_placement_of plans = static_placement_for refl plans
+abbrev pub static_placement_of : (fn_slot : Callee → ℕ) → (vt_base : Concrete → ℕ) → List StaticPlan → Placement wasm32
+static_placement_of fn_slot vt_base plans = static_placement_for refl fn_slot vt_base plans
 
 abbrev pub static_seg_of : StaticPlan → DataSeg
 static_seg_of p = record { offset = p.addr; bytes = p.bytes }
@@ -104,18 +116,22 @@ PlansOrdered cursor end_bound (p ∷ rest) =
     × PlansOrdered (p.addr + p.size) end_bound rest
 
 -- Provenance produced by `value_of_constant` + `layout.encode 0`:
--- either `no_provenance` or `to_block pos` with `pos < num_statics` (every static block is real!).
-abbrev pub StaticProvOk : (num_statics : ℕ) → Provenance → Type 0
-StaticProvOk _ no_provenance = Unit {0}
-StaticProvOk n (to_block pos) = pos < n
-StaticProvOk _ _ = ⊥
+-- `no_provenance`, `to_block pos` (`pos < num_statics`), or `to_function`/`to_table`
+-- described by `LinearDescribes table`.
+abbrev pub StaticProvOk : LinearCalleeTable → (num_statics : ℕ) → Provenance → Type 0
+StaticProvOk _ _ no_provenance = Unit {0}
+StaticProvOk _ n (to_block pos) = pos < n
+StaticProvOk table _ (to_function origin callee) = LinearDescribes table (to_function origin callee)
+StaticProvOk table _ (to_table origin witness) = LinearDescribes table (to_table origin witness)
+StaticProvOk _ _ (to_c_function _ _) = ⊥
 
-abbrev pub StaticByteOk : (num_statics : ℕ) → Byte → ℕ → Type 0
-StaticByteOk _ uninit _ = Unit {0}
-StaticByteOk n (byte val prov) target_b = (val < 256) × (target_b ≡ val) × StaticProvOk n prov
+abbrev pub StaticByteOk : LinearCalleeTable → (num_statics : ℕ) → Byte → ℕ → Type 0
+StaticByteOk _ _ uninit _ = Unit {0}
+StaticByteOk table n (byte val prov) target_b = (val < 256) × (target_b ≡ val) × StaticProvOk table n prov
 
 -- Per-static semantic correspondence between one `StaticPlan` and its MIR `Static` entry.
 pub record StaticMatches (program : Program) (tgt : program.declarations.target ≡ wasm32)
+    (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : Concrete → ℕ)
     (all_plans : List StaticPlan) (p : StaticPlan) (st : Static) : Type 0 where
   pub id_eq : p.id ≡ st.id
   pub writable_eq : p.writable ≡ st.writable
@@ -129,42 +145,46 @@ pub record StaticMatches (program : Program) (tgt : program.declarations.target 
   pub align_eq : layout.align ≡ p.align
   pub init_val : Value
   pub val_ok :
-      value_of_constant program (static_placement_for tgt all_plans)
+      value_of_constant program (static_placement_for tgt fn_slot vt_base all_plans)
         st.id (record { declarations = program.declarations; environment = env }) st.initial
       ≡ some init_val
   pub encoded : Bytes
   pub enc_ok : layout.encode 0 init_val ≡ some encoded
-  pub bytes_ok : (i : ℕ) → i < p.size → StaticByteOk (length all_plans) (encoded i) (get_or p.bytes i 0)
+  pub bytes_ok : (i : ℕ) → i < p.size → StaticByteOk table (length all_plans) (encoded i) (get_or p.bytes i 0)
 
 -- Whole-list static correspondence matching `plans` 1-to-1 with `sts` (`program.statics`).
 pub data StaticsMatch (program : Program) (tgt : program.declarations.target ≡ wasm32)
+    (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : Concrete → ℕ)
     (all_plans : List StaticPlan) : List StaticPlan → List Static → Type 0 where
-  sm_nil : StaticsMatch program tgt all_plans [] []
+  sm_nil : StaticsMatch program tgt table fn_slot vt_base all_plans [] []
   sm_cons : {p : StaticPlan} {st : Static} {ps : List StaticPlan} {sts : List Static}
-      → StaticMatches program tgt all_plans p st
-      → StaticsMatch program tgt all_plans ps sts
-      → StaticsMatch program tgt all_plans (p ∷ ps) (st ∷ sts)
+      → StaticMatches program tgt table fn_slot vt_base all_plans p st
+      → StaticsMatch program tgt table fn_slot vt_base all_plans ps sts
+      → StaticsMatch program tgt table fn_slot vt_base all_plans (p ∷ ps) (st ∷ sts)
 
 -- =============================================================================
 -- 2. Concrete initial MIR memory blocks & `Memory.antt::initialize` (`Placed`)
 -- =============================================================================
 
 abbrev pub block_of_match : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {all_plans : List StaticPlan} {p : StaticPlan} {st : Static}
-    → StaticMatches program tgt all_plans p st → Block
+    → StaticMatches program tgt table fn_slot vt_base all_plans p st → Block
 block_of_match {p} m =
     let r = range p.addr p.size in
     record (new_block (static p.id) r (overwrite r m.encoded (λ _. uninit))) { writable = p.writable }
 
 abbrev pub init_mem_of : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {all_plans : List StaticPlan} {ps : List StaticPlan} {sts : List Static}
-    → StaticsMatch program tgt all_plans ps sts → Memory
+    → StaticsMatch program tgt table fn_slot vt_base all_plans ps sts → Memory
 init_mem_of sm_nil = []
 init_mem_of (sm_cons m rest) = block_of_match m ∷ init_mem_of rest
 
 pub init_mem_len : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {all_plans ps : List StaticPlan} {sts : List Static}
-    (sm : StaticsMatch program tgt all_plans ps sts)
+    (sm : StaticsMatch program tgt table fn_slot vt_base all_plans ps sts)
     → length (init_mem_of sm) ≡ length ps
 init_mem_len sm_nil = refl
 init_mem_len (sm_cons _ rest) = ap suc (init_mem_len rest)
@@ -185,11 +205,12 @@ clear_after_cursor cursor end_bound r (p ∷ rest) le_c (c_le, _, _, _, _, _, _,
     (inl (omega (le_c, c_le)), clear_after_cursor (p.addr + p.size) end_bound r rest (omega (le_c, c_le)) ord_r)
 
 pub plan_image : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {all_plans : List StaticPlan} {p : StaticPlan} {st : Static}
-    (m : StaticMatches program tgt all_plans p st)
+    (m : StaticMatches program tgt table fn_slot vt_base all_plans p st)
     → length p.bytes ≡ p.size
     → MemImage (from_offset p.addr (block_of_match m).contents) p.bytes
-plan_image {all_plans} {p} m len_eq i lt =
+plan_image {table} {all_plans} {p} m len_eq i lt =
     let i_lt : i < p.size = omega (lt, len_eq) in
     let in_r : in_range (range p.addr p.size) (p.addr + i) ≡ true = grind_qf only i_lt in
     let sub_i : (p.addr + i) - p.addr ≡ i = omega in
@@ -197,16 +218,17 @@ plan_image {all_plans} {p} m len_eq i lt =
       rw (in_r, sub_i) refl in
     let ok = m.bytes_ok i i_lt in
     subst (λ b. RattleWasmRefinement.Memory.Encodes b (get_or p.bytes i 0)) (sym at_i)
-      (elim (m.encoded i) as (λ b. StaticByteOk (length all_plans) b (get_or p.bytes i 0) → RattleWasmRefinement.Memory.Encodes b (get_or p.bytes i 0)) [
+      (elim (m.encoded i) as (λ b. StaticByteOk table (length all_plans) b (get_or p.bytes i 0) → RattleWasmRefinement.Memory.Encodes b (get_or p.bytes i 0)) [
         uninit ↦ λ _. tt
       | byte _ _ ↦ λ (lt256, eq_b, _). (lt256, eq_b)
       ] ok)
 
 pub init_mem_supplies : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {all_plans ps : List StaticPlan} {sts : List Static}
     (cursor end_bound : ℕ)
     (ord : PlansOrdered cursor end_bound ps)
-    (sm : StaticsMatch program tgt all_plans ps sts)
+    (sm : StaticsMatch program tgt table fn_slot vt_base all_plans ps sts)
     (i : ℕ) (b : Block)
     → get_elem? (init_mem_of sm) i ≡ some b
     → (sid : ℕ) × (b.kind ≡ static sid) × Supplies b (static_segs ps)
@@ -226,10 +248,11 @@ init_mem_supplies _ end_bound ord (sm_cons {p} _ rest) (suc i) b hit =
 
 -- Every block in `init_mem_of sm` lies inside `[cursor, end_bound)`.
 init_mem_in_interval : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {all_plans ps : List StaticPlan} {sts : List Static}
     (cursor end_bound : ℕ)
     (ord : PlansOrdered cursor end_bound ps)
-    (sm : StaticsMatch program tgt all_plans ps sts)
+    (sm : StaticsMatch program tgt table fn_slot vt_base all_plans ps sts)
     (i : ℕ) (b : Block)
     → get_elem? (init_mem_of sm) i ≡ some b
     → (cursor ≤ b.addresses.start) × (end_of b.addresses ≤ end_bound)
@@ -245,10 +268,11 @@ init_mem_in_interval _ end_bound ord (sm_cons {p} _ rest) (suc i) b hit =
     (omega (c_le, lo), hi)
 
 pub init_mem_disjoint : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {all_plans ps : List StaticPlan} {sts : List Static}
     (cursor end_bound : ℕ)
     (ord : PlansOrdered cursor end_bound ps)
-    (sm : StaticsMatch program tgt all_plans ps sts)
+    (sm : StaticsMatch program tgt table fn_slot vt_base all_plans ps sts)
     → Disjoint (init_mem_of sm)
 init_mem_disjoint _ _ _ sm_nil zero _ _ bad _ = absurd (cc only bad)
 init_mem_disjoint _ _ _ sm_nil (suc _) _ _ bad _ = absurd (cc only bad)
@@ -277,11 +301,12 @@ init_mem_disjoint _ end_bound ord (sm_cons {p} _ rest) (suc i) (suc j) x hi hj =
 
 -- Direct application of `Memory.antt::initialize`!
 pub statics_placed : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {plans : List StaticPlan} {sts : List Static}
     (min_pages : ℕ)
     → 2 ≤ min_pages → min_pages ≤ 65534
     → PlansOrdered 131072 (min_pages * PAGE_SIZE) plans
-    → (sm : StaticsMatch program tgt plans plans sts)
+    → (sm : StaticsMatch program tgt table fn_slot vt_base plans plans sts)
     → Placed (init_mem_of sm) (init_memory (some (static_mem_limits min_pages)) (static_segs plans))
 statics_placed {plans} min_pages ge2 le_max ord sm =
     mem_initialize (init_mem_of sm) (static_mem_limits min_pages) (static_segs plans)
@@ -292,11 +317,12 @@ statics_placed {plans} min_pages ge2 le_max ord sm =
 
 -- Every static block in `init_mem_of sm` has `131072 ≤ start < 2^63` (`is_real ≡ true`) and `exposed ≡ false`.
 pub init_mem_is_real : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {plans : List StaticPlan} {sts : List Static}
     (min_pages : ℕ)
     → min_pages ≤ 65534
     → PlansOrdered 131072 (min_pages * PAGE_SIZE) plans
-    → (sm : StaticsMatch program tgt plans plans sts)
+    → (sm : StaticsMatch program tgt table fn_slot vt_base plans plans sts)
     → (pos : ℕ) → pos < length plans
     → block_is is_real (init_mem_of sm) pos ≡ true
 init_mem_is_real {plans} min_pages le_max ord sm pos lt_pos =
@@ -318,8 +344,9 @@ init_mem_is_real {plans} min_pages le_max ord sm pos lt_pos =
 -- =============================================================================
 
 pub init_mem_exposed_real : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {all_plans ps : List StaticPlan} {sts : List Static}
-    (sm : StaticsMatch program tgt all_plans ps sts)
+    (sm : StaticsMatch program tgt table fn_slot vt_base all_plans ps sts)
     → ExposedReal (init_mem_of sm)
 init_mem_exposed_real sm_nil zero _ bad _ = absurd (cc only bad)
 init_mem_exposed_real sm_nil (suc _) _ bad _ = absurd (cc only bad)
@@ -330,16 +357,17 @@ init_mem_exposed_real (sm_cons _ rest) (suc k) b hit exp =
     init_mem_exposed_real rest k b hit exp
 
 init_mem_bytes_prov : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {all_plans ps : List StaticPlan} {sts : List Static}
-    (sm : StaticsMatch program tgt all_plans ps sts)
+    (sm : StaticsMatch program tgt table fn_slot vt_base all_plans ps sts)
     (id : BlockId) (b : Block) (a : ℕ)
     → get_elem? (init_mem_of sm) id ≡ some b
     → has_address b a ≡ true
     → (n : ℕ) (prov : Provenance) → b.contents a ≡ byte n prov
-    → StaticProvOk (length all_plans) prov
+    → StaticProvOk table (length all_plans) prov
 init_mem_bytes_prov sm_nil zero _ _ bad _ _ _ _ = absurd (cc only bad)
 init_mem_bytes_prov sm_nil (suc _) _ _ bad _ _ _ _ = absurd (cc only bad)
-init_mem_bytes_prov {all_plans} (sm_cons {p} m _) zero b a hit has n prov eq_c =
+init_mem_bytes_prov {table} {all_plans} (sm_cons {p} m _) zero b a hit has n prov eq_c =
     let eq_b : block_of_match m ≡ b = grind_qf only hit in
     let has0 : has_address (block_of_match m) a ≡ true = subst (λ x. has_address x a ≡ true) (sym eq_b) has in
     let in_r : in_range (range p.addr p.size) a ≡ true = grind_qf only has0 in
@@ -348,36 +376,37 @@ init_mem_bytes_prov {all_plans} (sm_cons {p} m _) zero b a hit has n prov eq_c =
     let eq_enc : m.encoded idx ≡ byte n prov =
       sym (rw in_r refl) ∙ ap (λ x. x.contents a) eq_b ∙ eq_c in
     let ok = m.bytes_ok idx idx_lt in
-    let ok' : StaticByteOk (length all_plans) (byte n prov) (get_or p.bytes idx 0) =
-      subst (λ by. StaticByteOk (length all_plans) by (get_or p.bytes idx 0)) eq_enc ok in
+    let ok' : StaticByteOk table (length all_plans) (byte n prov) (get_or p.bytes idx 0) =
+      subst (λ by. StaticByteOk table (length all_plans) by (get_or p.bytes idx 0)) eq_enc ok in
     ok'.2
 init_mem_bytes_prov (sm_cons _ rest) (suc id) b a hit has n prov eq_c =
     init_mem_bytes_prov rest id b a hit has n prov eq_c
 
 pub statics_in_sync : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {plans : List StaticPlan} {sts : List Static}
     (min_pages : ℕ)
     → 2 ≤ min_pages → min_pages ≤ 65534
     → PlansOrdered 131072 (min_pages * PAGE_SIZE) plans
-    → (sm : StaticsMatch program tgt plans plans sts)
-    → Agree (λ _. Unit {0}) (init_mem_of sm)
+    → (sm : StaticsMatch program tgt table fn_slot vt_base plans plans sts)
+    → Agree (LinearDescribes table) (init_mem_of sm)
         (init_memory (some (static_mem_limits min_pages)) (static_segs plans)).bytes
-statics_in_sync {plans} min_pages ge2 le_max ord sm id b a hit hb =
+statics_in_sync {table} {plans} min_pages ge2 le_max ord sm id b a hit hb =
     let m0 = init_memory (some (static_mem_limits min_pages)) (static_segs plans) in
     let placed = statics_placed min_pages ge2 le_max ord sm in
     let ha : has_address b a ≡ true = grind_qf only hb in
     let (_, enc_num) = placed.cell id b a hit ha in
-    elim (b.contents a) as (λ by. b.contents a ≡ by → RattleWasmRefinement.Memory.Encodes by (m0.bytes a) → Encodes (λ _. Unit {0}) (init_mem_of sm) by (m0.bytes a)) [
+    elim (b.contents a) as (λ by. b.contents a ≡ by → RattleWasmRefinement.Memory.Encodes by (m0.bytes a) → Encodes (LinearDescribes table) (init_mem_of sm) by (m0.bytes a)) [
       uninit ↦ λ _ _. tt
     | byte n prov ↦ λ eq_c (_, eq_v).
         let sp_ok = init_mem_bytes_prov sm id b a hit ha n prov eq_c in
-        let is_pub : IsPublic (λ _. Unit {0}) (init_mem_of sm) prov =
-          elim prov as (λ pr. StaticProvOk (length plans) pr → IsPublic (λ _. Unit {0}) (init_mem_of sm) pr) [
+        let is_pub : IsPublic (LinearDescribes table) (init_mem_of sm) prov =
+          elim prov as (λ pr. StaticProvOk table (length plans) pr → IsPublic (LinearDescribes table) (init_mem_of sm) pr) [
             no_provenance ↦ λ _. tt
           | to_block pos ↦ λ lt_p. init_mem_is_real min_pages le_max ord sm pos lt_p
-          | RattleLanguage.Value.to_function _ _ ↦ λ bad. absurd bad
-          | RattleLanguage.Value.to_c_function _ _ ↦ λ bad. absurd bad
-          | RattleLanguage.Value.to_table _ _ ↦ λ bad. absurd bad
+          | to_function _ _ ↦ λ ok. ok
+          | to_c_function _ _ ↦ λ bad. absurd bad
+          | to_table _ _ ↦ λ ok. ok
           ] sp_ok in
         (eq_v, is_pub)
     ] refl enc_num
@@ -405,10 +434,11 @@ static_addr_fresh_skip p _ sid _ _ neq =
 
 -- Look up a static's address in `static_addr_of` from a block in `init_mem_of sm`.
 init_mem_has_statics : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {all_plans ps : List StaticPlan} {sts : List Static}
     (cursor end_bound : ℕ)
     (ord : PlansOrdered cursor end_bound ps)
-    (sm : StaticsMatch program tgt all_plans ps sts)
+    (sm : StaticsMatch program tgt table fn_slot vt_base all_plans ps sts)
     (id : BlockId) (b : Block) (sid : StaticId)
     → get_elem? (init_mem_of sm) id ≡ some b
     → holds_static sid b ≡ true
@@ -419,7 +449,7 @@ init_mem_has_statics _ _ _ (sm_cons {p} m _) zero b sid hit hs =
     let eq_b : block_of_match m ≡ b = grind_qf only hit in
     let eq_id : eqb p.id sid ≡ true = subst (λ x. holds_static sid x ≡ true) (sym eq_b) hs in
     sym (ap (λ x. x.addresses.start) eq_b) ∙ sym (rw eq_id refl)
-init_mem_has_statics {program} {tgt} {all_plans} _ end_bound ord (sm_cons {p} _ rest) (suc id) b sid hit hs =
+init_mem_has_statics {program} {tgt} {table} {fn_slot} {vt_base} {all_plans} _ end_bound ord (sm_cons {p} _ rest) (suc id) b sid hit hs =
     let (_, _, _, _, _, _, fresh, ord_r) = ord in
     let ih = init_mem_has_statics (p.addr + p.size) end_bound ord_r rest id b sid hit hs in
     let neq : p.id ≢ sid = find_neq rest fresh id b sid hit hs in
@@ -427,7 +457,7 @@ init_mem_has_statics {program} {tgt} {all_plans} _ end_bound ord (sm_cons {p} _ 
     ih ∙ sym (rw ne_b refl)
   where
     find_neq : {ps' : List StaticPlan} {sts' : List Static}
-        (sm' : StaticsMatch program tgt all_plans ps' sts')
+        (sm' : StaticsMatch program tgt table fn_slot vt_base all_plans ps' sts')
         → StaticIdFresh p.id ps'
         → (k : ℕ) (bl : Block) (s : StaticId)
         → get_elem? (init_mem_of sm') k ≡ some bl
@@ -442,6 +472,7 @@ init_mem_has_statics {program} {tgt} {all_plans} _ end_bound ord (sm_cons {p} _ 
     find_neq (sm_cons _ r) (_, fr_r) (suc k) bl s h0 hs0 = find_neq r fr_r k bl s h0 hs0
 
 pub statics_well_formed : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {plans : List StaticPlan} {sts : List Static}
     (setting : Setting) (min_pages : ℕ)
     → setting.stack ≡ range 65536 65536
@@ -450,7 +481,7 @@ pub statics_well_formed : {program : Program} {tgt : program.declarations.target
     → ((sid : StaticId) → setting.image.static_address sid ≡ static_addr_of plans sid)
     → 2 ≤ min_pages → min_pages ≤ 65534
     → PlansOrdered 131072 (min_pages * PAGE_SIZE) plans
-    → (sm : StaticsMatch program tgt plans plans sts)
+    → (sm : StaticsMatch program tgt table fn_slot vt_base plans plans sts)
     → IsWellFormedFor setting wasm32 (init_mem_of sm)
         (init_memory (some (static_mem_limits min_pages)) (static_segs plans)).bytes
 statics_well_formed {plans} setting min_pages stk_eq no_img cache_bounds st_addr ge2 le_max ord sm =
@@ -588,9 +619,10 @@ below_after_append (_ ∷ rest) b bound hacc hb (suc k) old hit =
     below_after_append rest b bound (λ j. hacc (suc j)) hb k old hit
 
 abbrev pub mem_with_bytes : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {all_plans ps : List StaticPlan} {sts : List Static}
-    (f : (p : StaticPlan) (st : Static) → StaticMatches program tgt all_plans p st → Bytes)
-    → StaticsMatch program tgt all_plans ps sts → Memory
+    (f : (p : StaticPlan) (st : Static) → StaticMatches program tgt table fn_slot vt_base all_plans p st → Bytes)
+    → StaticsMatch program tgt table fn_slot vt_base all_plans ps sts → Memory
 mem_with_bytes _ sm_nil = []
 mem_with_bytes f (sm_cons {p} {st} m rest) =
     let r = range p.addr p.size in
@@ -598,34 +630,36 @@ mem_with_bytes f (sm_cons {p} {st} m rest) =
     ∷ mem_with_bytes f rest
 
 mem_with_encoded_eq : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {all_plans ps : List StaticPlan} {sts : List Static}
-    (sm : StaticsMatch program tgt all_plans ps sts)
+    (sm : StaticsMatch program tgt table fn_slot vt_base all_plans ps sts)
     → mem_with_bytes (λ _ _ m. m.encoded) sm ≡ init_mem_of sm
 mem_with_encoded_eq sm_nil = refl
 mem_with_encoded_eq (sm_cons m rest) = ap (λ tl. block_of_match m ∷ tl) (mem_with_encoded_eq rest)
 
 add_statics_run : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {all_plans ps : List StaticPlan} {sts : List Static}
     (contents : Static → Context → Layout → Option Bytes)
-    (f : (p : StaticPlan) (st : Static) → StaticMatches program tgt all_plans p st → Bytes)
-    (h_contents : (p : StaticPlan) (st : Static) (m : StaticMatches program tgt all_plans p st)
+    (f : (p : StaticPlan) (st : Static) → StaticMatches program tgt table fn_slot vt_base all_plans p st → Bytes)
+    (h_contents : (p : StaticPlan) (st : Static) (m : StaticMatches program tgt table fn_slot vt_base all_plans p st)
       → contents st (record { declarations = program.declarations; environment = m.env }) m.layout
         ≡ some (f p st m))
     (cursor min_pages : ℕ)
     → 131072 ≤ cursor → min_pages ≤ 65534
     → PlansOrdered cursor (min_pages * PAGE_SIZE) ps
     → ((q : StaticPlan) → InPlans q ps → static_addr_of all_plans q.id ≡ q.addr)
-    → (sm : StaticsMatch program tgt all_plans ps sts)
+    → (sm : StaticsMatch program tgt table fn_slot vt_base all_plans ps sts)
     → (acc : Memory)
     → ((k : ℕ) (old : Block) → get_elem? acc k ≡ some old → end_of old.addresses ≤ cursor)
     → ((sid : StaticId) → HasStaticId sid ps → all (λ old. not (holds_static sid old)) acc ≡ true)
-    → add_statics program (static_placement_for tgt all_plans) contents sts acc
+    → add_statics program (static_placement_for tgt fn_slot vt_base all_plans) contents sts acc
       ≡ done (acc ++ mem_with_bytes f sm)
 add_statics_run _ _ _ _ _ _ _ _ _ sm_nil acc _ _ = ap done (sym (append-nil acc))
-add_statics_run {program} {tgt} {all_plans} contents f h_contents cursor min_pages ge_c le_max
+add_statics_run {program} {tgt} {table} {fn_slot} {vt_base} {all_plans} contents f h_contents cursor min_pages ge_c le_max
     ord lookup_ok (sm_cons {p} {st} m rest) acc acc_below acc_fresh =
     let (c_le, al_pos, al_div, hi, _, _, fresh, ord_r) = ord in
-    let plc = static_placement_for tgt all_plans in
+    let plc = static_placement_for tgt fn_slot vt_base all_plans in
     let no_dup : all (λ old. not (holds_static st.id old)) acc ≡ true =
       subst (λ s. all (λ old. not (holds_static s old)) acc ≡ true) m.id_eq
         (acc_fresh p.id (inl refl)) in
@@ -701,23 +735,24 @@ add_statics_run {program} {tgt} {all_plans} contents f h_contents cursor min_pag
     rw step_one (rec ∙ ap done (append_assoc acc [ blk ] (mem_with_bytes f rest)))
 
 pub statics_initial_memory : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {plans : List StaticPlan}
     (min_pages : ℕ)
     → min_pages ≤ 65534
     → PlansOrdered 131072 (min_pages * PAGE_SIZE) plans
-    → (sm : StaticsMatch program tgt plans plans program.statics)
-    → initial_memory program (static_placement_for tgt plans) ≡ done (init_mem_of sm)
-statics_initial_memory {program} {tgt} {plans} min_pages le_max ord sm =
-    let plc = static_placement_for tgt plans in
+    → (sm : StaticsMatch program tgt table fn_slot vt_base plans plans program.statics)
+    → initial_memory program (static_placement_for tgt fn_slot vt_base plans) ≡ done (init_mem_of sm)
+statics_initial_memory {program} {tgt} {table} {fn_slot} {vt_base} {plans} min_pages le_max ord sm =
+    let plc = static_placement_for tgt fn_slot vt_base plans in
     let lookup_ok = plans_lookup_ok 131072 (min_pages * PAGE_SIZE) plans ord in
     let pass1 =
-      add_statics_run {program = program} {tgt = tgt} {all_plans = plans}
+      add_statics_run {program = program} {tgt = tgt} {table = table} {fn_slot = fn_slot} {vt_base = vt_base} {all_plans = plans}
         (λ _ _ _. some (λ _. uninit)) (λ _ _ _. λ _. uninit) (λ _ _ _. refl)
         131072 min_pages omega le_max ord lookup_ok sm []
         (λ k _ bad. elim k as (λ j. get_elem? [] j ≡ some _ → _) [ zero ↦ λ b. absurd (cc only b) | suc _ ↦ λ b. absurd (cc only b) ] bad)
         (λ _ _. refl) in
     let pass2 =
-      add_statics_run {program = program} {tgt = tgt} {all_plans = plans}
+      add_statics_run {program = program} {tgt = tgt} {table = table} {fn_slot = fn_slot} {vt_base = vt_base} {all_plans = plans}
         (λ item ctx lay. RattleLanguage.Options.bind (value_of_constant program plc item.id ctx item.initial) (lay.encode (plc.of_nans item.id)))
         (λ _ _ m. m.encoded)
         (λ _ _ m. rw (m.val_ok, m.enc_ok) refl)
@@ -730,22 +765,23 @@ abbrev pub world_with_mem : Memory → World
 world_with_mem mem = record { memory = mem; history = empty_history; sleepers = []; trace = [] }
 
 pub statics_starts_in : {program : Program} {tgt : program.declarations.target ≡ wasm32}
+    {table : LinearCalleeTable} {fn_slot : Callee → ℕ} {vt_base : Concrete → ℕ}
     {plans : List StaticPlan}
     (main_id : FunctionId) (config : RuntimeConfig) (min_pages : ℕ)
     → config.inputs ≡ none
     → min_pages ≤ 65534
     → PlansOrdered 131072 (min_pages * PAGE_SIZE) plans
-    → (sm : StaticsMatch program tgt plans plans program.statics)
+    → (sm : StaticsMatch program tgt table fn_slot vt_base plans plans program.statics)
     → StartsIn (record { program = program; main = main_invocation main_id; config = config })
         (running [ new_thread (main_invocation main_id) ] (world_with_mem (init_mem_of sm)))
-statics_starts_in {program} {tgt} {plans} main_id config min_pages no_in le_max ord sm =
+statics_starts_in {program} {tgt} {table} {fn_slot} {vt_base} {plans} main_id config min_pages no_in le_max ord sm =
     let eq_p : as_loaded config program ≡ program =
       subst (λ oi. record program { statics = RattleBehavior.Behavior.all_statics oi program.statics } ≡ program)
         (sym no_in) refl in
-    (static_placement_for tgt plans,
+    (static_placement_for tgt fn_slot vt_base plans,
      ap (start (main_invocation main_id))
        (subst (λ oi. initial_memory (record program { statics = RattleBehavior.Behavior.all_statics oi program.statics })
-           (static_placement_for tgt plans) ≡ done (init_mem_of sm))
+           (static_placement_for tgt fn_slot vt_base plans) ≡ done (init_mem_of sm))
          (sym no_in) (statics_initial_memory min_pages le_max ord sm)))
 
 -- Positive witness for a nonzero-offset static constant (`static_constant id 4`):
@@ -753,11 +789,12 @@ statics_starts_in {program} {tgt} {plans} main_id config min_pages no_in le_max 
 -- to `ptr (pointer_into pos (static_addr_of plans id + offset))`!
 pub nonzero_offset_static_witness :
     (program : Program) (tgt : program.declarations.target ≡ wasm32)
+    (fn_slot : Callee → ℕ) (vt_base : Concrete → ℕ)
     (plans : List StaticPlan) (ctx : Context) (inside target_id pos addr : ℕ)
     → RattleMachine.Statics.position_of target_id program.statics ≡ some pos
     → static_addr_of plans target_id ≡ addr
-    → value_of_constant program (static_placement_for tgt plans) inside ctx
+    → value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside ctx
         (RattleLanguage.Syntax.static_constant target_id 4)
       ≡ some (Value.ptr (pointer_into pos (addr + 4)))
-nonzero_offset_static_witness program tgt plans ctx inside target_id pos addr pos_eq addr_eq =
+nonzero_offset_static_witness program tgt fn_slot vt_base plans ctx inside target_id pos addr pos_eq addr_eq =
     rw (pos_eq, addr_eq) refl

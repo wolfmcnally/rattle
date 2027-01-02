@@ -193,15 +193,18 @@ fn layouts() -> Term {
 }
 
 /// The semantics permits atomics even on a target without threads. A closed verdict also
-/// excludes indirect calls, so no table or foreign function can supply a service at runtime.
+/// excludes C FFI indirect calls and witness-unpacking dispatch, and `PrivateInstance`
+/// additionally excludes function tables.
 fn closed(theorem: &Theorem, profile: Wasm32Profile) -> Result<(), Error> {
     for it in theorem.mir.declarations() {
         match it.item().get() {
             Declaration::ThreadLocal(_) => return Err(Error::Wasm32(it.name().clone(), "thread local")),
             Declaration::Static(item) => {
-                for part in item.initial.parts() {
-                    if matches!(part, Constant::Table(_) | Constant::Function(..)) {
-                        return Err(Error::Wasm32(it.name().clone(), "indirect dispatch in a static"));
+                if profile == Wasm32Profile::PrivateInstance {
+                    for part in item.initial.parts() {
+                        if matches!(part, Constant::Table(_) | Constant::Function(..)) {
+                            return Err(Error::Wasm32(it.name().clone(), "indirect dispatch in a static"));
+                        }
                     }
                 }
             }
@@ -232,9 +235,16 @@ fn closed(theorem: &Theorem, profile: Wasm32Profile) -> Result<(), Error> {
                     _ => return Err(reject("unsupported vector operation")),
                 },
                 Statement::WithWitness(..)
-                | Statement::Call(_, FunctionRef::Indirect(_) | FunctionRef::IndirectC(_), _)
-                | Statement::Assign(_, Rvalue::FunctionPointer(_) | Rvalue::TablePointer(_)
-                    | Rvalue::CFunctionPointer(_)) => return Err(reject("indirect dispatch")),
+                | Statement::Call(_, FunctionRef::IndirectC(_), _)
+                | Statement::Assign(_, Rvalue::CFunctionPointer(_)) => {
+                    return Err(reject("indirect dispatch"));
+                }
+                Statement::Call(_, FunctionRef::Indirect(_), _)
+                | Statement::Assign(_, Rvalue::FunctionPointer(_) | Rvalue::TablePointer(_))
+                    if profile == Wasm32Profile::PrivateInstance =>
+                {
+                    return Err(reject("indirect dispatch"));
+                }
                 Statement::Assign(_, Rvalue::ThreadLocalPointer(_)) => return Err(reject("thread local")),
                 Statement::Assign(_, Rvalue::Intrinsic(intrinsic, _)) => match intrinsic {
                     Intrinsic::Wide(..) | Intrinsic::FunnelShl | Intrinsic::FunnelShr

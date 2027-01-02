@@ -11,14 +11,15 @@ from Rattle.layout.specs.Shape use
     Matches, as_extent, at_field, bytes_of, field_count_of, first_of_pair, offsets_in,
     offsets_of, second_of_pair, tags_in, types_in
 from Rattle.layout.types use types-View as LayoutView
-from Rattle.mir.specs.Meaning use intrinsic_of, operand_of, place_of, rvalue_of, ty_of
+from Rattle.mir.specs.Meaning use function_ref_of, intrinsic_of, operand_of, place_of, rvalue_of, ty_of
 from Rattle.mir.types use ty-Ty as MirTy
 from Rattle.wasm_binary.specs use instr_of, instrs_of
 from Rattle.wasm_binary.types use Instrs as BinInstrs
 use Rattle.wasm_linear_rvalue.crate.needs {𝓁} as goal
 from Rattle.wasm_linear_types.specs use
-    FramePlanValid, aligned_sp_32, aligned_sum_32, field_of_matches, fp_of, learns_owns_all,
-    learns_refl, learns_trans, learns_weaken, static_addr_lookup
+    FnSlotAgrees, FramePlanValid, VTableAgrees, aligned_sp_32, aligned_sum_32, field_of_matches,
+    fp_of, learns_owns_all, learns_refl, learns_trans, learns_weaken, spec_key_lookup,
+    static_addr_lookup, vtable_lookup
 from Rattle.wasm_linear_types.types use LinearError
 from RattleDenotation.Context use concrete
 from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of, shape_of
@@ -28,7 +29,7 @@ from RattleLanguage.Options use bind
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use
     Intrinsic, StaticId, Ty, address_of, align_of, const_value, construct, copy, extract,
-    intrinsic, size_of, static_pointer, variant_at, variant_of
+    function_pointer, intrinsic, size_of, static_pointer, table_pointer, variant_at, variant_of
 from RattleLanguage.Types use Concrete as MirConcrete, Environment as MirEnv, as_const, concrete_type, lookup, scalar
 from RattleLanguage.Wasm32 use wasm32
 from RattleLemmas.Results use IfOk
@@ -36,14 +37,15 @@ from RattleWasmModel.Semantics use W32
 from RattleWasmModel.Syntax use
     Instrs, icons, inil, w_i32_add, w_i32_const, w_i32_load, w_i32_load8_u, w_local_get,
     w_local_set, w_select
+from RattleWasmRefinement.Abi use LinearCalleeTable
 from RattleWasmRefinement.Lower.LinearMemory use copy_bytes_at
 from RattleWasmRefinement.Lower.LinearOps use all_tags_lt_w32, store_const_le, tag_decode_instrs
 from RattleWasmRefinement.Lower.LinearPlace use LowersPlace, LowersScalarOp, add_offset_instrs
 from RattleWasmRefinement.Lower.LinearRvalue use
     LowersFields, LowersRvalue, copy_slot_instrs, lr_address_of, lr_align_of, lr_const_value,
     lr_construct_empty, lr_construct_slot, lr_extract_empty, lr_extract_i32, lr_extract_slot,
-    lr_extract_u8, lr_intr_addr, lr_intr_bb_empty, lr_intr_bb_reg, lr_intr_offset,
-    lr_intr_select_reg, lr_intr_with_addr, lr_size_of, lr_static_ptr, lr_variant_at,
+    lr_extract_u8, lr_func_ptr, lr_intr_addr, lr_intr_bb_empty, lr_intr_bb_reg, lr_intr_offset,
+    lr_intr_select_reg, lr_intr_with_addr, lr_size_of, lr_static_ptr, lr_table_ptr, lr_variant_at,
     lr_variant_of, set_sp_offset_instrs
 from RattleWasmRefinement.Lower.LinearStep use lh_empty, lh_reg, lh_slot
 from RattleWasmRefinement.Lower.Types use iappend, iappend_nil
@@ -131,13 +133,13 @@ lower_rvalue_variant_of-returns known =
       | inr w1 ↦ inr (inr w1.if-tsz-eq4.is)
       ] in
     let Q : Meaning → Type 0 =
-      λ m. (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+      λ m. (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
         → m.program.target ≡ wasm32
-        → LowersRvalue (record { declarations = m.program; environment = me })
+        → LowersRvalue table (record { declarations = m.program; environment = me })
             (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
             sa known.args.dst (variant_of (operand_of known.args.src_op)) (instrs_of known.iappend_rt-3.result) in
     let lr : Learns known.args.types.old known.borrow-layout.new Q =
-      learns_weaken (λ m hm rel me fpv sa tgt.
+      learns_weaken (λ m hm rel table me fpv sa tgt.
         let (lay, hl, ext) =
           subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m agg_ty)))
             known.in-Ok.is rel in
@@ -182,7 +184,7 @@ lower_rvalue_variant_of-returns known =
                   subst (λ k. instrs_of known.if-tsz-eq0-2.load_tag ≡ elim k [ zero ↦ icons (w_i32_const 0) inil | suc zero ↦ iappend (icons (w_local_get 0) (add_offset_instrs (src_off + sh.tag.start))) (icons (w_i32_load8_u 0 0) inil) | _ ↦ iappend (icons (w_local_get 0) (add_offset_instrs (src_off + sh.tag.start))) (icons (w_i32_load 0 0) inil) ]) (sym s1)
                     (ap instrs_of (w0.load_tag-is ∙ w1.load_tag-is)
                      ∙ w1.iappend_rt-load_tag.ensures.value
-                     ∙ grind_qf only (w1.new.ensures.value, w1.new-then-tsz-eq1.ensures.value,
+                     ∙ grind_qf only (w1.cons.ensures.value,
                                       w1.add_offset_rt.ensures.value, tag_abs_eq, w1.one_instr.ensures.value))
               | inr w1 ↦
                   let s4 : sh.tag.size ≡ 4 =
@@ -194,7 +196,7 @@ lower_rvalue_variant_of-returns known =
                   subst (λ k. instrs_of known.if-tsz-eq0-2.load_tag ≡ elim k [ zero ↦ icons (w_i32_const 0) inil | suc zero ↦ iappend (icons (w_local_get 0) (add_offset_instrs (src_off + sh.tag.start))) (icons (w_i32_load8_u 0 0) inil) | _ ↦ iappend (icons (w_local_get 0) (add_offset_instrs (src_off + sh.tag.start))) (icons (w_i32_load 0 0) inil) ]) (sym s4)
                     (ap instrs_of (w0.load_tag-is ∙ w1.load_tag-is)
                      ∙ w1.iappend_rt-load_tag-else-tsz-eq1.ensures.value
-                     ∙ grind_qf only (w1.new-else-tsz-eq1.ensures.value, w1.new-else-tsz-eq1-2.ensures.value,
+                     ∙ grind_qf only (w1.cons-else-tsz-eq1.ensures.value,
                                       w1.add_offset_rt-else-tsz-eq1.ensures.value, tag_abs_eq, w1.one_instr-else-tsz-eq1.ensures.value))
               ]
           ] in
@@ -223,11 +225,11 @@ lower_rvalue_variant_of-returns known =
                     ∙ ap (λ a. iappend a (instrs_of known.one_instr-3.result)) dec_eq
                     ∙ ap (iappend dec_tgt) known.one_instr-3.ensures.value)) in
         let op_eq : operand_of known.args.src_op ≡ copy src = ap operand_of known.in-Copy.is in
-        subst (λ o. LowersRvalue (record { declarations = m.program; environment = me })
+        subst (λ o. LowersRvalue table (record { declarations = m.program; environment = me })
             (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
             sa known.args.dst (variant_of o) (instrs_of known.iappend_rt-3.result))
           (sym op_eq)
-          (subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+          (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
               (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
               sa known.args.dst (variant_of (copy src)) ins)
             (sym ins_eq)
@@ -280,14 +282,14 @@ lower_rvalue_variant_at-returns known =
       | inr w1 ↦ inr (inr w1.if-tsz-eq4.is)
       ] in
     let Q : Meaning → Type 0 =
-      λ m. (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+      λ m. (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
         → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-        → LowersRvalue (record { declarations = m.program; environment = me })
+        → LowersRvalue table (record { declarations = m.program; environment = me })
             (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
             sa known.args.dst (variant_at (place_of known.args.pl)) (instrs_of known.iappend_rt-4.result) in
     let lr12 = learns_trans lr_pl known.layout-agg_lay.ensures.value in
     let lr : Learns known.args.types.old known.borrow-layout.new Q =
-      learns_weaken (λ m hm (f_pl, rel) me fpv sa tgt ag.
+      learns_weaken (λ m hm (f_pl, rel) table me fpv sa tgt ag.
         let (lay, hl, ext) =
           subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m agg_ty)))
             known.in-Ok.is rel in
@@ -372,7 +374,7 @@ lower_rvalue_variant_at-returns known =
                    (known.iappend_rt-2.ensures.value
                     ∙ ap (λ a. iappend a (instrs_of known.one_instr-3.result)) dec_eq
                     ∙ ap (iappend dec_tgt) known.one_instr-3.ensures.value)) in
-        subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+        subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
             (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
             sa known.args.dst (variant_at (place_of known.args.pl)) ins)
           (sym ins_eq)
@@ -406,9 +408,9 @@ pub lower_rvalue_extract-returns : goal.lower_rvalue_extract-returns-goal
 lower_rvalue_extract-returns known =
     let Q : BinInstrs → Meaning → Type 0 =
       λ ins m.
-        (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+        (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
         → m.program.target ≡ wasm32
-        → LowersRvalue (record { declarations = m.program; environment = me })
+        → LowersRvalue table (record { declarations = m.program; environment = me })
             (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
             sa known.args.dst (extract (operand_of known.args.src_op) known.args.variant known.args.idx) (instrs_of ins) in
     let Goal : RattleGenerated.Prelude.Result BinInstrs LinearError → Type 0 =
@@ -418,7 +420,7 @@ lower_rvalue_extract-returns known =
         let home_eq = get_or_of_get_elem? known.args.fp.now.homes known.args.dst lh_empty lh_empty
           (known.requires.1 ∙ ap some w.in-Empty.is) in
         let (al_pos, _, al_div) = w.align_ok_32.ensures.value w.if-not-align_ok_32.is in
-        let lr = learns_weaken (λ m _ rel me fpv sa _.
+        let lr = learns_weaken (λ m _ rel table me fpv sa _.
           let (lay, hl, ext) =
             subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m known.args.dst_ty)))
               w.in-Ok.is rel in
@@ -426,10 +428,14 @@ lower_rvalue_extract-returns known =
           let eq_al : lay.align ≡ w.align.result = grind_qf only (ext, w.align.ensures.value) in
           let al_ok : (sp : ℕ) → sp % 32 ≡ 0 → sp % lay.align ≡ 0 =
             λ sp sp32. subst (λ a. sp % a ≡ 0) (sym eq_al) (aligned_sp_32 sp w.align.result al_pos al_div sp32) in
-          lr_extract_empty (operand_of known.args.src_op) known.args.variant known.args.idx
-            (value_of m known.args.dst_ty) lay
-            (get_elem?_map_to (value_of m) known.args.local_tys.now known.args.dst known.args.dst_ty known.requires.0)
-            home_eq hl sz0 al_ok) w.layout-lay.ensures.value in
+          subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
+              (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+              sa known.args.dst (extract (operand_of known.args.src_op) known.args.variant known.args.idx) ins)
+            (sym w.empty.ensures.value)
+            (lr_extract_empty (operand_of known.args.src_op) known.args.variant known.args.idx
+              (value_of m known.args.dst_ty) lay
+              (get_elem?_map_to (value_of m) known.args.local_tys.now known.args.dst known.args.dst_ty known.requires.0)
+              home_eq hl sz0 al_ok)) w.layout-lay.ensures.value in
         subst Goal (sym w.value-is) lr
     | inr (inl w) ↦
         let wloc = w.in-Reg.field-0 in
@@ -457,7 +463,7 @@ lower_rvalue_extract-returns known =
         subst Goal (sym w.value-is)
           (elim w.if-is_u8_or_bool.branch [
             inl w1 ↦
-              let lr = learns_weaken (λ m hm2 (rel_a, rel_f) me fpv sa tgt.
+              let lr = learns_weaken (λ m hm2 (rel_a, rel_f) table me fpv sa tgt.
                 let (hm1, _) = w.layout-flay.ensures.value.at m hm2 in
                 let (alay, hl_a, ext_a) =
                   subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m agg_ty)))
@@ -493,15 +499,14 @@ lower_rvalue_extract-returns known =
                     ≡ iappend (icons (w_local_get 0) (add_offset_instrs (src_off + fld.offset)))
                         (icons (w_i32_load8_u 0 0) (icons (w_local_set wloc) inil)) =
                   w1.iappend_rt.ensures.value
-                  ∙ grind_qf only (w.new.ensures.value, w.new-in-Reg.ensures.value, w.add_offset_rt.ensures.value,
-                                   abs_eq, w1.new-then-is_u8_or_bool.ensures.value, w1.new-then-is_u8_or_bool-2.ensures.value,
-                                   w1.one_instr.ensures.value) in
+                  ∙ grind_qf only (w.cons-addr_ins.ensures.value, w.add_offset_rt.ensures.value,
+                                   abs_eq, w1.cons.ensures.value, w1.one_instr.ensures.value) in
                 let is_u8 = (w.is_u8_or_bool.ensures.value w1.if-is_u8_or_bool.is).1 m hm2 in
-                subst (λ o. LowersRvalue (record { declarations = m.program; environment = me })
+                subst (λ o. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                     sa known.args.dst (extract o known.args.variant known.args.idx) (instrs_of w1.iappend_rt.result))
                   (sym op_eq)
-                  (subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+                  (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (extract (copy src) known.args.variant known.args.idx) ins)
                     (sym ins_eq)
@@ -517,7 +522,7 @@ lower_rvalue_extract-returns known =
                   inr w2 ↦ subst Goal (sym w2.value-is) tt
                 | inl w2 ↦
                     let (al_pos, _, al_div) = w2.align_ok_32-then-is_i32_or_ptr.ensures.value w2.if-not-align_ok_32-then-is_i32_or_ptr.is in
-                    let lr = learns_weaken (λ m hm2 (rel_a, rel_f) me fpv sa tgt.
+                    let lr = learns_weaken (λ m hm2 (rel_a, rel_f) table me fpv sa tgt.
                       let (hm1, _) = w.layout-flay.ensures.value.at m hm2 in
                       let (alay, hl_a, ext_a) =
                         subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m agg_ty)))
@@ -565,15 +570,15 @@ lower_rvalue_extract-returns known =
                           ≡ iappend (icons (w_local_get 0) (add_offset_instrs (src_off + fld.offset)))
                               (icons (w_i32_load 0 0) (icons (w_local_set wloc) inil)) =
                         w2.iappend_rt-then-is_i32_or_ptr.ensures.value
-                        ∙ grind_qf only (w.new.ensures.value, w.new-in-Reg.ensures.value, w.add_offset_rt.ensures.value,
-                                         abs_eq, w2.new-then-is_i32_or_ptr.ensures.value, w2.new-then-is_i32_or_ptr-2.ensures.value,
+                        ∙ grind_qf only (w.cons-addr_ins.ensures.value, w.add_offset_rt.ensures.value,
+                                         abs_eq, w2.cons-then-is_i32_or_ptr.ensures.value,
                                          w2.one_instr-then-is_i32_or_ptr.ensures.value) in
                       let is_i32 = (w1.is_i32_or_ptr.ensures.value w2.if-is_i32_or_ptr.is).1 m hm2 in
-                      subst (λ o. LowersRvalue (record { declarations = m.program; environment = me })
+                      subst (λ o. LowersRvalue table (record { declarations = m.program; environment = me })
                           (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                           sa known.args.dst (extract o known.args.variant known.args.idx) (instrs_of w2.iappend_rt-then-is_i32_or_ptr.result))
                         (sym op_eq)
-                        (subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+                        (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                             (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                             sa known.args.dst (extract (copy src) known.args.variant known.args.idx) ins)
                           (sym ins_eq)
@@ -610,78 +615,68 @@ lower_rvalue_extract-returns known =
         let op_eq : operand_of known.args.src_op ≡ copy src = ap operand_of w.in-Copy-src_op.is in
         let (al_pos, _, al_div) = w.align_ok_32-in-Slot.ensures.value w.if-not-align_ok_32-in-Slot.is in
         let lr12 = learns_trans w.layout-agg_lay-in-Slot.ensures.value w.layout-flay-in-Slot.ensures.value in
-        subst Goal (sym w.value-is)
-          (elim w.copy_slot_rt.result
-            as (λ r.
-                (IfOk r λ ins.
-                  instrs_of ins ≡ iappend (set_sp_offset_instrs w.in-Some-checked_add-4.field-0 known.fields_of-fp.tmp0)
-                    (iappend (set_sp_offset_instrs dst_off known.fields_of-fp.tmp1)
-                      (copy_bytes_at 0 dst_sz known.fields_of-fp.tmp0 known.fields_of-fp.tmp1)))
-                → Goal r) [
-            RattleGenerated.Prelude.Err _ ↦ λ _. tt
-          | RattleGenerated.Prelude.Ok ins ↦ λ cp_eq.
-              learns_weaken (λ m hm2 (rel_a, rel_f) me fpv sa tgt.
-                let (hm1, _) = w.layout-flay-in-Slot.ensures.value.at m hm2 in
-                let (alay, hl_a, ext_a) =
-                  subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m agg_ty)))
-                    w.in-Ok-layout-3.is rel_a in
-                let (flay, hl_f, ext_f) =
-                  subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m known.args.dst_ty)))
-                    w.in-Ok-layout-4.is rel_f in
-                let (sh, h_sh, hl_agg, mt, h_vars, sz_a, _, _, _) =
-                  subst (λ o. RattleLemmas.Options.IfSome o λ own_sh.
-                      (sh1 : MirShape) × (shape_of m.program (value_of m agg_ty) ≡ some sh1)
-                      × (layout_of m.program (value_of m agg_ty) ≡ some (aggregate_layout wasm32 (value_of m agg_ty) sh1))
-                      × Matches own_sh.now sh1
-                      × (RattleLanguage.Types.variants_of m.program (value_of m agg_ty) ≡ some (map (map (value_of m)) (types_in own_sh.now.parts)))
-                      × (sh1.size ≡ alay.size)
-                      × (sh1.align ≡ alay.align)
-                      × (RattleLanguage.Layout.Shapes.tags_differ sh1.tags ≡ true)
-                      × RattleLanguage.Proofs.Layout.GoodShape wasm32 sh1)
-                    w.in-Some-plain_agg_shape-2.is
-                    (w.plain_agg_shape-shape-in-Slot.ensures.value m alay hm1 tgt hl_a) in
-                let (fields, fld, fs_at, f_at, eq_off, fld_lay0, _) =
-                  field_of_matches {m = m} {ty = value_of m agg_ty} {own_sh = w.in-Some-plain_agg_shape-2.field-0.now} {sh = sh}
-                    h_sh mt h_vars at_off at_ty in
-                let fld_lay : layout_of m.program (value_of m known.args.dst_ty) ≡ some fld.layout =
-                  subst (λ t. layout_of m.program (value_of m t) ≡ some fld.layout) eq_fty fld_lay0 in
-                let eq_fl : fld.layout ≡ flay = grind_qf only (fld_lay, hl_f) in
-                let sz_eq : fld.layout.size ≡ dst_sz =
-                  ap (λ (l : MirLayout). l.size) eq_fl ∙ grind_qf only (ext_f, w.size-in-Slot.ensures.value, w.if-size-dst_sz.is) in
-                let inb : fld.offset + dst_sz ≤ sh.size =
-                  grind_qf only (eq_off, sz_eq, ap (λ (l : MirLayout). l.size) eq_fl, ext_f, ext_a, sz_a,
-                                 w.size-in-Slot-2.ensures.value, w.size-in-Slot-3.ensures.value,
-                                 w.checked_add-fend-in-Slot.ensures.value, w.in-Some-checked_add-3.is, w.if-fend-size-in-Slot.is) in
-                let abs_eq : w.in-Some-checked_add-4.field-0 ≡ src_off + fld.offset =
-                  grind_qf only (eq_off, w.checked_add-abs_src.ensures.value, w.in-Some-checked_add-4.is) in
-                let eq_al : fld.layout.align ≡ w.align-fal.result =
-                  ap (λ (l : MirLayout). l.align) eq_fl ∙ grind_qf only (ext_f, w.align-fal.ensures.value) in
-                let al_src : (sp : ℕ) → sp % 32 ≡ 0 → (sp + src_off + fld.offset) % fld.layout.align ≡ 0 =
-                  λ sp sp32.
-                    let sum_eq : sp + src_off + fld.offset ≡ sp + w.in-Some-checked_add-4.field-0 = omega abs_eq in
-                    subst (λ a. (sp + src_off + fld.offset) % a ≡ 0) (sym eq_al)
-                      (ap (λ x. x % w.align-fal.result) sum_eq
-                       ∙ aligned_sum_32 sp w.in-Some-checked_add-4.field-0 w.align-fal.result al_pos al_div sp32 w.if-abs_src-ne0.is) in
-                let al_dst : (sp : ℕ) → sp % 32 ≡ 0 → (sp + dst_off) % fld.layout.align ≡ 0 =
-                  λ sp sp32. subst (λ a. (sp + dst_off) % a ≡ 0) (sym eq_al)
-                    (aligned_sum_32 sp dst_off w.align-fal.result al_pos al_div sp32 w.if-dst_off-ne0.is) in
-                let ins_eq : instrs_of ins ≡ copy_slot_instrs (fp_of known.args.fp.now fpv) (src_off + fld.offset) dst_off dst_sz =
-                  cp_eq ∙ grind_qf only (known.fields_of-fp.is, abs_eq) in
-                subst (λ o. LowersRvalue (record { declarations = m.program; environment = me })
-                    (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                    sa known.args.dst (extract o known.args.variant known.args.idx) (instrs_of ins))
-                  (sym op_eq)
-                  (subst (λ i. LowersRvalue (record { declarations = m.program; environment = me })
-                      (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                      sa known.args.dst (extract (copy src) known.args.variant known.args.idx) i)
-                    (sym ins_eq)
-                    (lr_extract_slot src src_off src_sz dst_off dst_sz known.args.variant known.args.idx
-                      (value_of m agg_ty) (value_of m known.args.dst_ty) sh fields fld
-                      w.if-src-dst.is
-                      (get_elem?_map_to (value_of m) known.args.local_tys.now src agg_ty agg_at)
-                      (get_elem?_map_to (value_of m) known.args.local_tys.now known.args.dst known.args.dst_ty known.requires.0)
-                      src_home_eq dst_home_eq hl_agg fs_at f_at fld_lay sz_eq inb al_src al_dst))) lr12
-          ] w.copy_slot_rt.ensures.value)
+        let lr = learns_weaken (λ m hm2 (rel_a, rel_f) table me fpv sa tgt.
+          let (hm1, _) = w.layout-flay-in-Slot.ensures.value.at m hm2 in
+          let (alay, hl_a, ext_a) =
+            subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m agg_ty)))
+              w.in-Ok-layout-3.is rel_a in
+          let (flay, hl_f, ext_f) =
+            subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m known.args.dst_ty)))
+              w.in-Ok-layout-4.is rel_f in
+          let (sh, h_sh, hl_agg, mt, h_vars, sz_a, _, _, _) =
+            subst (λ o. RattleLemmas.Options.IfSome o λ own_sh.
+                (sh1 : MirShape) × (shape_of m.program (value_of m agg_ty) ≡ some sh1)
+                × (layout_of m.program (value_of m agg_ty) ≡ some (aggregate_layout wasm32 (value_of m agg_ty) sh1))
+                × Matches own_sh.now sh1
+                × (RattleLanguage.Types.variants_of m.program (value_of m agg_ty) ≡ some (map (map (value_of m)) (types_in own_sh.now.parts)))
+                × (sh1.size ≡ alay.size)
+                × (sh1.align ≡ alay.align)
+                × (RattleLanguage.Layout.Shapes.tags_differ sh1.tags ≡ true)
+                × RattleLanguage.Proofs.Layout.GoodShape wasm32 sh1)
+              w.in-Some-plain_agg_shape-2.is
+              (w.plain_agg_shape-shape-in-Slot.ensures.value m alay hm1 tgt hl_a) in
+          let (fields, fld, fs_at, f_at, eq_off, fld_lay0, _) =
+            field_of_matches {m = m} {ty = value_of m agg_ty} {own_sh = w.in-Some-plain_agg_shape-2.field-0.now} {sh = sh}
+              h_sh mt h_vars at_off at_ty in
+          let fld_lay : layout_of m.program (value_of m known.args.dst_ty) ≡ some fld.layout =
+            subst (λ t. layout_of m.program (value_of m t) ≡ some fld.layout) eq_fty fld_lay0 in
+          let eq_fl : fld.layout ≡ flay = grind_qf only (fld_lay, hl_f) in
+          let sz_eq : fld.layout.size ≡ dst_sz =
+            ap (λ (l : MirLayout). l.size) eq_fl ∙ grind_qf only (ext_f, w.size-in-Slot.ensures.value, w.if-size-dst_sz.is) in
+          let inb : fld.offset + dst_sz ≤ sh.size =
+            grind_qf only (eq_off, sz_eq, ap (λ (l : MirLayout). l.size) eq_fl, ext_f, ext_a, sz_a,
+                           w.size-in-Slot-2.ensures.value, w.size-in-Slot-3.ensures.value,
+                           w.checked_add-fend-in-Slot.ensures.value, w.in-Some-checked_add-3.is, w.if-fend-size-in-Slot.is) in
+          let abs_eq : w.in-Some-checked_add-4.field-0 ≡ src_off + fld.offset =
+            grind_qf only (eq_off, w.checked_add-abs_src.ensures.value, w.in-Some-checked_add-4.is) in
+          let eq_al : fld.layout.align ≡ w.align-fal.result =
+            ap (λ (l : MirLayout). l.align) eq_fl ∙ grind_qf only (ext_f, w.align-fal.ensures.value) in
+          let al_src : (sp : ℕ) → sp % 32 ≡ 0 → (sp + src_off + fld.offset) % fld.layout.align ≡ 0 =
+            λ sp sp32.
+              let sum_eq : sp + src_off + fld.offset ≡ sp + w.in-Some-checked_add-4.field-0 = omega abs_eq in
+              subst (λ a. (sp + src_off + fld.offset) % a ≡ 0) (sym eq_al)
+                (ap (λ x. x % w.align-fal.result) sum_eq
+                 ∙ aligned_sum_32 sp w.in-Some-checked_add-4.field-0 w.align-fal.result al_pos al_div sp32 w.if-abs_src-ne0.is) in
+          let al_dst : (sp : ℕ) → sp % 32 ≡ 0 → (sp + dst_off) % fld.layout.align ≡ 0 =
+            λ sp sp32. subst (λ a. (sp + dst_off) % a ≡ 0) (sym eq_al)
+              (aligned_sum_32 sp dst_off w.align-fal.result al_pos al_div sp32 w.if-dst_off-ne0.is) in
+          let ins_eq : instrs_of w.copy_slot_rt.result ≡ copy_slot_instrs (fp_of known.args.fp.now fpv) (src_off + fld.offset) dst_off dst_sz =
+            w.copy_slot_rt.ensures.value ∙ grind_qf only (known.fields_of-fp.is, abs_eq) in
+          subst (λ o. LowersRvalue table (record { declarations = m.program; environment = me })
+              (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+              sa known.args.dst (extract o known.args.variant known.args.idx) (instrs_of w.copy_slot_rt.result))
+            (sym op_eq)
+            (subst (λ i. LowersRvalue table (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                sa known.args.dst (extract (copy src) known.args.variant known.args.idx) i)
+              (sym ins_eq)
+              (lr_extract_slot src src_off src_sz dst_off dst_sz known.args.variant known.args.idx
+                (value_of m agg_ty) (value_of m known.args.dst_ty) sh fields fld
+                w.if-src-dst.is
+                (get_elem?_map_to (value_of m) known.args.local_tys.now src agg_ty agg_at)
+                (get_elem?_map_to (value_of m) known.args.local_tys.now known.args.dst known.args.dst_ty known.requires.0)
+                src_home_eq dst_home_eq hl_agg fs_at f_at fld_lay sz_eq inb al_src al_dst))) lr12 in
+        subst Goal (sym w.value-is) lr
     ]
 
 -- =============================================================================
@@ -701,9 +696,9 @@ lower_rvalue_construct-returns known =
       grind_qf only (known.eq.ensures.value, known.if-not-eq.is) in
     let Q : BinInstrs → Meaning → Type 0 =
       λ ins m.
-        (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+        (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
         → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-        → LowersRvalue (record { declarations = m.program; environment = me })
+        → LowersRvalue table (record { declarations = m.program; environment = me })
             (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
             sa known.args.dst (construct (ty_of known.args.raw_ty) known.args.variant (map operand_of known.args.ops)) (instrs_of ins) in
     let Goal : RattleGenerated.Prelude.Result BinInstrs LinearError → Type 0 =
@@ -713,7 +708,7 @@ lower_rvalue_construct-returns known =
         let home_eq = get_or_of_get_elem? known.args.fp.now.homes known.args.dst lh_empty lh_empty
           (known.requires.2 ∙ ap some w.in-Empty.is) in
         let (al_pos, _, al_div) = w.align_ok_32.ensures.value w.if-not-align_ok_32.is in
-        let lr = learns_weaken (λ m _ rel me fpv sa tgt ag.
+        let lr = learns_weaken (λ m _ rel table me fpv sa tgt ag.
           let (lay, hl, ext) =
             subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m known.args.dst_ty)))
               known.in-Ok-layout.is rel in
@@ -726,11 +721,15 @@ lower_rvalue_construct-returns known =
           let c_eq : concrete (record { declarations = m.program; environment = me }) (ty_of known.args.raw_ty) ≡ some (value_of m known.args.dst_ty) =
             subst (λ tg. concrete_type tg me (ty_of known.args.raw_ty) ≡ some (value_of m known.in-Ok.field-0)) (sym tgt) gv
             ∙ ap (λ t. some (value_of m t)) eq_cty in
-          lr_construct_empty (ty_of known.args.raw_ty) known.args.variant (map operand_of known.args.ops)
-            (value_of m known.args.dst_ty) lay
-            (get_elem?_map_to (value_of m) known.args.local_tys.now known.args.dst known.args.dst_ty known.requires.1)
-            home_eq c_eq hl sz0 al_ok) known.layout-lay.ensures.value in
-        subst Goal (sym w.value-is) (subst (λ k. Learns known.args.types.old k (Q Rattle.wasm_binary.types.Instrs.Nil)) (sym w.end-types) lr)
+          subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
+              (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+              sa known.args.dst (construct (ty_of known.args.raw_ty) known.args.variant (map operand_of known.args.ops)) ins)
+            (sym w.empty.ensures.value)
+            (lr_construct_empty (ty_of known.args.raw_ty) known.args.variant (map operand_of known.args.ops)
+              (value_of m known.args.dst_ty) lay
+              (get_elem?_map_to (value_of m) known.args.local_tys.now known.args.dst known.args.dst_ty known.requires.1)
+              home_eq c_eq hl sz0 al_ok)) known.layout-lay.ensures.value in
+        subst Goal (sym w.value-is) (subst (λ k. Learns known.args.types.old k (Q w.empty.result)) (sym w.end-types) lr)
     | inr (inr w) ↦ subst Goal (sym w.value-is) tt
     | inr (inl w) ↦
         let dst_off = w.in-Slot.field-0 in
@@ -757,7 +756,7 @@ lower_rvalue_construct-returns known =
         subst Goal (sym w.value-is)
           (elim w.match-tag_opt.branch [
             inl wt ↦
-              let lr = learns_weaken (λ m hm2 (rel, f_lf) me fpv sa tgt ag.
+              let lr = learns_weaken (λ m hm2 (rel, f_lf) table me fpv sa tgt ag.
                 let (hm1, _) = lr_f.at m hm2 in
                 let (lay, hl, ext) =
                   subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m known.args.dst_ty)))
@@ -814,7 +813,7 @@ lower_rvalue_construct-returns known =
                             | some tv ↦ iappend (set_sp_offset_instrs dst_off known.args.fp.now.tmp0)
                                           (store_const_le sh.tag.start sh.tag.size tv known.args.fp.now.tmp0)
                             ])) (sym tv_none) refl in
-                subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+                subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                     sa known.args.dst (construct (ty_of known.args.raw_ty) known.args.variant (map operand_of known.args.ops)) ins)
                   (sym ins_eq)
@@ -829,7 +828,7 @@ lower_rvalue_construct-returns known =
               let sc_eq = subst (λ r. IfOk r λ ins.
                   instrs_of ins ≡ store_const_le w.offset.result w.size-in-Slot-2.result wt.in-Some-tag_opt.field-0 known.fields_of-fp.tmp0)
                 wt.in_ok-store_const_le_rt.is wt.store_const_le_rt.ensures.value in
-              let lr = learns_weaken (λ m hm2 (rel, f_lf) me fpv sa tgt ag.
+              let lr = learns_weaken (λ m hm2 (rel, f_lf) table me fpv sa tgt ag.
                 let (hm1, _) = lr_f.at m hm2 in
                 let (lay, hl, ext) =
                   subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m known.args.dst_ty)))
@@ -897,7 +896,7 @@ lower_rvalue_construct-returns known =
                             | some tv ↦ iappend (set_sp_offset_instrs dst_off known.args.fp.now.tmp0)
                                           (store_const_le sh.tag.start sh.tag.size tv known.args.fp.now.tmp0)
                             ])) (sym tv_some) refl in
-                subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+                subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                     sa known.args.dst (construct (ty_of known.args.raw_ty) known.args.variant (map operand_of known.args.ops)) ins)
                   (sym ins_eq)
@@ -919,9 +918,9 @@ pub lower_rvalue_intrinsic-returns : goal.lower_rvalue_intrinsic-returns-goal
 lower_rvalue_intrinsic-returns known =
     let Q : BinInstrs → Meaning → Type 0 =
       λ ins m.
-        (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+        (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
         → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-        → LowersRvalue (record { declarations = m.program; environment = me })
+        → LowersRvalue table (record { declarations = m.program; environment = me })
             (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
             sa known.args.dst (intrinsic (intrinsic_of known.args.intr) (map operand_of known.args.args)) (instrs_of ins) in
     let Goal : RattleGenerated.Prelude.Result BinInstrs LinearError → Type 0 =
@@ -944,16 +943,16 @@ lower_rvalue_intrinsic-returns known =
         let ins_eq : instrs_of w.iappend_rt.result ≡ iappend (instrs_of w.in_ok-ins_s.field-0.1) (icons (w_local_set wloc) inil) =
           w.iappend_rt.ensures.value ∙ ap (iappend (instrs_of w.in_ok-ins_s.field-0.1)) w.one_instr.ensures.value in
         let lr : Learns known.args.types.old known.args.types.old (Q w.iappend_rt.result) =
-          learns_weaken (λ m hm _ me fpv sa tgt ag.
-            subst (λ ir. LowersRvalue (record { declarations = m.program; environment = me })
+          learns_weaken (λ m hm _ table me fpv sa tgt ag.
+            subst (λ ir. LowersRvalue table (record { declarations = m.program; environment = me })
                 (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                 sa known.args.dst (intrinsic (intrinsic_of ir) (map operand_of known.args.args)) (instrs_of w.iappend_rt.result))
               (sym w.in-Addr.is)
-              (subst (λ as0. LowersRvalue (record { declarations = m.program; environment = me })
+              (subst (λ as0. LowersRvalue table (record { declarations = m.program; environment = me })
                   (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                   sa known.args.dst (intrinsic Intrinsic.addr (map operand_of as0)) (instrs_of w.iappend_rt.result))
                 (sym eq_args)
-                (subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+                (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                     sa known.args.dst (intrinsic Intrinsic.addr [ operand_of w.in-Some.field-0 ]) ins)
                   (sym ins_eq)
@@ -986,16 +985,16 @@ lower_rvalue_intrinsic-returns known =
         let ins_eq : instrs_of w.iappend_rt-in-WithAddr.result ≡ iappend (instrs_of w.in_ok-ins_a.field-0.1) (icons (w_local_set wloc) inil) =
           w.iappend_rt-in-WithAddr.ensures.value ∙ ap (iappend (instrs_of w.in_ok-ins_a.field-0.1)) w.one_instr-in-WithAddr.ensures.value in
         let lr : Learns known.args.types.old known.args.types.old (Q w.iappend_rt-in-WithAddr.result) =
-          learns_weaken (λ m hm _ me fpv sa tgt ag.
-            subst (λ ir. LowersRvalue (record { declarations = m.program; environment = me })
+          learns_weaken (λ m hm _ table me fpv sa tgt ag.
+            subst (λ ir. LowersRvalue table (record { declarations = m.program; environment = me })
                 (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                 sa known.args.dst (intrinsic (intrinsic_of ir) (map operand_of known.args.args)) (instrs_of w.iappend_rt-in-WithAddr.result))
               (sym w.in-WithAddr.is)
-              (subst (λ as0. LowersRvalue (record { declarations = m.program; environment = me })
+              (subst (λ as0. LowersRvalue table (record { declarations = m.program; environment = me })
                   (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                   sa known.args.dst (intrinsic Intrinsic.with_addr (map operand_of as0)) (instrs_of w.iappend_rt-in-WithAddr.result))
                 (sym eq_args)
-                (subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+                (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                     sa known.args.dst (intrinsic Intrinsic.with_addr [ operand_of w.in-Some-next.field-0, operand_of w.in-Some-next-2.field-0 ]) ins)
                   (sym ins_eq)
@@ -1033,18 +1032,18 @@ lower_rvalue_intrinsic-returns known =
           w.iappend_rt-in-Offset-2.ensures.value
           ∙ ap (iappend (instrs_of w.in_ok-ins_p.field-0.1))
               (w.iappend_rt-in-Offset.ensures.value
-               ∙ grind_qf only (w.new.ensures.value, w.new-in-Offset.ensures.value, w.one_instr-in-Offset.ensures.value)) in
+               ∙ grind_qf only (w.cons.ensures.value, w.one_instr-in-Offset.ensures.value)) in
         let lr : Learns known.args.types.old known.args.types.old (Q w.iappend_rt-in-Offset-2.result) =
-          learns_weaken (λ m hm _ me fpv sa tgt ag.
-            subst (λ ir. LowersRvalue (record { declarations = m.program; environment = me })
+          learns_weaken (λ m hm _ table me fpv sa tgt ag.
+            subst (λ ir. LowersRvalue table (record { declarations = m.program; environment = me })
                 (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                 sa known.args.dst (intrinsic (intrinsic_of ir) (map operand_of known.args.args)) (instrs_of w.iappend_rt-in-Offset-2.result))
               (sym w.in-Offset.is)
-              (subst (λ as0. LowersRvalue (record { declarations = m.program; environment = me })
+              (subst (λ as0. LowersRvalue table (record { declarations = m.program; environment = me })
                   (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                   sa known.args.dst (intrinsic Intrinsic.offset (map operand_of as0)) (instrs_of w.iappend_rt-in-Offset-2.result))
                 (sym eq_args)
-                (subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+                (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                     sa known.args.dst (intrinsic Intrinsic.offset [ operand_of w.in-Some-next-3.field-0, operand_of w.in-Some-next-4.field-0 ]) ins)
                   (sym ins_eq)
@@ -1094,9 +1093,9 @@ lower_rvalue_intrinsic-returns known =
               (w.iappend_rt-in-Select-2.ensures.value
                ∙ ap (iappend (instrs_of w.in_ok-b_ty.field-0.1))
                    (w.iappend_rt-in-Select.ensures.value
-                    ∙ grind_qf only (w.new-in-Select.ensures.value, w.new-in-Select-2.ensures.value, w.one_instr-in-Select.ensures.value))) in
+                    ∙ grind_qf only (w.cons-in-Select.ensures.value, w.one_instr-in-Select.ensures.value))) in
         let lr : Learns known.args.types.old known.args.types.old (Q w.iappend_rt-in-Select-3.result) =
-          learns_weaken (λ m hm _ me fpv sa tgt ag.
+          learns_weaken (λ m hm _ table me fpv sa tgt ag.
             let vm_c : value_of m w.in_ok-c_ty.field-0.0 ≡ scalar Ty.bool =
               elim w.matches!after-match-view.branch [
                 inl wm ↦
@@ -1111,15 +1110,15 @@ lower_rvalue_intrinsic-returns known =
             let lb = subst (λ t. LowersScalarOp (record { declarations = m.program; environment = me })
                 (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                 (operand_of w.in-Some-next-7.field-0) (value_of m t) (instrs_of w.in_ok-b_ty.field-0.1)) (sym eq_ab) (lso_b m me fpv hm tgt ag) in
-            subst (λ ir. LowersRvalue (record { declarations = m.program; environment = me })
+            subst (λ ir. LowersRvalue table (record { declarations = m.program; environment = me })
                 (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                 sa known.args.dst (intrinsic (intrinsic_of ir) (map operand_of known.args.args)) (instrs_of w.iappend_rt-in-Select-3.result))
               (sym w.in-Select.is)
-              (subst (λ as0. LowersRvalue (record { declarations = m.program; environment = me })
+              (subst (λ as0. LowersRvalue table (record { declarations = m.program; environment = me })
                   (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                   sa known.args.dst (intrinsic (Intrinsic.select (ty_of w.in-Select.field-0)) (map operand_of as0)) (instrs_of w.iappend_rt-in-Select-3.result))
                 (sym eq_args)
-                (subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+                (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                     sa known.args.dst (intrinsic (Intrinsic.select (ty_of w.in-Select.field-0))
                       [ operand_of w.in-Some-next-5.field-0, operand_of w.in-Some-next-6.field-0, operand_of w.in-Some-next-7.field-0 ]) ins)
@@ -1151,16 +1150,16 @@ lower_rvalue_intrinsic-returns known =
               let ins_eq : instrs_of w1.iappend_rt-in-Reg.result ≡ iappend (instrs_of w1.in_ok-ins_s-2.field-0.1) (icons (w_local_set wloc) inil) =
                 w1.iappend_rt-in-Reg.ensures.value ∙ ap (iappend (instrs_of w1.in_ok-ins_s-2.field-0.1)) w1.one_instr-in-Reg.ensures.value in
               let lr : Learns known.args.types.old known.args.types.old (Q w1.iappend_rt-in-Reg.result) =
-                learns_weaken (λ m hm _ me fpv sa tgt ag.
-                  subst (λ ir. LowersRvalue (record { declarations = m.program; environment = me })
+                learns_weaken (λ m hm _ table me fpv sa tgt ag.
+                  subst (λ ir. LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (intrinsic (intrinsic_of ir) (map operand_of known.args.args)) (instrs_of w1.iappend_rt-in-Reg.result))
                     (sym w.in-BlackBox.is)
-                    (subst (λ as0. LowersRvalue (record { declarations = m.program; environment = me })
+                    (subst (λ as0. LowersRvalue table (record { declarations = m.program; environment = me })
                         (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                         sa known.args.dst (intrinsic (Intrinsic.black_box (ty_of w.in-BlackBox.field-0)) (map operand_of as0)) (instrs_of w1.iappend_rt-in-Reg.result))
                       (sym eq_args)
-                      (subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+                      (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                           (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                           sa known.args.dst (intrinsic (Intrinsic.black_box (ty_of w.in-BlackBox.field-0)) [ operand_of w.in-Some-next-8.field-0 ]) ins)
                         (sym ins_eq)
@@ -1173,7 +1172,7 @@ lower_rvalue_intrinsic-returns known =
               let home_eq = get_or_of_get_elem? known.args.fp.now.homes known.args.dst lh_empty lh_empty
                 (known.requires.2 ∙ ap some w1.in-Empty.is) in
               let (al_pos, _, al_div) = w1.align_ok_32.ensures.value w1.if-not-align_ok_32.is in
-              let lr = learns_weaken (λ m _ rel me fpv sa _ _.
+              let lr = learns_weaken (λ m _ rel table me fpv sa _ _.
                 let (lay, hl, ext) =
                   subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m known.args.dst_ty)))
                     w1.in-Ok.is rel in
@@ -1181,18 +1180,22 @@ lower_rvalue_intrinsic-returns known =
                 let eq_al : lay.align ≡ w1.align.result = grind_qf only (ext, w1.align.ensures.value) in
                 let al_ok : (sp : ℕ) → sp % 32 ≡ 0 → sp % lay.align ≡ 0 =
                   λ sp sp32. subst (λ a. sp % a ≡ 0) (sym eq_al) (aligned_sp_32 sp w1.align.result al_pos al_div sp32) in
-                subst (λ ir. LowersRvalue (record { declarations = m.program; environment = me })
+                subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                    sa known.args.dst (intrinsic (intrinsic_of ir) (map operand_of known.args.args)) inil)
-                  (sym w.in-BlackBox.is)
-                  (subst (λ as0. LowersRvalue (record { declarations = m.program; environment = me })
+                    sa known.args.dst (intrinsic (intrinsic_of known.args.intr) (map operand_of known.args.args)) ins)
+                  (sym w1.empty.ensures.value)
+                  (subst (λ ir. LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                      sa known.args.dst (intrinsic (Intrinsic.black_box (ty_of w.in-BlackBox.field-0)) (map operand_of as0)) inil)
-                    (sym eq_args)
-                    (lr_intr_bb_empty (ty_of w.in-BlackBox.field-0) (operand_of w.in-Some-next-8.field-0)
-                      (value_of m known.args.dst_ty) lay
-                      (get_elem?_map_to (value_of m) known.args.local_tys.now known.args.dst known.args.dst_ty known.requires.1)
-                      home_eq hl sz0 al_ok))) w1.layout-lay.ensures.value in
+                      sa known.args.dst (intrinsic (intrinsic_of ir) (map operand_of known.args.args)) inil)
+                    (sym w.in-BlackBox.is)
+                    (subst (λ as0. LowersRvalue table (record { declarations = m.program; environment = me })
+                        (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                        sa known.args.dst (intrinsic (Intrinsic.black_box (ty_of w.in-BlackBox.field-0)) (map operand_of as0)) inil)
+                      (sym eq_args)
+                      (lr_intr_bb_empty (ty_of w.in-BlackBox.field-0) (operand_of w.in-Some-next-8.field-0)
+                        (value_of m known.args.dst_ty) lay
+                        (get_elem?_map_to (value_of m) known.args.local_tys.now known.args.dst known.args.dst_ty known.requires.1)
+                        home_eq hl sz0 al_ok)))) w1.layout-lay.ensures.value in
               subst Goal (sym w1.value-is) lr
           | inr (inr w1) ↦ subst Goal (sym w1.value-is) tt
           ])
@@ -1210,10 +1213,12 @@ lower_rvalue-returns known =
       grind_qf only (known.fields_of-fp.is, known.deref.ensures.value, known.get-dst_home.ensures.value, known.in-Some-get.is) in
     let Q : BinInstrs → Meaning → Type 0 =
       λ ins m.
-        (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+        (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
         → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
         → ((sid : StaticId) (pos addr : ℕ) → static_addr_lookup known.args.static_addrs.now sid ≡ RattleGenerated.Prelude.Some (pos, addr) → (sa sid ≡ addr) × (addr < W32))
-        → LowersRvalue (record { declarations = m.program; environment = me })
+        → FnSlotAgrees m known.args.spec_keys.now table
+        → VTableAgrees m known.args.vtables.now table
+        → LowersRvalue table (record { declarations = m.program; environment = me })
             (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
             sa known.args.dst (rvalue_of known.args.rv) (instrs_of ins) in
     let Goal : RattleGenerated.Prelude.Result BinInstrs LinearError → Type 0 =
@@ -1224,101 +1229,101 @@ lower_rvalue-returns known =
           (elim w.lower_rvalue_operand.result
             as (λ r.
                 (IfOk r λ ins. Learns known.args.types.old known.args.types.new λ m.
-                  (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+                  (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
                   → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-                  → LowersRvalue (record { declarations = m.program; environment = me })
+                  → LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (RattleLanguage.Syntax.operand (operand_of w.in-Operand.field-0)) (instrs_of ins))
                 → Goal r) [
             RattleGenerated.Prelude.Err _ ↦ λ _. tt
           | RattleGenerated.Prelude.Ok ins ↦ λ lr.
-              learns_weaken (λ m _ f me fpv sa tgt ag _.
-                subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+              learns_weaken (λ m _ f table me fpv sa tgt ag _ _ _.
+                subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                     sa known.args.dst (rvalue_of rv) (instrs_of ins)) (sym w.in-Operand.is)
-                  (f me fpv sa tgt ag)) lr
+                  (f table me fpv sa tgt ag)) lr
           ] w.lower_rvalue_operand.ensures.value)
     | inr (inl w) ↦
         subst Goal (sym w.value-is)
           (elim w.lower_rvalue_not_bool.result
             as (λ r.
-                (IfOk r λ ins. (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+                (IfOk r λ ins. (table : LinearCalleeTable) (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
                   → IsMeaningOf m known.args.types.old → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-                  → LowersRvalue (record { declarations = m.program; environment = me })
+                  → LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (RattleLanguage.Syntax.unary RattleLanguage.Syntax.not (ty_of w.in-Unary.field-1) (operand_of w.in-Unary.field-2)) (instrs_of ins))
                 → Goal r) [
             RattleGenerated.Prelude.Err _ ↦ λ _. tt
           | RattleGenerated.Prelude.Ok ins ↦ λ f.
               let lr : Learns known.args.types.old known.args.types.old (Q ins) =
-                learns_weaken (λ m hm _ me fpv sa tgt ag _.
-                  subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+                learns_weaken (λ m hm _ table me fpv sa tgt ag _ _ _.
+                  subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (rvalue_of rv) (instrs_of ins)) (sym w.in-Unary.is)
-                    (subst (λ op. LowersRvalue (record { declarations = m.program; environment = me })
+                    (subst (λ op. LowersRvalue table (record { declarations = m.program; environment = me })
                         (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                         sa known.args.dst (RattleLanguage.Syntax.unary (Rattle.mir.specs.Meaning.unary_op_of op) (ty_of w.in-Unary.field-1) (operand_of w.in-Unary.field-2)) (instrs_of ins)) (sym w.in-Not.is)
-                      (f m me fpv sa hm tgt ag))) (learns_refl {k = known.args.types.old}) in
+                      (f table m me fpv sa hm tgt ag))) (learns_refl {k = known.args.types.old}) in
               subst (λ k. Learns known.args.types.old k (Q ins)) (sym w.end-types) lr
           ] w.lower_rvalue_not_bool.ensures.value)
     | inr (inr (inl w)) ↦
         subst Goal (sym w.value-is)
           (elim w.lower_rvalue_binary.result
             as (λ r.
-                (IfOk r λ ins. (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+                (IfOk r λ ins. (table : LinearCalleeTable) (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
                   → IsMeaningOf m known.args.types.old → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-                  → LowersRvalue (record { declarations = m.program; environment = me })
+                  → LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (RattleLanguage.Syntax.binary (Rattle.mir.specs.Meaning.binary_op_of w.in-Binary.field-0) (ty_of w.in-Binary.field-1) (operand_of w.in-Binary.field-2) (operand_of w.in-Binary.field-3)) (instrs_of ins))
                 → Goal r) [
             RattleGenerated.Prelude.Err _ ↦ λ _. tt
           | RattleGenerated.Prelude.Ok ins ↦ λ f.
               let lr : Learns known.args.types.old known.args.types.old (Q ins) =
-                learns_weaken (λ m hm _ me fpv sa tgt ag _.
-                  subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+                learns_weaken (λ m hm _ table me fpv sa tgt ag _ _ _.
+                  subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (rvalue_of rv) (instrs_of ins)) (sym w.in-Binary.is)
-                    (f m me fpv sa hm tgt ag)) (learns_refl {k = known.args.types.old}) in
+                    (f table m me fpv sa hm tgt ag)) (learns_refl {k = known.args.types.old}) in
               subst (λ k. Learns known.args.types.old k (Q ins)) (sym w.end-types) lr
           ] w.lower_rvalue_binary.ensures.value)
     | inr (inr (inr (inl w))) ↦
         subst Goal (sym w.value-is)
           (elim w.lower_rvalue_cast.result
             as (λ r.
-                (IfOk r λ ins. (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+                (IfOk r λ ins. (table : LinearCalleeTable) (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
                   → IsMeaningOf m known.args.types.old → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-                  → LowersRvalue (record { declarations = m.program; environment = me })
+                  → LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (RattleLanguage.Syntax.cast (ty_of w.in-Cast.field-0) (ty_of w.in-Cast.field-1) (operand_of w.in-Cast.field-2)) (instrs_of ins))
                 → Goal r) [
             RattleGenerated.Prelude.Err _ ↦ λ _. tt
           | RattleGenerated.Prelude.Ok ins ↦ λ f.
               let lr : Learns known.args.types.old known.args.types.old (Q ins) =
-                learns_weaken (λ m hm _ me fpv sa tgt ag _.
-                  subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+                learns_weaken (λ m hm _ table me fpv sa tgt ag _ _ _.
+                  subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (rvalue_of rv) (instrs_of ins)) (sym w.in-Cast.is)
-                    (f m me fpv sa hm tgt ag)) (learns_refl {k = known.args.types.old}) in
+                    (f table m me fpv sa hm tgt ag)) (learns_refl {k = known.args.types.old}) in
               subst (λ k. Learns known.args.types.old k (Q ins)) (sym w.end-types) lr
           ] w.lower_rvalue_cast.ensures.value)
     | inr (inr (inr (inr (inl w)))) ↦
         subst Goal (sym w.value-is)
           (elim w.lower_rvalue_trunc_cast.result
             as (λ r.
-                (IfOk r λ ins. (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+                (IfOk r λ ins. (table : LinearCalleeTable) (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
                   → IsMeaningOf m known.args.types.old → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-                  → LowersRvalue (record { declarations = m.program; environment = me })
+                  → LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (RattleLanguage.Syntax.truncating_cast (ty_of w.in-TruncatingCast.field-0) (ty_of w.in-TruncatingCast.field-1) (operand_of w.in-TruncatingCast.field-2)) (instrs_of ins))
                 → Goal r) [
             RattleGenerated.Prelude.Err _ ↦ λ _. tt
           | RattleGenerated.Prelude.Ok ins ↦ λ f.
               let lr : Learns known.args.types.old known.args.types.old (Q ins) =
-                learns_weaken (λ m hm _ me fpv sa tgt ag _.
-                  subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+                learns_weaken (λ m hm _ table me fpv sa tgt ag _ _ _.
+                  subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (rvalue_of rv) (instrs_of ins)) (sym w.in-TruncatingCast.is)
-                    (f m me fpv sa hm tgt ag)) (learns_refl {k = known.args.types.old}) in
+                    (f table m me fpv sa hm tgt ag)) (learns_refl {k = known.args.types.old}) in
               subst (λ k. Learns known.args.types.old k (Q ins)) (sym w.end-types) lr
           ] w.lower_rvalue_trunc_cast.ensures.value)
     | inr (inr (inr (inr (inr (inl w))))) ↦
@@ -1336,11 +1341,11 @@ lower_rvalue-returns known =
           w.in_ok-ins_pl.is w.lower_place-ins_pl.ensures.value in
         let ins_eq : instrs_of w.iappend_rt.result ≡ iappend (instrs_of w.in_ok-ins_pl.field-0.1) (icons (w_local_set wloc) inil) =
           w.iappend_rt.ensures.value ∙ ap (iappend (instrs_of w.in_ok-ins_pl.field-0.1)) w.one_instr.ensures.value in
-        let lr = learns_weaken (λ m _ f_pl me fpv sa tgt ag _.
-          subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+        let lr = learns_weaken (λ m _ f_pl table me fpv sa tgt ag _ _ _.
+          subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
               (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
               sa known.args.dst (rvalue_of rv) (instrs_of w.iappend_rt.result)) (sym w.in-AddressOf.is)
-            (subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+            (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                 (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                 sa known.args.dst (address_of (place_of w.in-AddressOf.field-0)) ins) (sym ins_eq)
               (lr_address_of (place_of w.in-AddressOf.field-0) (value_of m w.in_ok-ins_pl.field-0.0)
@@ -1351,101 +1356,101 @@ lower_rvalue-returns known =
           (elim w.lower_rvalue_load.result
             as (λ r.
                 (IfOk r λ ins. Learns known.args.types.old known.args.types.new λ m.
-                  (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+                  (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
                   → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-                  → LowersRvalue (record { declarations = m.program; environment = me })
+                  → LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (RattleLanguage.Syntax.Rvalue.load (place_of w.in-Load.field-0)) (instrs_of ins))
                 → Goal r) [
             RattleGenerated.Prelude.Err _ ↦ λ _. tt
           | RattleGenerated.Prelude.Ok ins ↦ λ lr.
-              learns_weaken (λ m _ f me fpv sa tgt ag _.
-                subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+              learns_weaken (λ m _ f table me fpv sa tgt ag _ _ _.
+                subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                     sa known.args.dst (rvalue_of rv) (instrs_of ins)) (sym w.in-Load.is)
-                  (f me fpv sa tgt ag)) lr
+                  (f table me fpv sa tgt ag)) lr
           ] w.lower_rvalue_load.ensures.value)
     | inr (inr (inr (inr (inr (inr (inr (inl w))))))) ↦
         subst Goal (sym w.value-is)
           (elim w.lower_rvalue_variant_of.result
             as (λ r.
                 (IfOk r λ ins. Learns known.args.types.old known.args.types.new λ m.
-                  (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+                  (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
                   → m.program.target ≡ wasm32
-                  → LowersRvalue (record { declarations = m.program; environment = me })
+                  → LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (variant_of (operand_of w.in-VariantOf.field-0)) (instrs_of ins))
                 → Goal r) [
             RattleGenerated.Prelude.Err _ ↦ λ _. tt
           | RattleGenerated.Prelude.Ok ins ↦ λ lr.
-              learns_weaken (λ m _ f me fpv sa tgt _ _.
-                subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+              learns_weaken (λ m _ f table me fpv sa tgt _ _ _ _.
+                subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                     sa known.args.dst (rvalue_of rv) (instrs_of ins)) (sym w.in-VariantOf.is)
-                  (f me fpv sa tgt)) lr
+                  (f table me fpv sa tgt)) lr
           ] w.lower_rvalue_variant_of.ensures.value)
     | inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))) ↦
         subst Goal (sym w.value-is)
           (elim w.lower_rvalue_variant_at.result
             as (λ r.
                 (IfOk r λ ins. Learns known.args.types.old known.args.types.new λ m.
-                  (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+                  (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
                   → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-                  → LowersRvalue (record { declarations = m.program; environment = me })
+                  → LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (variant_at (place_of w.in-VariantAt.field-0)) (instrs_of ins))
                 → Goal r) [
             RattleGenerated.Prelude.Err _ ↦ λ _. tt
           | RattleGenerated.Prelude.Ok ins ↦ λ lr.
-              learns_weaken (λ m _ f me fpv sa tgt ag _.
-                subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+              learns_weaken (λ m _ f table me fpv sa tgt ag _ _ _.
+                subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                     sa known.args.dst (rvalue_of rv) (instrs_of ins)) (sym w.in-VariantAt.is)
-                  (f me fpv sa tgt ag)) lr
+                  (f table me fpv sa tgt ag)) lr
           ] w.lower_rvalue_variant_at.ensures.value)
     | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))) ↦
         subst Goal (sym w.value-is)
           (elim w.lower_rvalue_extract.result
             as (λ r.
                 (IfOk r λ ins. Learns known.args.types.old known.args.types.new λ m.
-                  (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+                  (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
                   → m.program.target ≡ wasm32
-                  → LowersRvalue (record { declarations = m.program; environment = me })
+                  → LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (extract (operand_of w.in-Extract.field-0) w.in-Extract.field-1 w.in-Extract.field-2) (instrs_of ins))
                 → Goal r) [
             RattleGenerated.Prelude.Err _ ↦ λ _. tt
           | RattleGenerated.Prelude.Ok ins ↦ λ lr.
-              learns_weaken (λ m _ f me fpv sa tgt _ _.
-                subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+              learns_weaken (λ m _ f table me fpv sa tgt _ _ _ _.
+                subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                     sa known.args.dst (rvalue_of rv) (instrs_of ins)) (sym w.in-Extract.is)
-                  (f me fpv sa tgt)) lr
+                  (f table me fpv sa tgt)) lr
           ] w.lower_rvalue_extract.ensures.value)
     | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))) ↦
         subst Goal (sym w.value-is)
           (elim w.lower_rvalue_construct.result
             as (λ r.
                 (IfOk r λ ins. Learns known.args.types.old known.args.types.new λ m.
-                  (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+                  (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
                   → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-                  → LowersRvalue (record { declarations = m.program; environment = me })
+                  → LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (construct (ty_of w.in-Construct.field-0) w.in-Construct.field-1 (map operand_of w.in-Construct.field-2)) (instrs_of ins))
                 → Goal r) [
             RattleGenerated.Prelude.Err _ ↦ λ _. tt
           | RattleGenerated.Prelude.Ok ins ↦ λ lr.
-              learns_weaken (λ m _ f me fpv sa tgt ag _.
-                subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+              learns_weaken (λ m _ f table me fpv sa tgt ag _ _ _.
+                subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                     sa known.args.dst (rvalue_of rv) (instrs_of ins)) (sym w.in-Construct.is)
-                  (f me fpv sa tgt ag)) lr
+                  (f table me fpv sa tgt ag)) lr
           ] w.lower_rvalue_construct.ensures.value)
     | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))) ↦
         let wloc = w.in-Reg-dst_home.field-0 in
         let home_eq = get_or_of_get_elem? known.args.fp.now.homes known.args.dst (lh_reg wloc) lh_empty
           (home_at ∙ ap some w.in-Reg-dst_home.is) in
-        let lr = learns_weaken (λ m _ rel me fpv sa tgt ag _.
+        let lr = learns_weaken (λ m _ rel table me fpv sa tgt ag _ _ _.
           let (lay, hl, ext) =
             subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m w.in-Ok.field-0)))
               w.in-Ok-layout.is rel in
@@ -1455,13 +1460,13 @@ lower_rvalue-returns known =
             subst (λ tg. concrete_type tg me (ty_of w.in-SizeOf.field-0) ≡ some (value_of m w.in-Ok.field-0)) (sym tgt) gv in
           let sz_lt : lay.size < W32 = grind_qf only (ext, w.size.ensures.value, w.if-size-ge4294967296.is) in
           let sz_eq : w.size-in-SizeOf.result ≡ lay.size = grind_qf only (ext, w.size-in-SizeOf.ensures.value) in
-          let ins_eq : instrs_of (Rattle.wasm_binary.types.Instrs.Cons w.new.result w.new-in-SizeOf.result)
+          let ins_eq : instrs_of w.cons.result
               ≡ icons (w_i32_const lay.size) (icons (w_local_set wloc) inil) =
-            grind_qf only (w.new.ensures.value, w.new-in-SizeOf.ensures.value, w.one_instr-in-SizeOf.ensures.value, sz_eq) in
-          subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+            grind_qf only (w.cons.ensures.value, w.one_instr-in-SizeOf.ensures.value, sz_eq) in
+          subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
               (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-              sa known.args.dst (rvalue_of rv) (instrs_of (Rattle.wasm_binary.types.Instrs.Cons w.new.result w.new-in-SizeOf.result))) (sym w.in-SizeOf.is)
-            (subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+              sa known.args.dst (rvalue_of rv) (instrs_of w.cons.result)) (sym w.in-SizeOf.is)
+            (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                 (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                 sa known.args.dst (size_of (ty_of w.in-SizeOf.field-0)) ins) (sym ins_eq)
               (lr_size_of (ty_of w.in-SizeOf.field-0) (value_of m w.in-Ok.field-0) lay wloc home_eq c_eq hl sz_lt)))
@@ -1471,7 +1476,7 @@ lower_rvalue-returns known =
         let wloc = w.in-Reg-dst_home-2.field-0 in
         let home_eq = get_or_of_get_elem? known.args.fp.now.homes known.args.dst (lh_reg wloc) lh_empty
           (home_at ∙ ap some w.in-Reg-dst_home-2.is) in
-        let lr = learns_weaken (λ m _ rel me fpv sa tgt ag _.
+        let lr = learns_weaken (λ m _ rel table me fpv sa tgt ag _ _ _.
           let (lay, hl, ext) =
             subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m w.in-Ok-resolve_wasm32.field-0)))
               w.in-Ok-layout-2.is rel in
@@ -1481,13 +1486,13 @@ lower_rvalue-returns known =
             subst (λ tg. concrete_type tg me (ty_of w.in-AlignOf.field-0) ≡ some (value_of m w.in-Ok-resolve_wasm32.field-0)) (sym tgt) gv in
           let al_lt : lay.align < W32 = grind_qf only (ext, w.align.ensures.value, w.if-align-ge4294967296.is) in
           let al_eq : w.align-in-AlignOf.result ≡ lay.align = grind_qf only (ext, w.align-in-AlignOf.ensures.value) in
-          let ins_eq : instrs_of (Rattle.wasm_binary.types.Instrs.Cons w.new-in-AlignOf.result w.new-in-AlignOf-2.result)
+          let ins_eq : instrs_of w.cons-in-AlignOf.result
               ≡ icons (w_i32_const lay.align) (icons (w_local_set wloc) inil) =
-            grind_qf only (w.new-in-AlignOf.ensures.value, w.new-in-AlignOf-2.ensures.value, w.one_instr-in-AlignOf.ensures.value, al_eq) in
-          subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+            grind_qf only (w.cons-in-AlignOf.ensures.value, w.one_instr-in-AlignOf.ensures.value, al_eq) in
+          subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
               (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-              sa known.args.dst (rvalue_of rv) (instrs_of (Rattle.wasm_binary.types.Instrs.Cons w.new-in-AlignOf.result w.new-in-AlignOf-2.result))) (sym w.in-AlignOf.is)
-            (subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+              sa known.args.dst (rvalue_of rv) (instrs_of w.cons-in-AlignOf.result)) (sym w.in-AlignOf.is)
+            (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                 (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                 sa known.args.dst (align_of (ty_of w.in-AlignOf.field-0)) ins) (sym ins_eq)
               (lr_align_of (ty_of w.in-AlignOf.field-0) (value_of m w.in-Ok-resolve_wasm32.field-0) lay wloc home_eq c_eq hl al_lt)))
@@ -1498,26 +1503,26 @@ lower_rvalue-returns known =
         let val = w.in-Const.field-0 in
         let home_eq = get_or_of_get_elem? known.args.fp.now.homes known.args.dst (lh_reg wloc) lh_empty
           (home_at ∙ ap some w.in-Reg-dst_home-3.is) in
-        let ins_eq : instrs_of (Rattle.wasm_binary.types.Instrs.Cons w.new-in-ConstValue.result w.new-in-ConstValue-2.result)
+        let ins_eq : instrs_of w.cons-in-ConstValue.result
             ≡ icons (w_i32_const val) (icons (w_local_set wloc) inil) =
-          grind_qf only (w.new-in-ConstValue.ensures.value, w.new-in-ConstValue-2.ensures.value, w.one_instr-in-ConstValue.ensures.value) in
-        let lr : Learns known.args.types.old known.args.types.old (Q (Rattle.wasm_binary.types.Instrs.Cons w.new-in-ConstValue.result w.new-in-ConstValue-2.result)) =
-          learns_weaken (λ m hm _ me fpv sa _ ag _.
+          grind_qf only (w.cons-in-ConstValue.ensures.value, w.one_instr-in-ConstValue.ensures.value) in
+        let lr : Learns known.args.types.old known.args.types.old (Q w.cons-in-ConstValue.result) =
+          learns_weaken (λ m hm _ table me fpv sa _ ag _ _ _.
             let gv = subst (λ r. Gives r (value_of m) (lookup me w.in-ConstValue.field-0))
               w.in-Ok-lookup.is (w.lookup-ch.ensures.agrees m me ag) in
             let vm : value_of m w.in-Ok-lookup.field-0 ≡ RattleLanguage.Types.a_const val =
               subst (IsViewOf m (value_of m w.in-Ok-lookup.field-0)) w.in-Const.is (w.view-val.ensures.value m hm) in
             let c_eq : bind (lookup me w.in-ConstValue.field-0) as_const ≡ some val =
               rw (gv, vm) refl in
-            subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+            subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
                 (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                sa known.args.dst (rvalue_of rv) (instrs_of (Rattle.wasm_binary.types.Instrs.Cons w.new-in-ConstValue.result w.new-in-ConstValue-2.result))) (sym w.in-ConstValue.is)
-              (subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+                sa known.args.dst (rvalue_of rv) (instrs_of w.cons-in-ConstValue.result)) (sym w.in-ConstValue.is)
+              (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                   (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                   sa known.args.dst (const_value w.in-ConstValue.field-0) ins) (sym ins_eq)
                 (lr_const_value w.in-ConstValue.field-0 val wloc home_eq c_eq w.if-val-ge4294967296.is)))
             (learns_refl {k = known.args.types.old}) in
-        subst Goal (sym w.value-is) (subst (λ k. Learns known.args.types.old k (Q (Rattle.wasm_binary.types.Instrs.Cons w.new-in-ConstValue.result w.new-in-ConstValue-2.result))) (sym w.end-types) lr)
+        subst Goal (sym w.value-is) (subst (λ k. Learns known.args.types.old k (Q w.cons-in-ConstValue.result)) (sym w.end-types) lr)
     | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))))))) ↦
         let wloc = w.in-Reg-dst_home-4.field-0 in
         let sid = w.in-StaticPointer.field-0 in
@@ -1527,41 +1532,113 @@ lower_rvalue-returns known =
           (home_at ∙ ap some w.in-Reg-dst_home-4.is) in
         let lk_hit : static_addr_lookup known.args.static_addrs.now sid ≡ RattleGenerated.Prelude.Some (pos, addr) =
           sym w.lookup_static_addr-addr.ensures.value ∙ w.in-Some-lookup_static_addr.is in
-        let lr : Learns known.args.types.old known.args.types.old (Q (Rattle.wasm_binary.types.Instrs.Cons w.new-in-StaticPointer.result w.new-in-StaticPointer-2.result)) =
-          learns_weaken (λ m _ _ me fpv sa _ _ sa_ok.
+        let lr : Learns known.args.types.old known.args.types.old (Q w.cons-in-StaticPointer.result) =
+          learns_weaken (λ m _ _ table me fpv sa _ _ sa_ok _ _.
             let (eq_sa, lt_sa) = sa_ok sid pos addr lk_hit in
-            let ins_eq : instrs_of (Rattle.wasm_binary.types.Instrs.Cons w.new-in-StaticPointer.result w.new-in-StaticPointer-2.result)
+            let ins_eq : instrs_of w.cons-in-StaticPointer.result
                 ≡ icons (w_i32_const (sa sid)) (icons (w_local_set wloc) inil) =
-              grind_qf only (w.new-in-StaticPointer.ensures.value, w.new-in-StaticPointer-2.ensures.value,
+              grind_qf only (w.cons-in-StaticPointer.ensures.value,
                              w.one_instr-in-StaticPointer.ensures.value, eq_sa) in
-            subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+            subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
                 (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-                sa known.args.dst (rvalue_of rv) (instrs_of (Rattle.wasm_binary.types.Instrs.Cons w.new-in-StaticPointer.result w.new-in-StaticPointer-2.result))) (sym w.in-StaticPointer.is)
-              (subst (λ ins. LowersRvalue (record { declarations = m.program; environment = me })
+                sa known.args.dst (rvalue_of rv) (instrs_of w.cons-in-StaticPointer.result)) (sym w.in-StaticPointer.is)
+              (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
                   (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                   sa known.args.dst (static_pointer sid) ins) (sym ins_eq)
                 (lr_static_ptr sid wloc home_eq (subst (λ a. a < W32) (sym eq_sa) lt_sa))))
             (learns_refl {k = known.args.types.old}) in
-        subst Goal (sym w.value-is) (subst (λ k. Learns known.args.types.old k (Q (Rattle.wasm_binary.types.Instrs.Cons w.new-in-StaticPointer.result w.new-in-StaticPointer-2.result))) (sym w.end-types) lr)
+        subst Goal (sym w.value-is) (subst (λ k. Learns known.args.types.old k (Q w.cons-in-StaticPointer.result)) (sym w.end-types) lr)
     | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))))))) ↦
+        let wloc = w.in-Reg-dst_home-5.field-0 in
+        let target = w.in-FunctionPointer.field-0 in
+        let fid = w.in_ok-fid.field-0.0 in
+        let gargs = w.in_ok-fid.field-0.1 in
+        let slot = w.in-Some-lookup_spec_key.field-0 in
+        let home_eq = get_or_of_get_elem? known.args.fp.now.homes known.args.dst (lh_reg wloc) lh_empty
+          (home_at ∙ ap some w.in-Reg-dst_home-5.is) in
+        let (_, lr_res) = subst (λ r. IfOk r λ p.
+            RattleUsable.Conditions.Each (Owns known.args.types.new) p.1
+            × Learns known.args.types.old known.args.types.new λ m.
+                (me : MirEnv) (dst0 : ℕ) (args0 : List RattleLanguage.Syntax.Operand)
+                → m.program.target ≡ wasm32
+                → Agrees m known.args.env.now me
+                → (RattleDenotation.Tables.late_method (RattleLanguage.Syntax.Statement.call dst0 (function_ref_of target) args0) ≡ none)
+                  × (RattleDenotation.Tables.if_late (function_ref_of target) ≡ none)
+                  × ((ml : RattleDenotation.Expressions.Locals) → RattleDenotation.Expressions.callee_too_deep (record { declarations = m.program; environment = me }) ml (function_ref_of target) ≡ false)
+                  × ((ml : RattleDenotation.Expressions.Locals) → RattleDenotation.Expressions.read_callee (record { declarations = m.program; environment = me }) ml (function_ref_of target)
+                      ≡ some (record { id = p.0; generic_args = map (value_of m) p.1 }))
+                  × ((ml : RattleDenotation.Expressions.Locals) → RattleDenotation.Expressions.read_pointee (record { declarations = m.program; environment = me }) ml (function_ref_of target)
+                      ≡ some (record { id = p.0; generic_args = map (value_of m) p.1 })))
+          w.in_ok-fid.is w.resolve_call_target-fid.ensures.value in
+        let lk_hit : spec_key_lookup known.args.spec_keys.now fid gargs ≡ RattleGenerated.Prelude.Some slot =
+          subst (λ gs. spec_key_lookup known.args.spec_keys.now fid gs ≡ RattleGenerated.Prelude.Some slot)
+            w.as_slice.ensures.value (sym w.lookup_spec_key-slot.ensures.value ∙ w.in-Some-lookup_spec_key.is) in
+        let slot_pos : 0 < slot = omega w.if-slot-eq0.is in
+        let slot_lt : slot + 1 < W32 = omega w.if-slot-ge4294967294.is in
+        let ins_eq : instrs_of w.cons-in-FunctionPointer.result
+            ≡ icons (w_i32_const slot) (icons (w_local_set wloc) inil) =
+          grind_qf only (w.cons-in-FunctionPointer.ensures.value,
+                         w.one_instr-in-FunctionPointer.ensures.value, w.if-slot-ge4294967294.is) in
+        let lr = learns_weaken (λ m _ f_res table me fpv sa tgt ag _ fn_ok _.
+          let (_, if_l, too_d, _, rd_p) = f_res me known.args.dst [] tgt ag in
+          let (_, tbl_lu, tbl_el) = fn_ok fid gargs slot lk_hit slot_pos in
+          subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
+              (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+              sa known.args.dst (rvalue_of rv) (instrs_of w.cons-in-FunctionPointer.result)) (sym w.in-FunctionPointer.is)
+            (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                sa known.args.dst (function_pointer (function_ref_of target)) ins) (sym ins_eq)
+              (lr_func_ptr (function_ref_of target)
+                (record { id = fid; generic_args = map (value_of m) gargs })
+                slot slot wloc home_eq if_l (λ ml. (too_d ml, rd_p ml))
+                slot_pos slot_lt slot_pos tbl_lu tbl_el))) lr_res in
+        subst Goal (sym w.value-is) lr
+    | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))))))))) ↦
+        let wloc = w.in-Reg-dst_home-6.field-0 in
+        let tidx = w.in-TablePointer.field-0 in
+        let wit = w.in-Ok-lookup-2.field-0 in
+        let base = w.in-Some-lookup_vtable.field-0 in
+        let home_eq = get_or_of_get_elem? known.args.fp.now.homes known.args.dst (lh_reg wloc) lh_empty
+          (home_at ∙ ap some w.in-Reg-dst_home-6.is) in
+        let vt_hit : vtable_lookup known.args.vtables.now wit ≡ RattleGenerated.Prelude.Some base =
+          sym w.lookup_vtable-base.ensures.value ∙ w.in-Some-lookup_vtable.is in
+        let ins_eq : instrs_of w.cons-in-TablePointer.result
+            ≡ icons (w_i32_const base) (icons (w_local_set wloc) inil) =
+          grind_qf only (w.cons-in-TablePointer.ensures.value,
+                         w.one_instr-in-TablePointer.ensures.value) in
+        let lr : Learns known.args.types.old known.args.types.old (Q w.cons-in-TablePointer.result) =
+          learns_weaken (λ m _ _ table me fpv sa _ ag _ _ vt_ok.
+            let gv = subst (λ r. Gives r (value_of m) (lookup me tidx))
+              w.in-Ok-lookup-2.is (w.lookup-wit.ensures.agrees m me ag) in
+            let (b_pos, b_lt, vt_lu) = vt_ok wit base vt_hit in
+            subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                sa known.args.dst (rvalue_of rv) (instrs_of w.cons-in-TablePointer.result)) (sym w.in-TablePointer.is)
+              (subst (λ ins. LowersRvalue table (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  sa known.args.dst (table_pointer tidx) ins) (sym ins_eq)
+                (lr_table_ptr tidx base wloc (value_of m wit) home_eq gv b_pos b_lt vt_lu)))
+            (learns_refl {k = known.args.types.old}) in
+        subst Goal (sym w.value-is) (subst (λ k. Learns known.args.types.old k (Q w.cons-in-TablePointer.result)) (sym w.end-types) lr)
+    | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))))))))) ↦
         subst Goal (sym w.value-is)
           (elim w.lower_rvalue_intrinsic.result
             as (λ r.
                 (IfOk r λ ins. Learns known.args.types.old known.args.types.new λ m.
-                  (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
+                  (table : LinearCalleeTable) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now) (sa : StaticId → ℕ)
                   → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
-                  → LowersRvalue (record { declarations = m.program; environment = me })
+                  → LowersRvalue table (record { declarations = m.program; environment = me })
                       (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                       sa known.args.dst (intrinsic (intrinsic_of w.in-Intrinsic.field-0) (map operand_of w.in-Intrinsic.field-1)) (instrs_of ins))
                 → Goal r) [
             RattleGenerated.Prelude.Err _ ↦ λ _. tt
           | RattleGenerated.Prelude.Ok ins ↦ λ lr.
-              learns_weaken (λ m _ f me fpv sa tgt ag _.
-                subst (λ rv. LowersRvalue (record { declarations = m.program; environment = me })
+              learns_weaken (λ m _ f table me fpv sa tgt ag _ _ _.
+                subst (λ rv. LowersRvalue table (record { declarations = m.program; environment = me })
                     (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
                     sa known.args.dst (rvalue_of rv) (instrs_of ins)) (sym w.in-Intrinsic.is)
-                  (f me fpv sa tgt ag)) lr
+                  (f table me fpv sa tgt ag)) lr
           ] w.lower_rvalue_intrinsic.ensures.value)
-    | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr w))))))))))))))) ↦
+    | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr w))))))))))))))))) ↦
         subst Goal (sym w.value-is) tt
     ]

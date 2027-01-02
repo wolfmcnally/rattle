@@ -11,24 +11,26 @@ from RattleFunction.Simulation use
 from RattleLanguage.Bytes use Bytes, Range, end_of, from_offset, in_range, overwrite, range, read_number
 from RattleLanguage.Layout.Shapes use Shape, read_variant, tag_of_variant, with_tag
 from RattleLanguage.Target use Target, little_endian
-from RattleLanguage.Value use Byte, Pointer, byte, uninit
+from RattleLanguage.Value use Byte, Pointer, Provenance, byte, uninit
 from RattleLanguage.Wasm32 use wasm32
 from RattleMemory.Memory use Block, Memory, load_bytes, store_bytes
 from RattleMemory.Result use done
 from RattleWasmModel.Semantics use
-    W32, WFrame, WMem, WState, WStep, WVal, closed_host, mem_size, read_le, replace_frame,
-    step_load8_u, step_load_i32, step_store8, step_store_i32, vi32, w_running, write_byte, write_le
+    W32, WFrame, WMem, WState, WStep, WVal, closed_host, mem_size, read_bytes as wm_read_bytes,
+    read_le, replace_frame, step_load8_u, step_load_i32, step_memory_copy, step_memory_copy_trap,
+    step_memory_fill, step_memory_fill_trap, step_store8, step_store_i32, vi32, w_running,
+    write_byte, write_bytes, write_le
 from RattleWasmModel.Syntax use
-    Instr, Instrs, WasmModule, icons, inil, w_i32_load, w_i32_load8_u, w_i32_store, w_i32_store8,
-    w_local_get
+    Instr, Instrs, WasmModule, icons, inil, w_i32_const, w_i32_load, w_i32_load8_u, w_i32_store,
+    w_i32_store8, w_local_get, w_memory_copy, w_memory_fill
 from RattleWasmRefinement.Lower.Types use iappend
 from RattleWasmRefinement.Memory use Image as MemImage, Placed, Slice, empty_access, number_read
 from RattleWasmRefinement.Processor use
     StepRespectsRights, WasmAbi, WasmMayRun, WasmRegisters, cpu_of_wstate, instr_load_footprint,
     instr_store_footprint, state_load_footprint, state_store_footprint, to_wstate, wasm_processor
-from RattleWasmRefinement.Storage use read_bytes
+from RattleWasmRefinement.Storage use away, limits, read_bytes
 from native.Bool use eqb
-from native.List use get_elem?, get_or, length
+from native.List use get_elem?, get_or, length, length-replicate, replicate
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
@@ -85,6 +87,88 @@ write_le_4_bytes m a v =
     (b0, b1, b2, b3)
 
 -- =============================================================================
+-- 1b. Bulk-memory byte lemmas (`wm_read_bytes`, `write_bytes`, `Storage.away`/`limits`)
+-- =============================================================================
+
+pub wm_read_bytes_length : (m : WMem) (a n : ℕ) → length (wm_read_bytes m a n) ≡ n
+wm_read_bytes_length _ _ zero = refl
+wm_read_bytes_length m a (suc n) = ap suc (wm_read_bytes_length m (a + 1) n)
+
+pub wm_read_bytes_at : (m : WMem) (a n i : ℕ)
+    → i < n → get_elem? (wm_read_bytes m a n) i ≡ some (m.bytes (a + i) % 256)
+wm_read_bytes_at _ _ zero _ bad = absurd omega
+wm_read_bytes_at m a (suc n) zero _ = ap (λ x. some (m.bytes x % 256)) omega
+wm_read_bytes_at m a (suc n) (suc i) lt =
+    wm_read_bytes_at m (a + 1) n i (omega lt) ∙ ap (λ x. some (m.bytes x % 256)) omega
+
+pub replicate_at : {A : Type 0} (n : ℕ) (x : A) (i : ℕ) → i < n → get_elem? (replicate n x) i ≡ some x
+unfolding replicate
+replicate_at zero _ _ bad = absurd omega
+replicate_at (suc _) _ zero _ = refl
+replicate_at (suc n) x (suc i) lt = replicate_at n x i (omega lt)
+
+pub write_bytes_limits : (m : WMem) (a : ℕ) (bs : List ℕ)
+    → ((write_bytes m a bs).pages ≡ m.pages) × ((write_bytes m a bs).max_pages ≡ m.max_pages)
+write_bytes_limits = limits
+
+pub write_bytes_outside : (m : WMem) (a : ℕ) (bs : List ℕ) (x : ℕ)
+    → (x < a) ⊎ (a + length bs ≤ x)
+    → (write_bytes m a bs).bytes x ≡ m.bytes x
+write_bytes_outside m a bs x sep = away m a x bs sep
+
+pub write_bytes_at : (m : WMem) (a : ℕ) (bs : List ℕ) (i b : ℕ)
+    → get_elem? bs i ≡ some b
+    → (write_bytes m a bs).bytes (a + i) ≡ b % 256
+write_bytes_at _ _ [] _ _ bad = absurd (cc only bad)
+write_bytes_at m a (x ∷ xs) zero b hit =
+    let eq_xb : x ≡ b = cc only hit in
+    ap (write_bytes (write_byte m a x) (a + 1) xs).bytes omega
+    ∙ away (write_byte m a x) (a + 1) a xs (inl omega)
+    ∙ write_byte_at m a x
+    ∙ ap (λ y. y % 256) eq_xb
+write_bytes_at m a (x ∷ xs) (suc i) b hit =
+    ap (write_bytes (write_byte m a x) (a + 1) xs).bytes omega
+    ∙ write_bytes_at (write_byte m a x) (a + 1) xs i b hit
+
+pub memory_copy_bytes_at : (m : WMem) (dst src n i : ℕ)
+    → i < n
+    → (write_bytes m dst (wm_read_bytes m src n)).bytes (dst + i) ≡ m.bytes (src + i) % 256
+memory_copy_bytes_at m dst src n i lt =
+    write_bytes_at m dst (wm_read_bytes m src n) i (m.bytes (src + i) % 256)
+      (wm_read_bytes_at m src n i lt)
+    ∙ omega
+
+pub memory_copy_bytes_outside : (m : WMem) (dst src n x : ℕ)
+    → (x < dst) ⊎ (dst + n ≤ x)
+    → (write_bytes m dst (wm_read_bytes m src n)).bytes x ≡ m.bytes x
+memory_copy_bytes_outside m dst src n x sep =
+    let sep' : (x < dst) ⊎ (dst + length (wm_read_bytes m src n) ≤ x) =
+      elim sep [
+        inl l ↦ inl l
+      | inr r ↦ inr (rw (wm_read_bytes_length m src n) r)
+      ] in
+    away m dst x (wm_read_bytes m src n) sep'
+
+pub memory_fill_bytes_at : (m : WMem) (dst val n i : ℕ)
+    → i < n
+    → (write_bytes m dst (replicate n (val % 256))).bytes (dst + i) ≡ val % 256
+memory_fill_bytes_at m dst val n i lt =
+    write_bytes_at m dst (replicate n (val % 256)) i (val % 256)
+      (replicate_at n (val % 256) i lt)
+    ∙ omega
+
+pub memory_fill_bytes_outside : (m : WMem) (dst val n x : ℕ)
+    → (x < dst) ⊎ (dst + n ≤ x)
+    → (write_bytes m dst (replicate n (val % 256))).bytes x ≡ m.bytes x
+memory_fill_bytes_outside m dst val n x sep =
+    let sep' : (x < dst) ⊎ (dst + length (replicate n (val % 256)) ≤ x) =
+      elim sep [
+        inl l ↦ inl l
+      | inr r ↦ inr (rw (length-replicate n (val % 256)) r)
+      ] in
+    away m dst x (replicate n (val % 256)) sep'
+
+-- =============================================================================
 -- 2. Determinism & `WasmMayRun` for `w_i32_load8_u`, `w_i32_load`,
 --    `w_i32_store8`, `w_i32_store` (zero `WStep` edits!)
 -- =============================================================================
@@ -135,6 +219,10 @@ load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_store_i64 _ f2 c2 _
 load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_memory_size _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
 load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_memory_grow_ok _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_memory_grow_fail _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_memory_copy _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_memory_copy_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_memory_fill _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_memory_fill_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_block _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
 load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_loop _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
 load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_if _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
@@ -146,6 +234,9 @@ load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_br_if_true_block _ 
 load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_br_if_true_loop _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_call_defined _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_stack_overflow _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_call_indirect_defined _ f2 c2 _ _ _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_call_indirect_overflow _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_call_indirect_trap _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_return_inner _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
 load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_return_main _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
 load8_u_step_det frs fcode _ (RattleWasmModel.Semantics.step_end_frame_inner _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
@@ -201,6 +292,10 @@ load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_store_i64 _ f2 c
 load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_size _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
 load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_grow_ok _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_grow_fail _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_copy _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_copy_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_fill _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_fill_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_block _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
 load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_loop _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
 load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_if _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
@@ -212,6 +307,9 @@ load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_br_if_true_block
 load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_br_if_true_loop _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_call_defined _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_stack_overflow _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_call_indirect_defined _ f2 c2 _ _ _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_call_indirect_overflow _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_call_indirect_trap _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_return_inner _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
 load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_return_main _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
 load_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_end_frame_inner _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
@@ -262,6 +360,10 @@ store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_store_i64 _ f2 c2 _ 
 store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_memory_size _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
 store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_memory_grow_ok _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_memory_grow_fail _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_memory_copy _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_memory_copy_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_memory_fill _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_memory_fill_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_block _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
 store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_loop _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
 store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_if _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
@@ -273,6 +375,9 @@ store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_br_if_true_block _ f
 store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_br_if_true_loop _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_call_defined _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_stack_overflow _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_call_indirect_defined _ f2 c2 _ _ _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_call_indirect_overflow _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_call_indirect_trap _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_return_inner _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
 store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_return_main _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
 store8_step_det frs fcode _ (RattleWasmModel.Semantics.step_end_frame_inner _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
@@ -330,6 +435,10 @@ store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_store_i64 _ f2 
 store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_size _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
 store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_grow_ok _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_grow_fail _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_copy _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_copy_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_fill _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_fill_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_block _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
 store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_loop _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
 store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_if _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
@@ -341,6 +450,9 @@ store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_br_if_true_bloc
 store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_br_if_true_loop _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_call_defined _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_stack_overflow _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_call_indirect_defined _ f2 c2 _ _ _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_call_indirect_overflow _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_call_indirect_trap _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
 store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_return_inner _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
 store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_return_main _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
 store_i32_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_end_frame_inner _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
@@ -464,19 +576,247 @@ store_i32_may_run {cpu} {fr} {rest} {al} {off} {base} {val} {stk} {code'} sr frs
            ])))
 
 -- =============================================================================
--- 3. Reusable aggregate byte-copy (`copy_bytes_at`)
+-- 2b. Determinism & `WasmMayRun` for `w_memory_copy` and `w_memory_fill`
 -- =============================================================================
 
--- Copies `n` bytes from `[src_reg + off, src_reg + off + n)` to `[dst_reg + off, dst_reg + off + n)`
--- using existing `w_i32_load8_u` / `w_i32_store8` (zero `WStep` additions, works for any alignment).
-abbrev pub copy_bytes_at : (off n src_reg dst_reg : ℕ) → Instrs
-copy_bytes_at _ zero _ _ = inil
-copy_bytes_at off (suc n) src_reg dst_reg =
+pub memory_copy_step_det : {m : WasmModule} {st st' : WState closed_host} {fr : WFrame}
+    {rest : List WFrame} {dst src len : ℕ} {stk : List WVal} {code' : Instrs}
+    → st.frames ≡ fr ∷ rest
+    → fr.code ≡ icons w_memory_copy code'
+    → fr.stack ≡ vi32 len ∷ vi32 src ∷ vi32 dst ∷ stk
+    → dst % W32 + len % W32 ≤ mem_size st.mem
+    → src % W32 + len % W32 ≤ mem_size st.mem
+    → WStep m closed_host st st'
+    → st' ≡ record st {
+        frames = record fr { stack = stk; code = code' } ∷ rest;
+        mem = write_bytes st.mem (dst % W32) (wm_read_bytes st.mem (src % W32) (len % W32));
+      }
+memory_copy_step_det {st} {fr} {rest} frs fcode fstk _ _ (step_memory_copy {fr = f0} {rest = r0} {dst = d0} {src = sr0} {len = l0} {stk = s0} {code' = c0} _ f2 c2 s2 _ _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : r0 ≡ rest = grind_qf only (frs, f2) in
+    let ce : fr.code ≡ icons w_memory_copy c0 = subst (λ x. x.code ≡ icons w_memory_copy c0) fe c2 in
+    let se : fr.stack ≡ vi32 l0 ∷ vi32 sr0 ∷ vi32 d0 ∷ s0 = subst (λ x. x.stack ≡ vi32 l0 ∷ vi32 sr0 ∷ vi32 d0 ∷ s0) fe s2 in
+    grind_qf only (fe, re, ce, se, fcode, fstk)
+memory_copy_step_det {fr} {dst} {src} {len} frs fcode fstk dst_inb src_inb
+    (step_memory_copy_trap {fr = f0} {dst = d0} {src = sr0} {len = l0} _ f2 c2 s2 oob) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let se : fr.stack ≡ vi32 l0 ∷ vi32 sr0 ∷ vi32 d0 ∷ _ = subst (λ x. x.stack ≡ vi32 l0 ∷ vi32 sr0 ∷ vi32 d0 ∷ _) fe s2 in
+    let eq_l : l0 ≡ len = grind_qf only (fstk, se) in
+    let eq_s : sr0 ≡ src = grind_qf only (fstk, se) in
+    let eq_d : d0 ≡ dst = grind_qf only (fstk, se) in
+    elim oob [
+      inl o1 ↦ absurd (omega (dst_inb, o1, eq_d, eq_l))
+    | inr o2 ↦ absurd (omega (src_inb, o2, eq_s, eq_l))
+    ]
+memory_copy_step_det _ _ _ _ _ (RattleWasmModel.Semantics.step_call_import _ _ _ _ _ _ h) = absurd h
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_i32_binop _ f2 c2 _ ev) = absurd (grind_qf only (frs, f2, fcode, c2, ev))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_i32_div_trap _ f2 c2 _ idv _) = absurd (grind_qf only (frs, f2, fcode, c2, idv))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_i64_binop _ f2 c2 _ ev) = absurd (grind_qf only (frs, f2, fcode, c2, ev))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_unreachable _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_nop _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_i32_const _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_i64_const _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_numeric _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_numeric_trap _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_drop _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_select _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_local_get _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_local_set _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_local_tee _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_i32_eqz _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_wrap _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_extend_u _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_extend_s _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_load_i32 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_load_i32_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_load8_u _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_load_i64 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_store_i32 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_store_i32_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_store8 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_store_i64 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_memory_size _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_memory_grow_ok _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_memory_grow_fail _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_memory_fill _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_memory_fill_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_block _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_loop _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_if _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_end_label _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_br_block _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_br_loop _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_br_if_false _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_br_if_true_block _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_br_if_true_loop _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_call_defined _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_stack_overflow _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_call_indirect_defined _ f2 c2 _ _ _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_call_indirect_overflow _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_call_indirect_trap _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_return_inner _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_return_main _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_end_frame_inner _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_copy_step_det frs fcode _ _ _ (RattleWasmModel.Semantics.step_end_frame_main _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+
+pub memory_fill_step_det : {m : WasmModule} {st st' : WState closed_host} {fr : WFrame}
+    {rest : List WFrame} {dst val len : ℕ} {stk : List WVal} {code' : Instrs}
+    → st.frames ≡ fr ∷ rest
+    → fr.code ≡ icons w_memory_fill code'
+    → fr.stack ≡ vi32 len ∷ vi32 val ∷ vi32 dst ∷ stk
+    → dst % W32 + len % W32 ≤ mem_size st.mem
+    → WStep m closed_host st st'
+    → st' ≡ record st {
+        frames = record fr { stack = stk; code = code' } ∷ rest;
+        mem = write_bytes st.mem (dst % W32) (replicate (len % W32) (val % 256));
+      }
+memory_fill_step_det {st} {fr} {rest} frs fcode fstk _ (step_memory_fill {fr = f0} {rest = r0} {dst = d0} {val = v0} {len = l0} {stk = s0} {code' = c0} _ f2 c2 s2 _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : r0 ≡ rest = grind_qf only (frs, f2) in
+    let ce : fr.code ≡ icons w_memory_fill c0 = subst (λ x. x.code ≡ icons w_memory_fill c0) fe c2 in
+    let se : fr.stack ≡ vi32 l0 ∷ vi32 v0 ∷ vi32 d0 ∷ s0 = subst (λ x. x.stack ≡ vi32 l0 ∷ vi32 v0 ∷ vi32 d0 ∷ s0) fe s2 in
+    grind_qf only (fe, re, ce, se, fcode, fstk)
+memory_fill_step_det {fr} {dst} {len} frs fcode fstk dst_inb
+    (step_memory_fill_trap {fr = f0} {dst = d0} {len = l0} _ f2 c2 s2 oob) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let se : fr.stack ≡ vi32 l0 ∷ _ ∷ vi32 d0 ∷ _ = subst (λ x. x.stack ≡ vi32 l0 ∷ _ ∷ vi32 d0 ∷ _) fe s2 in
+    let eq_l : l0 ≡ len = grind_qf only (fstk, se) in
+    let eq_d : d0 ≡ dst = grind_qf only (fstk, se) in
+    absurd (omega (dst_inb, oob, eq_d, eq_l))
+memory_fill_step_det _ _ _ _ (RattleWasmModel.Semantics.step_call_import _ _ _ _ _ _ h) = absurd h
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_i32_binop _ f2 c2 _ ev) = absurd (grind_qf only (frs, f2, fcode, c2, ev))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_i32_div_trap _ f2 c2 _ idv _) = absurd (grind_qf only (frs, f2, fcode, c2, idv))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_i64_binop _ f2 c2 _ ev) = absurd (grind_qf only (frs, f2, fcode, c2, ev))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_unreachable _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_nop _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_i32_const _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_i64_const _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_numeric _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_numeric_trap _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_drop _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_select _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_local_get _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_local_set _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_local_tee _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_i32_eqz _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_wrap _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_extend_u _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_extend_s _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_load_i32 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_load_i32_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_load8_u _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_load_i64 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_store_i32 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_store_i32_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_store8 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_store_i64 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_size _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_grow_ok _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_grow_fail _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_copy _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_memory_copy_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_block _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_loop _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_if _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_end_label _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_br_block _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_br_loop _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_br_if_false _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_br_if_true_block _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_br_if_true_loop _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_call_defined _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_stack_overflow _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_call_indirect_defined _ f2 c2 _ _ _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_call_indirect_overflow _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_call_indirect_trap _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_return_inner _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_return_main _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_end_frame_inner _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+memory_fill_step_det frs fcode _ _ (RattleWasmModel.Semantics.step_end_frame_main _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+
+pub memory_copy_may_run : {m : WasmModule} {img : Image} {rd wr : ℕ → Bool} {cpu : Cpu WasmRegisters}
+    {fr : WFrame} {rest : List WFrame} {dst src len : ℕ} {stk : List WVal} {code' : Instrs}
+    → cpu.registers.status ≡ w_running
+    → cpu.registers.frames ≡ fr ∷ rest
+    → fr.code ≡ icons w_memory_copy code'
+    → fr.stack ≡ vi32 len ∷ vi32 src ∷ vi32 dst ∷ stk
+    → dst % W32 + len % W32 ≤ mem_size (to_wstate cpu).mem
+    → src % W32 + len % W32 ≤ mem_size (to_wstate cpu).mem
+    → ((a : ℕ) → in_range (range (src % W32) (len % W32)) a ≡ true → rd a ≡ true)
+    → ((a : ℕ) → in_range (range (dst % W32) (len % W32)) a ≡ true → wr a ≡ true)
+    → WasmMayRun m img (plain rd wr) cpu
+memory_copy_may_run {cpu} {fr} {rest} {dst} {src} {len} {stk} {code'} sr frs fcode fstk dst_inb src_inb rd_ok wr_ok =
+    (sr,
+     (_, step_memory_copy sr frs fcode fstk dst_inb src_inb),
+     λ w' wstep.
+       let eq_w' = memory_copy_step_det frs fcode fstk dst_inb src_inb wstep in
+       (ap (λ s. s.trace) eq_w',
+        (λ r fp a in_r.
+           let fp0 : state_load_footprint (to_wstate cpu) ≡ some (range (src % W32) (len % W32)) =
+             rw (frs, fcode, fstk) refl in
+           let eq_r : r ≡ range (src % W32) (len % W32) = grind_qf only (fp, fp0) in
+           rd_ok a (subst (λ rg. in_range rg a ≡ true) eq_r in_r),
+         λ r fp a in_r.
+           let fp0 : state_store_footprint (to_wstate cpu) ≡ some (range (dst % W32) (len % W32)) =
+             rw (frs, fcode, fstk) refl in
+           let eq_r : r ≡ range (dst % W32) (len % W32) = grind_qf only (fp, fp0) in
+           wr_ok a (subst (λ rg. in_range rg a ≡ true) eq_r in_r),
+         λ a neq.
+           let cs : ((a < dst % W32) ⊎ (dst % W32 + len % W32 ≤ a))
+                  ⊎ ((dst % W32 ≤ a) × (a < dst % W32 + len % W32)) = omega in
+           elim cs [
+             inl sep ↦
+               absurd (neq (ap (λ s. s.mem.bytes a) eq_w'
+                 ∙ memory_copy_bytes_outside (to_wstate cpu).mem (dst % W32) (src % W32) (len % W32) a sep))
+           | inr inside ↦ wr_ok a (grind_qf only inside)
+           ])))
+
+pub memory_fill_may_run : {m : WasmModule} {img : Image} {rd wr : ℕ → Bool} {cpu : Cpu WasmRegisters}
+    {fr : WFrame} {rest : List WFrame} {dst val len : ℕ} {stk : List WVal} {code' : Instrs}
+    → cpu.registers.status ≡ w_running
+    → cpu.registers.frames ≡ fr ∷ rest
+    → fr.code ≡ icons w_memory_fill code'
+    → fr.stack ≡ vi32 len ∷ vi32 val ∷ vi32 dst ∷ stk
+    → dst % W32 + len % W32 ≤ mem_size (to_wstate cpu).mem
+    → ((a : ℕ) → in_range (range (dst % W32) (len % W32)) a ≡ true → wr a ≡ true)
+    → WasmMayRun m img (plain rd wr) cpu
+memory_fill_may_run {cpu} {fr} {rest} {dst} {val} {len} {stk} {code'} sr frs fcode fstk dst_inb wr_ok =
+    (sr,
+     (_, step_memory_fill sr frs fcode fstk dst_inb),
+     λ w' wstep.
+       let eq_w' = memory_fill_step_det frs fcode fstk dst_inb wstep in
+       (ap (λ s. s.trace) eq_w',
+        (λ _ fp _ _.
+           let fp0 : state_load_footprint (to_wstate cpu) ≡ none = rw (frs, fcode) refl in
+           absurd (cc only (fp, fp0)),
+         λ r fp a in_r.
+           let fp0 : state_store_footprint (to_wstate cpu) ≡ some (range (dst % W32) (len % W32)) =
+             rw (frs, fcode, fstk) refl in
+           let eq_r : r ≡ range (dst % W32) (len % W32) = grind_qf only (fp, fp0) in
+           wr_ok a (subst (λ rg. in_range rg a ≡ true) eq_r in_r),
+         λ a neq.
+           let cs : ((a < dst % W32) ⊎ (dst % W32 + len % W32 ≤ a))
+                  ⊎ ((dst % W32 ≤ a) × (a < dst % W32 + len % W32)) = omega in
+           elim cs [
+             inl sep ↦
+               absurd (neq (ap (λ s. s.mem.bytes a) eq_w'
+                 ∙ memory_fill_bytes_outside (to_wstate cpu).mem (dst % W32) val (len % W32) a sep))
+           | inr inside ↦ wr_ok a (grind_qf only inside)
+           ])))
+
+-- =============================================================================
+-- 3. Reusable aggregate byte-copy (`copy_bytes_at`) via constant-size `memory.copy`
+-- =============================================================================
+
+-- Copies `n` bytes from `[src_reg, src_reg + n)` to `[dst_reg, dst_reg + n)`
+-- in 4 instructions using proved bulk `w_memory_copy` (constant code size in `n`).
+abbrev pub copy_bytes_at : (n src_reg dst_reg : ℕ) → Instrs
+copy_bytes_at zero _ _ = inil
+copy_bytes_at (suc n) src_reg dst_reg =
     icons (w_local_get dst_reg)
       (icons (w_local_get src_reg)
-        (icons (w_i32_load8_u 0 off)
-          (icons (w_i32_store8 0 off)
-            (copy_bytes_at (suc off) n src_reg dst_reg))))
+        (icons (w_i32_const (suc n))
+          (icons w_memory_copy inil)))
 
 -- =============================================================================
 -- 4. Tag, niche, padding, and empty-slice lemmas
@@ -529,17 +869,17 @@ read_bytes_at m a (suc n) (suc i) lt = read_bytes_at m (a + 1) n i (omega lt) �
 -- Connecting `Storage.read_bytes` and `Memory.number_read` to per-function `Encodes`
 -- hypotheses: when loaded bytes at `[a, a + n)` satisfy `Encodes` for `bs`, `read_le m a n`
 -- equals the exact integer decoded by `read_number little_endian n bs`.
-pub read_le_of_encodes : {mem : Memory} (m : WMem) (a n : ℕ) (bs : Bytes) (v : ℕ)
+pub read_le_of_encodes : {D : Provenance → Type 0} {mem : Memory} (m : WMem) (a n : ℕ) (bs : Bytes) (v : ℕ)
     → ((x : ℕ) → m.bytes x < 256)
-    → ((i : ℕ) → i < n → Encodes (λ _. Unit {0}) mem (bs i) (m.bytes (a + i)))
+    → ((i : ℕ) → i < n → Encodes D mem (bs i) (m.bytes (a + i)))
     → read_number little_endian n bs ≡ some v
     → read_le m a n ≡ v
-read_le_of_encodes {mem} m a n bs v hb fits_b rn =
+read_le_of_encodes {D} {mem} m a n bs v hb fits_b rn =
     let img : MemImage bs (read_bytes m a n) =
       λ i lt.
         let i_lt : i < n = omega (lt, read_bytes_length m a n) in
         let eq_g : get_or (read_bytes m a n) i 0 ≡ m.bytes (a + i) = read_bytes_at m a n i i_lt in
-        elim (bs i) as (λ b. Encodes (λ _. Unit {0}) mem b (m.bytes (a + i))
+        elim (bs i) as (λ b. Encodes D mem b (m.bytes (a + i))
             → RattleWasmRefinement.Memory.Encodes b (get_or (read_bytes m a n) i 0)) [
           uninit ↦ λ _. tt
         | byte bv _ ↦ λ enc. (omega (hb (a + i), enc.0), eq_g ∙ enc.0)

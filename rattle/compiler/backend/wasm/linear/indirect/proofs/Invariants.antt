@@ -1,0 +1,67 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.layout.specs.Handles use value_of
+from Rattle.layout.specs.Interpreting use Learns, Owns
+from Rattle.layout.specs.Shape use as_extent
+from Rattle.layout.types use concrete-Concrete as LayoutConcrete, layout-Layout as OwnLayout
+from Rattle.wasm_binary.specs use valtype_of
+use Rattle.wasm_linear_indirect.crate.given {𝓁} as goal
+from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of
+from RattleLanguage.Wasm32 use wasm32
+from RattleUsable.Conditions use Each
+from RattleWasmModel.Validate use AllValTypesI32
+from RattleWasmRefinement.Abi use WasmPassKind, wasm_passing_of_linear
+from RattleWasmRefinement.Lower.LinearBody use count_wparams
+from native.List use get_elem?, length, take
+from std.List use map
+from std.Option use some
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub all_i32_slice : goal.all_i32_slice-given
+all_i32_slice = record {
+  loop-i = λ now.
+      (now.i ≤ length now.args.xs.now)
+      × AllValTypesI32 (map valtype_of (take now.i now.args.xs.now));
+}
+
+abbrev pub make_i32_vec : goal.make_i32_vec-given
+make_i32_vec = record {
+  loop-i = λ now.
+      (now.i ≤ now.args.n)
+      × (length now.out ≡ now.i)
+      × AllValTypesI32 (map valtype_of now.out);
+}
+
+abbrev pub intern_indirect_functype : goal.intern_indirect_functype-given
+intern_indirect_functype = record {
+  loop-i = λ now. now.i ≤ length now.args.mod_types.old;
+}
+
+abbrev pub scan_indirect_call_scratch : goal.scan_indirect_call_scratch-given
+scan_indirect_call_scratch = record {
+  loop-args = λ now. Learns now.args.types.old now.types.old λ _. Unit {0};
+}
+
+abbrev pub collect_site_params : goal.collect_site_params-given
+collect_site_params = record {
+  loop-args = λ now.
+      Each (Owns now.types.old) now.tys
+      × (length now.passings ≡ length now.tys)
+      × (length now.layouts ≡ length now.tys)
+      × Learns now.args.types.old now.types.old λ m.
+          m.program.target ≡ wasm32
+          → (now.n_wparams ≡ count_wparams m.program (map (value_of m) now.tys))
+            × ((i : ℕ) (cty : LayoutConcrete) (pk : WasmPassKind) (lay : OwnLayout)
+                → get_elem? now.tys i ≡ some cty
+                → get_elem? now.passings i ≡ some pk
+                → get_elem? now.layouts i ≡ some lay
+                → (ml : MirLayout) × (layout_of m.program (value_of m cty) ≡ some ml)
+                  × (extent_of ml ≡ as_extent lay)
+                  × (wasm_passing_of_linear m.program (value_of m cty) ≡ some pk)
+                  × ((pk ≡ RattleWasmRefinement.Abi.wp_none) ⊎ (pk ≡ RattleWasmRefinement.Abi.wp_i32) ⊎ (pk ≡ RattleWasmRefinement.Abi.wp_by_address)));
+}

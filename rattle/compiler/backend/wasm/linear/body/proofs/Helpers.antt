@@ -10,7 +10,7 @@ from Rattle.layout.specs.Interpreting use Known, Learns, Owns
 from Rattle.layout.specs.Shape use as_extent
 from Rattle.layout.types use
     concrete-Concrete as LayoutConcrete, error-Error as LayoutError, layout-Layout as OwnLayout
-from Rattle.wasm_binary.specs use valtype_of
+from Rattle.wasm_binary.specs use iappend_s, valtype_of
 from Rattle.wasm_linear_body.specs use
     get_elem?_snoc_end, get_elem?_snoc_lt, sig_matches_weaken, sig_meta_weaken, sigs_meta_weaken
 from Rattle.wasm_linear_types.specs use
@@ -19,16 +19,16 @@ from Rattle.wasm_linear_types.specs use
 from RattleDenotation.Context use Context, concrete, type_layout
 from RattleGenerated.Prelude use Ok, Result
 from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of
-from RattleLanguage.Options use all, is_some
+from RattleLanguage.Options use all, bind, is_some
 from RattleLanguage.Syntax use Ty as MirTy
 from RattleLanguage.Types use Concrete as MirConcrete, Declarations, Environment as MirEnv
 from RattleLemmas.Results use is_ok
 from RattleUsable.Conditions use Each
-from RattleWasmModel.Syntax use ValType, vt_i32
+from RattleWasmModel.Syntax use Instrs, ValType, icons, inil, vt_i32
 from RattleWasmModel.Validate use AllValTypesI32
 from RattleWasmRefinement.Abi use WasmPassKind, wasm_passing_of_linear, wp_by_address, wp_i32, wp_none
 from RattleWasmRefinement.Lower.LinearBody use count_wparams
-from RattleWasmRefinement.Lower.Types use iappend_assoc, iappend_nil
+from RattleWasmRefinement.Lower.Types use iappend, iappend_assoc, iappend_nil
 from native.List use drop, get_elem?, get_or, length
 from native.Nat use div-add-mod, mul-add-mod_self_right
 from std.Bool use true
@@ -164,9 +164,30 @@ get_or_cases [] (suc _) _ _ h = inl (refl, h)
 get_or_cases (_ ∷ _) zero _ _ h = inr (ap some h)
 get_or_cases (_ ∷ xs) (suc i) d y h = get_or_cases xs i d y h
 
+pub iappend_s_eq : (a b : Instrs) → iappend_s a b ≡ iappend a b
+iappend_s_eq inil _ = refl
+iappend_s_eq (icons h t) b = λ i. icons h (iappend_s_eq t b i)
+
+pub get_elem?_map_eq : {A B : Type 0} (f : A → B) (xs : List A) (k : ℕ)
+    → get_elem? (map f xs) k ≡ bind (get_elem? xs k) (λ x. some (f x))
+get_elem?_map_eq _ [] zero = refl
+get_elem?_map_eq _ [] (suc _) = refl
+get_elem?_map_eq _ (_ ∷ _) zero = refl
+get_elem?_map_eq f (_ ∷ xs) (suc k) = get_elem?_map_eq f xs k
+
+pub get_elem?_map_pres : {A B : Type 0} (f : A → B) (xs ys : List A)
+    → ((k : ℕ) → k < length xs → get_elem? ys k ≡ get_elem? xs k)
+    → (k : ℕ) (v : B) → get_elem? (map f xs) k ≡ some v → get_elem? (map f ys) k ≡ some v
+get_elem?_map_pres f xs ys pres k v hit =
+    let lt : k < length xs = omega (get_elem?_lt (map f xs) k v hit, native.List.length-map xs f) in
+    get_elem?_map_eq f ys k
+    ∙ ap (λ o. bind o (λ x. some (f x))) (pres k lt)
+    ∙ sym (get_elem?_map_eq f xs k)
+    ∙ hit
+
 pub ruleset default_tactic =
     (auto, all_i32_snoc, map_snoc, snoc_append, learns_owns, sig_meta_weaken, sigs_meta_weaken,
      sig_matches_weaken, each_snoc, get_elem?_snoc_lt, get_elem?_snoc_end, get_or_some,
-     iappend_assoc, iappend_nil,
+     iappend_assoc, iappend_nil, iappend_s_eq,
      all_below_cons, all_below_disjoint, drop_all, drop_step, each_at, get_elem?_none,
      learns_owns_all, learns_refl, learns_trans, learns_weaken)

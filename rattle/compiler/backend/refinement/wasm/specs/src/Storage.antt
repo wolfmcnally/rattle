@@ -127,12 +127,12 @@ matches (slot _ n) (block bs) = (length bs ≡ n) × bounded bs
 matches _ _ = ⊥
 
 -- A write can change neither memory limits nor a byte outside its interval.
-limits : (m : WMem) (a : ℕ) (bs : Bytes)
+pub limits : (m : WMem) (a : ℕ) (bs : Bytes)
     → ((write_bytes m a bs).pages ≡ m.pages) × ((write_bytes m a bs).max_pages ≡ m.max_pages)
 limits _ _ [] = (refl, refl)
 limits m a (b ∷ bs) = limits (write_byte m a b) (a + 1) bs
 
-away : (m : WMem) (a i : ℕ) (bs : Bytes)
+pub away : (m : WMem) (a i : ℕ) (bs : Bytes)
     → (i < a) ⊎ (a + length bs ≤ i) → (write_bytes m a bs).bytes i ≡ m.bytes i
 away _ _ _ [] _ = refl
 away m a i (b ∷ bs) outside =

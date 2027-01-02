@@ -3,8 +3,9 @@
 //! Whole-program build entry point for the proved freestanding Wasm32 compiler backend.
 //!
 //! Mirrors `compiler/backend/build`: builds the `layout::ItemMap` and `StaticEntry` table
-//! from verdict crates, collects reachable linear-memory specializations starting from `main`
-//! across all verdict crates, lowers and validates the resulting multi-function module via
+//! from verdict crates, collects reachable linear-memory specializations, function-pointer
+//! targets, and `&dyn Trait` vtables starting from `main` and all statics across verdict
+//! crates, lowers and validates the resulting multi-function module via
 //! `wasm_linear_body::compile_linear_program`, and returns bytes guaranteed to satisfy
 //! `WasmIsBuiltFrom` — which transfers every `IsVerified` MIR claim to `WasmMeetsClaim`.
 
@@ -41,12 +42,30 @@ ghost { from std.Option use none, some };
 
 use base::ItemId;
 use codegen::{Named, Unit};
-use layout::{Concrete, Environment, ItemMap, Types};
+use layout::{Concrete, Environment, ItemMap, Types, View};
 use limits::CompilationConfig;
-use mir::{Body, Declaration, Entry, PackedDeclaration, PackedFunction, Statement};
+use mir::{
+    Body, Constant, Declaration, Entry, FunctionRef, GenericArg, Generics, PackedDeclaration,
+    PackedFunction, Rvalue, Statement,
+};
 pub use wasm_linear_body::{EncodeError, LowerError};
 use wasm_linear_body::{compile_linear_program, resolve_call_target};
-use wasm_linear_types::{LinearSpec, MAX_LINEAR_SPECS, StaticEntry, lookup_linear_spec_rt};
+use wasm_linear_types::{
+    LinearError, LinearSpec, MAX_LINEAR_SPECS, StaticEntry, lookup_linear_spec_rt,
+};
+
+const MAX_CONST_COLLECT_DEPTH: u32 = 64;
+
+fn map_linear_error(e: LinearError) -> LowerError {
+    match e {
+        LinearError::UnsupportedBody => LowerError::UnsupportedBody,
+        LinearError::UnsupportedCall => LowerError::UnsupportedCall,
+        LinearError::UnsupportedGenerics => LowerError::UnsupportedGenerics,
+        LinearError::UnsupportedStatic => LowerError::UnsupportedStatic,
+        LinearError::InvalidFramePlan => LowerError::InvalidFramePlan,
+        LinearError::NestingTooDeep => LowerError::NestingTooDeep,
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Program<'a> {
@@ -263,12 +282,185 @@ fn intern_spec<'a>(
     Ok(())
 }
 
+fn intern_vtable<'a, 'b>(
+    crates: &'a [Unit],
+    ty_table: &mut Types<'b>,
+    w: Concrete,
+    specs: &mut Vec<LinearSpec<'a>>,
+    vtables: &mut Vec<Concrete>,
+) -> Result<(), LowerError>
+    requires {
+        AllInCrates (map code_of crates.now) specs.old
+        × (0 < length specs.old)
+        × (length specs.old ≤ MAX_LINEAR_SPECS)
+    }
+    ensures {
+        IfOk result λ _.
+            AllInCrates (map code_of crates.now) specs.new
+            × (0 < length specs.new)
+            × (length specs.new ≤ MAX_LINEAR_SPECS)
+            × (get_elem? specs.new 0 ≡ get_elem? specs.old 0)
+            × Learns ty_table.old ty_table.new λ _. ⊤
+    }
+{
+    for &existing in vtables.as_slice() {
+        if existing == w {
+            return Ok(());
+        }
+    }
+    if !ty_table.owns(w) {
+        return Err(LowerError::UnsupportedCall);
+    }
+    let View::Witness(impl_id) = ty_table.view(w) else {
+        return Err(LowerError::UnsupportedCall);
+    };
+    let Some(Declaration::Impl(im)) = ty_table.declaration(impl_id) else {
+        return Err(LowerError::UnsupportedCall);
+    };
+    let m_count = im.methods.len();
+    if m_count > 0xffff_ffff {
+        return Err(LowerError::UnsupportedCall);
+    }
+    vtables.push(w);
+    let mut mi: usize = 0;
+    while mi < m_count {
+        let Ok((fid, gargs)) = ty_table.method(w, im.trait_id, mi as u32) else {
+            return Err(LowerError::UnsupportedCall);
+        };
+        intern_spec(crates, fid, gargs, specs)?;
+        mi += 1;
+    }
+    Ok(())
+}
+
+fn collect_constant<'a, 'b>(
+    crates: &'a [Unit],
+    ty_table: &mut Types<'b>,
+    env: &Environment,
+    c: Constant<'_>,
+    fuel: u32,
+    specs: &mut Vec<LinearSpec<'a>>,
+    vtables: &mut Vec<Concrete>,
+    has_table_use: &mut bool,
+) -> Result<(), LowerError>
+    requires {
+        AllInCrates (map code_of crates.now) specs.old
+        × (0 < length specs.old)
+        × (length specs.old ≤ MAX_LINEAR_SPECS)
+    }
+    ensures {
+        IfOk result λ _.
+            AllInCrates (map code_of crates.now) specs.new
+            × (0 < length specs.new)
+            × (length specs.new ≤ MAX_LINEAR_SPECS)
+            × (get_elem? specs.new 0 ≡ get_elem? specs.old 0)
+            × Learns ty_table.old ty_table.new λ _. ⊤
+    }
+{
+    if fuel == 0 {
+        return Err(LowerError::UnsupportedStatic);
+    }
+    match c {
+        Constant::Function(fid, term_args) => {
+            *has_table_use = true;
+            let mut gargs: Vec<Concrete> = Vec::new();
+            for tidx in term_args {
+                let Ok(ch) = env.lookup(tidx) else {
+                    return Err(LowerError::UnsupportedStatic);
+                };
+                gargs.push(ch);
+            }
+            intern_spec(crates, fid, gargs, specs)
+        }
+        Constant::Table(term_idx) => {
+            *has_table_use = true;
+            let Ok(w) = env.lookup(term_idx) else {
+                return Err(LowerError::UnsupportedStatic);
+            };
+            intern_vtable(crates, ty_table, w, specs, vtables)
+        }
+        Constant::Aggregate(_, _, mut fields) => {
+            while let Some(fc) = fields.next() {
+                collect_constant(
+                    crates,
+                    ty_table,
+                    env,
+                    fc,
+                    fuel - 1,
+                    specs,
+                    vtables,
+                    has_table_use,
+                )?;
+            }
+            Ok(())
+        }
+        Constant::Repeat(_, _, elem) => collect_constant(
+            crates,
+            ty_table,
+            env,
+            elem.get(),
+            fuel - 1,
+            specs,
+            vtables,
+            has_table_use,
+        ),
+        Constant::Scalar(_, _) | Constant::Static(_, _) => Ok(()),
+    }
+}
+
+fn collect_statics_refs<'a, 'b>(
+    crates: &'a [Unit],
+    ty_table: &mut Types<'b>,
+    statics: &[StaticEntry<'a>],
+    specs: &mut Vec<LinearSpec<'a>>,
+    vtables: &mut Vec<Concrete>,
+    has_table_use: &mut bool,
+) -> Result<(), LowerError>
+    requires {
+        AllInCrates (map code_of crates.now) specs.old
+        × (0 < length specs.old)
+        × (length specs.old ≤ MAX_LINEAR_SPECS)
+    }
+    ensures {
+        IfOk result λ _.
+            AllInCrates (map code_of crates.now) specs.new
+            × (0 < length specs.new)
+            × (length specs.new ≤ MAX_LINEAR_SPECS)
+            × (get_elem? specs.new 0 ≡ get_elem? specs.old 0)
+            × Learns ty_table.old ty_table.new λ _. ⊤
+    }
+{
+    for entry in statics {
+        let st = entry.get();
+        let g = Generics {
+            parameter_count: 0,
+            terms: st.terms,
+        };
+        let Ok(env) = ty_table.instantiate(&g, &[]) else {
+            return Err(LowerError::UnsupportedStatic);
+        };
+        collect_constant(
+            crates,
+            ty_table,
+            &env,
+            st.initial,
+            MAX_CONST_COLLECT_DEPTH,
+            specs,
+            vtables,
+            has_table_use,
+        )?;
+    }
+    Ok(())
+}
+
 fn collect_stmt<'a, 'b>(
     crates: &'a [Unit],
     ty_table: &mut Types<'b>,
     env: &Environment,
     s: Statement<'_>,
     specs: &mut Vec<LinearSpec<'a>>,
+    vtables: &mut Vec<Concrete>,
+    has_table_use: &mut bool,
 ) -> Result<(), LowerError>
     requires {
         OwnsAll ty_table.old env.now
@@ -286,23 +478,48 @@ fn collect_stmt<'a, 'b>(
     }
 {
     match s {
-        Statement::Call(_, callee, _) => {
-            let (callee_id, rgargs) = resolve_call_target(ty_table, env, callee)?;
-            intern_spec(crates, callee_id, rgargs, specs)
+        Statement::Assign(_, rv) => match rv {
+            Rvalue::FunctionPointer(target) => {
+                *has_table_use = true;
+                let (callee_id, rgargs) =
+                    resolve_call_target(ty_table, env, target).map_err(map_linear_error)?;
+                intern_spec(crates, callee_id, rgargs, specs)
+            }
+            Rvalue::TablePointer(term_idx) => {
+                *has_table_use = true;
+                let Ok(w) = env.lookup(term_idx) else {
+                    return Err(LowerError::UnsupportedCall);
+                };
+                intern_vtable(crates, ty_table, w, specs, vtables)
+            }
+            _ => Ok(()),
+        },
+        Statement::Call(_, callee, _) => match callee {
+            FunctionRef::Indirect(_) | FunctionRef::Method(GenericArg::FromTable(_), _, _, _) => {
+                *has_table_use = true;
+                Ok(())
+            }
+            _ => {
+                let (callee_id, rgargs) =
+                    resolve_call_target(ty_table, env, callee).map_err(map_linear_error)?;
+                intern_spec(crates, callee_id, rgargs, specs)
+            }
+        },
+        Statement::WithStorage(_, _, inner) => {
+            collect_body(crates, ty_table, env, inner, specs, vtables, has_table_use)
         }
-        Statement::WithStorage(_, _, inner) => collect_body(crates, ty_table, env, inner, specs),
         Statement::Cond(_, thn, els) => {
-            collect_body(crates, ty_table, env, thn, specs)?;
-            collect_body(crates, ty_table, env, els, specs)
+            collect_body(crates, ty_table, env, thn, specs, vtables, has_table_use)?;
+            collect_body(crates, ty_table, env, els, specs, vtables, has_table_use)
         }
         Statement::Switch(_, arms, otherwise) => {
             for arm in arms {
-                collect_body(crates, ty_table, env, arm.body, specs)?;
+                collect_body(crates, ty_table, env, arm.body, specs, vtables, has_table_use)?;
             }
-            collect_body(crates, ty_table, env, otherwise, specs)
+            collect_body(crates, ty_table, env, otherwise, specs, vtables, has_table_use)
         }
         Statement::Block(inner) | Statement::Loop(inner) => {
-            collect_body(crates, ty_table, env, inner, specs)
+            collect_body(crates, ty_table, env, inner, specs, vtables, has_table_use)
         }
         _ => Ok(()),
     }
@@ -314,6 +531,8 @@ fn collect_body<'a, 'b>(
     env: &Environment,
     mut body: Body<'_>,
     specs: &mut Vec<LinearSpec<'a>>,
+    vtables: &mut Vec<Concrete>,
+    has_table_use: &mut bool,
 ) -> Result<(), LowerError>
     requires {
         OwnsAll ty_table.old env.now
@@ -330,28 +549,27 @@ fn collect_body<'a, 'b>(
             × Learns ty_table.old ty_table.new λ _. ⊤
     }
 {
-    match body.next() {
-        None => Ok(()),
-        Some(first) => {
-            collect_stmt(crates, ty_table, env, first, specs)?;
-            collect_body(crates, ty_table, env, body, specs)
-        }
+    while let Some(first) = body.next() {
+        collect_stmt(crates, ty_table, env, first, specs, vtables, has_table_use)?;
     }
+    Ok(())
 }
 
-// Interns `(id, concrete_generic_args)` entries in BFS order starting from `(main, [])`,
-// recording each entry before inspecting its body so direct and mutual recursion terminate.
+// Interns `(id, concrete_generic_args)` entries and `&dyn Trait` vtables in BFS order
+// starting from `(main, [])` plus all static initializers, recording each entry before
+// inspecting its body so direct and mutual recursion terminate.
 fn collect_specs<'a, 'b>(
     crates: &'a [Unit],
     ty_table: &mut Types<'b>,
+    statics: &[StaticEntry<'a>],
     main: ItemId,
-) -> Result<Vec<LinearSpec<'a>>, LowerError>
+) -> Result<(Vec<LinearSpec<'a>>, Vec<Concrete>, bool), LowerError>
     ensures {
-        IfOk result λ specs.
-            (0 < length specs)
-            × ((e0 : LinearSpecModel) → get_elem? specs 0 ≡ some e0
+        IfOk result λ p.
+            (0 < length p.0)
+            × ((e0 : LinearSpecModel) → get_elem? p.0 0 ≡ some e0
                 → (e0.id ≡ main) × (e0.generic_args ≡ []))
-            × AllInCrates (map code_of crates.now) specs
+            × AllInCrates (map code_of crates.now) p.0
             × Learns ty_table.old ty_table.new λ _. ⊤
     }
 {
@@ -360,6 +578,16 @@ fn collect_specs<'a, 'b>(
     };
     let mut specs: Vec<LinearSpec<'a>> = Vec::new();
     specs.push(LinearSpec::new(main, Vec::new(), main_fn));
+    let mut vtables: Vec<Concrete> = Vec::new();
+    let mut has_table_use: bool = false;
+    collect_statics_refs(
+        crates,
+        ty_table,
+        statics,
+        &mut specs,
+        &mut vtables,
+        &mut has_table_use,
+    )?;
     let mut cursor: usize = 0;
     while cursor < specs.len() {
         let Some(entry) = specs.get(cursor) else {
@@ -377,10 +605,18 @@ fn collect_specs<'a, 'b>(
             return Err(LowerError::UnsupportedGenerics);
         };
         let body = f.body;
-        collect_body(crates, ty_table, &env, body, &mut specs)?;
+        collect_body(
+            crates,
+            ty_table,
+            &env,
+            body,
+            &mut specs,
+            &mut vtables,
+            &mut has_table_use,
+        )?;
         cursor += 1;
     }
-    Ok(specs)
+    Ok((specs, vtables, has_table_use))
 }
 
 /// Build only from the verdict's ordered units. The caller supplies no substitute body.
@@ -397,8 +633,15 @@ where
     let items = build_item_map(program.crates, program.limits);
     let statics = collect_statics(program.crates);
     let mut types = Types::new_wasm32(&items);
-    let specs = collect_specs(program.crates, &mut types, program.main)?;
-    let bytes = compile_linear_program(&mut types, statics.as_slice(), specs.as_slice())?;
+    let (specs, vtables, has_table_use) =
+        collect_specs(program.crates, &mut types, statics.as_slice(), program.main)?;
+    let bytes = compile_linear_program(
+        &mut types,
+        statics.as_slice(),
+        specs.as_slice(),
+        vtables.as_slice(),
+        has_table_use,
+    )?;
     Ok(WasmBuilt { bytes })
 }
 

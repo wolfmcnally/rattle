@@ -5,15 +5,20 @@ mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.layout.specs.Handles use value_of
+from Rattle.mir.specs.Meaning use generic_arg_of
 use Rattle.wasm_linear_types.crate.needs {𝓁} as goal
 from Rattle.wasm_linear_types.specs use
-    FramePlanValid, agg_layout_of_array, agg_layout_of_instance, drop_all, drop_step,
-    eqb_handles_diff_len, field_of_matches, get_elem?_map, get_elem?_none, good_shape_of_shape, no_nan_aggregate,
-    no_nan_scalar, tags_differ_of_shape, type_of_offset_hit
+    FramePlanValid, agg_layout_of_array, agg_layout_of_instance, drop_all, drop_step, each_snoc,
+    eqb_handles_diff_len, field_of_matches, get_elem?_map, get_elem?_none, good_shape_of_shape,
+    learns_refl, learns_weaken, map_snoc, method_of_append, no_nan_aggregate, no_nan_scalar,
+    tags_differ_of_shape, type_of_offset_hit
+from RattleDenotation.Expressions use read_known
+from RattleLanguage.Options use traverse
 from RattleWasmRefinement.Lower.LinearStep use LocalHome, lh_empty, lh_reg, lh_slot
 from native.List use drop, get_elem?, get_or, length, length-map
 from std.Bool use false, true
-from std.List use List, [], map, ◌∷◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -204,6 +209,8 @@ validate_frame_plan-loop-i-preserved known =
       grind_qf only known.fields_of-fp.is in
     let eq_t1 : known.fields_of-fp.tmp1 ≡ known.args.fp.now.tmp1 =
       grind_qf only known.fields_of-fp.is in
+    let eq_t2 : known.fields_of-fp.tmp2 ≡ known.args.fp.now.tmp2 =
+      grind_qf only known.fields_of-fp.is in
     let eq_nw : known.fields_of-fp.num_wlocals ≡ known.args.fp.now.num_wlocals =
       grind_qf only known.fields_of-fp.is in
     let le_i : known.i.result ≤ length known.args.fp.now.homes =
@@ -211,8 +218,8 @@ validate_frame_plan-loop-i-preserved known =
     let h_valid : (l : ℕ) → l < known.i.result
         → Rattle.wasm_linear_types.crate.invariants.HomeValidAt {𝓁}
             known.args.fp.now.scratch_size known.args.fp.now.locals_end
-            known.args.fp.now.tmp0 known.args.fp.now.tmp1 known.args.fp.now.num_wlocals
-            known.args.fp.now.homes l =
+            known.args.fp.now.tmp0 known.args.fp.now.tmp1 known.args.fp.now.tmp2
+            known.args.fp.now.num_wlocals known.args.fp.now.homes l =
       λ l l_lt.
         elim (ltb_cases l known.loop-i.i) [
           inl prev ↦ known.loop-i.invariant.1 l prev
@@ -228,6 +235,7 @@ validate_frame_plan-loop-i-preserved known =
               | lh_reg wloc ↦
                   (0 < wloc) × (wloc < known.args.fp.now.num_wlocals)
                   × (wloc ≢ known.args.fp.now.tmp0) × (wloc ≢ known.args.fp.now.tmp1)
+                  × (wloc ≢ known.args.fp.now.tmp2)
               | lh_slot off sz ↦
                   (known.args.fp.now.scratch_size ≤ off) × (off + sz ≤ known.args.fp.now.locals_end)
               ] in
@@ -239,7 +247,8 @@ validate_frame_plan-loop-i-preserved known =
                     (omega only way.if-wloc-eq0.is,
                      omega only (way.if-wloc-num_wlocals.is, eq_nw),
                      (λ e. way.if-wloc-tmp0.is (e ∙ sym eq_t0)),
-                     (λ e. way.if-wloc-tmp1.is (e ∙ sym eq_t1)))
+                     (λ e. way.if-wloc-tmp1.is (e ∙ sym eq_t1)),
+                     (λ e. way.if-wloc-tmp2.is (e ∙ sym eq_t2)))
               | inr (inr way) ↦
                   let eq_end : way.in-Some.field-0 ≡ way.in-Slot.field-0 + way.in-Slot.field-1 =
                     grind_qf only (way.checked_add-end.ensures.value, way.in-Some.is) in
@@ -324,8 +333,8 @@ validate_frame_plan-returns known =
       grind_qf only (known.len-n.ensures.value, known.fields_of-fp.is) in
     let hv : Rattle.wasm_linear_types.specs.HomesValid
         known.args.fp.now.scratch_size known.args.fp.now.locals_end
-        known.args.fp.now.tmp0 known.args.fp.now.tmp1 known.args.fp.now.num_wlocals
-        known.args.fp.now.homes =
+        known.args.fp.now.tmp0 known.args.fp.now.tmp1 known.args.fp.now.tmp2
+        known.args.fp.now.num_wlocals known.args.fp.now.homes =
       λ l.
         elim (ltb_cases l (length known.args.fp.now.homes)) [
           inl lt ↦ known.loop-i.invariant.1 l (omega only (lt, n_eq, known.loop-i-test.is))
@@ -337,6 +346,7 @@ validate_frame_plan-returns known =
             | lh_reg wloc ↦
                 (0 < wloc) × (wloc < known.args.fp.now.num_wlocals)
                 × (wloc ≢ known.args.fp.now.tmp0) × (wloc ≢ known.args.fp.now.tmp1)
+                × (wloc ≢ known.args.fp.now.tmp2)
             | lh_slot off sz ↦
                 (known.args.fp.now.scratch_size ≤ off) × (off + sz ≤ known.args.fp.now.locals_end)
             ]) (sym eq_oob) tt
@@ -382,6 +392,8 @@ validate_frame_plan-returns known =
       grind_qf only known.fields_of-fp.is in
     let eq_t1 : known.fields_of-fp.tmp1 ≡ known.args.fp.now.tmp1 =
       grind_qf only known.fields_of-fp.is in
+    let eq_t2 : known.fields_of-fp.tmp2 ≡ known.args.fp.now.tmp2 =
+      grind_qf only known.fields_of-fp.is in
     let eq_nw : known.fields_of-fp.num_wlocals ≡ known.args.fp.now.num_wlocals =
       grind_qf only known.fields_of-fp.is in
     record {
@@ -392,7 +404,110 @@ validate_frame_plan-returns known =
       tmps_ok =
         (omega only (known.if-tmp0-eq0.is, eq_t0),
          omega only (known.if-tmp0-tmp1.is, eq_t0, eq_t1),
-         omega only (known.if-tmp1-num_wlocals.is, eq_t1, eq_nw));
+         omega only (known.if-tmp1-tmp2.is, eq_t1, eq_t2),
+         omega only (known.if-tmp2-num_wlocals.is, eq_t2, eq_nw));
       homes_valid = hv;
       homes_apart = ha;
     }
+
+pub resolve_call_target-loop-ga-preserved : goal.resolve_call_target-loop-ga-preserved-goal
+resolve_call_target-loop-ga-preserved known =
+    let (own_out, tr_inv) = known.loop-ga.invariant in
+    let own_ch = known.owns.ensures.owned known.if-not-owns.is in
+    let it_step : known.loop-ga.ga-iterator ≡ known.in-Some.field-0 ∷ known.borrow-next.new = grind default_tactic in
+    (rw known.push.ensures.value (each_snoc known.loop-ga.out known.in-Ok.field-0 own_out own_ch),
+     λ m me ml ys hm ag tr_tail.
+       let lu_ch : RattleLanguage.Types.lookup me known.in-Known.field-0 ≡ some (value_of m known.in-Ok.field-0) =
+         grind default_tactic in
+       let tr_it : traverse (read_known (record { declarations = m.program; environment = me }) ml)
+                     (map generic_arg_of known.loop-ga.ga-iterator) ≡ some (value_of m known.in-Ok.field-0 ∷ ys) =
+         rw (it_step, known.in-Known.is, lu_ch, tr_tail) refl in
+       let eq_m : map (value_of m) (known.loop-ga.out ++ [ known.in-Ok.field-0 ]) ++ ys
+                  ≡ map (value_of m) known.loop-ga.out ++ (value_of m known.in-Ok.field-0 ∷ ys) =
+         ap (λ xs. xs ++ ys) (map_snoc (value_of m) known.loop-ga.out known.in-Ok.field-0)
+         ∙ append_assoc (map (value_of m) known.loop-ga.out) [ value_of m known.in-Ok.field-0 ] ys in
+       rw known.push.ensures.value (tr_inv m me ml (value_of m known.in-Ok.field-0 ∷ ys) hm ag tr_it ∙ ap some (sym eq_m)))
+
+pub resolve_call_target-loop-ga-in-Method-init : goal.resolve_call_target-loop-ga-in-Method-init-goal
+resolve_call_target-loop-ga-in-Method-init known =
+    let own_out = rw known.in-Ok-method.is at known.method-fid.ensures.owned in
+    (own_out, λ _ _ _ ys _ _ tr_all. (ys, tr_all, refl))
+
+pub resolve_call_target-loop-ga-in-Method-preserved : goal.resolve_call_target-loop-ga-in-Method-preserved-goal
+resolve_call_target-loop-ga-in-Method-preserved known =
+    let (own_out, tr_inv) = known.loop-ga-in-Method.invariant in
+    let own_ch = known.owns-in-Method-2.ensures.owned known.if-not-owns-in-Method-2.is in
+    let it_step : known.loop-ga-in-Method.ga-iterator ≡ known.in-Some-next.field-0 ∷ known.borrow-next-in-Method.new = grind default_tactic in
+    (rw known.push-in-Method.ensures.value (each_snoc known.loop-ga-in-Method.out known.in-Ok-lookup-2.field-0 own_out own_ch),
+     λ m me ml ys hm ag tr_tail.
+       let lu_ch : RattleLanguage.Types.lookup me known.in-Known-ga.field-0 ≡ some (value_of m known.in-Ok-lookup-2.field-0) =
+         grind default_tactic in
+       let tr_it : traverse (read_known (record { declarations = m.program; environment = me }) ml)
+                     (map generic_arg_of known.loop-ga-in-Method.ga-iterator) ≡ some (value_of m known.in-Ok-lookup-2.field-0 ∷ ys) =
+         rw (it_step, known.in-Known-ga.is, lu_ch, tr_tail) refl in
+       let (more, tr_init, eq_app) = tr_inv m me ml (value_of m known.in-Ok-lookup-2.field-0 ∷ ys) hm ag tr_it in
+       let eq_m : map (value_of m) (known.loop-ga-in-Method.out ++ [ known.in-Ok-lookup-2.field-0 ]) ++ ys
+                  ≡ map (value_of m) known.loop-ga-in-Method.out ++ (value_of m known.in-Ok-lookup-2.field-0 ∷ ys) =
+         ap (λ xs. xs ++ ys) (map_snoc (value_of m) known.loop-ga-in-Method.out known.in-Ok-lookup-2.field-0)
+         ∙ append_assoc (map (value_of m) known.loop-ga-in-Method.out) [ value_of m known.in-Ok-lookup-2.field-0 ] ys in
+       (more, tr_init, rw known.push-in-Method.ensures.value (eq_m ∙ eq_app)))
+
+pub resolve_call_target-returns : goal.resolve_call_target-returns-goal
+resolve_call_target-returns known =
+    elim known.match-callee.branch [
+      inl w ↦
+        let (own_out, tr_inv) = w.loop-ga.invariant in
+        let it_nil : w.loop-ga.ga-iterator ≡ [] = grind default_tactic in
+        let eq_t : known.args.types.old ≡ known.args.types.new = grind default_tactic in
+        rw (w.value-is, sym eq_t)
+          (own_out,
+           learns_weaken (λ m hm _ me dst args _ ag.
+             let tr_all : (ml : RattleDenotation.Expressions.Locals)
+                 → traverse (read_known (record { declarations = m.program; environment = me }) ml)
+                     (map generic_arg_of w.in-Function.field-1) ≡ some (map (value_of m) w.loop-ga.out) =
+               λ ml. tr_inv m me ml [] hm ag (rw it_nil refl) ∙ ap some (append-nil (map (value_of m) w.loop-ga.out)) in
+             (rw w.in-Function.is refl,
+              rw w.in-Function.is refl,
+              λ _. rw w.in-Function.is refl,
+              λ ml. rw (w.in-Function.is, tr_all ml) refl,
+              λ ml. rw (w.in-Function.is, tr_all ml) refl))
+             learns_refl)
+    | inr (inl w) ↦
+        let (own_out, tr_inv) = w.loop-ga-in-Method.invariant in
+        let it_nil : w.loop-ga-in-Method.ga-iterator ≡ [] = grind default_tactic in
+        let l_m = w.method-fid.ensures.value in
+        let eq_tm : w.borrow-method.new ≡ known.args.types.new = grind default_tactic in
+        rw (w.value-is, sym eq_tm)
+          (own_out,
+           learns_weaken (λ m hm h_meth me dst args _ ag.
+             let lu_wit : RattleLanguage.Types.lookup me w.in-Known-wit_arg.field-0 ≡ some (value_of m w.in-Ok-lookup.field-0) =
+               grind default_tactic in
+             let m0 : RattleDenotation.Expressions.method_of m.program (value_of m w.in-Ok-lookup.field-0) w.in-Method.field-1 w.in-Method.field-2 []
+                      ≡ some (record { id = w.in-Ok-method.field-0.0; generic_args = map (value_of m) w.in-Ok-method.field-0.1 }) =
+               rw w.in-Ok-method.is at h_meth in
+             let rc_eq : (ml : RattleDenotation.Expressions.Locals)
+                 → RattleDenotation.Expressions.read_callee (record { declarations = m.program; environment = me }) ml (Rattle.mir.specs.Meaning.function_ref_of known.args.callee)
+                   ≡ some (record { id = w.in-Ok-method.field-0.0; generic_args = map (value_of m) w.loop-ga-in-Method.out }) =
+               λ ml.
+                 let (more, tr_more, eq_out) = tr_inv m me ml [] hm ag (rw it_nil refl) in
+                 let eq_ga : map (value_of m) w.loop-ga-in-Method.out ≡ map (value_of m) w.in-Ok-method.field-0.1 ++ more =
+                   sym (append-nil (map (value_of m) w.loop-ga-in-Method.out)) ∙ eq_out in
+                 let m_all = method_of_append m.program (value_of m w.in-Ok-lookup.field-0) w.in-Method.field-1 w.in-Method.field-2
+                   w.in-Ok-method.field-0.0 (map (value_of m) w.in-Ok-method.field-0.1) more m0 in
+                 rw (w.in-Method.is, w.in-Known-wit_arg.is, lu_wit, tr_more)
+                   (m_all ∙ ap (λ ga. some (record { id = w.in-Ok-method.field-0.0; generic_args = ga })) (sym eq_ga)) in
+             (rw (w.in-Method.is, w.in-Known-wit_arg.is) refl,
+              rw (w.in-Method.is, w.in-Known-wit_arg.is) refl,
+              λ _. rw (w.in-Method.is, w.in-Known-wit_arg.is, lu_wit, m0) refl,
+              rc_eq,
+              λ ml.
+                let (more, tr_more, eq_out) = tr_inv m me ml [] hm ag (rw it_nil refl) in
+                let eq_ga : map (value_of m) w.loop-ga-in-Method.out ≡ map (value_of m) w.in-Ok-method.field-0.1 ++ more =
+                  sym (append-nil (map (value_of m) w.loop-ga-in-Method.out)) ∙ eq_out in
+                let m_all = method_of_append m.program (value_of m w.in-Ok-lookup.field-0) w.in-Method.field-1 w.in-Method.field-2
+                  w.in-Ok-method.field-0.0 (map (value_of m) w.in-Ok-method.field-0.1) more m0 in
+                rw (w.in-Method.is, w.in-Known-wit_arg.is, lu_wit, tr_more)
+                  (m_all ∙ ap (λ ga. some (record { id = w.in-Ok-method.field-0.0; generic_args = ga })) (sym eq_ga))))
+             l_m)
+    | inr (inr w) ↦ rw w.value-is tt
+    ]

@@ -11,14 +11,15 @@ from RattleWasmModel.Syntax use Numeric, vt_f32, vt_f64, w_numeric
 from RattleWasmModel.Syntax use
     BlockType, DataSeg, ExportDesc, FuncBody, FuncType, Instr, Instrs, MemLimits, ValType,
     WasmModule, bt_empty, bt_val, exp_func, icons, imp_func, inil, vt_i32, vt_i64, w_block, w_br,
-    w_br_if, w_call, w_drop, w_i32_add, w_i32_and, w_i32_const, w_i32_div_s, w_i32_div_u, w_i32_eq,
+    w_br_if, w_call, w_call_indirect, w_drop, w_i32_add, w_i32_and, w_i32_const, w_i32_div_s, w_i32_div_u, w_i32_eq,
     w_i32_eqz, w_i32_ge_s, w_i32_ge_u, w_i32_gt_s, w_i32_gt_u, w_i32_le_s, w_i32_le_u, w_i32_load,
     w_i32_load8_u, w_i32_lt_s, w_i32_lt_u, w_i32_mul, w_i32_ne, w_i32_or, w_i32_rem_s, w_i32_rem_u,
     w_i32_shl, w_i32_rotl, w_i32_rotr, w_i32_shr_s, w_i32_shr_u, w_i32_store, w_i32_store8, w_i32_sub, w_i32_wrap_i64,
     w_i32_xor, w_i64_add, w_i64_eq, w_i64_ne, w_i64_lt_s, w_i64_lt_u, w_i64_gt_s,
     w_i64_gt_u, w_i64_le_s, w_i64_le_u, w_i64_ge_s, w_i64_ge_u, w_i64_and, w_i64_const, w_i64_extend_i32_s, w_i64_extend_i32_u,
     w_i64_load, w_i64_mul, w_i64_or, w_i64_shl, w_i64_rotl, w_i64_rotr, w_i64_shr_s, w_i64_shr_u, w_i64_store, w_i64_sub,
-    w_i64_xor, w_if, w_local_get, w_local_set, w_local_tee, w_loop, w_memory_grow, w_memory_size,
+    w_i64_xor, w_if, w_local_get, w_local_set, w_local_tee, w_loop, w_memory_copy, w_memory_fill,
+    w_memory_grow, w_memory_size,
     w_nop, w_return, w_select, w_unreachable
 from RattleWasmModel.Validate use
     HasMainExport, MAX_WASM_PAGES, PAGE_SIZE, ValidModule, local_groups_count, name_main
@@ -26,7 +27,7 @@ from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, length-append, length-replicate, replicate, set, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], reverse, ◌++◌, ◌∷◌
-from std.Logic use ◌⊎◌
+from std.Logic use ◌≢◌, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
@@ -78,6 +79,25 @@ write_byte m addr val = record m {
 abbrev pub write_bytes : WMem → ℕ → Bytes → WMem
 write_bytes m _ [] = m
 write_bytes m addr (b ∷ rest) = write_bytes (write_byte m addr b) (addr + 1) rest
+
+abbrev pub read_bytes : WMem → ℕ → ℕ → Bytes
+read_bytes _ _ zero = []
+read_bytes m addr (suc k) = (m.bytes addr % 256) ∷ read_bytes m (addr + 1) k
+
+pub write_bytes_pages : (m : WMem) (addr : ℕ) (bs : Bytes)
+    → (write_bytes m addr bs).pages ≡ m.pages
+write_bytes_pages _ _ [] = std.Path.refl
+write_bytes_pages m addr (b ∷ rest) = write_bytes_pages (write_byte m addr b) (addr + 1) rest
+
+pub write_bytes_max_pages : (m : WMem) (addr : ℕ) (bs : Bytes)
+    → (write_bytes m addr bs).max_pages ≡ m.max_pages
+write_bytes_max_pages _ _ [] = std.Path.refl
+write_bytes_max_pages m addr (b ∷ rest) = write_bytes_max_pages (write_byte m addr b) (addr + 1) rest
+
+-- Slot 0 is reserved null (`encode_elements` starts at offset 1).
+abbrev pub table_lookup : WasmModule → ℕ → Option ℕ
+table_lookup _ zero = none
+table_lookup m (suc k) = get_elem? m.table k
 
 abbrev pub apply_data : WMem → List DataSeg → WMem
 apply_data m [] = m
@@ -593,6 +613,51 @@ pub data WStep (m : WasmModule) (host : WHost) : WState host → WState host →
       → WStep m host st
           (replace_frame st (record fr { stack = vi32 (W32 - 1) ∷ stk; code = code' }) rest)
 
+  step_memory_copy : {st : WState host} {fr : WFrame} {rest : List WFrame}
+      {dst src len : ℕ} {stk : List WVal} {code' : Instrs}
+      → st.status ≡ w_running
+      → st.frames ≡ fr ∷ rest
+      → fr.code ≡ icons w_memory_copy code'
+      → fr.stack ≡ vi32 len ∷ vi32 src ∷ vi32 dst ∷ stk
+      → dst % W32 + len % W32 ≤ mem_size st.mem
+      → src % W32 + len % W32 ≤ mem_size st.mem
+      → WStep m host st
+          (record st {
+            frames = record fr { stack = stk; code = code' } ∷ rest;
+            mem = write_bytes st.mem (dst % W32) (read_bytes st.mem (src % W32) (len % W32));
+          })
+
+  step_memory_copy_trap : {st : WState host} {fr : WFrame} {rest : List WFrame}
+      {dst src len : ℕ} {stk : List WVal} {code' : Instrs}
+      → st.status ≡ w_running
+      → st.frames ≡ fr ∷ rest
+      → fr.code ≡ icons w_memory_copy code'
+      → fr.stack ≡ vi32 len ∷ vi32 src ∷ vi32 dst ∷ stk
+      → (mem_size st.mem < dst % W32 + len % W32) ⊎ (mem_size st.mem < src % W32 + len % W32)
+      → WStep m host st (record st { status = w_trapped })
+
+  step_memory_fill : {st : WState host} {fr : WFrame} {rest : List WFrame}
+      {dst val len : ℕ} {stk : List WVal} {code' : Instrs}
+      → st.status ≡ w_running
+      → st.frames ≡ fr ∷ rest
+      → fr.code ≡ icons w_memory_fill code'
+      → fr.stack ≡ vi32 len ∷ vi32 val ∷ vi32 dst ∷ stk
+      → dst % W32 + len % W32 ≤ mem_size st.mem
+      → WStep m host st
+          (record st {
+            frames = record fr { stack = stk; code = code' } ∷ rest;
+            mem = write_bytes st.mem (dst % W32) (replicate (len % W32) (val % 256));
+          })
+
+  step_memory_fill_trap : {st : WState host} {fr : WFrame} {rest : List WFrame}
+      {dst val len : ℕ} {stk : List WVal} {code' : Instrs}
+      → st.status ≡ w_running
+      → st.frames ≡ fr ∷ rest
+      → fr.code ≡ icons w_memory_fill code'
+      → fr.stack ≡ vi32 len ∷ vi32 val ∷ vi32 dst ∷ stk
+      → mem_size st.mem < dst % W32 + len % W32
+      → WStep m host st (record st { status = w_trapped })
+
   step_block : {st : WState host} {fr : WFrame} {rest : List WFrame} {bt : BlockType} {body code' : Instrs}
       → st.status ≡ w_running
       → st.frames ≡ fr ∷ rest
@@ -756,6 +821,50 @@ pub data WStep (m : WasmModule) (host : WHost) : WState host → WState host →
       → fr.code ≡ icons (w_call callee) code'
       → WStep m host st (record st { status = w_overflowed })
 
+  step_call_indirect_defined : {st : WState host} {fr : WFrame} {rest : List WFrame}
+      {tidx elem_idx callee : ℕ} {ft : FuncType} {fb : FuncBody} {stk : List WVal} {code' : Instrs}
+      → st.status ≡ w_running
+      → st.frames ≡ fr ∷ rest
+      → fr.code ≡ icons (w_call_indirect tidx) code'
+      → fr.stack ≡ vi32 elem_idx ∷ stk
+      → get_elem? m.types tidx ≡ some ft
+      → table_lookup m (elem_idx % W32) ≡ some callee
+      → func_type_of m callee ≡ some ft
+      → func_body_of m callee ≡ some fb
+      → length ft.params ≤ length stk
+      → WStep m host st
+          (record st {
+            frames =
+              init_frame callee ft fb (reverse (take (length ft.params) stk))
+                ∷ record fr { stack = drop (length ft.params) stk; code = code' }
+                ∷ rest;
+          })
+
+  step_call_indirect_overflow : {st : WState host} {fr : WFrame} {rest : List WFrame}
+      {tidx elem_idx callee : ℕ} {ft : FuncType} {stk : List WVal} {code' : Instrs}
+      → st.status ≡ w_running
+      → st.frames ≡ fr ∷ rest
+      → fr.code ≡ icons (w_call_indirect tidx) code'
+      → fr.stack ≡ vi32 elem_idx ∷ stk
+      → get_elem? m.types tidx ≡ some ft
+      → table_lookup m (elem_idx % W32) ≡ some callee
+      → func_type_of m callee ≡ some ft
+      → WStep m host st (record st { status = w_overflowed })
+
+  step_call_indirect_trap : {st : WState host} {fr : WFrame} {rest : List WFrame}
+      {tidx elem_idx : ℕ} {ft : FuncType} {stk : List WVal} {code' : Instrs}
+      → st.status ≡ w_running
+      → st.frames ≡ fr ∷ rest
+      → fr.code ≡ icons (w_call_indirect tidx) code'
+      → fr.stack ≡ vi32 elem_idx ∷ stk
+      → get_elem? m.types tidx ≡ some ft
+      → (table_lookup m (elem_idx % W32) ≡ none)
+        ⊎ ((callee : ℕ) × (actual_ft : FuncType)
+            × (table_lookup m (elem_idx % W32) ≡ some callee)
+            × (func_type_of m callee ≡ some actual_ft)
+            × (actual_ft ≢ ft))
+      → WStep m host st (record st { status = w_trapped })
+
   step_return_inner : {st : WState host} {fr caller : WFrame} {rest : List WFrame} {code' : Instrs}
       → st.status ≡ w_running
       → st.frames ≡ fr ∷ caller ∷ rest
@@ -880,6 +989,16 @@ wstep_preserves_mem m _ s _ (p_le_m, m_le_max, min_ok) (step_memory_grow_ok {del
       | some lim ↦ λ le. omega le
       ] min_ok)
 wstep_preserves_mem _ _ _ _ mem_ok (step_memory_grow_fail _ _ _ _) = mem_ok
+wstep_preserves_mem _ _ s _ mem_ok (step_memory_copy {dst} {src} {len} _ _ _ _ _ _) =
+    rw (write_bytes_pages s.mem (dst % W32) (read_bytes s.mem (src % W32) (len % W32)),
+        write_bytes_max_pages s.mem (dst % W32) (read_bytes s.mem (src % W32) (len % W32)))
+      mem_ok
+wstep_preserves_mem _ _ _ _ mem_ok (step_memory_copy_trap _ _ _ _ _) = mem_ok
+wstep_preserves_mem _ _ s _ mem_ok (step_memory_fill {dst} {val} {len} _ _ _ _ _) =
+    rw (write_bytes_pages s.mem (dst % W32) (replicate (len % W32) (val % 256)),
+        write_bytes_max_pages s.mem (dst % W32) (replicate (len % W32) (val % 256)))
+      mem_ok
+wstep_preserves_mem _ _ _ _ mem_ok (step_memory_fill_trap _ _ _ _ _) = mem_ok
 wstep_preserves_mem _ _ _ _ mem_ok (step_block _ _ _) = mem_ok
 wstep_preserves_mem _ _ _ _ mem_ok (step_loop _ _ _) = mem_ok
 wstep_preserves_mem _ _ _ _ mem_ok (step_if _ _ _ _) = mem_ok
@@ -899,6 +1018,9 @@ wstep_preserves_mem m host s _ (p_le_m, m_le_max, min_ok) (step_call_import {mem
       | some lim ↦ λ le. omega (le, grows)
       ] min_ok)
 wstep_preserves_mem _ _ _ _ mem_ok (step_stack_overflow _ _ _) = mem_ok
+wstep_preserves_mem _ _ _ _ mem_ok (step_call_indirect_defined _ _ _ _ _ _ _ _ _) = mem_ok
+wstep_preserves_mem _ _ _ _ mem_ok (step_call_indirect_overflow _ _ _ _ _ _ _) = mem_ok
+wstep_preserves_mem _ _ _ _ mem_ok (step_call_indirect_trap _ _ _ _ _ _) = mem_ok
 wstep_preserves_mem _ _ _ _ mem_ok (step_return_inner _ _ _ _) = mem_ok
 wstep_preserves_mem _ _ _ _ mem_ok (step_return_main _ _ _ _) = mem_ok
 wstep_preserves_mem _ _ _ _ mem_ok (step_end_frame_inner _ _ _ _ _) = mem_ok

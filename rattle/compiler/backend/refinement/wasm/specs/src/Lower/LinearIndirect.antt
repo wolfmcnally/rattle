@@ -1,0 +1,736 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Linear-memory indirect (`FunctionRef::indirect`) and single-trait `&dyn Trait`
+-- (`FunctionRef::method (from_table ...)`) call lowering (`LowersIndirectCall`),
+-- module table invariant (`TableMatches`), dynamic-target type/ABI agreement lemmas
+-- (`arg_rel_transfer`, `func_type_agree`), and `w_call_indirect` stepping/classification
+-- (`call_indirect_step_classify`, `call_indirect_may_run`, `fault_ill_typed_call`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete, has_type, have_types
+from RattleDenotation.Denotation use
+    can_start, check_result, context_of, denotation, goes_on, or_fault, run_function
+from RattleDenotation.Expressions use
+    Locals, as_witness, callee_too_deep, declares_method, impl_of, method_of, read, read_callee
+from RattleDenotation.Intrinsics use as_callee
+from RattleDenotation.Operations use Call, call, for_frame, for_tables, reserve
+from RattleDenotation.Program use Program
+from RattleDenotation.Tables use builds_tables, late_method
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use Cpu, Encoding, Image, Setting, plain, program_in
+from RattleFunction.Simulation use Reaches, State, after_step, by_step, faults
+from RattleInstances.Program use enter, with_instances
+from RattleInstances.Thread use ThreadStep, reserves
+from RattleLanguage.Bytes use Range, end_of, range
+from RattleLanguage.Layout use Layout, composite_layout, if_small, layout_of, layout_within, shape_by
+from RattleLanguage.Layout.Scalars use
+    bool_layout, float_layout, int_layout, maybe_nan_layout, maybe_uninit_layout, no_niche,
+    pointer_layout, restricted, scalar_layout, unit_layout
+from RattleLanguage.Layout.Shapes use aggregate_layout
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    Function, FunctionRef, GenericArg, Impl, Local, Operand, Statement, TraitId, Ty, from_table,
+    i16, i32, i8, indirect, method, u16, u32, u8
+from RattleLanguage.Types use
+    Concrete, Declarations, array_of, instance_of, maybe_uninit_of, same_type, scalar, simd_of
+from RattleLanguage.Value use
+    Callee, Pointer, Value, aggregate, any_bytes, bool, byte, float, int, maybe_nan, ptr,
+    to_function, to_table, unit
+from RattleLanguage.Wasm32 use wasm32
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleTrees.Node use fault, op
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind, root-node
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from RattleWasmModel.Semantics use
+    W32, WFrame, WState, WStep, WVal, closed_host, func_body_of, func_type_of, init_frame,
+    step_call_indirect_defined, step_call_indirect_overflow, step_call_indirect_trap, table_lookup,
+    vi32, w_overflowed, w_running
+from RattleWasmModel.Syntax use
+    FuncBody, FuncType, Instrs, ValType, WasmModule, icons, inil, vt_i32, w_call_indirect,
+    w_local_get
+from RattleWasmModel.Validate use AllValTypesI32
+from RattleWasmRefinement.Abi use
+    ArgRel, Holds, LinearCalleeTable, LinearDescribes, LinearValRel, align_up, is_by_address_pass,
+    linear_abi, linear_arg_lent_end, linear_lent_range, value_concrete_type,
+    wasm_passing_of_linear, wasm_type_align, wasm_type_size, wp_by_address, wp_f32, wp_f64,
+    wp_i32, wp_i64, wp_none
+from RattleWasmRefinement.Lower.LinearCall use LowersCallArgs, LowersCallRet
+from RattleWasmRefinement.Lower.LinearPlace use LowersScalarOp, add_offset_instrs
+from RattleWasmRefinement.Lower.LinearStep use FramePlan
+from RattleWasmRefinement.Lower.Types use iappend
+from RattleWasmRefinement.Processor use
+    WasmMayRun, WasmRegisters, state_load_footprint, state_store_footprint, to_wstate,
+    wasm_processor
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], reverse, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- 1. Module table & vtable invariant (`TableMatches`)
+-- =============================================================================
+
+abbrev pub count_wparams_ind : Declarations → List Concrete → ℕ
+count_wparams_ind _ [] = 0
+count_wparams_ind decls (t ∷ ts) =
+    elim (wasm_passing_of_linear decls t) [
+      some wp_none ↦ count_wparams_ind decls ts
+    | some wp_i32 ↦ suc (count_wparams_ind decls ts)
+    | some wp_by_address ↦ suc (count_wparams_ind decls ts)
+    | _ ↦ 0
+    ]
+
+pub record TableMatches (m : WasmModule) (table : LinearCalleeTable) (program : Program) : Type 0 where
+  pub elem_eq : (slot : ℕ) → table_lookup m slot ≡ table.elem_slot slot
+  pub callee_info : (cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → 0 < cidx
+      → (ft : FuncType) × (fb : FuncBody) × (res_ty : Concrete)
+        × (table.func_type cidx ≡ some ft) × (func_type_of m cidx ≡ some ft)
+        × (table.func_body cidx ≡ some fb) × (func_body_of m cidx ≡ some fb)
+        × (table.result_type cidx ≡ some res_ty)
+        × (f : Function) × (program.functions cal.id ≡ some f)
+        × (ctx : Context) × (context_of program.declarations f cal.generic_args ≡ some ctx)
+        × (can_start ctx f ≡ true)
+        × (concrete ctx f.result ≡ some res_ty)
+        × (length (table.param_types cidx) ≡ length f.parameters)
+        × ((i : ℕ) (rty : Ty) (cty : Concrete)
+            → get_elem? f.parameters i ≡ some rty
+            → get_elem? (table.param_types cidx) i ≡ some cty
+            → concrete ctx rty ≡ some cty)
+        × AllValTypesI32 ft.params × AllValTypesI32 ft.results
+        × (length ft.params ≡
+            suc (cond (is_by_address_pass (wasm_passing_of_linear program.declarations res_ty)) 1 0
+                 + count_wparams_ind program.declarations (table.param_types cidx)))
+        × elim (wasm_passing_of_linear program.declarations res_ty) [
+            some wp_i32 ↦ length ft.results ≡ 1
+          | _ ↦ length ft.results ≡ 0
+          ]
+  pub vtable_method : (witness : Concrete) (base : ℕ) (trait_id method_idx : ℕ) (cal : Callee)
+      → table.vtable_base witness ≡ some base
+      → method_of program.declarations witness trait_id method_idx [] ≡ some cal
+      → (cidx : ℕ) × (0 < cidx) × (base + method_idx < W32)
+        × (table.lookup cal ≡ some cidx)
+        × (table.elem_slot (base + method_idx) ≡ some cidx)
+  pub vtable_not_too_deep : (witness : Concrete) (base : ℕ) (trait_id method_idx : ℕ) (im : Impl)
+      → table.vtable_base witness ≡ some base
+      → impl_of program.declarations witness ≡ some im
+      → declares_method witness trait_id method_idx im ≡ true
+      → is_some (method_of program.declarations witness trait_id method_idx []) ≡ true
+
+-- =============================================================================
+-- 2. Indirect / `&dyn Trait` call lowering certificate (`LowersIndirectCall`)
+-- =============================================================================
+
+pub data IndirectTarget (ctx : Context) (fp : FramePlan) (local_tys : List Concrete)
+    : FunctionRef → Instrs → Type 0 where
+  it_indirect : (fn_op : Operand) (fn_ty : Concrete) (ins_fn : Instrs)
+      → LowersScalarOp ctx fp local_tys fn_op fn_ty ins_fn
+      → IndirectTarget ctx fp local_tys (indirect fn_op) ins_fn
+  it_method : (tbl_op : Operand) (tbl_ty : Concrete) (trait_id method_idx : ℕ) (ins_tbl : Instrs)
+      → method_idx < W32
+      → LowersScalarOp ctx fp local_tys tbl_op tbl_ty ins_tbl
+      → IndirectTarget ctx fp local_tys
+          (method (from_table tbl_op) trait_id method_idx [])
+          (iappend ins_tbl (add_offset_instrs method_idx))
+
+pub record LowersIndirectCall (m : WasmModule) (table : LinearCalleeTable)
+    (ctx : Context) (fp : FramePlan) (local_tys : List Concrete)
+    (dst : Local) (name : FunctionRef) (args : List Operand) (ins : Instrs) : Type 0 where
+  pub type_idx : ℕ
+  pub site_ft : FuncType
+  pub site_param_tys : List Concrete
+  pub res_ty : Concrete
+  pub ret_off : ℕ
+  pub ret_end : ℕ
+  pub end_off : ℕ
+  pub n_ret_params : ℕ
+  pub n_arg_params : ℕ
+  pub ins_stage : Instrs
+  pub ins_push : Instrs
+  pub ins_slot : Instrs
+  pub ins_ret : Instrs
+  pub target_ok : IndirectTarget ctx fp local_tys name ins_slot
+  pub type_hit : get_elem? m.types type_idx ≡ some site_ft
+  pub table_nonempty : 0 < length m.table
+  pub site_params_i32 : AllValTypesI32 site_ft.params
+  pub site_results_i32 : AllValTypesI32 site_ft.results
+  pub site_params_len : length site_ft.params ≡ suc (n_ret_params + n_arg_params)
+  pub site_results_len : elim (wasm_passing_of_linear ctx.declarations res_ty) [
+      some wp_i32 ↦ length site_ft.results ≡ 1
+    | _ ↦ length site_ft.results ≡ 0
+    ]
+  pub dst_ty : get_elem? local_tys dst ≡ some res_ty
+  pub args_ok : LowersCallArgs ctx fp local_tys site_param_tys args ret_end end_off n_arg_params ins_stage ins_push
+  pub ret_ok : LowersCallRet ctx fp local_tys dst res_ty ret_off ret_end n_ret_params ins_ret
+  pub ins_eq : ins ≡
+      iappend ins_stage
+        (iappend
+          (iappend (icons (w_local_get 0) inil)
+            (iappend
+              (cond (is_by_address_pass (wasm_passing_of_linear ctx.declarations res_ty))
+                (icons (w_local_get 0) (add_offset_instrs ret_off))
+                inil)
+              (iappend ins_push ins_slot)))
+          (icons (w_call_indirect type_idx) ins_ret))
+
+-- =============================================================================
+-- 3. Dynamic-target type/ABI agreement lemmas (`has_type_concrete_agree`,
+--    `arg_rel_transfer`, `func_type_agree`)
+-- =============================================================================
+
+pub all_i32_eq : (xs ys : List ValType)
+    → AllValTypesI32 xs → AllValTypesI32 ys → length xs ≡ length ys → xs ≡ ys
+all_i32_eq [] [] _ _ _ = refl
+all_i32_eq [] (_ ∷ _) _ _ bad = absurd (omega bad)
+all_i32_eq (_ ∷ _) [] _ _ bad = absurd (omega bad)
+all_i32_eq (x ∷ xs) (y ∷ ys) (ex, ax) (ey, ay) len_eq =
+    let h_xy : x ≡ y = ex ∙ sym ey in
+    let h_tl : xs ≡ ys = all_i32_eq xs ys ax ay (omega len_eq) in
+    λ i. h_xy i ∷ h_tl i
+
+pub func_type_agree : (ft1 ft2 : FuncType)
+    → AllValTypesI32 ft1.params → AllValTypesI32 ft1.results
+    → AllValTypesI32 ft2.params → AllValTypesI32 ft2.results
+    → length ft1.params ≡ length ft2.params
+    → length ft1.results ≡ length ft2.results
+    → ft1 ≡ ft2
+func_type_agree ft1 ft2 p1 r1 p2 r2 lp lr =
+    let ep = all_i32_eq ft1.params ft2.params p1 p2 lp in
+    let er = all_i32_eq ft1.results ft2.results r1 r2 lr in
+    λ i. record { params = ep i; results = er i }
+
+abbrev ValueTyAgree : Value → Concrete → Type 0
+ValueTyAgree (ptr _) ty = (ty ≡ scalar Ty.raw_pointer) ⊎ (ty ≡ scalar Ty.non_null)
+ValueTyAgree v ty = ty ≡ value_concrete_type v
+
+encode_concrete_agree : (decls : Declarations)
+    → decls.target ≡ wasm32
+    → (ty : Concrete) (lay : Layout) (nans : ℕ) (v : Value) (bs : RattleLanguage.Bytes.Bytes)
+    → layout_of decls ty ≡ some lay
+    → lay.encode nans v ≡ some bs
+    → ValueTyAgree v ty
+encode_concrete_agree decls tgt ty lay nans v bs hl he =
+    go (suc decls.limits.max_type_depth) ty lay bs hl he
+  where
+    go : (d : ℕ) (cty : Concrete) (lay : Layout) (bs : RattleLanguage.Bytes.Bytes)
+        → layout_within decls d cty ≡ some lay
+        → lay.encode nans v ≡ some bs
+        → ValueTyAgree v cty
+    go zero _ _ _ bad _ = absurd (cc only bad)
+    go (suc _) (scalar st) lay bs lw enc =
+        let lw_w : scalar_layout wasm32 st ≡ some lay =
+          subst (λ t. scalar_layout t st ≡ some lay) tgt lw in
+        elim st as (λ s. scalar_layout wasm32 s ≡ some lay → ValueTyAgree v (scalar s)) [
+          Ty.unit ↦ λ l0.
+            let eq_l : unit_layout ≡ lay = grind_qf only l0 in
+            let e0 = subst (λ (l : Layout). l.encode nans v ≡ some bs) (sym eq_l) enc in
+            elim v as (λ x. unit_layout.encode nans x ≡ some bs → ValueTyAgree x (scalar Ty.unit)) [
+              unit ↦ λ _. refl | _ ↦ λ bad. absurd (cc only bad)
+            ] e0
+        | Ty.bool ↦ λ l0.
+            let eq_l : bool_layout wasm32 ≡ lay = grind_qf only l0 in
+            let e0 = subst (λ (l : Layout). l.encode nans v ≡ some bs) (sym eq_l) enc in
+            elim v as (λ x. (bool_layout wasm32).encode nans x ≡ some bs → ValueTyAgree x (scalar Ty.bool)) [
+              bool _ ↦ λ _. refl | _ ↦ λ bad. absurd (cc only bad)
+            ] e0
+        | Ty.int it ↦ λ l0.
+            let eq_l : int_layout wasm32 it ≡ lay = grind_qf only l0 in
+            let e0 = subst (λ (l : Layout). l.encode nans v ≡ some bs) (sym eq_l) enc in
+            elim v as (λ x. (int_layout wasm32 it).encode nans x ≡ some bs → ValueTyAgree x (scalar (Ty.int it))) [
+              int it2 z ↦ λ ei.
+                let eq_it : it ≡ it2 = sym (grind_qf only ei) in
+                elim it2 as (λ k. it ≡ k → ValueTyAgree (int k z) (scalar (Ty.int it))) [
+                  u32 ↦ λ e. ap (λ t. scalar (Ty.int t)) e
+                | i32 ↦ λ e. ap (λ t. scalar (Ty.int t)) e
+                | u8 ↦ λ e. ap (λ t. scalar (Ty.int t)) e
+                | i8 ↦ λ e. ap (λ t. scalar (Ty.int t)) e
+                | u16 ↦ λ e. ap (λ t. scalar (Ty.int t)) e
+                | i16 ↦ λ e. ap (λ t. scalar (Ty.int t)) e
+                | RattleLanguage.Syntax.u64 ↦ λ e. ap (λ t. scalar (Ty.int t)) e
+                | RattleLanguage.Syntax.i64 ↦ λ e. ap (λ t. scalar (Ty.int t)) e
+                | RattleLanguage.Syntax.u128 ↦ λ e. ap (λ t. scalar (Ty.int t)) e
+                | RattleLanguage.Syntax.i128 ↦ λ e. ap (λ t. scalar (Ty.int t)) e
+                ] eq_it
+            | _ ↦ λ bad. absurd (cc only bad)
+            ] e0
+        | Ty.float fmt ↦ λ l0.
+            let eq_l : float_layout wasm32 fmt ≡ lay = grind_qf only l0 in
+            let e0 = subst (λ (l : Layout). l.encode nans v ≡ some bs) (sym eq_l) enc in
+            elim v as (λ x. (float_layout wasm32 fmt).encode nans x ≡ some bs → ValueTyAgree x (scalar (Ty.float fmt))) [
+              float fmt2 _ ↦ λ ef. ap (λ f. scalar (Ty.float f)) (sym (grind_qf only ef))
+            | _ ↦ λ bad. absurd (cc only bad)
+            ] e0
+        | Ty.maybe_nan fmt ↦ λ l0.
+            let eq_l : maybe_nan_layout wasm32 fmt ≡ lay = grind_qf only l0 in
+            let e0 = subst (λ (l : Layout). l.encode nans v ≡ some bs) (sym eq_l) enc in
+            elim v as (λ x. (maybe_nan_layout wasm32 fmt).encode nans x ≡ some bs → ValueTyAgree x (scalar (Ty.maybe_nan fmt))) [
+              maybe_nan fmt2 _ ↦ λ em. ap (λ f. scalar (Ty.maybe_nan f)) (sym (grind_qf only em))
+            | _ ↦ λ bad. absurd (cc only bad)
+            ] e0
+        | Ty.raw_pointer ↦ λ l0.
+            let eq_l : pointer_layout wasm32 0 ≡ lay = grind_qf only l0 in
+            let e0 = subst (λ (l : Layout). l.encode nans v ≡ some bs) (sym eq_l) enc in
+            elim v as (λ x. (pointer_layout wasm32 0).encode nans x ≡ some bs → ValueTyAgree x (scalar Ty.raw_pointer)) [
+              ptr _ ↦ λ _. inl refl | _ ↦ λ bad. absurd (cc only bad)
+            ] e0
+        | Ty.non_null ↦ λ l0.
+            let eq_l : pointer_layout wasm32 1 ≡ lay = grind_qf only l0 in
+            let e0 = subst (λ (l : Layout). l.encode nans v ≡ some bs) (sym eq_l) enc in
+            elim v as (λ x. (pointer_layout wasm32 1).encode nans x ≡ some bs → ValueTyAgree x (scalar Ty.non_null)) [
+              ptr _ ↦ λ _. inr refl | _ ↦ λ bad. absurd (cc only bad)
+            ] e0
+        | Ty.usize ↦ λ bad. absurd (cc only bad)
+        | Ty.isize ↦ λ bad. absurd (cc only bad)
+        | Ty.array _ _ ↦ λ bad. absurd (cc only bad)
+        | Ty.simd _ _ ↦ λ bad. absurd (cc only bad)
+        | Ty.named _ ↦ λ bad. absurd (cc only bad)
+        | Ty.generic _ ↦ λ bad. absurd (cc only bad)
+        | Ty.maybe_uninit _ ↦ λ bad. absurd (cc only bad)
+        ] lw_w
+    go (suc d) (instance_of id args) lay bs lw enc =
+        let (defn, _, lw1) = bind_found (decls.types id) _ lw in
+        let (lay1, lw2, eq_l) = bind_found (bind (composite_layout decls (layout_within decls d) (instance_of id args)) (λ pl. some (restricted decls.target defn.repr.valid pl))) _ lw1 in
+        let (pl, pl_eq, eq_r) = bind_found (composite_layout decls (layout_within decls d) (instance_of id args)) _ lw2 in
+        let (sh, _, eq_p) = bind_found (bind (shape_by decls (layout_within decls d) (instance_of id args)) (if_small decls)) _ pl_eq in
+        let eq_plain : aggregate_layout decls.target (instance_of id args) sh ≡ pl = grind_qf only eq_p in
+        let eq_lay1 : restricted decls.target defn.repr.valid pl ≡ lay1 = grind_qf only eq_r in
+        let eq_lay0 : record lay1 { niche = cond defn.hides_niche no_niche lay1.niche } ≡ lay = grind_qf only eq_l in
+        let enc_r : (restricted decls.target defn.repr.valid pl).encode nans v ≡ some bs =
+          subst (λ (l : Layout). l.encode nans v ≡ some bs) (sym eq_lay1)
+            (subst (λ (l : Layout). l.encode nans v ≡ some bs) (sym eq_lay0) enc) in
+        let (bs_p, enc_p) : (bs0 : RattleLanguage.Bytes.Bytes) × (pl.encode nans v ≡ some bs0) =
+          elim defn.repr.valid as (λ mv. (restricted decls.target mv pl).encode nans v ≡ some bs → (bs0 : RattleLanguage.Bytes.Bytes) × (pl.encode nans v ≡ some bs0)) [
+            none ↦ λ e. (bs, e)
+          | some _ ↦ λ e. let (bs0, ep, _) = bind_found (pl.encode nans v) _ e in (bs0, ep)
+          ] enc_r in
+        let enc_a = subst (λ (l : Layout). l.encode nans v ≡ some bs_p) (sym eq_plain) enc_p in
+        elim v as (λ x. (aggregate_layout decls.target (instance_of id args) sh).encode nans x ≡ some bs_p → ValueTyAgree x (instance_of id args)) [
+          aggregate own _ _ ↦ λ ea. sym ((same_type_iff own (instance_of id args)).0 (grind_qf only ea))
+        | _ ↦ λ bad. absurd (cc only bad)
+        ] enc_a
+    go (suc d) (array_of elem n) lay bs lw enc =
+        let (sh, _, eq_l) = bind_found (bind (shape_by decls (layout_within decls d) (array_of elem n)) (if_small decls)) _ lw in
+        let eq_lay : aggregate_layout decls.target (array_of elem n) sh ≡ lay = grind_qf only eq_l in
+        let enc_a = subst (λ (l : Layout). l.encode nans v ≡ some bs) (sym eq_lay) enc in
+        elim v as (λ x. (aggregate_layout decls.target (array_of elem n) sh).encode nans x ≡ some bs → ValueTyAgree x (array_of elem n)) [
+          aggregate own _ _ ↦ λ ea. sym ((same_type_iff own (array_of elem n)).0 (grind_qf only ea))
+        | _ ↦ λ bad. absurd (cc only bad)
+        ] enc_a
+    go (suc d) (simd_of elem n) lay bs lw enc =
+        let (sh, _, eq_l) = bind_found (bind (shape_by decls (layout_within decls d) (simd_of elem n)) (if_small decls)) _ lw in
+        let eq_lay : aggregate_layout decls.target (simd_of elem n) sh ≡ lay = grind_qf only eq_l in
+        let enc_a = subst (λ (l : Layout). l.encode nans v ≡ some bs) (sym eq_lay) enc in
+        elim v as (λ x. (aggregate_layout decls.target (simd_of elem n) sh).encode nans x ≡ some bs → ValueTyAgree x (simd_of elem n)) [
+          aggregate own _ _ ↦ λ ea. sym ((same_type_iff own (simd_of elem n)).0 (grind_qf only ea))
+        | _ ↦ λ bad. absurd (cc only bad)
+        ] enc_a
+    go (suc d) (maybe_uninit_of inner) lay bs lw enc =
+        let (il, _, eq_l) = bind_found (layout_within decls d inner) _ lw in
+        let eq_lay : maybe_uninit_layout inner il ≡ lay = grind_qf only eq_l in
+        let enc_m = subst (λ (l : Layout). l.encode nans v ≡ some bs) (sym eq_lay) enc in
+        elim v as (λ x. (maybe_uninit_layout inner il).encode nans x ≡ some bs → ValueTyAgree x (maybe_uninit_of inner)) [
+          any_bytes own _ ↦ λ ea. ap maybe_uninit_of (sym ((same_type_iff own inner).0 (grind_qf only ea)))
+        | _ ↦ λ bad. absurd (cc only bad)
+        ] enc_m
+    go (suc _) (RattleLanguage.Types.a_const _) _ _ bad _ = absurd (cc only bad)
+    go (suc _) (RattleLanguage.Types.witness_of _ _) _ _ bad _ = absurd (cc only bad)
+
+-- Given `has_type ctx v rty ≡ true` with `concrete ctx rty ≡ some ty`, `v` uniquely fixes `ty`
+-- except for the three `wp_i32`-equivalent pairs (`u32`/`usize`, `i32`/`isize`, `raw_pointer`/`non_null`).
+pub has_type_concrete_agree : {ctx : Context} {rty : Ty} {ty : Concrete} {v : Value}
+    → ctx.declarations.target ≡ wasm32
+    → concrete ctx rty ≡ some ty
+    → has_type ctx v rty ≡ true
+    → ValueTyAgree v ty
+has_type_concrete_agree {ctx} {rty} {ty} {v} tgt c_eq ht =
+    let ht1 : is_some (bind (layout_of ctx.declarations ty) (λ l. l.encode 0 v)) ≡ true = rw c_eq at ht in
+    elim (layout_of ctx.declarations ty) as (λ ml. layout_of ctx.declarations ty ≡ ml → is_some (bind ml (λ l. l.encode 0 v)) ≡ true → ValueTyAgree v ty) [
+      none ↦ λ _ bad. absurd (cc only bad)
+    | some lay ↦ λ hl ht2.
+        elim (lay.encode 0 v) as (λ mb. lay.encode 0 v ≡ mb → is_some mb ≡ true → ValueTyAgree v ty) [
+          none ↦ λ _ bad. absurd (cc only bad)
+        | some bs ↦ λ he _. encode_concrete_agree ctx.declarations tgt ty lay 0 v bs hl he
+        ] refl ht2
+    ] refl ht1
+
+-- Value-based passing agreement for `LinearValRel`: if `v` satisfies `LinearValRel` AND `has_type ctx v rty`
+-- with `concrete ctx rty ≡ some ty`, then `wasm_passing_of_linear ctx.declarations ty ≡ some wp_i32`.
+lvr_passing_i32 : {ctx : Context} {enc : Encoding} {rty : Ty} {ty : Concrete} {v : Value} {w : WVal}
+    → ctx.declarations.target ≡ wasm32
+    → concrete ctx rty ≡ some ty
+    → has_type ctx v rty ≡ true
+    → LinearValRel enc v w
+    → wasm_passing_of_linear ctx.declarations ty ≡ some wp_i32
+lvr_passing_i32 {ctx} {enc} {rty} {ty} {v} {w} tgt c_eq ht lvr =
+    let agr = has_type_concrete_agree {ctx = ctx} {rty = rty} tgt c_eq ht in
+    let pass_w : (t : Concrete) → wasm_passing_of_linear (record ctx.declarations { target = wasm32 }) t ≡ some wp_i32
+        → wasm_passing_of_linear ctx.declarations t ≡ some wp_i32 =
+      λ t eq. subst (λ tg. wasm_passing_of_linear (record ctx.declarations { target = tg }) t ≡ some wp_i32) (sym tgt) eq in
+    elim v as (λ x. LinearValRel enc x w → ValueTyAgree x ty → wasm_passing_of_linear ctx.declarations ty ≡ some wp_i32) [
+      bool _ ↦ λ _ eq. subst (λ t. wasm_passing_of_linear ctx.declarations t ≡ some wp_i32) (sym eq) (pass_w (scalar Ty.bool) refl)
+    | int u8 _ ↦ λ _ eq. subst (λ t. wasm_passing_of_linear ctx.declarations t ≡ some wp_i32) (sym eq) (pass_w (scalar (Ty.int u8)) refl)
+    | int i8 _ ↦ λ _ eq. subst (λ t. wasm_passing_of_linear ctx.declarations t ≡ some wp_i32) (sym eq) (pass_w (scalar (Ty.int i8)) refl)
+    | int u16 _ ↦ λ _ eq. subst (λ t. wasm_passing_of_linear ctx.declarations t ≡ some wp_i32) (sym eq) (pass_w (scalar (Ty.int u16)) refl)
+    | int i16 _ ↦ λ _ eq. subst (λ t. wasm_passing_of_linear ctx.declarations t ≡ some wp_i32) (sym eq) (pass_w (scalar (Ty.int i16)) refl)
+    | int u32 _ ↦ λ _ eq. subst (λ t. wasm_passing_of_linear ctx.declarations t ≡ some wp_i32) (sym eq) (pass_w (scalar (Ty.int u32)) refl)
+    | int i32 _ ↦ λ _ eq. subst (λ t. wasm_passing_of_linear ctx.declarations t ≡ some wp_i32) (sym eq) (pass_w (scalar (Ty.int i32)) refl)
+    | ptr _ ↦ λ _ cs. elim cs [
+        inl eq ↦ subst (λ t. wasm_passing_of_linear ctx.declarations t ≡ some wp_i32) (sym eq) (pass_w (scalar Ty.raw_pointer) refl)
+      | inr eq ↦ subst (λ t. wasm_passing_of_linear ctx.declarations t ≡ some wp_i32) (sym eq) (pass_w (scalar Ty.non_null) refl)
+      ]
+    | unit ↦ λ bad _. absurd (elim w as (λ w0. LinearValRel enc unit w0 → ⊥) [ vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    | int RattleLanguage.Syntax.u64 z ↦ λ bad _. absurd (elim w as (λ w0. LinearValRel enc (int RattleLanguage.Syntax.u64 z) w0 → ⊥) [ vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    | int RattleLanguage.Syntax.i64 z ↦ λ bad _. absurd (elim w as (λ w0. LinearValRel enc (int RattleLanguage.Syntax.i64 z) w0 → ⊥) [ vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    | int RattleLanguage.Syntax.u128 z ↦ λ bad _. absurd (elim w as (λ w0. LinearValRel enc (int RattleLanguage.Syntax.u128 z) w0 → ⊥) [ vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    | int RattleLanguage.Syntax.i128 z ↦ λ bad _. absurd (elim w as (λ w0. LinearValRel enc (int RattleLanguage.Syntax.i128 z) w0 → ⊥) [ vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    | float fm fl ↦ λ bad _. absurd (elim w as (λ w0. LinearValRel enc (float fm fl) w0 → ⊥) [ vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    | maybe_nan fm fl ↦ λ bad _. absurd (elim w as (λ w0. LinearValRel enc (maybe_nan fm fl) w0 → ⊥) [ vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    | aggregate o vr fs ↦ λ bad _. absurd (elim w as (λ w0. LinearValRel enc (aggregate o vr fs) w0 → ⊥) [ vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    | any_bytes o bs ↦ λ bad _. absurd (elim w as (λ w0. LinearValRel enc (any_bytes o bs) w0 → ⊥) [ vi32 _ ↦ λ b. b | RattleWasmModel.Semantics.vi64 _ ↦ λ b. b | RattleWasmModel.Numerics.vf32 _ ↦ λ b. b | RattleWasmModel.Numerics.vf64 _ ↦ λ b. b ] bad)
+    ] lvr agr
+
+-- For any non-`wp_i32` (`wp_none` or `wp_by_address`) type `ty1` with `Holds decls enc ty1 v bytes addr`,
+-- if `has_type ctx v rty ≡ true` with `concrete ctx rty ≡ some ty2`, then `ty1 ≡ ty2`!
+holds_non_i32_ty_eq : {ctx : Context} {enc : Encoding} {rty : Ty} {ty1 ty2 : Concrete}
+    {v : Value} {bytes : ℕ → ℕ} {addr : ℕ}
+    → ctx.declarations.target ≡ wasm32
+    → concrete ctx rty ≡ some ty2
+    → has_type ctx v rty ≡ true
+    → wasm_passing_of_linear ctx.declarations ty1 ≢ some wp_i32
+    → Holds ctx.declarations enc ty1 v bytes addr
+    → ty1 ≡ ty2
+holds_non_i32_ty_eq {ctx} {rty} {ty1} {ty2} {v} tgt c_eq ht ne_i32 h =
+    let agr2 = has_type_concrete_agree {ctx = ctx} {rty = rty} tgt c_eq ht in
+    let pass_w : (t : Concrete) → wasm_passing_of_linear (record ctx.declarations { target = wasm32 }) t ≡ some wp_i32
+        → wasm_passing_of_linear ctx.declarations t ≡ some wp_i32 =
+      λ t eq. subst (λ tg. wasm_passing_of_linear (record ctx.declarations { target = tg }) t ≡ some wp_i32) (sym tgt) eq in
+    let agr1 : ValueTyAgree v ty1 = holds_shape_agree tgt h in
+    elim v as (λ x. ValueTyAgree x ty1 → ValueTyAgree x ty2 → ty1 ≡ ty2) [
+      int u32 _ ↦ λ e1 e2. e1 ∙ sym e2
+    | int i32 _ ↦ λ e1 e2. e1 ∙ sym e2
+    | ptr _ ↦ λ cs1 _. absurd (elim cs1 [
+        inl e ↦ ne_i32 (subst (λ t. wasm_passing_of_linear ctx.declarations t ≡ some wp_i32) (sym e) (pass_w (scalar Ty.raw_pointer) refl))
+      | inr e ↦ ne_i32 (subst (λ t. wasm_passing_of_linear ctx.declarations t ≡ some wp_i32) (sym e) (pass_w (scalar Ty.non_null) refl))
+      ])
+    | unit ↦ λ e1 e2. e1 ∙ sym e2
+    | bool _ ↦ λ e1 e2. e1 ∙ sym e2
+    | int u8 _ ↦ λ e1 e2. e1 ∙ sym e2
+    | int i8 _ ↦ λ e1 e2. e1 ∙ sym e2
+    | int u16 _ ↦ λ e1 e2. e1 ∙ sym e2
+    | int i16 _ ↦ λ e1 e2. e1 ∙ sym e2
+    | int RattleLanguage.Syntax.u64 _ ↦ λ e1 e2. e1 ∙ sym e2
+    | int RattleLanguage.Syntax.i64 _ ↦ λ e1 e2. e1 ∙ sym e2
+    | int RattleLanguage.Syntax.u128 _ ↦ λ e1 e2. e1 ∙ sym e2
+    | int RattleLanguage.Syntax.i128 _ ↦ λ e1 e2. e1 ∙ sym e2
+    | float _ _ ↦ λ e1 e2. e1 ∙ sym e2
+    | maybe_nan _ _ ↦ λ e1 e2. e1 ∙ sym e2
+    | aggregate _ _ _ ↦ λ e1 e2. e1 ∙ sym e2
+    | any_bytes _ _ ↦ λ e1 e2. e1 ∙ sym e2
+    ] agr1 agr2
+  where
+    holds_shape_agree : {decls : Declarations} {e0 : Encoding} {t0 : Concrete} {v0 : Value} {bs0 : ℕ → ℕ} {a0 : ℕ}
+        → decls.target ≡ wasm32
+        → Holds decls e0 t0 v0 bs0 a0
+        → ValueTyAgree v0 t0
+    holds_shape_agree {decls} {t0} {v0} tg h0 =
+        encode_concrete_agree decls tg t0 h0.layout h0.nans v0 h0.encoded h0.has_layout h0.encodes
+
+-- Core dynamic-target `ArgRel` transfer lemma:
+-- Transfers `ArgRel`, `linear_arg_lent_end`, and `count_wparams_ind` from the call site's
+-- `site_tys` to the runtime callee's `actual_tys` whenever `have_types ctx_c vals raw_params ≡ true`!
+pub arg_rel_transfer : {ctx_c : Context} {enc : Encoding} {bytes : ℕ → ℕ}
+    (site_tys actual_tys : List Concrete) (raw_params : List Ty) (vals : List Value)
+    (cur : ℕ) (wps : List WVal)
+    → ctx_c.declarations.target ≡ wasm32
+    → length actual_tys ≡ length raw_params
+    → ((i : ℕ) (rty : Ty) (cty : Concrete)
+        → get_elem? raw_params i ≡ some rty
+        → get_elem? actual_tys i ≡ some cty
+        → concrete ctx_c rty ≡ some cty)
+    → have_types ctx_c vals raw_params ≡ true
+    → ArgRel ctx_c.declarations enc bytes site_tys vals cur wps
+    → ArgRel ctx_c.declarations enc bytes actual_tys vals cur wps
+      × (linear_arg_lent_end ctx_c.declarations actual_tys cur ≡ linear_arg_lent_end ctx_c.declarations site_tys cur)
+      × (count_wparams_ind ctx_c.declarations actual_tys ≡ length wps)
+arg_rel_transfer [] [] [] [] _ [] _ _ _ _ _ = (tt, refl, refl)
+arg_rel_transfer [] [] [] [] _ (_ ∷ _) _ _ _ _ bad = absurd bad
+arg_rel_transfer [] (_ ∷ _) [] [] _ _ _ len_eq _ _ _ = absurd (omega len_eq)
+arg_rel_transfer [] _ (_ ∷ _) [] _ _ _ _ _ bad _ = absurd (cc only bad)
+arg_rel_transfer [] _ _ (_ ∷ _) _ _ _ _ _ _ bad = absurd bad
+arg_rel_transfer (_ ∷ _) _ _ [] _ _ _ _ _ _ bad = absurd bad
+arg_rel_transfer (_ ∷ _) [] (_ ∷ _) (_ ∷ _) _ _ _ len_eq _ _ _ = absurd (omega len_eq)
+arg_rel_transfer (_ ∷ _) _ [] (_ ∷ _) _ _ _ _ _ bad _ = absurd (cc only bad)
+arg_rel_transfer {ctx_c} {enc} {bytes} (st ∷ sts) (at0 ∷ ats) (rp ∷ rps) (v ∷ vs) cur wps
+    tgt len_eq pm ht arel =
+    let ht_v : has_type ctx_c v rp ≡ true = grind_qf only ht in
+    let ht_vs : have_types ctx_c vs rps ≡ true = grind_qf only ht in
+    let c_at : concrete ctx_c rp ≡ some at0 = pm 0 rp at0 refl refl in
+    let pm_r : (i : ℕ) (rty : Ty) (cty : Concrete) → get_elem? rps i ≡ some rty → get_elem? ats i ≡ some cty → concrete ctx_c rty ≡ some cty =
+      λ i. pm (suc i) in
+    elim (wasm_passing_of_linear ctx_c.declarations st)
+      as (λ pk. wasm_passing_of_linear ctx_c.declarations st ≡ pk
+        → elim pk [
+            some wp_none ↦ (h : Holds ctx_c.declarations enc st v bytes cur) × (h.layout.size ≡ 0) × ArgRel ctx_c.declarations enc bytes sts vs cur wps
+          | some wp_i32 ↦ (w : WVal) × (wps' : List WVal) × (wps ≡ w ∷ wps') × LinearValRel enc v w × ArgRel ctx_c.declarations enc bytes sts vs cur wps'
+          | some wp_by_address ↦
+              let r = linear_lent_range ctx_c.declarations st cur in
+              (wps' : List WVal) × (wps ≡ vi32 r.start ∷ wps') × Holds ctx_c.declarations enc st v bytes r.start × ArgRel ctx_c.declarations enc bytes sts vs (end_of r) wps'
+          | _ ↦ ⊥
+          ]
+        → ArgRel ctx_c.declarations enc bytes (at0 ∷ ats) (v ∷ vs) cur wps
+          × (linear_arg_lent_end ctx_c.declarations (at0 ∷ ats) cur ≡ linear_arg_lent_end ctx_c.declarations (st ∷ sts) cur)
+          × (count_wparams_ind ctx_c.declarations (at0 ∷ ats) ≡ length wps)) [
+      none ↦ λ _ bad. absurd bad
+    | some wp_i64 ↦ λ _ bad. absurd bad
+    | some wp_f32 ↦ λ _ bad. absurd bad
+    | some wp_f64 ↦ λ _ bad. absurd bad
+    | some wp_none ↦ λ eq_pk (h0, sz0, arel_r).
+        let eq_t : st ≡ at0 = holds_non_i32_ty_eq {ctx = ctx_c} {rty = rp} tgt c_at ht_v (λ e. cc only (sym eq_pk ∙ e)) h0 in
+        let (ar_r, end_r, cw_r) = arg_rel_transfer sts ats rps vs cur wps tgt (omega len_eq) pm_r ht_vs arel_r in
+        let pk_at : wasm_passing_of_linear ctx_c.declarations at0 ≡ some wp_none =
+          subst (λ t. wasm_passing_of_linear ctx_c.declarations t ≡ some wp_none) eq_t eq_pk in
+        (subst (λ t. ArgRel ctx_c.declarations enc bytes (t ∷ ats) (v ∷ vs) cur wps) eq_t
+          (rw eq_pk (h0, sz0, ar_r)),
+         subst (λ t. linear_arg_lent_end ctx_c.declarations (t ∷ ats) cur ≡ linear_arg_lent_end ctx_c.declarations (st ∷ sts) cur) eq_t
+           (rw eq_pk (subst (λ c. linear_arg_lent_end ctx_c.declarations ats c ≡ linear_arg_lent_end ctx_c.declarations sts c) omega end_r)),
+         rw pk_at cw_r)
+    | some wp_i32 ↦ λ eq_pk (w, wps', eq_wps, lvr, arel_r).
+        let pk_at : wasm_passing_of_linear ctx_c.declarations at0 ≡ some wp_i32 =
+          lvr_passing_i32 {ctx = ctx_c} {enc = enc} {rty = rp} {w = w} tgt c_at ht_v lvr in
+        let (ar_r, end_r, cw_r) = arg_rel_transfer sts ats rps vs cur wps' tgt (omega len_eq) pm_r ht_vs arel_r in
+        (rw pk_at (w, wps', eq_wps, lvr, ar_r),
+         rw (pk_at, eq_pk) (subst (λ c. linear_arg_lent_end ctx_c.declarations ats c ≡ linear_arg_lent_end ctx_c.declarations sts c) omega end_r),
+         rw pk_at (ap suc cw_r ∙ sym (ap length eq_wps)))
+    | some wp_by_address ↦ λ eq_pk (wps', eq_wps, h0, arel_r).
+        let eq_t : st ≡ at0 = holds_non_i32_ty_eq {ctx = ctx_c} {rty = rp} tgt c_at ht_v (λ e. cc only (sym eq_pk ∙ e)) h0 in
+        let r0 = linear_lent_range ctx_c.declarations st cur in
+        let r_eq : r0 ≡ range (align_up cur (wasm_type_align ctx_c.declarations st)) (wasm_type_size ctx_c.declarations st) = rw eq_pk refl in
+        let (ar_r, end_r, cw_r) = arg_rel_transfer sts ats rps vs (end_of r0) wps' tgt (omega len_eq) pm_r ht_vs arel_r in
+        let eq_wps' = subst (λ (x : Range). wps ≡ vi32 x.start ∷ wps') r_eq eq_wps in
+        let h0' = subst (λ (x : Range). Holds ctx_c.declarations enc st v bytes x.start) r_eq h0 in
+        let ar_r' = subst (λ (x : Range). ArgRel ctx_c.declarations enc bytes ats vs (end_of x) wps') r_eq ar_r in
+        let end_r' = subst (λ (x : Range). linear_arg_lent_end ctx_c.declarations ats (end_of x) ≡ linear_arg_lent_end ctx_c.declarations sts (end_of x)) r_eq end_r in
+        let pk_at : wasm_passing_of_linear ctx_c.declarations at0 ≡ some wp_by_address =
+          subst (λ t. wasm_passing_of_linear ctx_c.declarations t ≡ some wp_by_address) eq_t eq_pk in
+        (subst (λ t. ArgRel ctx_c.declarations enc bytes (t ∷ ats) (v ∷ vs) cur wps) eq_t
+          (rw eq_pk (wps', eq_wps', h0', ar_r')),
+         subst (λ t. linear_arg_lent_end ctx_c.declarations (t ∷ ats) cur ≡ linear_arg_lent_end ctx_c.declarations (st ∷ sts) cur) eq_t
+           (rw eq_pk end_r'),
+         rw pk_at (ap suc cw_r ∙ sym (ap length eq_wps)))
+    ] refl arel
+
+-- =============================================================================
+-- 4. Faulting path for dynamically ill-typed indirect calls (`fault_ill_typed_call`)
+-- =============================================================================
+
+-- If `now3` just entered `denotation program.declarations f cal.generic_args arg_vals site_res_ty`
+-- (with `context_of = some ctx_c`, `can_start = true`) AND either `check_result` is `none` or
+-- `have_types` is `false`, MIR reaches `node fault` in 1–2 `reserves` steps (0 Wasm steps)!
+pub fault_ill_typed_call :
+    {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ}
+    {setting : Setting} {program : Program}
+    {Goal : State (wasm_processor m (linear_abi table) (some ov)) → Type 0}
+    {now3 : State (wasm_processor m (linear_abi table) (some ov))}
+    {f : Function} {ctx_c : Context} {cal : Callee}
+    {arg_vals : List Value} {site_res_ty : Concrete} {callers : List Caller}
+    → setting.program ≡ program
+    → setting.image.instance ≡ RattleInstances.Program.no_instances
+    → program.functions cal.id ≡ some f
+    → context_of program.declarations f cal.generic_args ≡ some ctx_c
+    → can_start ctx_c f ≡ true
+    → now3.thread ≡ resumed (enter (program_in setting) (call cal arg_vals site_res_ty)) callers
+    → (check_result ctx_c f site_res_ty ≡ none) ⊎ (have_types ctx_c arg_vals f.parameters ≡ false)
+    → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now3
+fault_ill_typed_call {m} {table} {ov} {setting} {program} {Goal} {now3} {f} {ctx_c} {cal}
+    {arg_vals} {site_res_ty} {callers} prog_eq no_inst has_f ctx_ok can_st th3 bad_ty =
+    let inv = call cal arg_vals site_res_ty in
+    let inner_t : Computation =
+      or_fault (context_of program.declarations f cal.generic_args) >>= λ ctx0.
+        cond (goes_on ctx0 f arg_vals site_res_ty)
+          (or_fault (check_result ctx0 f site_res_ty) >>= λ _. run_function ctx0 f arg_vals)
+          (RattleDenotation.Denotation.aborting RattleLanguage.Syntax.type_overflow) in
+    let ent_eq : enter (program_in setting) inv
+                 ≡ denotation program.declarations f cal.generic_args arg_vals site_res_ty =
+      rw (prog_eq, no_inst) (ap (λ mf. RattleDenotation.Program.tree_for program mf inv) has_f) in
+    let th_f1 : now3.thread ≡ at_node (op (inl (reserve for_frame)) (λ _. RattleDenotation.Denotation.reserving (builds_tables f) for_tables inner_t)) callers =
+      th3 ∙ ap (λ t. resumed t callers) ent_eq
+      ∙ ap (λ nd. at_node nd callers) (root-node (op (inl (reserve for_frame)) (λ _. RattleDenotation.Denotation.reserving (builds_tables f) for_tables inner_t))) in
+    let mv1 : ThreadStep (program_in setting) now3.thread
+        (resumed (RattleDenotation.Denotation.reserving (builds_tables f) for_tables inner_t) callers) =
+      subst (λ th. ThreadStep (program_in setting) th (resumed (RattleDenotation.Denotation.reserving (builds_tables f) for_tables inner_t) callers))
+        (sym th_f1) (reserves for_frame (λ _. RattleDenotation.Denotation.reserving (builds_tables f) for_tables inner_t) callers) in
+    let finish_inner : (now_i : State (wasm_processor m (linear_abi table) (some ov)))
+        → now_i.thread ≡ resumed inner_t callers
+        → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now_i =
+      λ now_i th_i.
+        let eq_ctx : inner_t ≡
+            (or_fault (check_result ctx_c f site_res_ty) >>= λ _. run_function ctx_c f arg_vals) =
+          rw ctx_ok (pure-bind ctx_c _ ∙ rw can_st refl) in
+        let eq_fault : inner_t ≡ node fault =
+          eq_ctx ∙ elim bad_ty [
+            inl cr_n ↦ rw cr_n (fault-bind _)
+          | inr ht_f ↦
+              elim (check_result ctx_c f site_res_ty) as (λ o. (or_fault o >>= λ _. run_function ctx_c f arg_vals) ≡ node fault) [
+                none ↦ fault-bind _
+              | some u ↦ pure-bind u _ ∙ rw ht_f (fault-bind _)
+              ]
+          ] in
+        faults (subst (λ th. RattleFunction.Operations.HasFaulted th)
+          (sym (th_i ∙ ap (λ t. resumed t callers) eq_fault ∙ ap (λ nd. at_node nd callers) (root-node fault)))
+          tt) in
+    by_step mv1
+      (let now4 = after_step (wasm_processor m (linear_abi table) (some ov)) setting now3
+          (resumed (RattleDenotation.Denotation.reserving (builds_tables f) for_tables inner_t) callers) now3.memory in
+       elim (builds_tables f) as (λ bt. builds_tables f ≡ bt → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now4) [
+         false ↦ λ eq_bf. finish_inner now4 (ap (λ b. resumed (RattleDenotation.Denotation.reserving b for_tables inner_t) callers) eq_bf)
+       | true ↦ λ eq_bt.
+           let th_f2 : now4.thread ≡ at_node (op (inl (reserve for_tables)) (λ _. inner_t)) callers =
+             ap (λ b. resumed (RattleDenotation.Denotation.reserving b for_tables inner_t) callers) eq_bt
+             ∙ ap (λ nd. at_node nd callers) (root-node (op (inl (reserve for_tables)) (λ _. inner_t))) in
+           let mv2 : ThreadStep (program_in setting) now4.thread (resumed inner_t callers) =
+             subst (λ th. ThreadStep (program_in setting) th (resumed inner_t callers)) (sym th_f2) (reserves for_tables (λ _. inner_t) callers) in
+           by_step mv2 (finish_inner _ refl)
+       ] refl)
+
+-- =============================================================================
+-- 5. `w_call_indirect` step classifier and `WasmMayRun`
+-- =============================================================================
+
+pub call_indirect_step_classify : {m : WasmModule} {st st' : WState closed_host}
+    {fr : WFrame} {rest : List WFrame} {tidx slot cidx : ℕ}
+    {ft : FuncType} {fb : FuncBody} {stk : List WVal} {code' : Instrs}
+    → st.frames ≡ fr ∷ rest
+    → fr.code ≡ icons (w_call_indirect tidx) code'
+    → fr.stack ≡ vi32 slot ∷ stk
+    → get_elem? m.types tidx ≡ some ft
+    → table_lookup m (slot % W32) ≡ some cidx
+    → func_type_of m cidx ≡ some ft
+    → func_body_of m cidx ≡ some fb
+    → WStep m closed_host st st'
+    → (st' ≡ record st {
+          frames =
+            init_frame cidx ft fb (reverse (take (length ft.params) stk))
+              ∷ record fr { stack = drop (length ft.params) stk; code = code' }
+              ∷ rest;
+        })
+      ⊎ (st' ≡ record st { status = w_overflowed })
+call_indirect_step_classify {m} {st} {fr} {rest} {tidx} {slot} {cidx} {ft} {fb} {stk} {code'}
+    frs fcode fstk ty_hit tbl_hit ft_hit fb_hit
+    (step_call_indirect_defined {fr = f0} {rest = r0} {tidx = t0} {elem_idx = s0} {callee = c0} {ft = ft0} {fb = fb0} {stk = stk0} {code' = cd0}
+      _ f2 c2 stk2 ty2 tbl2 ft2 fb2 _) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let re : r0 ≡ rest = grind_qf only (frs, f2) in
+    let ce : fr.code ≡ icons (w_call_indirect t0) cd0 = subst (λ x. x.code ≡ icons (w_call_indirect t0) cd0) fe c2 in
+    let se : fr.stack ≡ vi32 s0 ∷ stk0 = subst (λ x. x.stack ≡ vi32 s0 ∷ stk0) fe stk2 in
+    let eq_t : t0 ≡ tidx = grind_qf only (fcode, ce) in
+    let eq_cd : cd0 ≡ code' = grind_qf only (fcode, ce) in
+    let eq_s : s0 ≡ slot = grind_qf only (fstk, se) in
+    let eq_stk : stk0 ≡ stk = grind_qf only (fstk, se) in
+    let eq_ft : ft0 ≡ ft = grind_qf only (ty_hit, subst (λ x. get_elem? m.types x ≡ some ft0) eq_t ty2) in
+    let eq_c : c0 ≡ cidx = grind_qf only (tbl_hit, subst (λ x. table_lookup m (x % W32) ≡ some c0) eq_s tbl2) in
+    let eq_fb : fb0 ≡ fb = grind_qf only (fb_hit, subst (λ x. func_body_of m x ≡ some fb0) eq_c fb2) in
+    inl (grind_qf only (fe, re, eq_c, eq_ft, eq_fb, eq_stk, eq_cd))
+call_indirect_step_classify _ _ _ _ _ _ _ (step_call_indirect_overflow _ _ _ _ _ _ _) = inr refl
+call_indirect_step_classify {m} {fr} {tidx} {slot} {cidx} {ft}
+    frs fcode fstk ty_hit tbl_hit ft_hit _
+    (step_call_indirect_trap {fr = f0} {tidx = t0} {elem_idx = s0} {ft = ft0} _ f2 c2 stk2 ty2 why) =
+    let fe : f0 ≡ fr = grind_qf only (frs, f2) in
+    let ce : fr.code ≡ icons (w_call_indirect t0) _ = subst (λ x. x.code ≡ icons (w_call_indirect t0) _) fe c2 in
+    let se : fr.stack ≡ vi32 s0 ∷ _ = subst (λ x. x.stack ≡ vi32 s0 ∷ _) fe stk2 in
+    let eq_t : t0 ≡ tidx = grind_qf only (fcode, ce) in
+    let eq_s : s0 ≡ slot = grind_qf only (fstk, se) in
+    let eq_ft : ft0 ≡ ft = grind_qf only (ty_hit, subst (λ x. get_elem? m.types x ≡ some ft0) eq_t ty2) in
+    absurd (elim why [
+      inl none_tbl ↦ cc only (sym tbl_hit ∙ subst (λ x. table_lookup m (x % W32) ≡ none) eq_s none_tbl)
+    | inr (c0, aft0, tbl2, ft2, ne_ft) ↦
+        let eq_c : c0 ≡ cidx = grind_qf only (tbl_hit, subst (λ x. table_lookup m (x % W32) ≡ some c0) eq_s tbl2) in
+        let eq_aft : aft0 ≡ ft = grind_qf only (ft_hit, subst (λ x. func_type_of m x ≡ some aft0) eq_c ft2) in
+        ne_ft (eq_aft ∙ sym eq_ft)
+    ])
+call_indirect_step_classify _ _ _ _ _ _ _ (RattleWasmModel.Semantics.step_call_import _ _ _ _ _ _ h) = absurd h
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_i32_binop _ f2 c2 _ ev) = absurd (grind_qf only (frs, f2, fcode, c2, ev))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_i32_div_trap _ f2 c2 _ idv _) = absurd (grind_qf only (frs, f2, fcode, c2, idv))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_i64_binop _ f2 c2 _ ev) = absurd (grind_qf only (frs, f2, fcode, c2, ev))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_unreachable _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_nop _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_i32_const _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_i64_const _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_numeric _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_numeric_trap _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_drop _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_select _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_local_get _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_local_set _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_local_tee _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_i32_eqz _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_wrap _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_extend_u _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_extend_s _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_load_i32 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_load_i32_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_load8_u _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_load_i64 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_store_i32 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_store_i32_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_store8 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_store_i64 _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_memory_size _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_memory_grow_ok _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_memory_grow_fail _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_memory_copy _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_memory_copy_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_memory_fill _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_memory_fill_trap _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_block _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_loop _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_if _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_end_label _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_br_block _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_br_loop _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_br_if_false _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_br_if_true_block _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_br_if_true_loop _ f2 c2 _ _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_call_defined _ f2 c2 _ _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_stack_overflow _ f2 c2) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_return_inner _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_return_main _ f2 c2 _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_end_frame_inner _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+call_indirect_step_classify frs fcode _ _ _ _ _ (RattleWasmModel.Semantics.step_end_frame_main _ f2 c2 _ _) = absurd (grind_qf only (frs, f2, fcode, c2))
+
+pub call_indirect_may_run : {m : WasmModule} {img : Image} {rd wr : ℕ → Bool}
+    {cpu : Cpu WasmRegisters} {fr : WFrame} {rest : List WFrame}
+    {tidx slot cidx : ℕ} {ft : FuncType} {fb : FuncBody} {stk : List WVal} {code' : Instrs}
+    → cpu.registers.status ≡ w_running
+    → cpu.registers.frames ≡ fr ∷ rest
+    → fr.code ≡ icons (w_call_indirect tidx) code'
+    → fr.stack ≡ vi32 slot ∷ stk
+    → get_elem? m.types tidx ≡ some ft
+    → table_lookup m (slot % W32) ≡ some cidx
+    → func_type_of m cidx ≡ some ft
+    → func_body_of m cidx ≡ some fb
+    → length ft.params ≤ length stk
+    → WasmMayRun m img (plain rd wr) cpu
+call_indirect_may_run {cpu} {fr} {rest} {tidx} {slot} {cidx} {ft} {fb} {stk} {code'}
+    sr frs fcode fstk ty_hit tbl_hit ft_hit fb_hit enough =
+    (sr,
+     (_, step_call_indirect_defined sr frs fcode fstk ty_hit tbl_hit ft_hit fb_hit enough),
+     λ w' ws.
+       let fl : state_load_footprint (to_wstate cpu) ≡ none = rw (frs, fcode) refl in
+       let fs : state_store_footprint (to_wstate cpu) ≡ none = rw (frs, fcode) refl in
+       elim (call_indirect_step_classify frs fcode fstk ty_hit tbl_hit ft_hit fb_hit ws) [
+         inl eq_w ↦
+           (ap (λ s. s.trace) eq_w,
+            (λ _ fp _ _. absurd (cc only (fp, fl)),
+             λ _ fp _ _. absurd (cc only (fp, fs)),
+             λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq_w))))
+       | inr eq_w ↦
+           (ap (λ s. s.trace) eq_w,
+            (λ _ fp _ _. absurd (cc only (fp, fl)),
+             λ _ fp _ _. absurd (cc only (fp, fs)),
+             λ a neq. absurd (neq (ap (λ s. s.mem.bytes a) eq_w))))
+       ])

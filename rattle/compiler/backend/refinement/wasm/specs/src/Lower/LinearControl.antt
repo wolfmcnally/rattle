@@ -26,9 +26,9 @@ from RattleLanguage.Layout use Layout, layout_of
 from RattleLanguage.MemoryOp use free_stack
 from RattleLanguage.Options use all, find, is_some
 from RattleLanguage.Syntax use
-    Arms, Body, Local, Operand, StaticId, Statement, Ty, arm, assign, block, constant, copy, exit,
-    i32, label, loop, otherwise, return, skip, stack_overflow, store, u16, u32, u8, unreachable,
-    user_abort, with_storage, ◌⨾◌
+    Arms, Body, BulkOp, FunctionRef, Local, Operand, StaticId, Statement, Ty, arm, assign, block,
+    bulk, constant, copy, exit, i32, i8, label, loop, otherwise, return, skip, stack_overflow,
+    store, u16, u32, u8, unreachable, user_abort, with_storage, ◌⨾◌
 from RattleLanguage.Types use Concrete, scalar
 from RattleLanguage.Value use BlockId, Pointer, Value, int, ptr, to_bits
 from RattleLanguage.Wasm32 use wasm32
@@ -40,14 +40,16 @@ from RattleTrees.Proofs.Tree use again, bind_assoc, iterate_unfold, node-bind, p
 from RattleTrees.Tree use Tree, iterate, pure, step, ◌>>=◌
 from RattleWasmModel.Semantics use W32, WFrame, WLabel, WVal, vi32
 from RattleWasmModel.Syntax use
-    Instrs, WasmModule, bt_empty, icons, inil, w_block, w_br, w_call, w_i32_const, w_i32_eq,
-    w_i32_or, w_if, w_local_get, w_local_set, w_loop, w_return, w_unreachable
+    Instrs, WasmModule, bt_empty, icons, inil, w_block, w_br, w_call, w_i32_and, w_i32_const,
+    w_i32_eq, w_i32_or, w_if, w_local_get, w_local_set, w_loop, w_return, w_unreachable
 from RattleWasmRefinement.Abi use
-    LinearCalleeTable, LinearValRel, linear_abi, wasm_passing_of_linear, wp_by_address, wp_i32,
+    LinearCalleeTable, LinearDescribes, LinearValRel, linear_abi, wasm_passing_of_linear, wp_by_address, wp_i32,
     wp_none
 from RattleWasmRefinement.Bridge use wf_after_set
+from RattleWasmRefinement.Lower.LinearBulk use LowersBulk
 from RattleWasmRefinement.Lower.LinearCall use LowersCall
 from RattleWasmRefinement.Lower.LinearEval use LinearEnv, LinearPoint
+from RattleWasmRefinement.Lower.LinearIndirect use LowersIndirectCall
 from RattleWasmRefinement.Lower.LinearMemory use copy_bytes_at
 from RattleWasmRefinement.Lower.LinearPlace use LowersScalarOp
 from RattleWasmRefinement.Lower.LinearRvalue use
@@ -71,11 +73,18 @@ from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub data IsSwitchInt : Concrete → Type 0 where
   isi_u8 : IsSwitchInt (scalar (Ty.int u8))
+  isi_i8 : IsSwitchInt (scalar (Ty.int i8))
   isi_u16 : IsSwitchInt (scalar (Ty.int u16))
   isi_u32 : IsSwitchInt (scalar (Ty.int u32))
   isi_i32 : IsSwitchInt (scalar (Ty.int i32))
   isi_usize : IsSwitchInt (scalar Ty.usize)
   isi_isize : IsSwitchInt (scalar Ty.isize)
+
+-- `i8` registers are sign-extended to 32 bits in `LinearValRel`, while `as_bits (int i8 z)`
+-- produces the unsigned low 8 bits (`< 256`). Masking `& 255` normalizes `i8` before `switch`.
+abbrev pub switch_norm_instrs : Concrete → Instrs
+switch_norm_instrs (scalar (Ty.int i8)) = icons (w_i32_const 255) (icons w_i32_and inil)
+switch_norm_instrs _ = inil
 
 -- `LinearValRel` agrees with `as_bits` for unsigned integers (`u8`, `u16`, `u32`) and `i32`.
 pub switch_u8_u16_u32_i32_bits : {enc : Encoding} {v : Value} {w b : ℕ}
@@ -186,16 +195,25 @@ mutual
       : List Range → ℕ → List ℕ → Statement → Instrs → Type 0 where
     ls_assign : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
         (dst : Local) (rv : RattleLanguage.Syntax.Rvalue) (ins : Instrs)
-        → LowersRvalue ctx fp local_tys static_addr dst rv ins
+        → LowersRvalue table ctx fp local_tys static_addr dst rv ins
         → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift (assign dst rv) ins
     ls_store : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
         (pl : RattleLanguage.Syntax.Place) (src : Operand) (ins : Instrs)
         → LowersStore ctx fp local_tys pl src ins
         → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift (store pl src) ins
+    ls_bulk : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (dst : Local) (bop : BulkOp) (srcs : List Operand) (ins : Instrs)
+        → LowersBulk ctx fp local_tys dst bop srcs ins
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift (bulk dst bop srcs) ins
     ls_call : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
-        (dst : Local) (name : RattleLanguage.Syntax.FunctionRef)
+        (dst : Local) (name : FunctionRef)
         (args : List Operand) (ins : Instrs)
         → LowersCall m table ctx fp local_tys dst name args ins
+        → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift (Statement.call dst name args) ins
+    ls_indirect_call : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
+        (dst : Local) (name : FunctionRef)
+        (args : List Operand) (ins : Instrs)
+        → LowersIndirectCall m table ctx fp local_tys dst name args ins
         → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift (Statement.call dst name args) ins
     ls_with_storage : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
         (target : Local) (raw_ty : Ty) (conc_ty : Concrete) (lay : Layout)
@@ -228,7 +246,7 @@ mutual
         → LowersArms m table ov res_ty ctx fp local_tys static_addr z3 depth shift arms ins_arms
         → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
             (Statement.switch src arms)
-            (iappend ins_s (icons (w_local_set fp.tmp0) ins_arms))
+            (iappend ins_s (iappend (switch_norm_instrs src_ty) (icons (w_local_set fp.tmp0) ins_arms)))
     ls_block : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
         (body : Body) (ins_b : Instrs)
         → LowersBody m table ov res_ty ctx fp local_tys static_addr z3 (suc depth) (0 ∷ map suc shift) body ins_b
@@ -277,7 +295,7 @@ mutual
         → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift
             (return (copy src))
             (iappend (set_sp_offset_instrs src_off fp.tmp0)
-              (iappend (copy_bytes_at 0 sz fp.tmp0 1) (icons w_return inil)))
+              (iappend (copy_bytes_at sz fp.tmp0 1) (icons w_return inil)))
     ls_label : {z3 : List Range} {depth : ℕ} {shift : List ℕ}
         (lbl : ℕ)
         → LowersStmt m table ov res_ty ctx fp local_tys static_addr z3 depth shift (label lbl) inil
@@ -773,7 +791,7 @@ mod _ {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {res_ty : Concrete
               let eq_st0 : part0.addresses.start ≡ sp_inner + r0.start = ap (λ (x : Range). x.start) eq_a0 in
               let eq_sz0 : part0.addresses.size ≡ r0.size = ap (λ (x : Range). x.size) eq_a0 in
               (omega (eq_st0, lo0), omega (eq_st0, eq_sz0, hi0));
-            lmatch = locals_match_grows {setting = setting} {fp = fp} grows' (λ _ _ _. refl) pt.lmatch;
+            lmatch = locals_match_grows {D = LinearDescribes table} {setting = setting} {fp = fp} grows' (λ _ _ _. refl) pt.lmatch;
             typed = pt.typed;
           } in
           let th'_eq : k_next tt ≡ (and_then (run_body ctx raw_tys rest) flow >>= k_outer) =

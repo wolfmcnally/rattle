@@ -12,9 +12,11 @@ from Rattle.mir.specs.Meaning use ty_of
 from Rattle.core.specs.Lemmas.Auto use auto
 use Rattle.wasm_linear_statics.crate.needs {𝓁} as goal
 from Rattle.wasm_linear_types.specs use
-    array_shape_of_shape, div_256_pow_suc, drop_all, drop_step, field_count_matches,
-    field_of_matches, get_elem?_none, learns_owns_all, learns_refl, learns_trans, learns_weaken,
-    static_byte_ok_number_bytes, static_byte_ok_overwrite, type_of_offset_hit
+    FnSlotAgrees, VTableAgrees, array_shape_of_shape, div_256_pow_suc, drop_all, drop_step,
+    each_snoc, field_count_matches, field_of_matches, get_elem?_none, learns_owns_all, learns_refl,
+    learns_trans, learns_weaken, map_snoc, static_byte_ok_number_bytes, static_byte_ok_overwrite,
+    type_of_offset_hit
+from RattleDenotation.Expressions use pointer_to
 from RattleDenotation.Program use Program
 from RattleLanguage.Bytes use Bytes, in_range, number_bytes, overwrite, range
 from RattleLanguage.Layout use Layout as MirLayout, layout_of, shape_of
@@ -22,28 +24,29 @@ from RattleLanguage.Layout.Scalars use bool_layout, int_layout, pointer_layout, 
 from RattleLanguage.Layout.Shapes use
     Field as MirField, Shape as MirShape, aggregate_layout, array_shape, elements as shape_elements,
     encode_fields, field_range
-from RattleLanguage.Options use repeat
+from RattleLanguage.Options use repeat, traverse
 from RattleLanguage.Proofs.Bytes use same_type_iff
 from RattleLanguage.Proofs.Value use eqb_IntTy_refl, fits-from_bits, to_bits-from_bits
 from RattleLanguage.Syntax use
-    Static as MirStatic, StaticId, Ty, aggregate_constant, i16, i32, i64, i8, repeat_constant,
-    scalar_constant, static_constant, u16, u32, u64, u8
+    Static as MirStatic, StaticId, Ty, aggregate_constant, function_constant, i16, i32, i64, i8,
+    repeat_constant, scalar_constant, static_constant, table_constant, u16, u32, u64, u8
 from RattleLanguage.Target use little_endian
-from RattleLanguage.Types use Environment as MirEnv, array_of, scalar
+from RattleLanguage.Types use Concrete as MirConcrete, Environment as MirEnv, array_of, lookup, scalar
 from RattleLanguage.Value use
-    Value, Values, aggregate, bool, from_bits, int, next_value, no_provenance, no_values, ptr,
-    to_bits, to_block, to_values, uninit, unit
+    Callee, Value, Values, aggregate, bool, from_bits, int, next_value, no_provenance, no_values,
+    ptr, to_bits, to_block, to_function, to_table, to_values, uninit, unit
 from RattleLanguage.Wasm32 use wasm32
 from RattleLemmas.Results use IfOk
 from RattleMachine.Statics use position_of, value_of_constant, values_of_constants
 from RattleMemory.Memory use pointer_into
 from RattleWasmModel.Semantics use W32
 from RattleWasmModel.Validate use PAGE_SIZE
+from RattleWasmRefinement.Abi use LinearCalleeTable
 from RattleWasmRefinement.Lower.LinearStatics use
-    PlansOrdered, StaticByteOk, StaticIdFresh, StaticMatches, StaticPlan, StaticsMatch, sm_cons,
-    sm_nil, static_addr_of, static_placement_for, static_segs
+    PlansOrdered, StaticByteOk, StaticIdFresh, StaticMatches, StaticPlan, StaticsMatch,
+    choice_of_slot, sm_cons, sm_nil, static_addr_of, static_placement_for, static_segs
 from native.List use drop, elements, get_elem?, get_or, length, lengths, set, take
-from std.Bool use cond, false, true
+from std.Bool use cond, false, true, ◌&&◌
 from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use none, some
@@ -145,6 +148,7 @@ encode_static_ptr-returns-2 known =
               × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
                   → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
               × ((m : Meaning) (program : Program) (tgt : program.declarations.target ≡ wasm32)
+                  (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                   (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (inside : StaticId)
                   → IsMeaningOf m known.args.types.now
                   → program.declarations ≡ m.program
@@ -157,12 +161,12 @@ encode_static_ptr-returns-2 known =
                         × (static_addr_of plans sid ≡ addr)
                         × (pos < length plans))
                   → (v : Value) × (enc : Bytes)
-                    × (value_of_constant program (static_placement_for tgt plans) inside
+                    × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                          (record { declarations = program.declarations; environment = me })
                          (static_constant known.args.target_id known.args.delta) ≡ some v)
                     × (lay.encode 0 v ≡ some enc)
                     × ((i : ℕ) → i < known.args.size
-                        → StaticByteOk (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0)))) [
+                        → StaticByteOk table (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0)))) [
       RattleGenerated.Prelude.Err _ ↦ λ _. tt
     | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
         let (len_eq, _, at_in, at_out) = rw eq_ok at known.write_le_u64.ensures.value in
@@ -172,7 +176,7 @@ encode_static_ptr-returns-2 known =
           λ x hx. ap (λ b. get_or b x 0) known.end-buf
                   ∙ at_out x (subst (λ s. (x < known.args.off) ⊎ (known.args.off + s ≤ x)) sz4 hx) in
         (ap length known.end-buf ∙ len_eq, out_ok,
-         λ m program tgt plans me lay inside hm eq_decls hl _ _ map_ok.
+         λ m program tgt table fn_slot vt_base plans me lay inside hm eq_decls hl _ _ map_ok.
            let lk_hit : Rattle.wasm_linear_types.specs.static_addr_lookup known.args.addrs.now known.args.target_id
                         ≡ some (known.in-Some.field-0.0, known.in-Some.field-0.1) =
              sym known.lookup_static_addr-base_addr.ensures.value ∙ known.in-Some.is in
@@ -182,7 +186,7 @@ encode_static_ptr-returns-2 known =
            let addr_lt : known.in-Some-checked_add.field-0 < 2 ^ 32 =
              grind_qf only (known.checked_add-addr.ensures.value, known.in-Some-checked_add.is, known.if-delta-ge4294967296.is) in
            let p_val = pointer_into known.in-Some.field-0.0 known.in-Some-checked_add.field-0 in
-           let v_eq : value_of_constant program (static_placement_for tgt plans) inside
+           let v_eq : value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                         (record { declarations = program.declarations; environment = me })
                         (static_constant known.args.target_id known.args.delta) ≡ some (ptr p_val) =
              rw (pos_ok, addr_ok, sum_eq) refl in
@@ -211,7 +215,205 @@ encode_static_ptr-returns-2 known =
                    (grind_qf only (addr_lt, nz))
              ] in
            (ptr p_val, enc, v_eq, enc_ok,
-            λ i ilt. static_byte_ok_number_bytes {k = 4} pos_lt
+            λ i ilt. static_byte_ok_number_bytes {table = table} {k = 4} pos_lt
+                       (ap (λ b. get_or b (known.args.off + i) 0) known.end-buf ∙ at_in i (omega only (ilt, sz4)))))
+    ] refl
+
+-- =============================================================================
+-- 2b. `encode_fn_ptr` & `encode_table_ptr`
+-- =============================================================================
+
+choice_of_slot_val : (s : ℕ) → 0 < s → s + 1 < W32 → (choice_of_slot s).0 ≡ s - 1
+choice_of_slot_val s pos hi = grind only (pos, hi)
+
+choice_transport_0 : {t : RattleLanguage.Target.Target} (tgt : t ≡ wasm32)
+    (c : RattleTrees.Node.Choice (RattleDenotation.Expressions.nonzero_addresses wasm32))
+    → (subst (λ tg. RattleTrees.Node.Choice (RattleDenotation.Expressions.nonzero_addresses tg)) (sym tgt) c).0 ≡ c.0
+choice_transport_0 _ _ = refl
+
+pub encode_fn_ptr-loop-tidx-init : goal.encode_fn_ptr-loop-tidx-init-goal
+encode_fn_ptr-loop-tidx-init known =
+    rw known.new-gargs.ensures.value
+      ((λ _ p. absurd (cc only p.1)),
+       λ _ _ _ _ _ tr. tr)
+
+pub encode_fn_ptr-loop-tidx-preserved : goal.encode_fn_ptr-loop-tidx-preserved-goal
+encode_fn_ptr-loop-tidx-preserved known =
+    let (own_g, tr_inv) = known.loop-tidx.invariant in
+    let own_ch = known.owns.ensures.owned known.if-not-owns.is in
+    let it_step : known.loop-tidx.tidx-iterator ≡ known.in-Some.field-0 ∷ known.borrow-next.new =
+      grind default_tactic in
+    (rw known.push.ensures.value (each_snoc known.loop-tidx.gargs known.in-Ok.field-0 own_g own_ch),
+     λ m me ys hm ag tr_tail.
+       let lu_ch : lookup me known.in-Some.field-0 ≡ some (value_of m known.in-Ok.field-0) =
+         grind default_tactic in
+       let tr_it : traverse (lookup me) known.loop-tidx.tidx-iterator ≡ some (value_of m known.in-Ok.field-0 ∷ ys) =
+         rw (it_step, lu_ch, tr_tail) refl in
+       let eq_m : map (value_of m) (known.loop-tidx.gargs ++ [ known.in-Ok.field-0 ]) ++ ys
+                  ≡ map (value_of m) known.loop-tidx.gargs ++ (value_of m known.in-Ok.field-0 ∷ ys) =
+         ap (λ xs. xs ++ ys) (map_snoc (value_of m) known.loop-tidx.gargs known.in-Ok.field-0)
+         ∙ append_assoc (map (value_of m) known.loop-tidx.gargs) [ value_of m known.in-Ok.field-0 ] ys in
+       rw known.push.ensures.value (tr_inv m me (value_of m known.in-Ok.field-0 ∷ ys) hm ag tr_it ∙ ap some (sym eq_m)))
+
+pub encode_fn_ptr-returns : goal.encode_fn_ptr-returns-goal
+encode_fn_ptr-returns known =
+    let (_, tr_inv) = known.loop-tidx.invariant in
+    let it_nil : known.loop-tidx.tidx-iterator ≡ [] = grind default_tactic in
+    let slot = known.in-Some-lookup_spec_key.field-0 in
+    elim known.write_le_u64.result
+      as (λ r. known.write_le_u64.result ≡ r
+          → IfOk r λ _.
+              (length known.args.buf.new ≡ length known.args.buf.old)
+              × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
+                  → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
+              × ((m : Meaning) (program : Program) (tgt : program.declarations.target ≡ wasm32)
+                  (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
+                  (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (inside : StaticId)
+                  → IsMeaningOf m known.args.types.now
+                  → program.declarations ≡ m.program
+                  → Agrees m known.args.env.now me
+                  → layout_of m.program (value_of m known.args.expected_ty) ≡ some lay
+                  → lay.size ≡ known.args.size
+                  → FnSlotAgrees m known.args.spec_keys.now table
+                  → ((cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → fn_slot cal ≡ cidx)
+                  → (v : Value) × (enc : Bytes)
+                    × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
+                         (record { declarations = program.declarations; environment = me })
+                         (function_constant known.args.fid known.args.term_args) ≡ some v)
+                    × (lay.encode 0 v ≡ some enc)
+                    × ((i : ℕ) → i < known.args.size
+                        → StaticByteOk table (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0)))) [
+      RattleGenerated.Prelude.Err _ ↦ λ _. tt
+    | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
+        let (len_eq, _, at_in, at_out) = rw eq_ok at known.write_le_u64.ensures.value in
+        let sz4 = known.if-size-ne4.is in
+        let out_ok : (x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
+            → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0 =
+          λ x hx. ap (λ b. get_or b x 0) known.end-buf
+                  ∙ at_out x (subst (λ s. (x < known.args.off) ⊎ (known.args.off + s ≤ x)) sz4 hx) in
+        (ap length known.end-buf ∙ len_eq, out_ok,
+         λ m program tgt table fn_slot vt_base plans me lay inside hm eq_decls ag hl _ fn_ag fs_ok.
+           let tr_all : traverse (lookup me) known.args.term_args ≡ some (map (value_of m) known.loop-tidx.gargs) =
+             tr_inv m me [] hm ag (rw it_nil refl) ∙ ap some (append-nil _) in
+           let cal : Callee = record { id = known.args.fid; generic_args = map (value_of m) known.loop-tidx.gargs } in
+           let lk_hit : Rattle.wasm_linear_types.specs.spec_key_lookup known.args.spec_keys.now known.args.fid known.loop-tidx.gargs ≡ some slot =
+             grind default_tactic in
+           let slot_pos : 0 < slot = omega only known.if-slot-eq0.is in
+           let (slot_hi, tbl_lu, tbl_el) = fn_ag known.args.fid known.loop-tidx.gargs slot lk_hit slot_pos in
+           let fs_eq : fn_slot cal ≡ slot = fs_ok cal slot tbl_lu in
+           let ch_eq : ((static_placement_for tgt fn_slot vt_base plans).of_function inside cal).0 ≡ slot - 1 =
+             choice_transport_0 tgt (choice_of_slot (fn_slot cal))
+             ∙ ap (λ k. (choice_of_slot k).0) fs_eq
+             ∙ choice_of_slot_val slot slot_pos slot_hi in
+           let slot_suc : slot - 1 + 1 ≡ slot = omega only slot_pos in
+           let p_val : RattleLanguage.Value.Pointer = record { address = slot; provenance = to_function slot cal } in
+           let v_eq : value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
+                        (record { declarations = program.declarations; environment = me })
+                        (function_constant known.args.fid known.args.term_args) ≡ some (ptr p_val) =
+             rw (tr_all, ch_eq, slot_suc) refl in
+           let enc = number_bytes little_endian 4 slot (to_function slot cal) in
+           let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
+           let slot_lt : slot < 2 ^ 32 = omega only slot_hi in
+           let enc_ok : lay.encode 0 (ptr p_val) ≡ some enc =
+             elim known.after-match-view-in-Scalar.branch [
+               inl h_rp ↦
+                 let is_sc : value_of m known.args.expected_ty ≡ scalar Ty.raw_pointer =
+                   rw (known.in-Scalar.is, h_rp.in-RawPointer.is) at known.view.ensures.value m hm in
+                 let lay_eq : pointer_layout wasm32 0 ≡ lay =
+                   grind_qf only (m_tgt, subst (λ t. layout_of m.program t ≡ some lay) is_sc hl) in
+                 subst (λ (l : MirLayout). l.encode 0 (ptr p_val) ≡ some enc) lay_eq
+                   (grind_qf only slot_lt)
+             | inr h_nn ↦
+                 let is_sc : value_of m known.args.expected_ty ≡ scalar Ty.non_null =
+                   rw (known.in-Scalar.is, h_nn.in-NonNull.is) at known.view.ensures.value m hm in
+                 let lay_eq : pointer_layout wasm32 1 ≡ lay =
+                   grind_qf only (m_tgt, subst (λ t. layout_of m.program t ≡ some lay) is_sc hl) in
+                 subst (λ (l : MirLayout). l.encode 0 (ptr p_val) ≡ some enc) lay_eq
+                   (grind_qf only (slot_lt, known.if-slot-eq0.is))
+             ] in
+           let desc_fn : RattleWasmRefinement.Abi.LinearDescribes table (to_function slot cal) =
+             (slot_pos, slot_lt, slot, slot_pos, tbl_lu, tbl_el) in
+           (ptr p_val, enc, v_eq, enc_ok,
+            λ i ilt. static_byte_ok_number_bytes {table = table} {k = 4} desc_fn
+                       (ap (λ b. get_or b (known.args.off + i) 0) known.end-buf ∙ at_in i (omega only (ilt, sz4)))))
+    ] refl
+
+pub encode_table_ptr-returns : goal.encode_table_ptr-returns-goal
+encode_table_ptr-returns known =
+    let base = known.in-Some.field-0 in
+    elim known.write_le_u64.result
+      as (λ r. known.write_le_u64.result ≡ r
+          → IfOk r λ _.
+              (length known.args.buf.new ≡ length known.args.buf.old)
+              × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
+                  → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
+              × ((m : Meaning) (program : Program) (tgt : program.declarations.target ≡ wasm32)
+                  (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
+                  (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (inside : StaticId)
+                  → IsMeaningOf m known.args.types.now
+                  → program.declarations ≡ m.program
+                  → Agrees m known.args.env.now me
+                  → layout_of m.program (value_of m known.args.expected_ty) ≡ some lay
+                  → lay.size ≡ known.args.size
+                  → VTableAgrees m known.args.vtables.now table
+                  → ((w : MirConcrete) (b : ℕ) → table.vtable_base w ≡ some b → vt_base w ≡ b)
+                  → (v : Value) × (enc : Bytes)
+                    × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
+                         (record { declarations = program.declarations; environment = me })
+                         (table_constant known.args.term_idx) ≡ some v)
+                    × (lay.encode 0 v ≡ some enc)
+                    × ((i : ℕ) → i < known.args.size
+                        → StaticByteOk table (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0)))) [
+      RattleGenerated.Prelude.Err _ ↦ λ _. tt
+    | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
+        let (len_eq, _, at_in, at_out) = rw eq_ok at known.write_le_u64.ensures.value in
+        let sz4 = known.if-size-ne4.is in
+        let out_ok : (x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
+            → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0 =
+          λ x hx. ap (λ b. get_or b x 0) known.end-buf
+                  ∙ at_out x (subst (λ s. (x < known.args.off) ⊎ (known.args.off + s ≤ x)) sz4 hx) in
+        (ap length known.end-buf ∙ len_eq, out_ok,
+         λ m program tgt table fn_slot vt_base plans me lay inside hm eq_decls ag hl _ vt_ag vb_ok.
+           let lu_w : lookup me known.args.term_idx ≡ some (value_of m known.in-Ok.field-0) =
+             grind default_tactic in
+           let lk_hit : Rattle.wasm_linear_types.specs.vtable_lookup known.args.vtables.now known.in-Ok.field-0 ≡ some base =
+             sym known.lookup_vtable-base.ensures.value ∙ known.in-Some.is in
+           let (base_pos, base_hi, vt_lu) = vt_ag known.in-Ok.field-0 base lk_hit in
+           let vb_eq : vt_base (value_of m known.in-Ok.field-0) ≡ base = vb_ok (value_of m known.in-Ok.field-0) base vt_lu in
+           let ch_eq : ((static_placement_for tgt fn_slot vt_base plans).of_table inside (value_of m known.in-Ok.field-0)).0 ≡ base - 1 =
+             choice_transport_0 tgt (choice_of_slot (vt_base (value_of m known.in-Ok.field-0)))
+             ∙ ap (λ k. (choice_of_slot k).0) vb_eq
+             ∙ choice_of_slot_val base base_pos base_hi in
+           let base_suc : base - 1 + 1 ≡ base = omega only base_pos in
+           let p_val : RattleLanguage.Value.Pointer = record { address = base; provenance = to_table base (value_of m known.in-Ok.field-0) } in
+           let v_eq : value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
+                        (record { declarations = program.declarations; environment = me })
+                        (table_constant known.args.term_idx) ≡ some (ptr p_val) =
+             rw (lu_w, ch_eq, base_suc) refl in
+           let enc = number_bytes little_endian 4 base (to_table base (value_of m known.in-Ok.field-0)) in
+           let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
+           let base_lt : base < 2 ^ 32 = omega only base_hi in
+           let enc_ok : lay.encode 0 (ptr p_val) ≡ some enc =
+             elim known.after-match-view-in-Scalar.branch [
+               inl h_rp ↦
+                 let is_sc : value_of m known.args.expected_ty ≡ scalar Ty.raw_pointer =
+                   rw (known.in-Scalar.is, h_rp.in-RawPointer.is) at known.view.ensures.value m hm in
+                 let lay_eq : pointer_layout wasm32 0 ≡ lay =
+                   grind_qf only (m_tgt, subst (λ t. layout_of m.program t ≡ some lay) is_sc hl) in
+                 subst (λ (l : MirLayout). l.encode 0 (ptr p_val) ≡ some enc) lay_eq
+                   (grind_qf only base_lt)
+             | inr h_nn ↦
+                 let is_sc : value_of m known.args.expected_ty ≡ scalar Ty.non_null =
+                   rw (known.in-Scalar.is, h_nn.in-NonNull.is) at known.view.ensures.value m hm in
+                 let lay_eq : pointer_layout wasm32 1 ≡ lay =
+                   grind_qf only (m_tgt, subst (λ t. layout_of m.program t ≡ some lay) is_sc hl) in
+                 subst (λ (l : MirLayout). l.encode 0 (ptr p_val) ≡ some enc) lay_eq
+                   (grind_qf only (base_lt, known.if-base-eq0.is))
+             ] in
+           let desc_vt : RattleWasmRefinement.Abi.LinearDescribes table (to_table base (value_of m known.in-Ok.field-0)) =
+             (base_pos, base_lt, vt_lu) in
+           (ptr p_val, enc, v_eq, enc_ok,
+            λ i ilt. static_byte_ok_number_bytes {table = table} {k = 4} desc_vt
                        (ap (λ b. get_or b (known.args.off + i) 0) known.end-buf ∙ at_in i (omega only (ilt, sz4)))))
     ] refl
 
@@ -229,6 +431,7 @@ encode_agg_fields-returns-then-idx-fcount known =
            × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
                → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
            × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+               (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (sh : MirShape)
                (all_fs : List MirField) (inside : StaticId)
                → program.declarations ≡ m.program
@@ -245,18 +448,22 @@ encode_agg_fields-returns-then-idx-fcount known =
                    → (position_of sid program.statics ≡ some pos)
                      × (static_addr_of plans sid ≡ addr)
                      × (pos < length plans))
+               → FnSlotAgrees m known.args.spec_keys.now table
+               → VTableAgrees m known.args.vtables.now table
+               → ((cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → fn_slot cal ≡ cidx)
+               → ((w : MirConcrete) (b : ℕ) → table.vtable_base w ≡ some b → vt_base w ≡ b)
                → (vs : Values) × (enc : Bytes)
-                 × (values_of_constants program (static_placement_for tgt plans) inside
+                 × (values_of_constants program (static_placement_for tgt fn_slot vt_base plans) inside
                       (record { declarations = program.declarations; environment = me })
                       (constants_of known.args.fields) ≡ some vs)
                  × (encode_fields 0 (drop known.args.idx all_fs) vs ≡ some enc)
-                 × ((i : ℕ) → i < known.args.size → StaticByteOk (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
+                 × ((i : ℕ) → i < known.args.size → StaticByteOk table (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
     subst (λ k. Learns known.args.types.old k Q) (sym known.end-types)
       (learns_weaken
         (λ m _ _.
           (ap length known.end-buf,
            λ x _. ap (λ b. get_or b x 0) known.end-buf,
-           λ program tgt plans me lay sh all_fs inside _ _ _ _ _ _ len_fs _ _ _.
+           λ program tgt table fn_slot vt_base plans me lay sh all_fs inside _ _ _ _ _ _ len_fs _ _ _ _ _ _ _.
              let drp : drop known.args.idx all_fs ≡ [] =
                drop_all all_fs known.args.idx (omega only (len_fs, known.if-idx-fcount.is)) in
              (no_values, (λ _. uninit),
@@ -300,6 +507,7 @@ encode_agg_fields-returns known =
            × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
                → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
            × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+               (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (sh : MirShape)
                (all_fs : List MirField) (inside : StaticId)
                → program.declarations ≡ m.program
@@ -316,12 +524,16 @@ encode_agg_fields-returns known =
                    → (position_of sid program.statics ≡ some pos)
                      × (static_addr_of plans sid ≡ addr)
                      × (pos < length plans))
+               → FnSlotAgrees m known.args.spec_keys.now table
+               → VTableAgrees m known.args.vtables.now table
+               → ((cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → fn_slot cal ≡ cidx)
+               → ((w : MirConcrete) (b : ℕ) → table.vtable_base w ≡ some b → vt_base w ≡ b)
                → (vs : Values) × (enc : Bytes)
-                 × (values_of_constants program (static_placement_for tgt plans) inside
+                 × (values_of_constants program (static_placement_for tgt fn_slot vt_base plans) inside
                       (record { declarations = program.declarations; environment = me })
                       (constants_of known.args.fields) ≡ some vs)
                  × (encode_fields 0 (drop known.args.idx all_fs) vs ≡ some enc)
-                 × ((i : ℕ) → i < known.args.size → StaticByteOk (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
+                 × ((i : ℕ) → i < known.args.size → StaticByteOk table (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
     elim known.encode_constant.result
       as (λ r. known.encode_constant.result ≡ r → IfOk r (λ _. Learns known.args.types.old known.args.types.new Q)) [
       RattleGenerated.Prelude.Err _ ↦ λ _. tt
@@ -350,7 +562,7 @@ encode_agg_fields-returns known =
                 ∙ out_h x (omega only (hx, abs_eq, fend_le))
                 ∙ out_r x hx in
             (len_eq, out_ok,
-             λ program tgt plans me lay sh all_fs inside eq_decls ag h_lay h_sh sh_sz fs_at len_fs idx_lt lp map_ok.
+             λ program tgt table fn_slot vt_base plans me lay sh all_fs inside eq_decls ag h_lay h_sh sh_sz fs_at len_fs idx_lt lp map_ok fn_ag vt_ag fs_ok vb_ok.
                let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
                let (sh0, h_sh0, _, mt, h_vars, _, _, _, _) =
                  rw known.in-Some-plain_agg_shape.is at known.plain_agg_shape-shape.ensures.value m lay hm_init m_tgt h_lay in
@@ -372,9 +584,9 @@ encode_agg_fields-returns known =
                    subst (λ l. RattleLanguage.Layout.extent_of l ≡ Rattle.layout.specs.Shape.as_extent known.in-Ok.field-0) l_same ex_eq in
                  ap (λ (e : RattleLanguage.Layout.Rules.Extent). e.size) same_ex ∙ sym known.size-fsz.ensures.value in
                let (vs_r, enc_r, vals_r, ef_r, bytes_r) =
-                 sem_r program tgt plans me lay sh all_fs inside eq_decls ag h_lay h_sh sh_sz fs_at len_fs (omega only known.if-idx-fcount-2.is) lp map_ok in
+                 sem_r program tgt table fn_slot vt_base plans me lay sh all_fs inside eq_decls ag h_lay h_sh sh_sz fs_at len_fs (omega only known.if-idx-fcount-2.is) lp map_ok fn_ag vt_ag fs_ok vb_ok in
                let (v_h, enc_h, val_h, lay_h, bytes_h) =
-                 sem_h program tgt plans me fld.layout inside eq_decls ag fl_lay fl_sz_eq lp map_ok in
+                 sem_h program tgt table fn_slot vt_base plans me fld.layout inside eq_decls ag fl_lay fl_sz_eq lp map_ok fn_ag vt_ag fs_ok vb_ok in
                let suc_eq : suc known.args.idx ≡ known.args.idx + 1 = omega in
                let drp_eq : drop known.args.idx all_fs ≡ fld ∷ drop (known.args.idx + 1) all_fs =
                  drop_step all_fs known.args.idx fld fld_at'
@@ -385,19 +597,19 @@ encode_agg_fields-returns known =
                let enc_all = overwrite (field_range fld) enc_h enc_r in
                let ef_all : encode_fields 0 (drop known.args.idx all_fs) (next_value v_h vs_r) ≡ some enc_all =
                  rw (drp_eq, lay_h0, ef_r) refl in
-               let vals_all : values_of_constants program (static_placement_for tgt plans) inside
+               let vals_all : values_of_constants program (static_placement_for tgt fn_slot vt_base plans) inside
                                 (record { declarations = program.declarations; environment = me })
                                 (constants_of known.args.fields) ≡ some (next_value v_h vs_r) =
                  rw (is_cons, val_h, vals_r) refl in
                let bytes_all : (i : ℕ) → i < known.args.size
-                   → StaticByteOk (length plans) (enc_all i) (get_or known.args.buf.new (known.args.off + i) 0) =
+                   → StaticByteOk table (length plans) (enc_all i) (get_or known.args.buf.new (known.args.off + i) 0) =
                  λ i ilt.
-                   static_byte_ok_overwrite {n = length plans} {r = field_range fld} {a = enc_h} {b = enc_r} {i = i} {t = get_or known.args.buf.new (known.args.off + i) 0}
+                   static_byte_ok_overwrite {table = table} {n = length plans} {r = field_range fld} {a = enc_h} {b = enc_r} {i = i} {t = get_or known.args.buf.new (known.args.off + i) 0}
                      (λ hi.
                        let j_lt : i - fld.offset < fsz = grind_qf only (hi, fl_sz_eq) in
                        let idx_eq : known.args.off + i ≡ abs_off + (i - fld.offset) =
                          grind_qf only (hi, abs_eq, fld_off_eq) in
-                       subst (λ b. StaticByteOk (length plans) (enc_h (i - fld.offset)) b)
+                       subst (λ b. StaticByteOk table (length plans) (enc_h (i - fld.offset)) b)
                          (sym (ap (λ buf. get_or buf (known.args.off + i) 0) known.end-buf
                                ∙ ap (λ pos. get_or known.borrow-encode_constant-2.new pos 0) idx_eq))
                          (bytes_h (i - fld.offset) j_lt))
@@ -407,7 +619,7 @@ encode_agg_fields-returns known =
                        let same_b : get_or known.args.buf.new (known.args.off + i) 0
                                     ≡ get_or known.borrow-encode_agg_fields.new (known.args.off + i) 0 =
                          ap (λ buf. get_or buf (known.args.off + i) 0) known.end-buf ∙ out_h (known.args.off + i) out_pos in
-                       subst (λ b. StaticByteOk (length plans) (enc_r i) b) (sym same_b) (bytes_r i ilt)) in
+                       subst (λ b. StaticByteOk table (length plans) (enc_r i) b) (sym same_b) (bytes_r i ilt)) in
                (next_value v_h vs_r, enc_all, vals_all, ef_all, bytes_all)))
           l_all
     ] refl
@@ -424,6 +636,7 @@ encode_repeat_go-returns-then-rem-eq1 known =
            × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.total_size ≤ x)
                → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
            × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+               (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                (plans : List StaticPlan) (me : MirEnv) (elay : MirLayout) (inside : StaticId)
                → program.declarations ≡ m.program
                → Agrees m known.args.env.now me
@@ -435,12 +648,16 @@ encode_repeat_go-returns-then-rem-eq1 known =
                    → (position_of sid program.statics ≡ some pos)
                      × (static_addr_of plans sid ≡ addr)
                      × (pos < length plans))
+               → FnSlotAgrees m known.args.spec_keys.now table
+               → VTableAgrees m known.args.vtables.now table
+               → ((cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → fn_slot cal ≡ cidx)
+               → ((w : MirConcrete) (b : ℕ) → table.vtable_base w ≡ some b → vt_base w ≡ b)
                → (ev : Value) × (enc : Bytes)
-                 × (value_of_constant program (static_placement_for tgt plans) inside
+                 × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                       (record { declarations = program.declarations; environment = me })
                       (element_of known.args.elem) ≡ some ev)
                  × (encode_fields 0 (shape_elements elay known.args.start_off known.args.rem) (to_values (repeat known.args.rem ev)) ≡ some enc)
-                 × ((i : ℕ) → i < known.args.total_size → StaticByteOk (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
+                 × ((i : ℕ) → i < known.args.total_size → StaticByteOk table (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
     elim known.encode_constant.result
       as (λ r. known.encode_constant.result ≡ r → IfOk r (λ _. Learns known.args.types.old known.args.types.new Q)) [
       RattleGenerated.Prelude.Err _ ↦ λ _. tt
@@ -462,13 +679,13 @@ encode_repeat_go-returns-then-rem-eq1 known =
               λ x hx.
                 ap (λ b. get_or b x 0) known.end-buf ∙ out_h x (omega only (hx, abs_eq, end_le)) in
             (len_eq, out_ok,
-             λ program tgt plans me elay inside eq_decls ag h_el el_sz lp map_ok.
+             λ program tgt table fn_slot vt_base plans me elay inside eq_decls ag h_el el_sz lp map_ok fn_ag vt_ag fs_ok vb_ok.
                let (ev, enc_h, val_h, lay_h, bytes_h) =
-                 sem_h program tgt plans me elay inside eq_decls ag h_el el_sz lp map_ok in
-               let val_e : value_of_constant program (static_placement_for tgt plans) inside
+                 sem_h program tgt table fn_slot vt_base plans me elay inside eq_decls ag h_el el_sz lp map_ok fn_ag vt_ag fs_ok vb_ok in
+               let val_e : value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                              (record { declarations = program.declarations; environment = me })
                              (element_of known.args.elem) ≡ some ev =
-                 subst (λ c. value_of_constant program (static_placement_for tgt plans) inside
+                 subst (λ c. value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                                (record { declarations = program.declarations; environment = me }) c ≡ some ev)
                    known.get.ensures.value val_h in
                let fld : MirField = record { offset = known.args.start_off; layout = elay } in
@@ -480,14 +697,14 @@ encode_repeat_go-returns-then-rem-eq1 known =
                               (to_values (repeat known.args.rem ev)) ≡ some enc_all =
                  rw (rem1, lay_h0) refl in
                let bytes_all : (i : ℕ) → i < known.args.total_size
-                   → StaticByteOk (length plans) (enc_all i) (get_or known.args.buf.new (known.args.off + i) 0) =
+                   → StaticByteOk table (length plans) (enc_all i) (get_or known.args.buf.new (known.args.off + i) 0) =
                  λ i _.
-                   static_byte_ok_overwrite {n = length plans} {r = field_range fld} {a = enc_h} {b = λ _. uninit} {i = i} {t = get_or known.args.buf.new (known.args.off + i) 0}
+                   static_byte_ok_overwrite {table = table} {n = length plans} {r = field_range fld} {a = enc_h} {b = λ _. uninit} {i = i} {t = get_or known.args.buf.new (known.args.off + i) 0}
                      (λ hi.
                        let j_lt : i - known.args.start_off < known.args.esz = grind_qf only (hi, el_sz) in
                        let idx_eq : known.args.off + i ≡ abs_off + (i - known.args.start_off) =
                          grind_qf only (hi, abs_eq) in
-                       subst (λ b. StaticByteOk (length plans) (enc_h (i - known.args.start_off)) b)
+                       subst (λ b. StaticByteOk table (length plans) (enc_h (i - known.args.start_off)) b)
                          (sym (ap (λ buf. get_or buf (known.args.off + i) 0) known.end-buf
                                ∙ ap (λ pos. get_or known.borrow-encode_constant-then-rem-eq1.new pos 0) idx_eq))
                          (bytes_h (i - known.args.start_off) j_lt))
@@ -516,6 +733,7 @@ encode_repeat_go-returns known =
            × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.total_size ≤ x)
                → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
            × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+               (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                (plans : List StaticPlan) (me : MirEnv) (elay : MirLayout) (inside : StaticId)
                → program.declarations ≡ m.program
                → Agrees m known.args.env.now me
@@ -527,12 +745,16 @@ encode_repeat_go-returns known =
                    → (position_of sid program.statics ≡ some pos)
                      × (static_addr_of plans sid ≡ addr)
                      × (pos < length plans))
+               → FnSlotAgrees m known.args.spec_keys.now table
+               → VTableAgrees m known.args.vtables.now table
+               → ((cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → fn_slot cal ≡ cidx)
+               → ((w : MirConcrete) (b : ℕ) → table.vtable_base w ≡ some b → vt_base w ≡ b)
                → (ev : Value) × (enc : Bytes)
-                 × (value_of_constant program (static_placement_for tgt plans) inside
+                 × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                       (record { declarations = program.declarations; environment = me })
                       (element_of known.args.elem) ≡ some ev)
                  × (encode_fields 0 (shape_elements elay known.args.start_off known.args.rem) (to_values (repeat known.args.rem ev)) ≡ some enc)
-                 × ((i : ℕ) → i < known.args.total_size → StaticByteOk (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
+                 × ((i : ℕ) → i < known.args.total_size → StaticByteOk table (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
     elim known.encode_constant-2.result
       as (λ r. known.encode_constant-2.result ≡ r → IfOk r (λ _. Learns known.args.types.old known.args.types.new Q)) [
       RattleGenerated.Prelude.Err _ ↦ λ _. tt
@@ -559,21 +781,21 @@ encode_repeat_go-returns known =
                 ∙ out_h x (omega only (hx, abs_eq, end_le))
                 ∙ out_r x hx in
             (len_eq, out_ok,
-             λ program tgt plans me elay inside eq_decls ag h_el el_sz lp map_ok.
+             λ program tgt table fn_slot vt_base plans me elay inside eq_decls ag h_el el_sz lp map_ok fn_ag vt_ag fs_ok vb_ok.
                let (ev_r, enc_r, val_r, ef_r, bytes_r) =
-                 sem_r program tgt plans me elay inside eq_decls ag h_el el_sz lp map_ok in
+                 sem_r program tgt table fn_slot vt_base plans me elay inside eq_decls ag h_el el_sz lp map_ok fn_ag vt_ag fs_ok vb_ok in
                let (ev_h, enc_h, val_h, lay_h, bytes_h) =
-                 sem_h program tgt plans me elay inside eq_decls ag h_el el_sz lp map_ok in
-               let val_h' : value_of_constant program (static_placement_for tgt plans) inside
+                 sem_h program tgt table fn_slot vt_base plans me elay inside eq_decls ag h_el el_sz lp map_ok fn_ag vt_ag fs_ok vb_ok in
+               let val_h' : value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                               (record { declarations = program.declarations; environment = me })
                               (element_of known.args.elem) ≡ some ev_h =
-                 subst (λ c. value_of_constant program (static_placement_for tgt plans) inside
+                 subst (λ c. value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                                (record { declarations = program.declarations; environment = me }) c ≡ some ev_h)
                    known.get-2.ensures.value val_h in
-               let val_r' : value_of_constant program (static_placement_for tgt plans) inside
+               let val_r' : value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                               (record { declarations = program.declarations; environment = me })
                               (element_of known.args.elem) ≡ some ev_r =
-                 subst (λ e. value_of_constant program (static_placement_for tgt plans) inside
+                 subst (λ e. value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                                (record { declarations = program.declarations; environment = me }) (element_of e) ≡ some ev_r)
                    known.copy.ensures.value val_r in
                let ev_eq : ev_h ≡ ev_r = grind_qf only (val_h', val_r') in
@@ -594,14 +816,14 @@ encode_repeat_go-returns known =
                               (to_values (repeat known.args.rem ev_r)) ≡ some enc_all =
                  rw (rem_suc, lay_h0, ef_r') refl in
                let bytes_all : (i : ℕ) → i < known.args.total_size
-                   → StaticByteOk (length plans) (enc_all i) (get_or known.args.buf.new (known.args.off + i) 0) =
+                   → StaticByteOk table (length plans) (enc_all i) (get_or known.args.buf.new (known.args.off + i) 0) =
                  λ i ilt.
-                   static_byte_ok_overwrite {n = length plans} {r = field_range fld} {a = enc_h} {b = enc_r} {i = i} {t = get_or known.args.buf.new (known.args.off + i) 0}
+                   static_byte_ok_overwrite {table = table} {n = length plans} {r = field_range fld} {a = enc_h} {b = enc_r} {i = i} {t = get_or known.args.buf.new (known.args.off + i) 0}
                      (λ hi.
                        let j_lt : i - known.args.start_off < known.args.esz = grind_qf only (hi, el_sz) in
                        let idx_eq : known.args.off + i ≡ abs_off + (i - known.args.start_off) =
                          grind_qf only (hi, abs_eq) in
-                       subst (λ b. StaticByteOk (length plans) (enc_h (i - known.args.start_off)) b)
+                       subst (λ b. StaticByteOk table (length plans) (enc_h (i - known.args.start_off)) b)
                          (sym (ap (λ buf. get_or buf (known.args.off + i) 0) known.end-buf
                                ∙ ap (λ pos. get_or known.borrow-encode_constant-3.new pos 0) idx_eq))
                          (bytes_h (i - known.args.start_off) j_lt))
@@ -611,7 +833,7 @@ encode_repeat_go-returns known =
                        let same_b : get_or known.args.buf.new (known.args.off + i) 0
                                     ≡ get_or known.borrow-encode_repeat_go-2.new (known.args.off + i) 0 =
                          ap (λ buf. get_or buf (known.args.off + i) 0) known.end-buf ∙ out_h (known.args.off + i) out_pos in
-                       subst (λ b. StaticByteOk (length plans) (enc_r i) b) (sym same_b) (bytes_r i ilt)) in
+                       subst (λ b. StaticByteOk table (length plans) (enc_r i) b) (sym same_b) (bytes_r i ilt)) in
                (ev_r, enc_all, val_r', ef_all, bytes_all)))
           l_all
     ] refl
@@ -674,7 +896,7 @@ encode_constant-returns-then-count-eq0 known =
           let (hm1, _) = l2.at m hm2 in
           (ap length known.end-buf,
            λ x _. ap (λ b. get_or b x 0) known.end-buf,
-           λ program tgt plans me lay inside eq_decls ag h_lay lay_sz lp map_ok.
+           λ program tgt table fn_slot vt_base plans me lay inside eq_decls ag h_lay lay_sz lp map_ok fn_ag vt_ag fs_ok vb_ok.
              let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
              let conc_eq : RattleDenotation.Context.concrete (record { declarations = program.declarations; environment = me }) (ty_of known.in-Repeat.field-0)
                            ≡ some (value_of m known.args.expected_ty) =
@@ -697,11 +919,11 @@ encode_constant-returns-then-count-eq0 known =
              let (elay, h_el, el_sz) : (el : MirLayout) × (layout_of m.program (value_of m known.in-Array.field-0) ≡ some el) × (el.size ≡ known.size-esz.result) =
                let (el, h_el0, eq_ex) = rw known.in-Ok-layout-3.is at elay_ok in
                (el, h_el0, ap (λ (e : RattleLanguage.Layout.Rules.Extent). e.size) eq_ex ∙ sym known.size-esz.ensures.value) in
-             let (ev, _, val_el, _, _) = sem_el program tgt plans me elay inside eq_decls ag h_el el_sz lp map_ok in
-             let val_e : value_of_constant program (static_placement_for tgt plans) inside
+             let (ev, _, val_el, _, _) = sem_el program tgt table fn_slot vt_base plans me elay inside eq_decls ag h_el el_sz lp map_ok fn_ag vt_ag fs_ok vb_ok in
+             let val_e : value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                            (record { declarations = program.declarations; environment = me })
                            (element_of known.in-Repeat.field-2) ≡ some ev =
-               subst (λ c. value_of_constant program (static_placement_for tgt plans) inside
+               subst (λ c. value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                              (record { declarations = program.declarations; environment = me }) c ≡ some ev)
                  known.get.ensures.value val_el in
              let sh_eq : sh0 ≡ array_shape elay 0 =
@@ -713,7 +935,7 @@ encode_constant-returns-then-count-eq0 known =
                ap (aggregate_layout wasm32 (value_of m known.args.expected_ty)) (sym sh_eq)
                ∙ grind_qf only (subst (λ h. layout_of m.program (value_of m h) ≡ some (aggregate_layout wasm32 (value_of m h) sh0)) cty_eq h_agg, h_lay) in
              let v_agg = aggregate (value_of m known.args.expected_ty) 0 no_values in
-             let val_ok : value_of_constant program (static_placement_for tgt plans) inside
+             let val_ok : value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                             (record { declarations = program.declarations; environment = me })
                             (constant_of known.args.c) ≡ some v_agg =
                rw (known.in-Repeat.is, known.if-count-eq0.is, conc_eq, val_e) refl in
@@ -731,6 +953,7 @@ encode_constant-returns known =
            × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
                → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
            × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+               (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (inside : StaticId)
                → program.declarations ≡ m.program
                → Agrees m known.args.env.now me
@@ -742,12 +965,16 @@ encode_constant-returns known =
                    → (position_of sid program.statics ≡ some pos)
                      × (static_addr_of plans sid ≡ addr)
                      × (pos < length plans))
+               → FnSlotAgrees m known.args.spec_keys.now table
+               → VTableAgrees m known.args.vtables.now table
+               → ((cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → fn_slot cal ≡ cidx)
+               → ((w : MirConcrete) (b : ℕ) → table.vtable_base w ≡ some b → vt_base w ≡ b)
                → (v : Value) × (enc : Bytes)
-                 × (value_of_constant program (static_placement_for tgt plans) inside
+                 × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                       (record { declarations = program.declarations; environment = me })
                       (constant_of known.args.c) ≡ some v)
                  × (lay.encode 0 v ≡ some enc)
-                 × ((i : ℕ) → i < known.args.size → StaticByteOk (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
+                 × ((i : ℕ) → i < known.args.size → StaticByteOk table (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
     let P : RattleGenerated.Prelude.⊤ → Type 0 = λ _. Learns known.args.types.old known.args.types.new Q in
     elim known.match-c.branch [
       inl way ↦
@@ -762,14 +989,14 @@ encode_constant-returns known =
                   (λ m hm _.
                     (ap length (known.end-buf ∙ way.buf-is) ∙ len_s,
                      λ x hx. ap (λ b. get_or b x 0) (known.end-buf ∙ way.buf-is) ∙ out_s x hx,
-                     λ program tgt plans me lay inside eq_decls ag h_lay lay_sz _ _.
-                       let (v, enc, vo, eo, bo) = sem_s m program tgt plans me lay inside hm eq_decls ag h_lay lay_sz in
+                     λ program tgt table fn_slot vt_base plans me lay inside eq_decls ag h_lay lay_sz _ _ _ _ _ _.
+                       let (v, enc, vo, eo, bo) = sem_s m program tgt table fn_slot vt_base plans me lay inside hm eq_decls ag h_lay lay_sz in
                        (v, enc,
-                        subst (λ c. value_of_constant program (static_placement_for tgt plans) inside
+                        subst (λ c. value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                                       (record { declarations = program.declarations; environment = me }) (constant_of c) ≡ some v)
                           (sym way.in-Scalar.is) vo,
                         eo,
-                        λ i ilt. subst (λ b. StaticByteOk (length plans) (enc i) b)
+                        λ i ilt. subst (λ b. StaticByteOk table (length plans) (enc i) b)
                                    (sym (ap (λ buf. get_or buf (known.args.off + i) 0) (known.end-buf ∙ way.buf-is))) (bo i ilt))))
                   learns_refl)
           ] refl)
@@ -785,18 +1012,64 @@ encode_constant-returns known =
                   (λ m hm _.
                     (ap length (known.end-buf ∙ way.buf-is) ∙ len_s,
                      λ x hx. ap (λ b. get_or b x 0) (known.end-buf ∙ way.buf-is) ∙ out_s x hx,
-                     λ program tgt plans me lay inside eq_decls _ h_lay lay_sz lp map_ok.
-                       let (v, enc, vo, eo, bo) = sem_s m program tgt plans me lay inside hm eq_decls h_lay lay_sz lp map_ok in
+                     λ program tgt table fn_slot vt_base plans me lay inside eq_decls _ h_lay lay_sz lp map_ok _ _ _ _.
+                       let (v, enc, vo, eo, bo) = sem_s m program tgt table fn_slot vt_base plans me lay inside hm eq_decls h_lay lay_sz lp map_ok in
                        (v, enc,
-                        subst (λ c. value_of_constant program (static_placement_for tgt plans) inside
+                        subst (λ c. value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                                       (record { declarations = program.declarations; environment = me }) (constant_of c) ≡ some v)
                           (sym way.in-Static.is) vo,
                         eo,
-                        λ i ilt. subst (λ b. StaticByteOk (length plans) (enc i) b)
+                        λ i ilt. subst (λ b. StaticByteOk table (length plans) (enc i) b)
                                    (sym (ap (λ buf. get_or buf (known.args.off + i) 0) (known.end-buf ∙ way.buf-is))) (bo i ilt))))
                   learns_refl)
           ] refl)
     | inr (inr (inl way)) ↦
+        subst (λ r. IfOk r P) (sym way.value-is)
+          (elim way.encode_fn_ptr.result
+            as (λ r. way.encode_fn_ptr.result ≡ r → IfOk r P) [
+            RattleGenerated.Prelude.Err _ ↦ λ _. tt
+          | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
+              let (len_s, out_s, sem_s) = rw eq_ok at way.encode_fn_ptr.ensures.value in
+              subst (λ k. Learns known.args.types.old k Q) (sym way.end-types)
+                (learns_weaken
+                  (λ m hm _.
+                    (ap length (known.end-buf ∙ way.buf-is) ∙ len_s,
+                     λ x hx. ap (λ b. get_or b x 0) (known.end-buf ∙ way.buf-is) ∙ out_s x hx,
+                     λ program tgt table fn_slot vt_base plans me lay inside eq_decls ag h_lay lay_sz _ _ fn_ag _ fs_ok _.
+                       let (v, enc, vo, eo, bo) = sem_s m program tgt table fn_slot vt_base plans me lay inside hm eq_decls ag h_lay lay_sz fn_ag fs_ok in
+                       (v, enc,
+                        subst (λ c. value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
+                                      (record { declarations = program.declarations; environment = me }) (constant_of c) ≡ some v)
+                          (sym way.in-Function.is) vo,
+                        eo,
+                        λ i ilt. subst (λ b. StaticByteOk table (length plans) (enc i) b)
+                                   (sym (ap (λ buf. get_or buf (known.args.off + i) 0) (known.end-buf ∙ way.buf-is))) (bo i ilt))))
+                  learns_refl)
+          ] refl)
+    | inr (inr (inr (inl way))) ↦
+        subst (λ r. IfOk r P) (sym way.value-is)
+          (elim way.encode_table_ptr.result
+            as (λ r. way.encode_table_ptr.result ≡ r → IfOk r P) [
+            RattleGenerated.Prelude.Err _ ↦ λ _. tt
+          | RattleGenerated.Prelude.Ok _ ↦ λ eq_ok.
+              let (len_s, out_s, sem_s) = rw eq_ok at way.encode_table_ptr.ensures.value in
+              subst (λ k. Learns known.args.types.old k Q) (sym way.end-types)
+                (learns_weaken
+                  (λ m hm _.
+                    (ap length (known.end-buf ∙ way.buf-is) ∙ len_s,
+                     λ x hx. ap (λ b. get_or b x 0) (known.end-buf ∙ way.buf-is) ∙ out_s x hx,
+                     λ program tgt table fn_slot vt_base plans me lay inside eq_decls ag h_lay lay_sz _ _ _ vt_ag _ vb_ok.
+                       let (v, enc, vo, eo, bo) = sem_s m program tgt table fn_slot vt_base plans me lay inside hm eq_decls ag h_lay lay_sz vt_ag vb_ok in
+                       (v, enc,
+                        subst (λ c. value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
+                                      (record { declarations = program.declarations; environment = me }) (constant_of c) ≡ some v)
+                          (sym way.in-Table.is) vo,
+                        eo,
+                        λ i ilt. subst (λ b. StaticByteOk table (length plans) (enc i) b)
+                                   (sym (ap (λ buf. get_or buf (known.args.off + i) 0) (known.end-buf ∙ way.buf-is))) (bo i ilt))))
+                  learns_refl)
+          ] refl)
+    | inr (inr (inr (inr (inl way)))) ↦
         subst (λ r. IfOk r P) (sym way.value-is)
           (let l_lay = way.layout-agg_lay.ensures.value in
            let l_fs = rw way.in_ok-encode_agg_fields.is at way.encode_agg_fields.ensures.value in
@@ -827,7 +1100,7 @@ encode_constant-returns known =
                       λ x hx. ap (λ b. get_or b x 0) (buf_eq_all ∙ tway.buf-is) ∙ out_f x hx)
                  ] in
                (len_all, out_all,
-                λ program tgt plans me lay inside eq_decls ag h_lay lay_sz lp map_ok.
+                λ program tgt table fn_slot vt_base plans me lay inside eq_decls ag h_lay lay_sz lp map_ok fn_ag vt_ag fs_ok vb_ok.
                   let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
                   let conc_eq : RattleDenotation.Context.concrete (record { declarations = program.declarations; environment = me }) (ty_of way.in-Aggregate.field-0)
                                 ≡ some (value_of m known.args.expected_ty) =
@@ -842,12 +1115,12 @@ encode_constant-returns known =
                     sym (rw way.in-Some-field_count.is at way.field_count-fcount.ensures.value) in
                   let (all_fs, fs_at, len_fs) = field_count_matches mt fc_hit in
                   let (vs, enc_fs, vals_ok, ef_ok, bytes_f) =
-                    sem_f program tgt plans me lay sh all_fs inside eq_decls ag h_lay_c h_sh (sz_eq ∙ lay_sz) fs_at len_fs omega lp map_ok in
+                    sem_f program tgt table fn_slot vt_base plans me lay sh all_fs inside eq_decls ag h_lay_c h_sh (sz_eq ∙ lay_sz) fs_at len_fs omega lp map_ok fn_ag vt_ag fs_ok vb_ok in
                   let lay_eq : aggregate_layout wasm32 (value_of m known.args.expected_ty) sh ≡ lay =
                     grind_qf only (subst (λ h. layout_of m.program (value_of m h) ≡ some (aggregate_layout wasm32 (value_of m h) sh)) cty_eq h_agg, h_lay) in
                   let st_refl = (same_type_iff (value_of m known.args.expected_ty) (value_of m known.args.expected_ty)).1 refl in
                   let v_agg = aggregate (value_of m known.args.expected_ty) variant vs in
-                  let val_ok : value_of_constant program (static_placement_for tgt plans) inside
+                  let val_ok : value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                                  (record { declarations = program.declarations; environment = me })
                                  (constant_of known.args.c) ≡ some v_agg =
                     rw (way.in-Aggregate.is, conc_eq, vals_ok) refl in
@@ -870,9 +1143,9 @@ encode_constant-returns known =
                       let abs_t_eq : tway.in-Some-checked_add-2.field-0 ≡ known.args.off + way.offset.result =
                         grind_qf only (tway.checked_add-abs_tag_off.ensures.value, tway.in-Some-checked_add-2.is) in
                       let bytes_all : (i : ℕ) → i < known.args.size
-                          → StaticByteOk (length plans) (enc_all i) (get_or known.args.buf.new (known.args.off + i) 0) =
+                          → StaticByteOk table (length plans) (enc_all i) (get_or known.args.buf.new (known.args.off + i) 0) =
                         λ i ilt.
-                          static_byte_ok_overwrite {n = length plans} {r = sh.tag}
+                          static_byte_ok_overwrite {table = table} {n = length plans} {r = sh.tag}
                             {a = number_bytes little_endian sh.tag.size tag_val no_provenance} {b = enc_fs}
                             {i = i} {t = get_or known.args.buf.new (known.args.off + i) 0}
                             (λ hi.
@@ -887,7 +1160,7 @@ encode_constant-returns known =
                                 ap (λ buf. get_or buf (known.args.off + i) 0) (buf_eq_all ∙ tway.buf-is)
                                 ∙ ap (λ pos. get_or tway.borrow-write_le_u64.new pos 0) idx_eq
                                 ∙ at_in_t (i - sh.tag.start) j_lt in
-                              static_byte_ok_number_bytes {k = sh.tag.size} tt b_eq)
+                              static_byte_ok_number_bytes {table = table} {k = sh.tag.size} tt b_eq)
                             (λ ho.
                               let ho' : in_range (range way.offset.result way.size-in-Aggregate.result) i ≡ false =
                                 subst (λ r. in_range r i ≡ false) tag_rng ho in
@@ -898,7 +1171,7 @@ encode_constant-returns known =
                                            ≡ get_or way.borrow-encode_agg_fields.new (known.args.off + i) 0 =
                                 ap (λ buf. get_or buf (known.args.off + i) 0) (buf_eq_all ∙ tway.buf-is)
                                 ∙ out_t (known.args.off + i) out_pos in
-                              subst (λ b. StaticByteOk (length plans) (enc_fs i) b) (sym same_b) (bytes_f i ilt)) in
+                              subst (λ b. StaticByteOk table (length plans) (enc_fs i) b) (sym same_b) (bytes_f i ilt)) in
                       (v_agg, enc_all, val_ok, enc_ok, bytes_all)
                   | inr tway ↦
                       let tv_none : RattleLanguage.Layout.Shapes.tag_of_variant sh variant ≡ none =
@@ -911,11 +1184,11 @@ encode_constant-returns known =
                         subst (λ (l : MirLayout). l.encode 0 v_agg ≡ some enc_fs) lay_eq
                           (rw (st_refl, fs_at, ef_ok, tv_none, unt_eq) (grind_qf)) in
                       (v_agg, enc_fs, val_ok, enc_ok,
-                       λ i ilt. subst (λ b. StaticByteOk (length plans) (enc_fs i) b)
+                       λ i ilt. subst (λ b. StaticByteOk table (length plans) (enc_fs i) b)
                                   (sym (ap (λ buf. get_or buf (known.args.off + i) 0) (buf_eq_all ∙ tway.buf-is))) (bytes_f i ilt))
                   ]))
              l_all)
-    | inr (inr (inr (inl way))) ↦
+    | inr (inr (inr (inr (inr way)))) ↦
         subst (λ r. IfOk r P) (sym way.value-is)
           (elim way.encode_repeat_go.result
             as (λ r. way.encode_repeat_go.result ≡ r → IfOk r P) [
@@ -933,7 +1206,7 @@ encode_constant-returns known =
                   let (hm1, _) = l2.at m hm2 in
                   (ap length (known.end-buf ∙ way.buf-is) ∙ len_r,
                    λ x hx. ap (λ b. get_or b x 0) (known.end-buf ∙ way.buf-is) ∙ out_r x hx,
-                   λ program tgt plans me lay inside eq_decls ag h_lay lay_sz lp map_ok.
+                   λ program tgt table fn_slot vt_base plans me lay inside eq_decls ag h_lay lay_sz lp map_ok fn_ag vt_ag fs_ok vb_ok.
                      let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
                      let conc_eq : RattleDenotation.Context.concrete (record { declarations = program.declarations; environment = me }) (ty_of way.in-Repeat.field-0)
                                    ≡ some (value_of m known.args.expected_ty) =
@@ -957,7 +1230,7 @@ encode_constant-returns known =
                        let (el, h_el0, eq_ex) = rw way.in-Ok-layout-3.is at elay_ok in
                        (el, h_el0, ap (λ (e : RattleLanguage.Layout.Rules.Extent). e.size) eq_ex ∙ sym way.size-esz.ensures.value) in
                      let (ev, enc_r, val_el, ef_r, bytes_r) =
-                       sem_r program tgt plans me elay inside eq_decls ag h_el el_sz lp map_ok in
+                       sem_r program tgt table fn_slot vt_base plans me elay inside eq_decls ag h_el el_sz lp map_ok fn_ag vt_ag fs_ok vb_ok in
                      let sh_eq : sh0 ≡ array_shape elay way.in-Repeat.field-1 =
                        array_shape_of_shape {decls = m.program} {elem = value_of m way.in-Array.field-0} {count = way.in-Repeat.field-1}
                          (subst (λ t. shape_of m.program t ≡ some sh0) is_arr
@@ -967,7 +1240,7 @@ encode_constant-returns known =
                        ap (aggregate_layout wasm32 (value_of m known.args.expected_ty)) (sym sh_eq)
                        ∙ grind_qf only (subst (λ h. layout_of m.program (value_of m h) ≡ some (aggregate_layout wasm32 (value_of m h) sh0)) cty_eq h_agg, h_lay) in
                      let v_agg = aggregate (value_of m known.args.expected_ty) 0 (to_values (repeat way.in-Repeat.field-1 ev)) in
-                     let val_ok : value_of_constant program (static_placement_for tgt plans) inside
+                     let val_ok : value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                                     (record { declarations = program.declarations; environment = me })
                                     (constant_of known.args.c) ≡ some v_agg =
                        rw (way.in-Repeat.is, conc_eq, val_el) refl in
@@ -976,11 +1249,10 @@ encode_constant-returns known =
                        subst (λ (l : MirLayout). l.encode 0 v_agg ≡ some enc_r) lay_eq
                          (rw (st_refl, ef_r) refl) in
                      (v_agg, enc_r, val_ok, enc_ok,
-                      λ i ilt. subst (λ b. StaticByteOk (length plans) (enc_r i) b)
+                      λ i ilt. subst (λ b. StaticByteOk table (length plans) (enc_r i) b)
                                  (sym (ap (λ buf. get_or buf (known.args.off + i) 0) (known.end-buf ∙ way.buf-is))) (bytes_r i ilt))))
                 l_all
           ] refl)
-    | inr (inr (inr (inr way))) ↦ subst (λ r. IfOk r P) (sym way.value-is) tt
     ]
 
 -- =============================================================================
@@ -995,6 +1267,7 @@ encode_scalar-returns known =
            × ((x : ℕ) → (x < known.args.off) ⊎ (known.args.off + known.args.size ≤ x)
                → get_or known.args.buf.new x 0 ≡ get_or known.args.buf.old x 0)
            × ((m : Meaning) (program : Program) (tgt : program.declarations.target ≡ wasm32)
+               (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout) (inside : StaticId)
                → IsMeaningOf m known.args.types.now
                → program.declarations ≡ m.program
@@ -1002,11 +1275,11 @@ encode_scalar-returns known =
                → layout_of m.program (value_of m known.args.expected_ty) ≡ some lay
                → lay.size ≡ known.args.size
                → (v : Value) × (enc : Bytes)
-                 × (value_of_constant program (static_placement_for tgt plans) inside
+                 × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                       (record { declarations = program.declarations; environment = me })
                       (scalar_constant (ty_of known.args.raw_ty) known.args.bits) ≡ some v)
                  × (lay.encode 0 v ≡ some enc)
-                 × ((i : ℕ) → i < known.args.size → StaticByteOk (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
+                 × ((i : ℕ) → i < known.args.size → StaticByteOk table (length plans) (enc i) (get_or known.args.buf.new (known.args.off + i) 0))) in
     let cty_eq : known.in-Ok.field-0 ≡ known.args.expected_ty =
       grind_qf only (known.eq.ensures.value, known.if-not-eq.is) in
     let mk_conc : (m : Meaning) (program : Program) (tgt : program.declarations.target ≡ wasm32)
@@ -1025,7 +1298,7 @@ encode_scalar-returns known =
         subst (λ r. IfOk r P) (sym way.value-is)
           (ap length (known.end-buf ∙ way.buf-is),
            λ x _. ap (λ b. get_or b x 0) (known.end-buf ∙ way.buf-is),
-           λ m program tgt plans me lay inside hm eq_decls ag h_lay _.
+           λ m program tgt table fn_slot vt_base plans me lay inside hm eq_decls ag h_lay _.
              let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
              let is_sc : value_of m known.args.expected_ty ≡ scalar Ty.unit =
                subst (λ h. value_of m h ≡ scalar Ty.unit) cty_eq
@@ -1034,7 +1307,7 @@ encode_scalar-returns known =
                mk_conc m program tgt me eq_decls ag ∙ ap some is_sc in
              let lay_eq : unit_layout ≡ lay =
                grind_qf only (m_tgt, subst (λ t. layout_of m.program t ≡ some lay) is_sc h_lay) in
-             let val_ok : value_of_constant program (static_placement_for tgt plans) inside
+             let val_ok : value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                             (record { declarations = program.declarations; environment = me })
                             (scalar_constant (ty_of known.args.raw_ty) known.args.bits) ≡ some unit =
                rw (conc_u, way.if-bits-ne0.is) refl in
@@ -1052,7 +1325,7 @@ encode_scalar-returns known =
               let sz1 = way.if-size-ne1.is in
               (ap length buf_eq ∙ len_w,
                λ x hx. ap (λ b. get_or b x 0) buf_eq ∙ at_out x (subst (λ s. (x < known.args.off) ⊎ (known.args.off + s ≤ x)) sz1 hx),
-               λ m program tgt plans me lay inside hm eq_decls ag h_lay _.
+               λ m program tgt table fn_slot vt_base plans me lay inside hm eq_decls ag h_lay _.
                  let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
                  let is_sc : value_of m known.args.expected_ty ≡ scalar Ty.bool =
                    subst (λ h. value_of m h ≡ scalar Ty.bool) cty_eq
@@ -1062,7 +1335,7 @@ encode_scalar-returns known =
                  let lay_eq : bool_layout wasm32 ≡ lay =
                    grind_qf only (m_tgt, subst (λ t. layout_of m.program t ≡ some lay) is_sc h_lay) in
                  let bv = bool (native.Bool.eqb known.args.bits 1) in
-                 let val_ok : value_of_constant program (static_placement_for tgt plans) inside
+                 let val_ok : value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                                 (record { declarations = program.declarations; environment = me })
                                 (scalar_constant (ty_of known.args.raw_ty) known.args.bits) ≡ some bv =
                    rw conc_b (grind_qf only way.if-bits-ge2.is) in
@@ -1073,7 +1346,7 @@ encode_scalar-returns known =
                    subst (λ (l : MirLayout). l.encode 0 bv ≡ some enc) lay_eq
                      (ap (λ n. some (number_bytes little_endian 1 n no_provenance)) bits_same) in
                  (bv, enc, val_ok, enc_ok,
-                  λ i ilt. static_byte_ok_number_bytes {k = 1} tt
+                  λ i ilt. static_byte_ok_number_bytes {table = table} {k = 1} tt
                              (ap (λ b. get_or b (known.args.off + i) 0) buf_eq ∙ at_in i (omega only (ilt, sz1)))))
           ] refl)
     | inr (inr (inl way)) ↦
@@ -1087,7 +1360,7 @@ encode_scalar-returns known =
               let sz4 = way.if-size-ne4.is in
               (ap length buf_eq ∙ len_w,
                λ x hx. ap (λ b. get_or b x 0) buf_eq ∙ at_out x (subst (λ s. (x < known.args.off) ⊎ (known.args.off + s ≤ x)) sz4 hx),
-               λ m program tgt plans me lay inside hm eq_decls ag h_lay _.
+               λ m program tgt table fn_slot vt_base plans me lay inside hm eq_decls ag h_lay _.
                  let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
                  let is_sc : value_of m known.args.expected_ty ≡ scalar Ty.raw_pointer =
                    subst (λ h. value_of m h ≡ scalar Ty.raw_pointer) cty_eq
@@ -1097,7 +1370,7 @@ encode_scalar-returns known =
                  let lay_eq : pointer_layout wasm32 0 ≡ lay =
                    grind_qf only (m_tgt, subst (λ t. layout_of m.program t ≡ some lay) is_sc h_lay) in
                  let pv = ptr (record { address = known.args.bits; provenance = no_provenance }) in
-                 let val_ok : value_of_constant program (static_placement_for tgt plans) inside
+                 let val_ok : value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                                 (record { declarations = program.declarations; environment = me })
                                 (scalar_constant (ty_of known.args.raw_ty) known.args.bits) ≡ some pv =
                    rw (conc_p, tgt) (grind_qf only way.if-bits-ge4294967296.is) in
@@ -1106,7 +1379,7 @@ encode_scalar-returns known =
                    subst (λ (l : MirLayout). l.encode 0 pv ≡ some enc) lay_eq
                      (grind_qf only way.if-bits-ge4294967296.is) in
                  (pv, enc, val_ok, enc_ok,
-                  λ i ilt. static_byte_ok_number_bytes {k = 4} tt
+                  λ i ilt. static_byte_ok_number_bytes {table = table} {k = 4} tt
                              (ap (λ b. get_or b (known.args.off + i) 0) buf_eq ∙ at_in i (omega only (ilt, sz4)))))
           ] refl)
     | inr (inr (inr (inl way))) ↦
@@ -1145,7 +1418,7 @@ encode_scalar-returns known =
                 ] in
               (ap length buf_eq ∙ len_w,
                λ x hx. ap (λ b. get_or b x 0) buf_eq ∙ at_out x (subst (λ s. (x < known.args.off) ⊎ (known.args.off + s ≤ x)) sz_eq hx),
-               λ m program tgt plans me lay inside hm eq_decls ag h_lay _.
+               λ m program tgt table fn_slot vt_base plans me lay inside hm eq_decls ag h_lay _.
                  let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
                  let is_sc : value_of m known.args.expected_ty ≡ scalar (Ty.int it_m) =
                    subst (λ h. value_of m h ≡ scalar (Ty.int it_m)) cty_eq
@@ -1160,7 +1433,7 @@ encode_scalar-returns known =
                  let tb_ok = to_bits-from_bits it_m known.args.bits bits_lt in
                  let lt_b : native.Bool.ltb known.args.bits (2 ^ RattleLanguage.Value.width it_m) ≡ true =
                    grind_qf only bits_lt in
-                 let val_ok : value_of_constant program (static_placement_for tgt plans) inside
+                 let val_ok : value_of_constant program (static_placement_for tgt fn_slot vt_base plans) inside
                                 (record { declarations = program.declarations; environment = me })
                                 (scalar_constant (ty_of known.args.raw_ty) known.args.bits) ≡ some iv =
                    rw (conc_i, lt_b, eq_it, fits_ok) refl in
@@ -1169,7 +1442,7 @@ encode_scalar-returns known =
                    subst (λ (l : MirLayout). l.encode 0 iv ≡ some enc) lay_eq
                      (rw (eq_it, fits_ok, tb_ok) refl) in
                  (iv, enc, val_ok, enc_ok,
-                  λ i ilt. static_byte_ok_number_bytes {k = RattleLanguage.Value.width it_m / 8} tt
+                  λ i ilt. static_byte_ok_number_bytes {table = table} {k = RattleLanguage.Value.width it_m / 8} tt
                              (ap (λ b. get_or b (known.args.off + i) 0) buf_eq ∙ at_in i (omega only (ilt, sz_eq)))))
           ] refl)
     | inr (inr (inr (inr way))) ↦ subst (λ r. IfOk r P) (sym way.value-is) tt
@@ -1277,6 +1550,7 @@ plans_from_ordered cur end_b (mt ∷ mts) (seg ∷ segs) _ leq hd_ge each_ok adj
     (hd_ge mt refl, al_pos, al_mod, end_le, len_b, lt256, fr, rest)
 
 plans_from_match : (program : Program) (tgt : program.declarations.target ≡ wasm32)
+    (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
     (all_plans : List StaticPlan)
     (mts : List Rattle.wasm_linear_statics.types.StaticMeta)
     (segs : List Rattle.wasm_binary.types.DataSeg)
@@ -1286,16 +1560,16 @@ plans_from_match : (program : Program) (tgt : program.declarations.target ≡ wa
     → ((k : ℕ) (mt : Rattle.wasm_linear_statics.types.StaticMeta)
         (seg : Rattle.wasm_binary.types.DataSeg) (st : MirStatic)
         → get_elem? mts k ≡ some mt → get_elem? segs k ≡ some seg → get_elem? sts k ≡ some st
-        → StaticMatches program tgt all_plans (plan_of_pair mt seg) st)
-    → StaticsMatch program tgt all_plans (plans_from mts segs) sts
-plans_from_match _ _ _ [] [] [] _ _ _ = sm_nil
-plans_from_match _ _ _ [] (_ ∷ _) _ bad _ _ = absurd (omega only bad)
-plans_from_match _ _ _ [] [] (_ ∷ _) _ bad _ = absurd (omega only bad)
-plans_from_match _ _ _ (_ ∷ _) [] _ bad _ _ = absurd (omega only bad)
-plans_from_match _ _ _ (_ ∷ _) (_ ∷ _) [] _ bad _ = absurd (omega only bad)
-plans_from_match program tgt all_plans (mt ∷ mts) (seg ∷ segs) (st ∷ sts) l1 l2 mk =
+        → StaticMatches program tgt table fn_slot vt_base all_plans (plan_of_pair mt seg) st)
+    → StaticsMatch program tgt table fn_slot vt_base all_plans (plans_from mts segs) sts
+plans_from_match _ _ _ _ _ _ [] [] [] _ _ _ = sm_nil
+plans_from_match _ _ _ _ _ _ [] (_ ∷ _) _ bad _ _ = absurd (omega only bad)
+plans_from_match _ _ _ _ _ _ [] [] (_ ∷ _) _ bad _ = absurd (omega only bad)
+plans_from_match _ _ _ _ _ _ (_ ∷ _) [] _ bad _ _ = absurd (omega only bad)
+plans_from_match _ _ _ _ _ _ (_ ∷ _) (_ ∷ _) [] _ bad _ = absurd (omega only bad)
+plans_from_match program tgt table fn_slot vt_base all_plans (mt ∷ mts) (seg ∷ segs) (st ∷ sts) l1 l2 mk =
     sm_cons (mk 0 mt seg st refl refl refl)
-      (plans_from_match program tgt all_plans mts segs sts (omega only l1) (omega only l2) (λ k. mk (suc k)))
+      (plans_from_match program tgt table fn_slot vt_base all_plans mts segs sts (omega only l1) (omega only l2) (λ k. mk (suc k)))
 
 pub plan_statics-loop-entry-preserved :
     goal.plan_statics-loop-entry-preserved-goal
@@ -1553,6 +1827,7 @@ plan_statics-loop-i-preserved known =
                   (s'.offset ≡ mt'.addr) × (length s'.bytes ≡ mt'.size)
                   × ((j : ℕ) → j < mt'.size → get_or s'.bytes j 0 < 256)
                   × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+                      (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                       (plans : List StaticPlan) (me : MirEnv) (lay : MirLayout)
                       → program.declarations ≡ m.program
                       → Agrees m mt'.env me
@@ -1564,27 +1839,31 @@ plan_statics-loop-i-preserved known =
                           → (position_of sid program.statics ≡ some pos)
                             × (static_addr_of plans sid ≡ addr)
                             × (pos < length plans))
+                      → FnSlotAgrees m known.args.spec_keys.now table
+                      → VTableAgrees m known.args.vtables.now table
+                      → ((cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → fn_slot cal ≡ cidx)
+                      → ((w : MirConcrete) (b : ℕ) → table.vtable_base w ≡ some b → vt_base w ≡ b)
                       → (v : Value) × (enc : Bytes)
-                        × (value_of_constant program (static_placement_for tgt plans) st'.id
+                        × (value_of_constant program (static_placement_for tgt fn_slot vt_base plans) st'.id
                              (record { declarations = program.declarations; environment = me }) st'.initial ≡ some v)
                         × (lay.encode 0 v ≡ some enc)
-                        × ((j : ℕ) → j < mt'.size → StaticByteOk (length plans) (enc j) (get_or s'.bytes j 0))) in
+                        × ((j : ℕ) → j < mt'.size → StaticByteOk table (length plans) (enc j) (get_or s'.bytes j 0))) in
               subst (λ s'. SegInv s' mt st) eq_seg
                 (subst (λ mt'. SegInv seg_new mt' st) eq_mt
                   (subst (λ st'. SegInv seg_new known.in-Some-get-2.field-0.now st') eq_st
                     (refl, len_eq_mt, b_lt256,
-                     λ program tgt plans me lay eq_decls ag h_lay lay_sz lp map_ok.
+                     λ program tgt table fn_slot vt_base plans me lay eq_decls ag h_lay lay_sz lp map_ok fn_ag vt_ag fs_ok vb_ok.
                        let lp' : length plans ≡ length known.as_slice-2.result.now =
                          subst (λ xs. length plans ≡ length xs) (sym known.as_slice-2.ensures.value) lp in
                        let map_ok' : (sid : StaticId) (pos addr : ℕ)
                            → Rattle.wasm_linear_types.specs.static_addr_lookup known.as_slice-2.result.now sid ≡ some (pos, addr)
                            → (position_of sid program.statics ≡ some pos) × (static_addr_of plans sid ≡ addr) × (pos < length plans) =
                          subst (λ xs. (sid : StaticId) (pos addr : ℕ) → Rattle.wasm_linear_types.specs.static_addr_lookup xs sid ≡ some (pos, addr) → (position_of sid program.statics ≡ some pos) × (static_addr_of plans sid ≡ addr) × (pos < length plans)) (sym known.as_slice-2.ensures.value) map_ok in
-                       let (v, enc, vo, eo, bo) = sem_b program tgt plans me lay known.get-st-2.result.id eq_decls ag h_lay (lay_sz ∙ sym known.sz.is) lp' map_ok' in
+                       let (v, enc, vo, eo, bo) = sem_b program tgt table fn_slot vt_base plans me lay known.get-st-2.result.id eq_decls ag h_lay (lay_sz ∙ sym known.sz.is) lp' map_ok' fn_ag vt_ag fs_ok vb_ok in
                        (v, enc, vo, eo,
                         λ j jlt.
                           let zj : 0 + j ≡ j = omega in
-                          subst (λ b. StaticByteOk (length plans) (enc j) b)
+                          subst (λ b. StaticByteOk table (length plans) (enc j) b)
                             (ap (λ p. get_or known.borrow.new p 0) zj ∙ sym (ap (λ xs. get_or xs j 0) buf_eq))
                             (bo j (omega only (jlt, known.sz.is)))))))
           ])
@@ -1629,11 +1908,16 @@ plan_statics-returns known =
     let Q : Meaning → Type 0 =
       λ m. (2 ≤ mp) × (mp ≤ 65534)
            × ((program : Program) (tgt : program.declarations.target ≡ wasm32)
+               (table : LinearCalleeTable) (fn_slot : Callee → ℕ) (vt_base : MirConcrete → ℕ)
                → program.declarations ≡ m.program
                → program.statics ≡ known.args.statics.now
+               → FnSlotAgrees m known.args.spec_keys.now table
+               → VTableAgrees m known.args.vtables.now table
+               → ((cal : Callee) (cidx : ℕ) → table.lookup cal ≡ some cidx → fn_slot cal ≡ cidx)
+               → ((w : MirConcrete) (b : ℕ) → table.vtable_base w ≡ some b → vt_base w ≡ b)
                → (plans : List StaticPlan)
                  × PlansOrdered 131072 (mp * PAGE_SIZE) plans
-                 × StaticsMatch program tgt plans plans program.statics
+                 × StaticsMatch program tgt table fn_slot vt_base plans plans program.statics
                  × (map Rattle.wasm_binary.specs.dataseg_of known.loop-i.segs ≡ static_segs plans)
                  × ((sid : StaticId) (pos addr : ℕ)
                      → Rattle.wasm_linear_types.specs.static_addr_lookup known.loop-entry.addrs sid ≡ some (pos, addr)
@@ -1643,7 +1927,7 @@ plan_statics-returns known =
       (learns_weaken
         (λ m _ ((entries_ok, adj_ok, uniq_ok), segs_ok).
           (ge2, le_max,
-           λ program tgt eq_decls eq_sts.
+           λ program tgt table fn_slot vt_base eq_decls eq_sts fn_ag vt_ag fs_ok vb_ok.
              let all_plans = plans_from known.loop-entry.metas known.loop-i.segs in
              let len_ap : length all_plans ≡ length known.loop-entry.addrs =
                plans_from_len known.loop-entry.metas known.loop-i.segs len_ms ∙ sym inv1.0 in
@@ -1708,8 +1992,8 @@ plan_statics-returns known =
                  let (pe1, _, _) = entries_ok j a1 m1 st1 ha1 hm1 hst1 in
                  let (pe2, _, _) = entries_ok k a2 m2 st2 ha2 hm2 hst2 in
                  λ eq_id. uniq_ok j k a1 a2 jlt ha1 ha2 (pe1.0 ∙ sym pe1.3 ∙ eq_id ∙ pe2.3 ∙ sym pe2.0)) in
-             let sm_ok : StaticsMatch program tgt all_plans all_plans program.statics =
-               plans_from_match program tgt all_plans known.loop-entry.metas known.loop-i.segs program.statics
+             let sm_ok : StaticsMatch program tgt table fn_slot vt_base all_plans all_plans program.statics =
+               plans_from_match program tgt table fn_slot vt_base all_plans known.loop-entry.metas known.loop-i.segs program.statics
                  len_ms (len_mts ∙ sym (ap length eq_sts))
                  (λ k mt seg st hm hs hst.
                    let k_lt_m : k < length known.loop-entry.metas = RattleLanguage.Proofs.Options.index_in_bounds known.loop-entry.metas k mt hm in
@@ -1719,7 +2003,7 @@ plan_statics-returns known =
                    let (me, lay, h_inst, ag_me, h_conc, h_lay, sz_eq, al_eq) = pe.7 in
                    let k_lt_i : k < known.loop-i.i = subst (λ l. k < l) (len_ms ∙ inv2.1) k_lt_m in
                    let (_, _, _, sem_k) = segs_ok k seg mt st k_lt_i hs hm hst' in
-                   let (v, enc, vo, eo, bo) = sem_k program tgt all_plans me lay eq_decls ag_me h_lay sz_eq len_ap map_ok in
+                   let (v, enc, vo, eo, bo) = sem_k program tgt table fn_slot vt_base all_plans me lay eq_decls ag_me h_lay sz_eq len_ap map_ok fn_ag vt_ag fs_ok vb_ok in
                    let m_tgt : m.program.target ≡ wasm32 = sym (ap (λ (d : RattleLanguage.Types.Declarations). d.target) eq_decls) ∙ tgt in
                    let lay_ctx : RattleDenotation.Context.type_layout (record { declarations = program.declarations; environment = me }) st.type ≡ some lay =
                      subst (λ d. RattleDenotation.Context.type_layout (record { declarations = d; environment = me }) st.type ≡ some lay) (sym eq_decls)

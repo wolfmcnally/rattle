@@ -67,7 +67,7 @@ lower_store-returns-then-size-eq0 known =
         → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
         → LowersStore (record { declarations = m.program; environment = me })
             (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
-            (place_of known.args.pl) (operand_of known.args.src) inil in
+            (place_of known.args.pl) (operand_of known.args.src) (instrs_of known.empty.result) in
     let lr12 = learns_trans lr_pl known.layout-lay.ensures.value in
     let lr : Learns known.args.types.old known.borrow-layout.new Q =
       learns_weaken (λ m _ (f_pl, rel) me fpv tgt ag.
@@ -75,8 +75,11 @@ lower_store-returns-then-size-eq0 known =
           subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m pl_ty)))
             known.in-Ok.is rel in
         let sz0 : lay.size ≡ 0 = grind_qf only (ext, known.size.ensures.value, known.if-size-eq0.is) in
-        ls_empty (place_of known.args.pl) (operand_of known.args.src) (value_of m pl_ty) lay (instrs_of ins_pl)
-          (f_pl me fpv tgt ag) hl sz0) lr12 in
+        subst (λ ins. LowersStore (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (place_of known.args.pl) (operand_of known.args.src) ins) (sym known.empty.ensures.value)
+          (ls_empty (place_of known.args.pl) (operand_of known.args.src) (value_of m pl_ty) lay (instrs_of ins_pl)
+            (f_pl me fpv tgt ag) hl sz0)) lr12 in
     subst (λ k. Learns known.args.types.old k Q) (sym known.end-types) lr
 
 pub lower_store-lower_scalar_op-op_ty-requires : goal.lower_store-lower_scalar_op-op_ty-requires-goal
@@ -238,17 +241,16 @@ lower_store-returns known =
           grind_qf only (known.fields_of-fp.is, w.deref.ensures.value, w.get-s_off.ensures.value,
                          w.in-Some-get.is, w.in-Slot.is) in
         let shome_eq = get_or_of_get_elem? known.args.fp.now.homes s_loc (lh_slot s_off s_sz) lh_empty shome_at in
-        let cp_eq = subst (λ r. IfOk r λ ins. instrs_of ins ≡ copy_bytes_at 0 s_sz known.fields_of-fp.tmp0 known.fields_of-fp.tmp1)
-          w.in_ok-cp.is w.copy_bytes_at_rt-cp.ensures.value in
+        let cp_eq = w.copy_bytes_at_rt-cp.ensures.value in
         let tail_eq : instrs_of w.iappend_rt-in-Copy.result
             ≡ iappend (set_sp_offset_instrs s_off known.fields_of-fp.tmp0)
-                (copy_bytes_at 0 s_sz known.fields_of-fp.tmp0 known.fields_of-fp.tmp1) =
+                (copy_bytes_at s_sz known.fields_of-fp.tmp0 known.fields_of-fp.tmp1) =
           w.iappend_rt-in-Copy.ensures.value ∙ grind_qf only (w.set_sp_offset_rt.ensures.value, cp_eq) in
         let ins_eq : instrs_of w.iappend_rt-in-Copy-3.result
             ≡ iappend (instrs_of ins_pl)
                 (iappend (icons (w_local_set known.args.fp.now.tmp1) inil)
                   (iappend (set_sp_offset_instrs s_off known.args.fp.now.tmp0)
-                    (copy_bytes_at 0 s_sz known.args.fp.now.tmp0 known.args.fp.now.tmp1))) =
+                    (copy_bytes_at s_sz known.args.fp.now.tmp0 known.args.fp.now.tmp1))) =
           w.iappend_rt-in-Copy-3.ensures.value
           ∙ ap (iappend (instrs_of ins_pl))
               (w.iappend_rt-in-Copy-2.ensures.value

@@ -1,0 +1,453 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
+from Rattle.layout.specs.Interpreting use IsMeaningOf, Known, Learns, Owns
+from Rattle.layout.types use concrete-Concrete as LayoutConcrete
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.wasm_binary.specs use functype_of, iappend_s, instrs_of, valtype_of
+from RattleUsable.Conditions use Each
+use Rattle.wasm_linear_indirect.crate.needs {𝓁} as goal
+from Rattle.wasm_linear_types.specs use
+    FramePlanValid, each_snoc, fp_of, learns_owns_all, learns_refl, learns_trans, learns_weaken,
+    map_snoc
+from RattleLanguage.Types use Concrete as MirConcrete, Declarations, Environment as MirEnv
+from RattleLanguage.Wasm32 use wasm32
+from RattleWasmModel.Syntax use ValType as MirValType, icons, inil, vt_i32
+from RattleWasmModel.Validate use AllValTypesI32
+from RattleWasmRefinement.Abi use
+    WasmPassKind, is_by_address_pass, wasm_passing_of_linear, wp_by_address, wp_i32, wp_none
+from RattleWasmRefinement.Lower.LinearBody use count_wparams
+from RattleWasmRefinement.Lower.LinearIndirect use it_indirect, it_method
+from native.List use get_elem?, length, length-map, take
+from std.Bool use cond, false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub iappend_s_eq : (a b : RattleWasmModel.Syntax.Instrs)
+    → iappend_s a b ≡ RattleWasmRefinement.Lower.Types.iappend a b
+iappend_s_eq inil _ = refl
+iappend_s_eq (icons x xs) ys = ap (icons x) (iappend_s_eq xs ys)
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, iappend_s_eq)
+
+all_i32_snoc : (xs : List MirValType) → AllValTypesI32 xs → AllValTypesI32 (xs ++ [ vt_i32 ])
+all_i32_snoc [] _ = (refl, tt)
+all_i32_snoc (_ ∷ xs) (h, tl) = (h, all_i32_snoc xs tl)
+
+take_all_id : {A : Type 0} (xs : List A) → take (length xs) xs ≡ xs
+take_all_id [] = refl
+take_all_id (a ∷ xs) = ap (λ t. a ∷ t) (take_all_id xs)
+
+take_suc_at : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x → take (suc i) xs ≡ take i xs ++ [ x ]
+take_suc_at [] zero _ bad = absurd (cc only bad)
+take_suc_at [] (suc _) _ bad = absurd (cc only bad)
+take_suc_at (a ∷ _) zero _ hit = ap (λ z. [ z ]) (grind_qf only hit)
+take_suc_at (a ∷ xs) (suc i) x hit = ap (λ t. a ∷ t) (take_suc_at xs i x hit)
+
+get_elem?_map_i : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x → get_elem? (map f xs) i ≡ some (f x)
+get_elem?_map_i _ [] zero _ bad = absurd (cc only bad)
+get_elem?_map_i _ [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_map_i f (a ∷ _) zero _ hit = ap (λ z. some (f z)) (grind_qf only hit)
+get_elem?_map_i f (_ ∷ xs) (suc i) x hit = get_elem?_map_i f xs i x hit
+
+get_elem?_snoc_lt : {A : Type 0} (xs : List A) (x : A) (i : ℕ)
+    → i < length xs → get_elem? (xs ++ [ x ]) i ≡ get_elem? xs i
+get_elem?_snoc_lt [] _ _ bad = absurd (omega only bad)
+get_elem?_snoc_lt (_ ∷ _) _ zero _ = refl
+get_elem?_snoc_lt (_ ∷ xs) x (suc i) lt = get_elem?_snoc_lt xs x i (omega only lt)
+
+get_elem?_snoc_eq : {A : Type 0} (xs : List A) (x : A)
+    → get_elem? (xs ++ [ x ]) (length xs) ≡ some x
+get_elem?_snoc_eq [] _ = refl
+get_elem?_snoc_eq (_ ∷ xs) x = get_elem?_snoc_eq xs x
+
+get_elem?_lt_len : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x → i < length xs
+get_elem?_lt_len [] zero _ bad = absurd (cc only bad)
+get_elem?_lt_len [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_lt_len (_ ∷ _) zero _ _ = omega
+get_elem?_lt_len (_ ∷ xs) (suc i) x hit = omega (get_elem?_lt_len xs i x hit)
+
+in_bounds_at : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (x : A) × (get_elem? xs i ≡ some x)
+in_bounds_at [] _ bad = absurd (omega only bad)
+in_bounds_at (a ∷ _) zero _ = (a, refl)
+in_bounds_at (_ ∷ xs) (suc i) lt = in_bounds_at xs i (omega only lt)
+
+get_elem?_map_inv : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (y : B)
+    → get_elem? (map f xs) i ≡ some y → (x : A) × (get_elem? xs i ≡ some x) × (f x ≡ y)
+get_elem?_map_inv _ [] zero _ bad = absurd (cc only bad)
+get_elem?_map_inv _ [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_map_inv f (a ∷ _) zero _ hit = (a, refl, grind_qf only hit)
+get_elem?_map_inv f (_ ∷ xs) (suc i) y hit = get_elem?_map_inv f xs i y hit
+
+count_wparams_snoc : (decls : Declarations) (xs : List MirConcrete) (t : MirConcrete) (pk : WasmPassKind)
+    → ((i : ℕ) (a : MirConcrete) → get_elem? xs i ≡ some a
+        → (wasm_passing_of_linear decls a ≡ some wp_none)
+          ⊎ (wasm_passing_of_linear decls a ≡ some wp_i32)
+          ⊎ (wasm_passing_of_linear decls a ≡ some wp_by_address))
+    → wasm_passing_of_linear decls t ≡ some pk
+    → count_wparams decls (xs ++ [ t ])
+      ≡ count_wparams decls xs + elim pk [ wp_none ↦ 0 | wp_i32 ↦ 1 | wp_by_address ↦ 1 | _ ↦ 0 ]
+count_wparams_snoc decls [] t pk _ h =
+    rw h (elim pk as (λ k. elim k [ wp_none ↦ 0 | wp_i32 ↦ 1 | wp_by_address ↦ 1 | _ ↦ 0 ] ≡ 0 + elim k [ wp_none ↦ 0 | wp_i32 ↦ 1 | wp_by_address ↦ 1 | _ ↦ 0 ]) [
+      wp_none ↦ refl | wp_i32 ↦ refl | wp_by_address ↦ refl | _ ↦ refl
+    ])
+count_wparams_snoc decls (a ∷ xs) t pk ok_xs h =
+    let ih = count_wparams_snoc decls xs t pk (λ i. ok_xs (suc i)) h in
+    elim (ok_xs 0 a refl) [
+      inl e ↦ rw e ih
+    | inr (inl e) ↦ rw e (ap suc ih ∙ omega)
+    | inr (inr e) ↦ rw e (ap suc ih ∙ omega)
+    ]
+
+each_owns_weaken : {k1 k2 : Known} {Q : Meaning → Type 0}
+    → Learns k1 k2 Q → (xs : List LayoutConcrete) → Each (Owns k1) xs → Each (Owns k2) xs
+each_owns_weaken l _ h a hit = l.owns a (h a hit)
+
+-- =============================================================================
+-- 1. `all_i32_slice` & `make_i32_vec` & `intern_indirect_functype`
+-- =============================================================================
+
+pub all_i32_slice-loop-i-preserved : goal.all_i32_slice-loop-i-preserved-goal
+all_i32_slice-loop-i-preserved known =
+    let (le, all_prev) = known.loop-i.invariant in
+    let i_lt : known.loop-i.i < length known.args.xs.now = grind default_tactic in
+    let (x, hit) = in_bounds_at known.args.xs.now known.loop-i.i i_lt in
+    let x_eq : known.element-xs.value ≡ x = grind default_tactic in
+    let is_i32 : valtype_of x ≡ vt_i32 =
+      elim known.matches!match-xs.branch [
+        inl w ↦ rw (sym x_eq, w.matches!in-I32.is) refl
+      | inr w ↦ absurd (grind_qf only (w.value-is, known.if-not-matches.is))
+      ] in
+    let i_suc : known.i.result ≡ suc known.loop-i.i = omega known.i.is in
+    let t_eq : take known.i.result known.args.xs.now ≡ take known.loop-i.i known.args.xs.now ++ [ x ] =
+      ap (λ k. take k known.args.xs.now) i_suc ∙ take_suc_at known.args.xs.now known.loop-i.i x hit in
+    let m_eq : map valtype_of (take known.i.result known.args.xs.now)
+               ≡ map valtype_of (take known.loop-i.i known.args.xs.now) ++ [ vt_i32 ] =
+      ap (map valtype_of) t_eq ∙ map_snoc valtype_of (take known.loop-i.i known.args.xs.now) x ∙ ap (λ v. map valtype_of (take known.loop-i.i known.args.xs.now) ++ [ v ]) is_i32 in
+    (omega (i_lt, known.i.is), rw m_eq (all_i32_snoc _ all_prev))
+
+pub all_i32_slice-returns : goal.all_i32_slice-returns-goal
+all_i32_slice-returns known =
+    let (le, all_prev) = known.loop-i.invariant in
+    let eq_len : known.loop-i.i ≡ length known.args.xs.now = omega (le, known.loop-i-test.is, known.len.ensures.value) in
+    λ _. rw (sym (take_all_id known.args.xs.now), sym eq_len) all_prev
+
+pub make_i32_vec-loop-i-preserved : goal.make_i32_vec-loop-i-preserved-goal
+make_i32_vec-loop-i-preserved known =
+    let (le, len_eq, all_prev) = known.loop-i.invariant in
+    let m_eq : map valtype_of known.borrow-push.new ≡ map valtype_of known.loop-i.out ++ [ vt_i32 ] =
+      ap (map valtype_of) known.push.ensures.value ∙ map_snoc valtype_of known.loop-i.out Rattle.wasm_binary.types.ValType.I32 in
+    (omega (known.loop-i-test.is, known.i.is),
+     grind default_tactic,
+     rw m_eq (all_i32_snoc _ all_prev))
+
+pub make_i32_vec-returns : goal.make_i32_vec-returns-goal
+make_i32_vec-returns known =
+    let (le, len_eq, all_prev) = known.loop-i.invariant in
+    (len_eq ∙ omega (le, known.loop-i-test.is), all_prev)
+
+pub intern_indirect_functype-returns-then-all_i32_slice :
+    goal.intern_indirect_functype-returns-then-all_i32_slice-goal
+intern_indirect_functype-returns-then-all_i32_slice known =
+    let i_lt : known.loop-i.i < length known.args.mod_types.old = grind default_tactic in
+    let (ft_rt, hit) = in_bounds_at known.args.mod_types.old known.loop-i.i i_lt in
+    let eq_mt : known.args.mod_types.new ≡ known.args.mod_types.old = grind default_tactic in
+    (rw eq_mt omega,
+     λ k _. ap (λ xs. get_elem? xs k) eq_mt,
+     (functype_of ft_rt,
+      rw eq_mt (get_elem?_map_i functype_of known.args.mod_types.old known.loop-i.i ft_rt hit),
+      grind default_tactic,
+      grind default_tactic,
+      grind (default_tactic, length-map),
+      grind (default_tactic, length-map)))
+
+pub intern_indirect_functype-returns : goal.intern_indirect_functype-returns-goal
+intern_indirect_functype-returns known =
+    let pushed : Rattle.wasm_binary.types.FuncType =
+      record { params = known.make_i32_vec.result; results = known.make_i32_vec-results.result } in
+    let eq_mt : known.args.mod_types.new ≡ known.args.mod_types.old ++ [ pushed ] =
+      grind default_tactic in
+    let len_old : known.len-idx.result ≡ length known.args.mod_types.old =
+      known.len-idx.ensures.value in
+    (rw eq_mt (grind default_tactic),
+     λ k klt. rw eq_mt (get_elem?_snoc_lt known.args.mod_types.old pushed k klt),
+     (functype_of pushed,
+      rw (eq_mt, len_old) (get_elem?_map_i functype_of (known.args.mod_types.old ++ [ pushed ]) (length known.args.mod_types.old) pushed (get_elem?_snoc_eq known.args.mod_types.old pushed)),
+      grind default_tactic,
+      grind default_tactic,
+      grind (default_tactic, length-map),
+      grind (default_tactic, length-map)))
+
+-- =============================================================================
+-- 2. `scan_indirect_call_scratch` & `collect_site_params`
+-- =============================================================================
+
+pub scan_indirect_call_scratch-loop-args-init :
+    goal.scan_indirect_call_scratch-loop-args-init-goal
+scan_indirect_call_scratch-loop-args-init known =
+    learns_weaken (λ _ _ _. tt) known.layout-res_lay.ensures.value
+
+pub scan_indirect_call_scratch-loop-args-preserved :
+    goal.scan_indirect_call_scratch-loop-args-preserved-goal
+scan_indirect_call_scratch-loop-args-preserved known =
+    learns_weaken (λ _ _ _. tt)
+      (learns_trans known.loop-args.invariant known.layout-play.ensures.value)
+
+pub scan_indirect_call_scratch-returns : goal.scan_indirect_call_scratch-returns-goal
+scan_indirect_call_scratch-returns known =
+    let eq_t : known.loop-args.types ≡ known.args.types.new = grind default_tactic in
+    rw (sym eq_t) known.loop-args.invariant
+
+pub collect_site_params-loop-args-init :
+    goal.collect_site_params-loop-args-init-goal
+collect_site_params-loop-args-init known =
+    rw (known.new-tys.ensures.value, known.new-passings.ensures.value, known.new-layouts.ensures.value)
+      ((λ _ p. absurd (cc only p.1)), refl, refl,
+       learns_weaken (λ _ _ _ _.
+         (refl, λ _ _ _ _ bad _ _. absurd (cc only bad)))
+         learns_refl)
+
+pub collect_site_params-loop-args-preserved :
+    goal.collect_site_params-loop-args-preserved-goal
+collect_site_params-loop-args-preserved known =
+    let (own_tys, len_pp, len_pl, l_prev) = known.loop-args.invariant in
+    let l_lay = known.layout-play.ensures.value in
+    let pty = known.in_ok-pty.field-0 in
+    let play = known.in-Ok.field-0 in
+    let ppk = known.in-Some-classify_passing.field-0 in
+    let own_pty : Owns known.loop-args.types pty = known.owns.ensures.owned known.if-not-owns.is in
+    let own_prev_new = each_owns_weaken l_lay known.loop-args.tys own_tys in
+    let own_new = each_snoc known.loop-args.tys pty own_prev_new (l_lay.owns pty own_pty) in
+    let eq_tys : known.borrow-push.new ≡ known.loop-args.tys ++ [ pty ] = known.push.ensures.value in
+    let eq_pp : known.borrow-push-in-Some.new ≡ known.loop-args.passings ++ [ ppk ] = known.push-in-Some.ensures.value in
+    let eq_pl : known.borrow-push-in-Some-2.new ≡ known.loop-args.layouts ++ [ play ] = known.push-in-Some-2.ensures.value in
+    let n_prev = length known.loop-args.tys in
+    let ppk_3 : (ppk ≡ wp_none) ⊎ (ppk ≡ wp_i32) ⊎ (ppk ≡ wp_by_address) =
+      elim known.matches!match-ppk.branch [
+        inl m ↦ inl m.matches!in-None.is
+      | inr m ↦
+          elim m.matches!in_default.is [
+            inl e ↦ inr (inl e.is)
+          | inr e ↦ inr (inr e.is)
+          ]
+      ] in
+    let inc_eq : known.if-not-matches.n_wparams
+        ≡ known.loop-args.n_wparams + elim ppk [ wp_none ↦ 0 | wp_i32 ↦ 1 | wp_by_address ↦ 1 | _ ↦ 0 ] =
+      elim known.if-not-matches.branch [
+        inl w ↦
+          elim known.matches!match-ppk.branch [
+            inl m ↦ absurd (grind_qf only (m.value-is, w.if-not-matches.is))
+          | inr m ↦
+              elim m.matches!in_default.is [
+                inl e ↦ rw e.is (grind default_tactic)
+              | inr e ↦ rw e.is (grind default_tactic)
+              ]
+          ]
+      | inr w ↦
+          elim known.matches!match-ppk.branch [
+            inl m ↦ rw m.matches!in-None.is (grind default_tactic)
+          | inr m ↦ absurd (grind_qf only (m.value-is, w.if-not-matches.is))
+          ]
+      ] in
+    (rw eq_tys own_new,
+     rw (eq_pp, eq_tys) (grind (default_tactic, len_pp)),
+     rw (eq_pl, eq_tys) (grind (default_tactic, len_pl)),
+     learns_weaken (λ m hm (h_prev, h_lay) tgt.
+       let (hm0, _) = l_lay.at m hm in
+       let (cw_prev, at_prev) = h_prev tgt in
+       let (ml_cur, hl_cur, ext_cur) = rw known.in-Ok.is at h_lay in
+       let pk_cur : wasm_passing_of_linear m.program (value_of m pty) ≡ some ppk =
+         rw known.in-Some-classify_passing.is at known.classify_passing-ppk.ensures.value m ml_cur hm hl_cur ext_cur in
+       let ok_prev : (i : ℕ) (a : MirConcrete) → get_elem? (map (value_of m) known.loop-args.tys) i ≡ some a
+           → (wasm_passing_of_linear m.program a ≡ some wp_none)
+             ⊎ (wasm_passing_of_linear m.program a ≡ some wp_i32)
+             ⊎ (wasm_passing_of_linear m.program a ≡ some wp_by_address) =
+         λ i a ha.
+           let (cty, h_cty, eq_a) = get_elem?_map_inv (value_of m) known.loop-args.tys i a ha in
+           let ilt = get_elem?_lt_len known.loop-args.tys i cty h_cty in
+           let (pk0, h_pk0) = in_bounds_at known.loop-args.passings i (rw len_pp ilt) in
+           let (lay0, h_lay0) = in_bounds_at known.loop-args.layouts i (rw len_pl ilt) in
+           let (_, _, _, pk_eq0, pk0_3) = at_prev i cty pk0 lay0 h_cty h_pk0 h_lay0 in
+           rw (sym eq_a, pk_eq0)
+             (elim pk0_3 [
+               inl e ↦ inl (ap some e)
+             | inr (inl e) ↦ inr (inl (ap some e))
+             | inr (inr e) ↦ inr (inr (ap some e))
+             ]) in
+       let cw_step = count_wparams_snoc m.program (map (value_of m) known.loop-args.tys) (value_of m pty) ppk ok_prev pk_cur in
+       let cw_new : known.if-not-matches.n_wparams ≡ count_wparams m.program (map (value_of m) known.borrow-push.new) =
+         inc_eq
+         ∙ ap (λ n. n + elim ppk [ wp_none ↦ 0 | wp_i32 ↦ 1 | wp_by_address ↦ 1 | _ ↦ 0 ]) cw_prev
+         ∙ sym cw_step
+         ∙ ap (count_wparams m.program) (sym (map_snoc (value_of m) known.loop-args.tys pty) ∙ ap (map (value_of m)) (sym eq_tys)) in
+       (cw_new,
+        λ i cty pk lay hc hp hl.
+          let len_new : length known.borrow-push.new ≡ n_prev + 1 = grind (default_tactic, eq_tys) in
+          let ilt : i < n_prev + 1 = omega (get_elem?_lt_len known.borrow-push.new i cty hc, len_new) in
+          let cases : (i < n_prev) ⊎ (i ≡ n_prev) = omega ilt in
+          elim cases [
+            inl lt ↦
+              let hc0 = sym (get_elem?_snoc_lt known.loop-args.tys pty i lt) ∙ rw eq_tys at hc in
+              let hp0 = sym (get_elem?_snoc_lt known.loop-args.passings ppk i (rw len_pp lt)) ∙ rw eq_pp at hp in
+              let hl0 = sym (get_elem?_snoc_lt known.loop-args.layouts play i (rw len_pl lt)) ∙ rw eq_pl at hl in
+              at_prev i cty pk lay hc0 hp0 hl0
+          | inr eq_i ↦
+              let hc_eq : pty ≡ cty = grind_qf only (sym (get_elem?_snoc_eq known.loop-args.tys pty) ∙ subst (λ k. get_elem? (known.loop-args.tys ++ [ pty ]) k ≡ some cty) eq_i (rw eq_tys at hc)) in
+              let hp_eq : ppk ≡ pk = grind_qf only (sym (get_elem?_snoc_eq known.loop-args.passings ppk) ∙ subst (λ k. get_elem? (known.loop-args.passings ++ [ ppk ]) k ≡ some pk) (eq_i ∙ sym len_pp) (rw eq_pp at hp)) in
+              let hl_eq : play ≡ lay = grind_qf only (sym (get_elem?_snoc_eq known.loop-args.layouts play) ∙ subst (λ k. get_elem? (known.loop-args.layouts ++ [ play ]) k ≡ some lay) (eq_i ∙ sym len_pl) (rw eq_pl at hl)) in
+              rw (sym hc_eq, sym hp_eq, sym hl_eq) (ml_cur, hl_cur, ext_cur, pk_cur, ppk_3)
+          ]))
+       (learns_trans l_prev l_lay))
+
+pub collect_site_params-returns : goal.collect_site_params-returns-goal
+collect_site_params-returns known =
+    let (own_tys, len_pp, len_pl, l_inv) = known.loop-args.invariant in
+    let eq_t : known.loop-args.types ≡ known.args.types.new = grind default_tactic in
+    rw (sym eq_t)
+      (own_tys, len_pp, len_pl,
+       learns_weaken (λ m _ h tgt.
+         let (cw, at_i) = h tgt in
+         (cw, λ i cty pk lay hc hp hl.
+           let (ml, h_l, ext, pke, _) = at_i i cty pk lay hc hp hl in
+           (ml, h_l, ext, pke))) l_inv)
+
+-- =============================================================================
+-- 3. `lower_indirect_call`
+-- =============================================================================
+
+pub lower_indirect_call-collect_site_params-sp-requires :
+    goal.lower_indirect_call-collect_site_params-sp-requires-goal
+lower_indirect_call-collect_site_params-sp-requires known =
+    learns_owns_all known.layout-res_layout.ensures.value known.requires
+
+pub lower_indirect_call-lower_call_args-ins_stage-requires :
+    goal.lower_indirect_call-lower_call_args-ins_stage-requires-goal
+lower_indirect_call-lower_call_args-ins_stage-requires known =
+    let l_lay = known.layout-res_layout.ensures.value in
+    let (own_tys, len_pp, len_pl, l_sp) = rw known.in_ok-sp.is at known.collect_site_params-sp.ensures.value in
+    let eq_pt : known.as_slice.result.now ≡ known.in_ok-sp.field-0.tys = grind default_tactic in
+    let eq_pp : known.as_slice-2.result.now ≡ known.in_ok-sp.field-0.passings = grind default_tactic in
+    let eq_pl : known.as_slice-3.result.now ≡ known.in_ok-sp.field-0.layouts = grind default_tactic in
+    (learns_owns_all (learns_trans l_lay l_sp) known.requires,
+     rw eq_pt own_tys,
+     omega,
+     rw (eq_pt, eq_pp) len_pp,
+     rw (eq_pt, eq_pl) len_pl,
+     λ m hm tgt i cty pk lay hc hp hl.
+       let (_, h_sp) = l_sp.at m hm in
+       (h_sp tgt).1 i cty pk lay (rw eq_pt at hc) (rw eq_pp at hp) (rw eq_pl at hl))
+
+pub lower_indirect_call-returns-2 : goal.lower_indirect_call-returns-2-goal
+lower_indirect_call-returns-2 known =
+    let l_lay = known.layout-res_layout.ensures.value in
+    let (_, _, _, l_sp) = rw known.in_ok-sp.is at known.collect_site_params-sp.ensures.value in
+    let l_args = rw known.in_ok-ins_stage.is at known.lower_call_args-ins_stage.ensures.value in
+    let l_all = learns_trans (learns_trans l_lay l_sp) l_args in
+    let (len_mt, pref_mt, h_intern) = known.intern_indirect_functype-type_idx.ensures.value in
+    let (site_ft, ft_hit, p_i32, r_i32, p_len, r_len) = rw known.in_ok-type_idx.is at h_intern in
+    let res_ty = known.in-Some.field-0.now in
+    let res_pk = known.in-Some-classify_passing.field-0 in
+    let h_ret = rw known.in_ok-ret_end.is at known.lower_call_ret-ret_end.ensures.value in
+    (len_mt, pref_mt,
+     learns_weaken (λ m hm ((h_lay, h_sp), h_args) mw tb me fpv tgt ag h_tbl h_mt.
+       let (hm_mid, _) = l_args.at m hm in
+       let (hm_lay, _) = l_sp.at m hm_mid in
+       let (hm_0, _) = l_lay.at m hm_lay in
+       let (rl, hl, ext_eq) = rw known.in-Ok.is at h_lay in
+       let pk_res : wasm_passing_of_linear m.program (value_of m res_ty) ≡ some res_pk =
+         rw known.in-Some-classify_passing.is at known.classify_passing-res_passing.ensures.value m rl hm_lay hl ext_eq in
+       let (dst_map, push_ret_eq, ret_ok) = h_ret m me fpv rl tgt hl ext_eq pk_res in
+       let (cw_eq, _) = h_sp tgt in
+       let (eo, lca0) = h_args me fpv tgt ag in
+       let pt_eq : known.as_slice.result.now ≡ known.in_ok-sp.field-0.tys = grind default_tactic in
+       let lca = rw pt_eq at lca0 in
+       let targ_ok : RattleWasmRefinement.Lower.LinearIndirect.IndirectTarget
+           (record { declarations = m.program; environment = me })
+           (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+           (Rattle.mir.specs.Meaning.function_ref_of known.args.callee)
+           (instrs_of known.after-match-callee.ins_slot) =
+         elim known.after-match-callee.branch [
+           inl wi ↦
+             let lso : RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp (record { declarations = m.program; environment = me })
+                 (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                 (operand_of wi.in-Indirect.field-0) (value_of m wi.in_ok-ins_fn.field-0.0) (instrs_of wi.in_ok-ins_fn.field-0.1) =
+               grind (default_tactic, hm_0, tgt, ag) in
+             rw (wi.in-Indirect.is, wi.ins_slot-is) (it_indirect _ _ _ lso)
+         | inr wm ↦
+             let lso : RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp (record { declarations = m.program; environment = me })
+                 (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                 (operand_of wm.in-FromTable.field-0) (value_of m wm.in_ok-ins_tbl.field-0.0) (instrs_of wm.in_ok-ins_tbl.field-0.1) =
+               grind (default_tactic, hm_0, tgt, ag) in
+             let extra_nil : wm.in-Method.field-3 ≡ [] = grind default_tactic in
+             rw (wm.in-Method.is, wm.in-FromTable.is, extra_nil, wm.ins_slot-is, wm.iappend_rt-ins_slot.ensures.value, wm.add_offset_rt.ensures.value)
+               (it_method _ _ wm.in-Method.field-1 wm.in-Method.field-2 _ (grind default_tactic) lso)
+         ] in
+       let rpk_3 : (res_pk ≡ wp_none) ⊎ (res_pk ≡ wp_i32) ⊎ (res_pk ≡ wp_by_address) =
+         elim known.matches!match-res_passing.branch [
+           inl m ↦ inr (inr m.matches!in-ByAddress.is)
+         | inr m ↦
+             elim m.matches!in_default.is [
+               inl e ↦ inl e.is
+             | inr e ↦ inr (inl e.is)
+             ]
+         ] in
+       let nrp_eq : known.if-matches.n_ret_params ≡ cond (is_by_address_pass (some res_pk)) 1 0 =
+         elim rpk_3 [
+           inl e ↦ rw e (grind default_tactic)
+         | inr (inl e) ↦ rw e (grind default_tactic)
+         | inr (inr e) ↦ rw e (grind default_tactic)
+         ] in
+       let hres_eq : known.matches!match-res_passing-2.has_i32_res ≡ elim res_pk [ wp_i32 ↦ true | _ ↦ false ] =
+         elim rpk_3 [
+           inl e ↦ rw e (grind default_tactic)
+         | inr (inl e) ↦ rw e (grind default_tactic)
+         | inr (inr e) ↦ rw e (grind default_tactic)
+         ] in
+       let p_len_ok : length site_ft.params ≡ suc (cond (is_by_address_pass (some res_pk)) 1 0 + count_wparams m.program (map (value_of m) known.in_ok-sp.field-0.tys)) =
+         p_len ∙ grind (default_tactic, nrp_eq, cw_eq) in
+       let r_len_ok : elim (wasm_passing_of_linear m.program (value_of m res_ty)) [
+           some wp_i32 ↦ length site_ft.results ≡ 1
+         | _ ↦ length site_ft.results ≡ 0
+         ] =
+         rw pk_res (elim rpk_3 [
+           inl e ↦ rw e (r_len ∙ ap (λ b. cond b 1 0) (rw e at hres_eq))
+         | inr (inl e) ↦ rw e (r_len ∙ ap (λ b. cond b 1 0) (rw e at hres_eq))
+         | inr (inr e) ↦ rw e (r_len ∙ ap (λ b. cond b 1 0) (rw e at hres_eq))
+         ]) in
+       record {
+         type_idx = known.in_ok-type_idx.field-0;
+         site_ft = site_ft;
+         site_param_tys = map (value_of m) known.in_ok-sp.field-0.tys;
+         res_ty = value_of m res_ty;
+         ret_off = 0;
+         ret_end = known.in_ok-ret_end.field-0.0;
+         end_off = eo;
+         n_ret_params = cond (is_by_address_pass (some res_pk)) 1 0;
+         n_arg_params = count_wparams m.program (map (value_of m) known.in_ok-sp.field-0.tys);
+         ins_stage = instrs_of known.in_ok-ins_stage.field-0.0;
+         ins_push = instrs_of known.in_ok-ins_stage.field-0.1;
+         ins_slot = instrs_of known.after-match-callee.ins_slot;
+         ins_ret = instrs_of known.in_ok-ret_end.field-0.2;
+         target_ok = targ_ok;
+         type_hit = h_mt known.in_ok-type_idx.field-0 site_ft ft_hit;
+         table_nonempty = h_tbl known.if-not-has_table.is;
+         site_params_i32 = p_i32;
+         site_results_i32 = r_i32;
+         site_params_len = p_len_ok;
+         site_results_len = r_len_ok;
+         dst_ty = dst_map;
+         args_ok = lca;
+         ret_ok = ret_ok;
+         ins_eq = rw (pk_res, sym push_ret_eq) (grind default_tactic);
+       })
+       l_all)

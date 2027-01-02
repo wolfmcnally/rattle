@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Shared linear-memory Wasm32 call ABI argument staging/pushing (`LowersCallArgs`)
+//! and return-value receiving (`LowersCallRet`) used by both direct and indirect calls.
+
+ghost { from Prim.Native.Nat use ℕ, ◌≤◌ };
+ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, value_of };
+ghost { from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, Owns, OwnsAll };
+ghost { from Rattle.layout.specs.Shape use as_extent };
+ghost { from Rattle.layout.types use concrete-Concrete as LayoutConcrete, layout-Layout as OwnLayout };
+ghost { from Rattle.mir.specs.Meaning use operand_of };
+ghost { from Rattle.wasm_binary.specs use instrs_of };
+ghost { from Rattle.wasm_linear_types.specs use FramePlanValid, fp_of };
+ghost { from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of };
+ghost { from RattleLanguage.Types use Environment as MirEnv };
+ghost { from RattleLanguage.Wasm32 use wasm32 };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleUsable.Conditions use Each };
+ghost { from RattleWasmModel.Syntax use icons, inil, w_local_get };
+ghost { from RattleWasmRefinement.Abi use WasmPassKind, is_by_address_pass, wasm_passing_of_linear };
+ghost { from RattleWasmRefinement.Lower.LinearBody use count_wparams };
+ghost { from RattleWasmRefinement.Lower.LinearCall use LowersCallArgs, LowersCallRet };
+ghost { from RattleWasmRefinement.Lower.LinearPlace use add_offset_instrs };
+ghost { from native.List use drop, get_elem?, length };
+ghost { from std.Bool use cond };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+use layout::{Concrete, Environment, Layout, Types, View};
+use mir::{Local, Operand, Ty};
+use wasm_binary::{Instr, Instrs};
+use wasm_linear_types::{FramePlanRt, Home, LinearError, PassKind, align_up_u32};
+
+use crate::{add_offset_rt, align_ok_32, copy_slot_rt, iappend_rt, lower_scalar_op, one_instr};
+
+/// Stages by-address call arguments into Zone 1 scratch and pushes Wasm call argument values.
+pub fn lower_call_args<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    param_tys: &[Concrete],
+    param_passings: &[PassKind],
+    param_layouts: &[Layout],
+    idx: usize,
+    cur_off: u32,
+    mut args: mir::List<'_, Operand>,
+) -> Result<(Instrs, Instrs), LinearError>
+    requires {
+        OwnsAll types.old env.now
+        × Each (Owns types.old) param_tys.now
+        × (idx ≤ length param_tys.now)
+        × (length param_passings.now ≡ length param_tys.now)
+        × (length param_layouts.now ≡ length param_tys.now)
+        × ((m : Meaning) → IsMeaningOf m types.old → m.program.target ≡ wasm32
+            → (i : ℕ) (cty : LayoutConcrete)
+              (pk : WasmPassKind)
+              (lay : OwnLayout)
+            → get_elem? param_tys.now i ≡ some cty
+            → get_elem? param_passings.now i ≡ some pk
+            → get_elem? param_layouts.now i ≡ some lay
+            → (ml : MirLayout) × (layout_of m.program (value_of m cty) ≡ some ml)
+              × (extent_of ml ≡ as_extent lay)
+              × (wasm_passing_of_linear m.program (value_of m cty) ≡ some pk))
+    }
+    ensures {
+        IfOk result λ p.
+            Learns types.old types.new λ m.
+                (me : MirEnv) (fpv : FramePlanValid fp.now)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → (end_off : ℕ)
+                  × LowersCallArgs
+                      (record { declarations = m.program; environment = me })
+                      (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                      (drop idx (map (value_of m) param_tys.now))
+                      (map operand_of args)
+                      cur_off end_off
+                      (count_wparams m.program (drop idx (map (value_of m) param_tys.now)))
+                      (instrs_of p.0) (instrs_of p.1)
+    }
+{
+    let Some(arg) = args.next() else {
+        if idx == param_tys.len() && cur_off <= fp.scratch_size {
+            return Ok((Instrs::empty(), Instrs::empty()));
+        }
+        return Err(LinearError::UnsupportedCall);
+    };
+    let Some(&pty) = param_tys.get(idx) else {
+        return Err(LinearError::UnsupportedCall);
+    };
+    let Some(&pk) = param_passings.get(idx) else {
+        return Err(LinearError::UnsupportedCall);
+    };
+    let Some(&play) = param_layouts.get(idx) else {
+        return Err(LinearError::UnsupportedCall);
+    };
+    match pk {
+        PassKind::None => {
+            if play.size() != 0 {
+                return Err(LinearError::UnsupportedCall);
+            }
+            match arg {
+                Operand::Copy(src) => {
+                    let Some(&sty) = local_tys.get(src as usize) else {
+                        return Err(LinearError::UnsupportedCall);
+                    };
+                    let Some(&Home::Empty) = fp.homes.get(src as usize) else {
+                        return Err(LinearError::UnsupportedCall);
+                    };
+                    if sty != pty
+                        || !align_ok_32(play.align())
+                        || (cur_off as u64) % play.align() != 0
+                    {
+                        return Err(LinearError::UnsupportedCall);
+                    }
+                    lower_call_args(
+                        types,
+                        env,
+                        fp,
+                        local_tys,
+                        param_tys,
+                        param_passings,
+                        param_layouts,
+                        idx + 1,
+                        cur_off,
+                        args,
+                    )
+                }
+                Operand::Constant(Ty::Unit, 0) => {
+                    if !matches!(types.view(pty), View::Scalar(Ty::Unit)) {
+                        return Err(LinearError::UnsupportedCall);
+                    }
+                    lower_call_args(
+                        types,
+                        env,
+                        fp,
+                        local_tys,
+                        param_tys,
+                        param_passings,
+                        param_layouts,
+                        idx + 1,
+                        cur_off,
+                        args,
+                    )
+                }
+                _ => Err(LinearError::UnsupportedCall),
+            }
+        }
+        PassKind::I32 => {
+            let (op_ty, ins_op) = lower_scalar_op(types, env, fp, local_tys, arg)?;
+            if op_ty != pty {
+                return Err(LinearError::UnsupportedCall);
+            }
+            let (st_r, pu_r) = lower_call_args(
+                types,
+                env,
+                fp,
+                local_tys,
+                param_tys,
+                param_passings,
+                param_layouts,
+                idx + 1,
+                cur_off,
+                args,
+            )?;
+            Ok((st_r, iappend_rt(ins_op, pu_r)))
+        }
+        PassKind::ByAddress => {
+            let Operand::Copy(src) = arg else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            let Some(&sty) = local_tys.get(src as usize) else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            let Some(&Home::Slot(src_off, sz)) = fp.homes.get(src as usize) else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            if sty != pty || play.size() != sz as u64 || !align_ok_32(play.align()) {
+                return Err(LinearError::UnsupportedCall);
+            }
+            let Some(dst_off) = align_up_u32(cur_off, play.align() as u32) else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            let Some(next_off) = dst_off.checked_add(sz) else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            if next_off > fp.scratch_size {
+                return Err(LinearError::UnsupportedCall);
+            }
+            let cp = copy_slot_rt(fp.tmp0, fp.tmp1, src_off, dst_off, sz);
+            let push_ptr = Instrs::cons(Instr::LocalGet(0), add_offset_rt(dst_off));
+            let (st_r, pu_r) = lower_call_args(
+                types,
+                env,
+                fp,
+                local_tys,
+                param_tys,
+                param_passings,
+                param_layouts,
+                idx + 1,
+                next_off,
+                args,
+            )?;
+            Ok((iappend_rt(cp, st_r), iappend_rt(push_ptr, pu_r)))
+        }
+    }
+}
+
+/// Plans return-pointer pushing and post-call result reception into `dst`.
+/// Returns `(ret_end, push_ret, ins_ret)`.
+pub fn lower_call_ret(
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    dst: Local,
+    res_ty: Concrete,
+    res_passing: PassKind,
+    res_layout: Layout,
+) -> Result<(u32, Instrs, Instrs), LinearError>
+    ensures {
+        IfOk result λ p.
+            (m : Meaning) (me : MirEnv) (fpv : FramePlanValid fp.now) (rl : MirLayout)
+            → m.program.target ≡ wasm32
+            → layout_of m.program (value_of m res_ty) ≡ some rl
+            → extent_of rl ≡ as_extent res_layout
+            → wasm_passing_of_linear m.program (value_of m res_ty) ≡ some res_passing
+            → (get_elem? (map (value_of m) local_tys.now) dst ≡ some (value_of m res_ty))
+              × (instrs_of p.1
+                  ≡ cond (is_by_address_pass (some res_passing))
+                      (icons (w_local_get 0) (add_offset_instrs 0))
+                      inil)
+              × LowersCallRet
+                  (record { declarations = m.program; environment = me })
+                  (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                  dst (value_of m res_ty) 0 p.0
+                  (cond (is_by_address_pass (some res_passing)) 1 0)
+                  (instrs_of p.2)
+    }
+{
+    let Some(&dst_ty) = local_tys.get(dst as usize) else {
+        return Err(LinearError::UnsupportedCall);
+    };
+    let Some(&dst_home) = fp.homes.get(dst as usize) else {
+        return Err(LinearError::UnsupportedCall);
+    };
+    if dst_ty != res_ty {
+        return Err(LinearError::UnsupportedCall);
+    }
+    match res_passing {
+        PassKind::None => {
+            if !matches!(dst_home, Home::Empty)
+                || res_layout.size() != 0
+                || !align_ok_32(res_layout.align())
+            {
+                return Err(LinearError::UnsupportedCall);
+            }
+            Ok((0u32, Instrs::empty(), Instrs::empty()))
+        }
+        PassKind::I32 => {
+            let Home::Reg(wloc) = dst_home else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            Ok((0u32, Instrs::empty(), one_instr(Instr::LocalSet(wloc))))
+        }
+        PassKind::ByAddress => {
+            let Home::Slot(dst_off, dst_sz) = dst_home else {
+                return Err(LinearError::UnsupportedCall);
+            };
+            let ral = res_layout.align();
+            if res_layout.size() != dst_sz as u64
+                || !align_ok_32(ral)
+                || (dst_off as u64) % ral != 0
+            {
+                return Err(LinearError::UnsupportedCall);
+            }
+            if dst_sz > fp.scratch_size {
+                return Err(LinearError::UnsupportedCall);
+            }
+            let push_ptr = Instrs::cons(Instr::LocalGet(0), add_offset_rt(0));
+            let cp = copy_slot_rt(fp.tmp0, fp.tmp1, 0, dst_off, dst_sz);
+            Ok((dst_sz, push_ptr, cp))
+        }
+    }
+}

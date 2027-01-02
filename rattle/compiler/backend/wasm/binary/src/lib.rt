@@ -13,7 +13,7 @@ ghost {
         EncodesAs, encode_table, encode_elements, encode_floor, encode_command_names,
         encode_blocktype, encode_data_seg, encode_export, encode_func_body,
         encode_functype, encode_import, encode_instr, encode_instrs, encode_local_group,
-        encode_numeric, little_endian,
+        encode_numeric, instrs_empty, little_endian,
         encode_memarg, encode_memlimits, encode_module, encode_name, encode_opt_section,
         encode_s32, encode_s64, encode_section, encode_sleb_neg, encode_sleb_pos, encode_u32,
         encode_u32_go, encode_valtype, encode_valtypes, encode_vec, wasm_magic
@@ -23,9 +23,10 @@ ghost { use RattleWasmRefinement.Command as Command };
 ghost { use RattleWasmModel.Syntax as WasmSyntax };
 ghost {
     from RattleWasmModel.Validate use
-        AllCodeLocalsBounded, AllDataInBounds, AllExportsValid, AllFuncTypesValid,
-        AllImportTypesValid, ExportValid, HasMainExport, HasNoWritableCode, MAX_WASM_PAGES,
-        PAGE_SIZE, ValidMemLimits, ValidModule, local_groups_count, name_main
+        AllCallIndirectValid, AllCodeLocalsBounded, AllDataInBounds, AllExportsValid,
+        AllFuncTypesValid, AllImportTypesValid, ExportValid, HasMainExport, HasNoWritableCode,
+        InstrCallIndirectValid, InstrsCallIndirectValid, MAX_WASM_PAGES, PAGE_SIZE, ValidMemLimits,
+        ValidModule, local_groups_count, name_main
 };
 ghost { from RattleLemmas.Results use IfOk };
 ghost { from native.List use get_elem? };
@@ -90,9 +91,8 @@ pub struct DataSeg {
 }
 
 #[derive(Drop)]
-pub enum Instrs {
-    Nil,
-    Cons(Box<Instr>, Box<Instrs>),
+pub struct Instrs {
+    pub items: Vec<Instr>,
 }
 
 #[derive(Clone, Copy)]
@@ -218,13 +218,14 @@ pub enum Numeric {
 pub enum Instr {
     Unreachable,
     Nop,
-    Block(BlockType, Box<Instrs>),
-    Loop(BlockType, Box<Instrs>),
-    If(BlockType, Box<Instrs>, Box<Instrs>),
+    Block(BlockType, Instrs),
+    Loop(BlockType, Instrs),
+    If(BlockType, Instrs, Instrs),
     Br(u32),
     BrIf(u32),
     Return,
     Call(u32),
+    CallIndirect(u32),
     Drop,
     Select,
     LocalGet(u32),
@@ -238,6 +239,8 @@ pub enum Instr {
     I64Store(u32, u32),
     MemorySize,
     MemoryGrow,
+    MemoryCopy,
+    MemoryFill,
     Number(Numeric),
     I32Const(u32),
     I64Const(u64),
@@ -308,10 +311,68 @@ pub enum EncodeError {
     InvalidMemLimits,
     InvalidExport,
     InvalidDataBounds,
+    InvalidCallIndirect,
     MissingMainExport,
     InvalidCommand,
     TooManyLocals,
     LengthOverflow,
+}
+
+impl Instrs {
+    pub fn empty() -> Instrs
+        ensures { specs.instrs_of result ≡ WasmSyntax.inil }
+    {
+        Instrs { items: Vec::new() }
+    }
+
+    pub fn one(instr: Instr) -> Instrs
+        ensures {
+            specs.instrs_of result
+            ≡ WasmSyntax.icons (specs.instr_of instr) WasmSyntax.inil
+        }
+    {
+        let mut items = Vec::new();
+        items.push(instr);
+        Instrs { items }
+    }
+
+    pub fn push(&mut self, instr: Instr)
+        ensures {
+            specs.instrs_of self.new
+            ≡ specs.iappend_s (specs.instrs_of self.old)
+                (WasmSyntax.icons (specs.instr_of instr) WasmSyntax.inil)
+        }
+    {
+        self.items.push(instr);
+    }
+
+    pub fn append(&mut self, other: Instrs)
+        ensures {
+            specs.instrs_of self.new
+            ≡ specs.iappend_s (specs.instrs_of self.old) (specs.instrs_of other)
+        }
+    {
+        for ins in other.items {
+            self.items.push(ins);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ instrs_empty (specs.instrs_of self.now) }
+    {
+        self.items.is_empty()
+    }
+
+    pub fn cons(first: Instr, rest: Instrs) -> Instrs
+        ensures {
+            specs.instrs_of result
+            ≡ WasmSyntax.icons (specs.instr_of first) (specs.instrs_of rest)
+        }
+    {
+        let mut out = Instrs::one(first);
+        out.append(rest);
+        out
+    }
 }
 
 fn len_u32(n: usize) -> Result<u32, EncodeError>
@@ -491,12 +552,8 @@ fn push_memarg(out: &mut Vec<u8>, align: u32, offset: u32)
 pub fn push_instrs(out: &mut Vec<u8>, instrs: &Instrs)
     ensures { out.new ≡ out.old ++ encode_instrs (specs.instrs_of instrs.now) }
 {
-    match instrs {
-        Instrs::Nil => {}
-        Instrs::Cons(first, rest) => {
-            push_instr(out, first);
-            push_instrs(out, rest);
-        }
+    for ins in instrs.items.as_slice() {
+        push_instr(out, ins);
     }
 }
 
@@ -660,37 +717,126 @@ fn push_numeric(out: &mut Vec<u8>, op: Numeric)
     }
 }
 
+fn push_block(out: &mut Vec<u8>, bt: BlockType, body: &Instrs)
+    ensures {
+        out.new
+        ≡ out.old ++ encode_instr (WasmSyntax.w_block (specs.blocktype_of bt) (specs.instrs_of body.now))
+    }
+{
+    out.push(0x02);
+    out.push(blocktype_byte(bt));
+    push_instrs(out, body);
+    out.push(0x0b);
+}
+
+fn push_loop(out: &mut Vec<u8>, bt: BlockType, body: &Instrs)
+    ensures {
+        out.new
+        ≡ out.old ++ encode_instr (WasmSyntax.w_loop (specs.blocktype_of bt) (specs.instrs_of body.now))
+    }
+{
+    out.push(0x03);
+    out.push(blocktype_byte(bt));
+    push_instrs(out, body);
+    out.push(0x0b);
+}
+
+fn push_if(out: &mut Vec<u8>, bt: BlockType, thn: &Instrs, els: &Instrs)
+    ensures {
+        out.new
+        ≡ out.old
+            ++ encode_instr (WasmSyntax.w_if (specs.blocktype_of bt) (specs.instrs_of thn.now) (specs.instrs_of els.now))
+    }
+{
+    out.push(0x04);
+    out.push(blocktype_byte(bt));
+    push_instrs(out, thn);
+    if !els.is_empty() {
+        out.push(0x05);
+        push_instrs(out, els);
+    }
+    out.push(0x0b);
+}
+
+fn push_call_indirect(out: &mut Vec<u8>, tidx: u32)
+    ensures { out.new ≡ out.old ++ encode_instr (WasmSyntax.w_call_indirect tidx) }
+{
+    out.push(0x11);
+    push_u32(out, tidx);
+    out.push(0x00);
+}
+
+fn push_memory_copy(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ encode_instr WasmSyntax.w_memory_copy }
+{
+    out.push(0xfc);
+    out.push(0x0a);
+    out.push(0x00);
+    out.push(0x00);
+}
+
+fn push_memory_fill(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ encode_instr WasmSyntax.w_memory_fill }
+{
+    out.push(0xfc);
+    out.push(0x0b);
+    out.push(0x00);
+}
+
+fn push_int_op(out: &mut Vec<u8>, instr: &Instr)
+    requires { specs.is_int_op instr.now ≡ true }
+    ensures { out.new ≡ out.old ++ encode_instr (specs.instr_of instr.now) }
+{
+    match instr {
+        Instr::I32Eqz => out.push(0x45),
+        Instr::I32Eq => out.push(0x46),
+        Instr::I32Ne => out.push(0x47),
+        Instr::I32LtS => out.push(0x48),
+        Instr::I32LtU => out.push(0x49),
+        Instr::I32GtS => out.push(0x4a),
+        Instr::I32GtU => out.push(0x4b),
+        Instr::I32LeS => out.push(0x4c),
+        Instr::I32LeU => out.push(0x4d),
+        Instr::I32GeS => out.push(0x4e),
+        Instr::I32GeU => out.push(0x4f),
+        Instr::I32Add => out.push(0x6a),
+        Instr::I32Sub => out.push(0x6b),
+        Instr::I32Mul => out.push(0x6c),
+        Instr::I32DivS => out.push(0x6d),
+        Instr::I32DivU => out.push(0x6e),
+        Instr::I32RemS => out.push(0x6f),
+        Instr::I32RemU => out.push(0x70),
+        Instr::I32And => out.push(0x71),
+        Instr::I32Or => out.push(0x72),
+        Instr::I32Xor => out.push(0x73),
+        Instr::I32Shl => out.push(0x74),
+        Instr::I32ShrS => out.push(0x75),
+        Instr::I32ShrU => out.push(0x76),
+        Instr::I64Add => out.push(0x7c),
+        Instr::I64Sub => out.push(0x7d),
+        Instr::I64Mul => out.push(0x7e),
+        Instr::I64And => out.push(0x83),
+        Instr::I64Or => out.push(0x84),
+        Instr::I64Xor => out.push(0x85),
+        Instr::I64Shl => out.push(0x86),
+        Instr::I64ShrS => out.push(0x87),
+        Instr::I64ShrU => out.push(0x88),
+        Instr::I32WrapI64 => out.push(0xa7),
+        Instr::I64ExtendI32S => out.push(0xac),
+        Instr::I64ExtendI32U => out.push(0xad),
+        _ => {}
+    }
+}
+
 pub fn push_instr(out: &mut Vec<u8>, instr: &Instr)
     ensures { out.new ≡ out.old ++ encode_instr (specs.instr_of instr.now) }
 {
     match instr {
         Instr::Unreachable => out.push(0x00),
         Instr::Nop => out.push(0x01),
-        Instr::Block(bt, body) => {
-            out.push(0x02);
-            out.push(blocktype_byte(*bt));
-            push_instrs(out, body);
-            out.push(0x0b);
-        }
-        Instr::Loop(bt, body) => {
-            out.push(0x03);
-            out.push(blocktype_byte(*bt));
-            push_instrs(out, body);
-            out.push(0x0b);
-        }
-        Instr::If(bt, thn, els) => {
-            out.push(0x04);
-            out.push(blocktype_byte(*bt));
-            push_instrs(out, thn);
-            match &**els {
-                Instrs::Nil => {}
-                Instrs::Cons(_, _) => {
-                    out.push(0x05);
-                    push_instrs(out, els);
-                }
-            }
-            out.push(0x0b);
-        }
+        Instr::Block(bt, body) => push_block(out, *bt, body),
+        Instr::Loop(bt, body) => push_loop(out, *bt, body),
+        Instr::If(bt, thn, els) => push_if(out, *bt, thn, els),
         Instr::Br(d) => {
             out.push(0x0c);
             push_u32(out, *d);
@@ -704,6 +850,7 @@ pub fn push_instr(out: &mut Vec<u8>, instr: &Instr)
             out.push(0x10);
             push_u32(out, *f);
         }
+        Instr::CallIndirect(tidx) => push_call_indirect(out, *tidx),
         Instr::Drop => out.push(0x1a),
         Instr::Select => out.push(0x1b),
         Instr::LocalGet(i) => {
@@ -750,6 +897,8 @@ pub fn push_instr(out: &mut Vec<u8>, instr: &Instr)
             out.push(0x40);
             out.push(0x00);
         }
+        Instr::MemoryCopy => push_memory_copy(out),
+        Instr::MemoryFill => push_memory_fill(out),
         Instr::Number(op) => push_numeric(out, *op),
         Instr::I32Const(n) => {
             out.push(0x41);
@@ -759,42 +908,7 @@ pub fn push_instr(out: &mut Vec<u8>, instr: &Instr)
             out.push(0x42);
             push_s64(out, *n);
         }
-        Instr::I32Eqz => out.push(0x45),
-        Instr::I32Eq => out.push(0x46),
-        Instr::I32Ne => out.push(0x47),
-        Instr::I32LtS => out.push(0x48),
-        Instr::I32LtU => out.push(0x49),
-        Instr::I32GtS => out.push(0x4a),
-        Instr::I32GtU => out.push(0x4b),
-        Instr::I32LeS => out.push(0x4c),
-        Instr::I32LeU => out.push(0x4d),
-        Instr::I32GeS => out.push(0x4e),
-        Instr::I32GeU => out.push(0x4f),
-        Instr::I32Add => out.push(0x6a),
-        Instr::I32Sub => out.push(0x6b),
-        Instr::I32Mul => out.push(0x6c),
-        Instr::I32DivS => out.push(0x6d),
-        Instr::I32DivU => out.push(0x6e),
-        Instr::I32RemS => out.push(0x6f),
-        Instr::I32RemU => out.push(0x70),
-        Instr::I32And => out.push(0x71),
-        Instr::I32Or => out.push(0x72),
-        Instr::I32Xor => out.push(0x73),
-        Instr::I32Shl => out.push(0x74),
-        Instr::I32ShrS => out.push(0x75),
-        Instr::I32ShrU => out.push(0x76),
-        Instr::I64Add => out.push(0x7c),
-        Instr::I64Sub => out.push(0x7d),
-        Instr::I64Mul => out.push(0x7e),
-        Instr::I64And => out.push(0x83),
-        Instr::I64Or => out.push(0x84),
-        Instr::I64Xor => out.push(0x85),
-        Instr::I64Shl => out.push(0x86),
-        Instr::I64ShrS => out.push(0x87),
-        Instr::I64ShrU => out.push(0x88),
-        Instr::I32WrapI64 => out.push(0xa7),
-        Instr::I64ExtendI32S => out.push(0xac),
-        Instr::I64ExtendI32U => out.push(0xad),
+        other => push_int_op(out, other),
     }
 }
 
@@ -1210,6 +1324,62 @@ fn check_code_locals(codes: &[FuncBody]) -> Result<(), EncodeError>
     Ok(())
 }
 
+fn check_call_indirect_instr(
+    n_types: usize,
+    table_len: usize,
+    ins: &Instr,
+) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _. InstrCallIndirectValid n_types table_len (specs.instr_of ins.now)
+    }
+{
+    match ins {
+        Instr::Block(_, body) => check_call_indirect_instrs(n_types, table_len, body),
+        Instr::Loop(_, body) => check_call_indirect_instrs(n_types, table_len, body),
+        Instr::If(_, thn, els) => {
+            check_call_indirect_instrs(n_types, table_len, thn)?;
+            check_call_indirect_instrs(n_types, table_len, els)
+        }
+        Instr::CallIndirect(tidx) => {
+            if (*tidx as usize) >= n_types || table_len == 0 {
+                return Err(EncodeError::InvalidCallIndirect);
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_call_indirect_instrs(
+    n_types: usize,
+    table_len: usize,
+    instrs: &Instrs,
+) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _. InstrsCallIndirectValid n_types table_len (specs.instrs_of instrs.now)
+    }
+{
+    for ins in instrs.items.as_slice() {
+        check_call_indirect_instr(n_types, table_len, ins)?;
+    }
+    Ok(())
+}
+
+fn check_call_indirect_codes(
+    n_types: usize,
+    table_len: usize,
+    codes: &[FuncBody],
+) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _. AllCallIndirectValid n_types table_len (map specs.funcbody_of codes.now)
+    }
+{
+    for fb in codes {
+        check_call_indirect_instrs(n_types, table_len, &fb.body)?;
+    }
+    Ok(())
+}
+
 fn validate_structure(m: &WasmModule) -> Result<(), EncodeError>
     ensures { IfOk result λ _. ValidModule (specs.module_of m.now) }
 {
@@ -1227,6 +1397,7 @@ fn validate_structure(m: &WasmModule) -> Result<(), EncodeError>
     check_exports(n_funcs, m.memory, m.exports.as_slice())?;
     check_datas(m.memory, m.datas.as_slice())?;
     check_funcs(n_funcs, m.table.as_slice())?;
+    check_call_indirect_codes(n_types, m.table.len(), m.codes.as_slice())?;
     if let Some(names) = &m.command {
         if m.memory.is_none() || names.len() != m.funcs.len() {
             return Err(EncodeError::InvalidCommand);

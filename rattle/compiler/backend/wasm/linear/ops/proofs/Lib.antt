@@ -3,13 +3,21 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
 
+pub mod CallAbi
+
+pub from Rattle.wasm_linear_ops.crate.proofs.CallAbi {𝓁} use
+    call_abi-lower_call_args-matches!view-requires,
+    call_abi-lower_call_args-returns,
+    call_abi-lower_call_args-returns-then-cur_off-scratch_size,
+    call_abi-lower_call_ret-returns
+
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
 from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, Owns
 from Rattle.layout.specs.Shape use at_field, offsets_in, tags_in, types_in
 from Rattle.mir.specs.Meaning use operand_of, place_of, project, ty_of
 from Rattle.mir.types use rvalue-Projection as MirProjection
-from Rattle.wasm_binary.specs use instrs_of
+from Rattle.wasm_binary.specs use iappend_s, instrs_of
 from Rattle.core.specs.Lemmas.Auto use auto
 use Rattle.wasm_linear_ops.crate.needs {𝓁} as goal
 from Rattle.wasm_linear_types.specs use
@@ -18,16 +26,16 @@ from Rattle.wasm_linear_types.specs use
     learns_weaken
 from RattleDenotation.Context use Context
 from RattleLanguage.Layout use Layout as MirLayout, layout_of, shape_of
-from RattleLanguage.Syntax use Place as MirPlace, Ty, constant, deref, u32, u8
+from RattleLanguage.Syntax use Place as MirPlace, Ty, constant, deref, i8, u32, u8
 from RattleLanguage.Types use
     Concrete as MirConcrete, Environment as MirEnv, array_of, concrete_type, scalar
 from RattleLanguage.Wasm32 use wasm32
 from RattleLemmas.Results use IfOk
-from RattleWasmModel.Semantics use W32
+from RattleWasmModel.Semantics use W32, sign_extend
 from RattleWasmRefinement.Lower.LinearOps use all_tags_lt_w32, tag_hit_sum, tag_match_sum
 from RattleWasmRefinement.Lower.LinearPlace use
     LowersPlace, LowersScalarOp, lp_deref, lp_element, lp_field, lp_further, lp_unaligned,
-    lso_const_bool, lso_const_ptr, lso_const_u32, lso_const_u8, lso_copy
+    lso_const_bool, lso_const_i8, lso_const_ptr, lso_const_u32, lso_const_u8, lso_copy
 from RattleWasmRefinement.Lower.LinearStep use LocalHome, lh_empty, lh_reg
 from native.List use drop, get_elem?, get_or, length
 from std.Bool use true
@@ -36,7 +44,13 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-pub ruleset default_tactic = (auto, append-nil, append_assoc)
+pub iappend_s_eq : (a b : RattleWasmModel.Syntax.Instrs)
+    → iappend_s a b ≡ RattleWasmRefinement.Lower.Types.iappend a b
+iappend_s_eq RattleWasmModel.Syntax.inil _ = refl
+iappend_s_eq (RattleWasmModel.Syntax.icons x xs) ys =
+    ap (RattleWasmModel.Syntax.icons x) (iappend_s_eq xs ys)
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, iappend_s_eq)
 
 in_bounds_index : {A : Type 0} (xs : List A) (i : ℕ)
     → i < length xs → (x : A) × (get_elem? xs i ≡ some x)
@@ -126,14 +140,12 @@ tag_match_sum_rt-returns known =
             let tv_lt : native.Bool.ltb tv W32 ≡ true = grind_qf only w.if-tag_val-ge4294967296.is in
             let ins_eq : instrs_of w.iappend_rt-in-Some.result ≡ tag_match_sum reg idx (some tv ∷ drop (idx + 1) tags) =
               w.iappend_rt-in-Some.ensures.value
-              ∙ ap (λ b. RattleWasmRefinement.Lower.Types.iappend (instrs_of (Rattle.wasm_binary.types.Instrs.Cons w.new.result w.new-in-Some-7.result)) b)
+              ∙ ap (λ b. RattleWasmRefinement.Lower.Types.iappend (instrs_of w.cons-head.result) b)
                   (w.iappend_rt.ensures.value
                    ∙ ap (λ a. RattleWasmRefinement.Lower.Types.iappend a (instrs_of w.one_instr-in-Some-2.result)) h_rest
                    ∙ ap (λ b. RattleWasmRefinement.Lower.Types.iappend (tag_match_sum reg (idx + 1) (drop (idx + 1) tags)) b) w.one_instr-in-Some-2.ensures.value)
-              ∙ grind_qf only (w.new.ensures.value, w.new-in-Some.ensures.value, w.new-in-Some-2.ensures.value,
-                               w.new-in-Some-3.ensures.value, w.new-in-Some-4.ensures.value, w.new-in-Some-5.ensures.value,
-                               w.new-in-Some-6.ensures.value, w.new-in-Some-7.ensures.value,
-                               w.one_instr-in-Some.ensures.value, s_eq) in
+              ∙ grind_qf only (w.cons-head.ensures.value, w.cons.ensures.value, w.cons-in-Some.ensures.value,
+                               w.cons-in-Some-2.ensures.value, w.one_instr-in-Some.ensures.value, s_eq) in
             subst Goal (sym w.value-is)
               (ins_eq ∙ ap (tag_match_sum reg idx) (sym d_some),
                ap all_tags_lt_w32 d_some ∙ rw (tv_lt, h_all) refl)
@@ -186,13 +198,11 @@ tag_hit_sum_rt-returns known =
               d_step ∙ ap (λ x. x ∷ drop (idx + 1) tags) mt_some in
             let ins_eq : instrs_of w.iappend_rt-in-Some.result ≡ tag_hit_sum reg (some tv ∷ drop (idx + 1) tags) =
               w.iappend_rt-in-Some.ensures.value
-              ∙ ap (λ b. RattleWasmRefinement.Lower.Types.iappend (instrs_of (Rattle.wasm_binary.types.Instrs.Cons w.new.result w.new-in-Some-3.result)) b)
+              ∙ ap (λ b. RattleWasmRefinement.Lower.Types.iappend (instrs_of w.cons-head.result) b)
                   (w.iappend_rt.ensures.value
                    ∙ ap (λ a. RattleWasmRefinement.Lower.Types.iappend a (instrs_of w.one_instr-in-Some-2.result)) h_rest
                    ∙ ap (λ b. RattleWasmRefinement.Lower.Types.iappend (tag_hit_sum reg (drop (idx + 1) tags)) b) w.one_instr-in-Some-2.ensures.value)
-              ∙ grind_qf only (w.new.ensures.value, w.new-in-Some.ensures.value,
-                               w.new-in-Some-2.ensures.value, w.new-in-Some-3.ensures.value,
-                               w.one_instr-in-Some.ensures.value) in
+              ∙ grind_qf only (w.cons-head.ensures.value, w.cons.ensures.value, w.one_instr-in-Some.ensures.value) in
             subst Goal (sym w.value-is) (ins_eq ∙ ap (tag_hit_sum reg) (sym d_some))
         ]
     ]
@@ -262,6 +272,28 @@ lower_scalar_const-returns known =
     | inr (inr (inl w)) ↦
         subst Goal (sym w.value-is)
           (h_own, λ m me fp fpv local_tys hm tgt ag.
+            let vm : value_of m ty ≡ scalar (Ty.int i8) =
+              subst (Rattle.layout.specs.Interpreting.IsViewOf m (value_of m ty))
+                (w.in-Scalar.is ∙ ap Rattle.layout.types.types-View.Scalar (w.in-Int.is ∙ ap Rattle.mir.types.ty-Ty.Int w.in-I8.is))
+                (known.view.ensures.value m hm) in
+            let c_eq = mk_conc m me tgt ag ∙ ap some vm in
+            let se_eq : w.if-b-lt128.se ≡ sign_extend 8 32 known.args.bits =
+              elim w.if-b-lt128.branch [
+                inl t ↦ t.se-is ∙ grind only (w.b.is, t.if-b-lt128.is, w.if-bits-ge256-in-I8.is)
+              | inr f ↦ f.se-is ∙ f.se.is ∙ grind only (w.b.is, f.if-b-lt128.is, w.if-bits-ge256-in-I8.is)
+              ] in
+            subst (λ ins. LowersScalarOp (record { declarations = m.program; environment = me })
+                (fp_of fp fpv) local_tys (constant (ty_of known.args.raw_ty) known.args.bits)
+                (value_of m ty) ins)
+              (sym (w.one_instr-in-I8.ensures.value ∙ ap (λ n. RattleWasmModel.Syntax.icons (RattleWasmModel.Syntax.w_i32_const n) RattleWasmModel.Syntax.inil) se_eq))
+              (subst (λ t. LowersScalarOp (record { declarations = m.program; environment = me })
+                  (fp_of fp fpv) local_tys (constant (ty_of known.args.raw_ty) known.args.bits)
+                  t (RattleWasmModel.Syntax.icons (RattleWasmModel.Syntax.w_i32_const (sign_extend 8 32 known.args.bits)) RattleWasmModel.Syntax.inil))
+                (sym vm)
+                (lso_const_i8 (ty_of known.args.raw_ty) known.args.bits c_eq w.if-bits-ge256-in-I8.is)))
+    | inr (inr (inr (inl w))) ↦
+        subst Goal (sym w.value-is)
+          (h_own, λ m me fp fpv local_tys hm tgt ag.
             let vm : value_of m ty ≡ scalar (Ty.int u32) =
               subst (Rattle.layout.specs.Interpreting.IsViewOf m (value_of m ty))
                 (w.in-Scalar.is ∙ ap Rattle.layout.types.types-View.Scalar (w.in-Int.is ∙ ap Rattle.mir.types.ty-Ty.Int w.in-U32.is))
@@ -276,7 +308,7 @@ lower_scalar_const-returns known =
                   t (RattleWasmModel.Syntax.icons (RattleWasmModel.Syntax.w_i32_const known.args.bits) RattleWasmModel.Syntax.inil))
                 (sym vm)
                 (lso_const_u32 (ty_of known.args.raw_ty) known.args.bits c_eq w.if-bits-ge4294967296.is)))
-    | inr (inr (inr (inl w))) ↦
+    | inr (inr (inr (inr (inl w)))) ↦
         subst Goal (sym w.value-is)
           (h_own, λ m me fp fpv local_tys hm tgt ag.
             let vm : value_of m ty ≡ scalar Ty.raw_pointer =
@@ -293,7 +325,7 @@ lower_scalar_const-returns known =
                   t (RattleWasmModel.Syntax.icons (RattleWasmModel.Syntax.w_i32_const known.args.bits) RattleWasmModel.Syntax.inil))
                 (sym vm)
                 (lso_const_ptr (ty_of known.args.raw_ty) known.args.bits c_eq w.if-bits-ge4294967296-in-RawPointer.is)))
-    | inr (inr (inr (inr w))) ↦
+    | inr (inr (inr (inr (inr w)))) ↦
         subst Goal (sym w.value-is) tt
     ]
 

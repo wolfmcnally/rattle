@@ -25,15 +25,16 @@ from RattleLanguage.Proofs.Copying use copies_lose, ignores_nans
 from RattleLanguage.Proofs.Information use AreBytes, ByteBelow, BytesBelow
 from RattleLanguage.Proofs.Layout use layout_sound
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
-from RattleLanguage.Syntax use Operand, Place, Ty, copy, deref, element_of, field_of, further, u32, u8, unaligned
+from RattleLanguage.Proofs.Value use fits-from_bits, to_bits-from_bits
+from RattleLanguage.Syntax use Operand, Place, Ty, copy, deref, element_of, field_of, further, i8, u32, u8, unaligned
 from RattleLanguage.Target use little_endian
 from RattleLanguage.Types use Concrete, Declarations, array_of, scalar, variants_of
 from RattleLanguage.Value use
-    Byte, Pointer, Provenance, Value, Values, aggregate, bool, byte, fits, from_values, has_nan,
-    int, next_value, no_provenance, no_values, ptr, to_bits, uninit
+    Byte, Pointer, Provenance, Value, Values, aggregate, bool, byte, fits, from_bits, from_values,
+    has_nan, int, next_value, no_provenance, no_values, ptr, to_bits, uninit
 from RattleLanguage.Wasm32 use wasm32
 from RattleMemory.Memory use Memory
-from RattleWasmModel.Semantics use W32, WMem, WVal, read_le, vi32
+from RattleWasmModel.Semantics use W32, WMem, WVal, read_le, sign_extend, vi32
 from RattleWasmModel.Syntax use
     Instrs, icons, inil, w_i32_add, w_i32_const, w_i32_mul, w_local_get
 from RattleWasmRefinement.Abi use Holds, LinearValRel
@@ -55,29 +56,29 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 -- 1. `Holds` round-trip helpers via `RattleLanguage.Proofs.Copying`
 -- =============================================================================
 
-pub encodes_of_byte_below : {mem : Memory} {a b : Byte} {w : ℕ}
+pub encodes_of_byte_below : {D : Provenance → Type 0} {mem : Memory} {a b : Byte} {w : ℕ}
     → ByteBelow a b
-    → Encodes (λ _. Unit {0}) mem b w
-    → Encodes (λ _. Unit {0}) mem a w
+    → Encodes D mem b w
+    → Encodes D mem a w
 encodes_of_byte_below {a = uninit} _ _ = tt
 encodes_of_byte_below {a = byte _ _} {b = uninit} bad _ = absurd bad
-encodes_of_byte_below {mem} {a = byte m p} {b = byte n q} (eq_mn, prov_b) (eq_w, pub_q) =
+encodes_of_byte_below {D} {mem} {a = byte m p} {b = byte n q} (eq_mn, prov_b) (eq_w, pub_q) =
     (eq_w ∙ sym eq_mn,
      elim prov_b [
-       inl p_none ↦ subst (IsPublic (λ _. Unit {0}) mem) (sym p_none) tt
-     | inr p_eq ↦ subst (IsPublic (λ _. Unit {0}) mem) (sym p_eq) pub_q
+       inl p_none ↦ subst (IsPublic D mem) (sym p_none) tt
+     | inr p_eq ↦ subst (IsPublic D mem) (sym p_eq) pub_q
      ])
 
 -- Any bytes copied from MIR memory after a successful `layout.decode` satisfy `Holds`!
-pub holds_of_loaded_bytes : {decls : Declarations} {mem : Memory} {ty : Concrete}
+pub holds_of_loaded_bytes : {D : Provenance → Type 0} {decls : Declarations} {mem : Memory} {ty : Concrete}
     {lay : Layout} {loaded : Bytes} {v : Value} {bytes : ℕ → ℕ} {dst : ℕ}
     → layout_of decls ty ≡ some lay
     → AreBytes loaded
     → lay.decode loaded ≡ some v
     → dst % lay.align ≡ 0
-    → ((i : ℕ) → i < lay.size → Encodes (λ _. Unit {0}) mem (loaded i) (bytes (dst + i)))
-    → Holds decls (Encodes (λ _. Unit {0}) mem) ty v bytes dst
-holds_of_loaded_bytes {decls} {ty} {lay} {loaded} {v} hl are_bs dec dst_al fits_bs =
+    → ((i : ℕ) → i < lay.size → Encodes D mem (loaded i) (bytes (dst + i)))
+    → Holds decls (Encodes D mem) ty v bytes dst
+holds_of_loaded_bytes {D} {decls} {ty} {lay} {loaded} {v} {bytes} {dst} hl are_bs dec dst_al fits_bs =
     let (nans, (copy_bs, enc_ok, below)) = copies_lose decls ty lay hl loaded v are_bs dec in
     record {
       layout = lay;
@@ -86,7 +87,7 @@ holds_of_loaded_bytes {decls} {ty} {lay} {loaded} {v} hl are_bs dec dst_al fits_
       encoded = copy_bs;
       encodes = enc_ok;
       aligned = dst_al;
-      fits_bytes = λ i ilt. encodes_of_byte_below (below i ilt) (fits_bs i ilt);
+      fits_bytes = λ i ilt. encodes_of_byte_below {D = D} {w = bytes (dst + i)} (below i ilt) (fits_bs i ilt);
     }
 
 -- For `Statement::Store`: chooses `h.nans` when `has_nan v = true`, or uses `0` via `ignores_nans`
@@ -104,12 +105,12 @@ holds_encode_at_zero {decls} {ty} {v} h no_nan =
 -- =============================================================================
 
 abbrev pub LocalsMatch :
-    Declarations → Memory → (ℕ → ℕ) → ℕ → List WVal → FramePlan → List Concrete → Locals → Type 0
-LocalsMatch decls mem bytes sp wlocals fp local_tys ml =
+    (Provenance → Type 0) → Declarations → Memory → (ℕ → ℕ) → ℕ → List WVal → FramePlan → List Concrete → Locals → Type 0
+LocalsMatch D decls mem bytes sp wlocals fp local_tys ml =
     (l : ℕ) (ty : Concrete) (v : Value)
     → get_elem? local_tys l ≡ some ty
     → ml l ≡ some v
-    → LocalHolds decls (Encodes (λ _. Unit {0}) mem) bytes sp wlocals (fp.home l) ty v
+    → LocalHolds decls (Encodes D mem) bytes sp wlocals (fp.home l) ty v
 
 -- =============================================================================
 -- 3. Pure scalar operand lowering (`LowersScalarOp`)
@@ -131,6 +132,11 @@ pub data LowersScalarOp (ctx : Context) (fp : FramePlan) (local_tys : List Concr
       → bits < 256
       → LowersScalarOp ctx fp local_tys (Operand.constant raw_ty bits) (scalar (Ty.int u8))
           (icons (w_i32_const bits) inil)
+  lso_const_i8 : (raw_ty : Ty) (bits : ℕ)
+      → concrete ctx raw_ty ≡ some (scalar (Ty.int i8))
+      → bits < 256
+      → LowersScalarOp ctx fp local_tys (Operand.constant raw_ty bits) (scalar (Ty.int i8))
+          (icons (w_i32_const (sign_extend 8 32 bits)) inil)
   lso_const_u32 : (raw_ty : Ty) (bits : ℕ)
       → concrete ctx raw_ty ≡ some (scalar (Ty.int u32))
       → bits < W32
@@ -161,62 +167,73 @@ scalar_const_read {ctx} {raw_ty} {sty} {bits} {v} c_eq rd =
     h_c' ∙ ap some eq_v
 
 pub eval_scalar_op_push :
-    {ctx : Context} {mem : Memory} {bytes : ℕ → ℕ} {sp : ℕ}
+    {D : Provenance → Type 0} {ctx : Context} {mem : Memory} {bytes : ℕ → ℕ} {sp : ℕ}
     {wlocals : List WVal} {fp : FramePlan} {local_tys : List Concrete} {ml : Locals}
     {op : Operand} {ty : Concrete} {ins : Instrs} {v : Value}
     → ctx.declarations.target ≡ wasm32
-    → LocalsMatch ctx.declarations mem bytes sp wlocals fp local_tys ml
+    → LocalsMatch D ctx.declarations mem bytes sp wlocals fp local_tys ml
     → LowersScalarOp ctx fp local_tys op ty ins
     → read ctx ml op ≡ some v
     → (w : WVal)
       × ((stk : List WVal) → run_pure wlocals ins stk ≡ some (w ∷ stk))
-      × LinearValRel (Encodes (λ _. Unit {0}) mem) v w
-eval_scalar_op_push {ctx} {mem} {bytes} {sp} {wlocals} {v} _ lmatch (lso_copy l wloc ty ty_at home_eq) rd =
+      × LinearValRel (Encodes D mem) v w
+eval_scalar_op_push {D} {ctx} {mem} {bytes} {sp} {wlocals} {v} _ lmatch (lso_copy l wloc ty ty_at home_eq) rd =
     let lh = lmatch l ty v ty_at rd in
     let (w, get_w, lvr) =
-      subst (λ h. LocalHolds ctx.declarations (Encodes (λ _. Unit {0}) mem) bytes sp wlocals h ty v) home_eq lh in
+      subst (λ h. LocalHolds ctx.declarations (Encodes D mem) bytes sp wlocals h ty v) home_eq lh in
     (w, λ _. rw get_w refl, lvr)
-eval_scalar_op_push {ctx} {mem} {ml} {v} _ _ (lso_const_bool raw_ty bits c_eq b_lt) rd =
+eval_scalar_op_push {D} {ctx} {mem} {ml} {v} _ _ (lso_const_bool raw_ty bits c_eq b_lt) rd =
     let cv = scalar_const_read {ctx = ctx} {ml = ml} {raw_ty = raw_ty} {sty = Ty.bool} {bits = bits} c_eq rd in
     let eq_v : bool (eqb bits 1) ≡ v = grind only (b_lt, cv) in
     let eq_w : bits % W32 ≡ cond (eqb bits 1) 1 0 = grind only b_lt in
     (vi32 (bits % W32), λ _. refl,
-     subst (λ x. LinearValRel (Encodes (λ _. Unit {0}) mem) x (vi32 (bits % W32))) eq_v eq_w)
-eval_scalar_op_push {ctx} {mem} {ml} {v} _ _ (lso_const_u8 raw_ty bits c_eq b_lt) rd =
+     subst (λ x. LinearValRel (Encodes D mem) x (vi32 (bits % W32))) eq_v eq_w)
+eval_scalar_op_push {D} {ctx} {mem} {ml} {v} _ _ (lso_const_u8 raw_ty bits c_eq b_lt) rd =
     let cv = scalar_const_read {ctx = ctx} {ml = ml} {raw_ty = raw_ty} {sty = Ty.int u8} {bits = bits} c_eq rd in
     let eq_v : int u8 (pos bits) ≡ v = grind only (b_lt, cv) in
     let eq_w : bits % W32 ≡ to_bits u8 (pos bits) = grind only b_lt in
     (vi32 (bits % W32), λ _. refl,
-     subst (λ x. LinearValRel (Encodes (λ _. Unit {0}) mem) x (vi32 (bits % W32))) eq_v
+     subst (λ x. LinearValRel (Encodes D mem) x (vi32 (bits % W32))) eq_v
        (grind only b_lt, eq_w))
-eval_scalar_op_push {ctx} {mem} {ml} {v} _ _ (lso_const_u32 raw_ty bits c_eq b_lt) rd =
+eval_scalar_op_push {D} {ctx} {mem} {ml} {v} _ _ (lso_const_i8 raw_ty bits c_eq b_lt) rd =
+    let cv = scalar_const_read {ctx = ctx} {ml = ml} {raw_ty = raw_ty} {sty = Ty.int i8} {bits = bits} c_eq rd in
+    let eq_v : int i8 (from_bits i8 bits) ≡ v = grind only (b_lt, cv) in
+    let fit_ok : fits i8 (from_bits i8 bits) ≡ true = fits-from_bits i8 bits b_lt in
+    let tb_ok : to_bits i8 (from_bits i8 bits) ≡ bits = to_bits-from_bits i8 bits b_lt in
+    let se_lt : sign_extend 8 32 bits < W32 = grind only b_lt in
+    let eq_w : sign_extend 8 32 bits % W32 ≡ sign_extend 8 32 (to_bits i8 (from_bits i8 bits)) =
+      omega se_lt ∙ ap (sign_extend 8 32) (sym tb_ok) in
+    (vi32 (sign_extend 8 32 bits % W32), λ _. refl,
+     subst (λ x. LinearValRel (Encodes D mem) x (vi32 (sign_extend 8 32 bits % W32))) eq_v
+       (fit_ok, eq_w))
+eval_scalar_op_push {D} {ctx} {mem} {ml} {v} _ _ (lso_const_u32 raw_ty bits c_eq b_lt) rd =
     let cv = scalar_const_read {ctx = ctx} {ml = ml} {raw_ty = raw_ty} {sty = Ty.int u32} {bits = bits} c_eq rd in
     let eq_v : int u32 (pos bits) ≡ v = grind only (b_lt, cv) in
     let eq_w : bits % W32 ≡ to_bits u32 (pos bits) = grind only b_lt in
     (vi32 (bits % W32), λ _. refl,
-     subst (λ x. LinearValRel (Encodes (λ _. Unit {0}) mem) x (vi32 (bits % W32))) eq_v
+     subst (λ x. LinearValRel (Encodes D mem) x (vi32 (bits % W32))) eq_v
        (grind only b_lt, eq_w))
-eval_scalar_op_push {ctx} {mem} {ml} {v} _ _ (lso_const_ptr raw_ty bits c_eq b_lt) rd =
+eval_scalar_op_push {D} {ctx} {mem} {ml} {v} _ _ (lso_const_ptr raw_ty bits c_eq b_lt) rd =
     let cv = scalar_const_read {ctx = ctx} {ml = ml} {raw_ty = raw_ty} {sty = Ty.raw_pointer} {bits = bits} c_eq rd in
     let p0 : Pointer = record { address = bits; provenance = no_provenance } in
     let eq_v : ptr p0 ≡ v = grind only (b_lt, cv) in
     (vi32 (bits % W32), λ _. refl,
-     subst (λ x. LinearValRel (Encodes (λ _. Unit {0}) mem) x (vi32 (bits % W32))) eq_v
+     subst (λ x. LinearValRel (Encodes D mem) x (vi32 (bits % W32))) eq_v
        (b_lt, omega b_lt, (refl, tt)))
 
 pub eval_scalar_op_ok :
-    {ctx : Context} {mem : Memory} {bytes : ℕ → ℕ} {sp : ℕ}
+    {D : Provenance → Type 0} {ctx : Context} {mem : Memory} {bytes : ℕ → ℕ} {sp : ℕ}
     {wlocals stk : List WVal} {fp : FramePlan} {local_tys : List Concrete} {ml : Locals}
     {op : Operand} {ty : Concrete} {ins : Instrs} {v : Value}
     → ctx.declarations.target ≡ wasm32
-    → LocalsMatch ctx.declarations mem bytes sp wlocals fp local_tys ml
+    → LocalsMatch D ctx.declarations mem bytes sp wlocals fp local_tys ml
     → LowersScalarOp ctx fp local_tys op ty ins
     → read ctx ml op ≡ some v
     → (w : WVal)
       × (run_pure wlocals ins stk ≡ some (w ∷ stk))
-      × LinearValRel (Encodes (λ _. Unit {0}) mem) v w
-eval_scalar_op_ok {stk} tgt lmatch lso rd =
-    let (w, rp, lvr) = eval_scalar_op_push tgt lmatch lso rd in
+      × LinearValRel (Encodes D mem) v w
+eval_scalar_op_ok {D} {stk} tgt lmatch lso rd =
+    let (w, rp, lvr) = eval_scalar_op_push {D = D} tgt lmatch lso rd in
     (w, rp stk, lvr)
 
 -- =============================================================================
@@ -297,13 +314,13 @@ repeat_get_elem (suc _) zero a x hit = sym (grind_qf only hit)
 repeat_get_elem (suc count) (suc idx) a x hit = repeat_get_elem count idx a x hit
 
 -- Helper: `as_usize` on `wasm32` extracts `u32 (pos k)` with `w ≡ vi32 k` and `k < W32`.
-pub as_usize_wasm32 : {ctx : Context} {mem : Memory} {v : Value} {w : WVal} {k : ℕ}
+pub as_usize_wasm32 : {D : Provenance → Type 0} {ctx : Context} {mem : Memory} {v : Value} {w : WVal} {k : ℕ}
     → ctx.declarations.target ≡ wasm32
     → as_usize ctx v ≡ some k
-    → LinearValRel (Encodes (λ _. Unit {0}) mem) v w
+    → LinearValRel (Encodes D mem) v w
     → (k < W32) × (w ≡ vi32 k)
-as_usize_wasm32 {ctx} {mem} {v = int u32 (pos n)} {w} {k} tgt ha lvr =
-    let (m, eq_pos, m_lt, eq_w, _) = val_rel_of_linear_u32 {enc = Encodes (λ _. Unit {0}) mem} {z = pos n} lvr in
+as_usize_wasm32 {D} {ctx} {mem} {v = int u32 (pos n)} {w} {k} tgt ha lvr =
+    let (m, eq_pos, m_lt, eq_w, _) = val_rel_of_linear_u32 {enc = Encodes D mem} {z = pos n} lvr in
     let eq_nm : n ≡ m = grind_qf only eq_pos in
     let ha_w : some n ≡ some k =
       subst (λ t. as_usize (record ctx { declarations = record ctx.declarations { target = t } }) (int u32 (pos n)) ≡ some k) tgt ha in
@@ -342,26 +359,26 @@ as_usize_wasm32 {v = Value.any_bytes _ _} _ bad _ = absurd (cc only bad)
 
 -- Helper: `as_word` on `wasm32` extracts `z : ℤ` (`u32` or `i32`) with `w ≡ vi32 wn`
 -- such that `(base + (wn * stride) % W32) % W32 ≡ modulo (pos base +ℤ (z *ℤ pos stride)) W32`!
-pub as_word_wasm32 : {ctx : Context} {mem : Memory} {v : Value} {w : WVal} {z : ℤ}
+pub as_word_wasm32 : {D : Provenance → Type 0} {ctx : Context} {mem : Memory} {v : Value} {w : WVal} {z : ℤ}
     → ctx.declarations.target ≡ wasm32
     → as_word ctx v ≡ some z
-    → LinearValRel (Encodes (λ _. Unit {0}) mem) v w
+    → LinearValRel (Encodes D mem) v w
     → (wn : ℕ) × (wn < W32) × (w ≡ vi32 wn)
       × ((base stride : ℕ)
           → ((base % W32 + ((wn % W32) * (stride % W32)) % W32) % W32)
             ≡ modulo (pos base +ℤ (z *ℤ pos stride)) W32)
-as_word_wasm32 {ctx} {mem} {v = int u32 z0} {w} {z} tgt hw lvr =
-    let (n, eq_z0, n_lt, eq_w, _) = val_rel_of_linear_u32 {enc = Encodes (λ _. Unit {0}) mem} lvr in
+as_word_wasm32 {D} {ctx} {mem} {v = int u32 z0} {w} {z} tgt hw lvr =
+    let (n, eq_z0, n_lt, eq_w, _) = val_rel_of_linear_u32 {enc = Encodes D mem} lvr in
     let hw_w : some z0 ≡ some z =
       subst (λ t. as_word (record ctx { declarations = record ctx.declarations { target = t } }) (int u32 z0) ≡ some z) tgt hw in
     let eq_z : z ≡ pos n = sym (grind_qf only hw_w) ∙ eq_z0 in
     (n, n_lt, eq_w, λ base stride.
       rw eq_z (grind only n_lt))
-as_word_wasm32 {ctx} {mem} {v = int RattleLanguage.Syntax.i32 z0} {w} {z} tgt hw lvr =
+as_word_wasm32 {D} {ctx} {mem} {v = int RattleLanguage.Syntax.i32 z0} {w} {z} tgt hw lvr =
     let hw_w : some z0 ≡ some z =
       subst (λ t. as_word (record ctx { declarations = record ctx.declarations { target = t } }) (int RattleLanguage.Syntax.i32 z0) ≡ some z) tgt hw in
     let eq_z : z0 ≡ z = grind_qf only hw_w in
-    elim w as (λ wv. LinearValRel (Encodes (λ _. Unit {0}) mem) (int RattleLanguage.Syntax.i32 z0) wv
+    elim w as (λ wv. LinearValRel (Encodes D mem) (int RattleLanguage.Syntax.i32 z0) wv
         → (wn : ℕ) × (wn < W32) × (wv ≡ vi32 wn)
           × ((base stride : ℕ)
               → ((base % W32 + ((wn % W32) * (stride % W32)) % W32) % W32)
@@ -465,31 +482,31 @@ as_word_wasm32 {v = Value.any_bytes _ _} _ bad _ = absurd (cc only bad)
 -- whenever the final MIR access succeeds, OR we prove the general mod-`W32` address equation
 -- `w_addr ≡ p.address % W32`, which equals `p.address` whenever `p.address < W32`!).
 pub eval_place_ok :
-    {ctx : Context} {mem : Memory} {bytes : ℕ → ℕ} {sp : ℕ}
+    {D : Provenance → Type 0} {ctx : Context} {mem : Memory} {bytes : ℕ → ℕ} {sp : ℕ}
     {wlocals stk : List WVal} {fp : FramePlan} {local_tys : List Concrete} {ml : Locals}
     {pl : Place} {ty : Concrete} {ins : Instrs}
     {next : Pointer → Concrete → Option Action} {act : Action}
     → ctx.declarations.target ≡ wasm32
-    → LocalsMatch ctx.declarations mem bytes sp wlocals fp local_tys ml
+    → LocalsMatch D ctx.declarations mem bytes sp wlocals fp local_tys ml
     → LowersPlace ctx fp local_tys pl ty ins
     → with_place ctx ml pl next ≡ some act
     → (p : Pointer)
       × (next p ty ≡ some act)
       × (run_pure wlocals ins stk ≡ some (vi32 (p.address % W32) ∷ stk))
-      × IsPublic (λ _. Unit {0}) mem p.provenance
-eval_place_ok {ctx} {mem} {wlocals} {stk} {fp} {local_tys} {ml} {next} {act}
+      × IsPublic D mem p.provenance
+eval_place_ok {D} {ctx} {mem} {wlocals} {stk} {fp} {local_tys} {ml} {next} {act}
     tgt lmatch (lp_deref src raw_ty ty ptr_ty ins lso c_eq) wp =
     let (p, h_ptr, h_rest) = bind_found (bind (read ctx ml src) as_pointer) (λ p0. bind (concrete ctx raw_ty) (next p0)) wp in
     let (v, rd, h_ap) = bind_found (read ctx ml src) as_pointer h_ptr in
-    let (w, rp, lvr) = eval_scalar_op_ok {stk = stk} tgt lmatch lso rd in
+    let (w, rp, lvr) = eval_scalar_op_ok {D = D} {stk = stk} tgt lmatch lso rd in
     let (p_lt, w_eq, is_pub) =
-      elim v as (λ val. as_pointer val ≡ some p → LinearValRel (Encodes (λ _. Unit {0}) mem) val w
-          → (p.address < W32) × (w ≡ vi32 (p.address % W32)) × IsPublic (λ _. Unit {0}) mem p.provenance) [
+      elim v as (λ val. as_pointer val ≡ some p → LinearValRel (Encodes D mem) val w
+          → (p.address < W32) × (w ≡ vi32 (p.address % W32)) × IsPublic D mem p.provenance) [
         ptr q ↦ λ eq_p lvr_q.
           let qp : q ≡ p = grind_qf only eq_p in
-          let lvr_p = subst (λ x. LinearValRel (Encodes (λ _. Unit {0}) mem) (ptr x) w) qp lvr_q in
-          elim w as (λ wv. LinearValRel (Encodes (λ _. Unit {0}) mem) (ptr p) wv
-              → (p.address < W32) × (wv ≡ vi32 (p.address % W32)) × IsPublic (λ _. Unit {0}) mem p.provenance) [
+          let lvr_p = subst (λ x. LinearValRel (Encodes D mem) (ptr x) w) qp lvr_q in
+          elim w as (λ wv. LinearValRel (Encodes D mem) (ptr p) wv
+              → (p.address < W32) × (wv ≡ vi32 (p.address % W32)) × IsPublic D mem p.provenance) [
             vi32 wn ↦ λ (lt_p, eq_wn, (_, pub_p)). (lt_p, ap vi32 (eq_wn ∙ omega lt_p), pub_p)
           | RattleWasmModel.Semantics.vi64 _ ↦ λ bad. absurd bad
           | RattleWasmModel.Numerics.vf32 _ ↦ λ bad. absurd bad
@@ -500,9 +517,9 @@ eval_place_ok {ctx} {mem} {wlocals} {stk} {fp} {local_tys} {ml} {next} {act}
     let n_eq : next p ty ≡ some act =
       subst (λ mc. bind mc (next p) ≡ some act) c_eq h_rest in
     (p, n_eq, rp ∙ ap (λ x. some (x ∷ stk)) w_eq, is_pub)
-eval_place_ok {ctx} {mem} {wlocals} {stk} {fp} {local_tys} {ml} {next} {act}
+eval_place_ok {D} {ctx} {mem} {wlocals} {stk} {fp} {local_tys} {ml} {next} {act}
     tgt lmatch (lp_field base agg_ty field_ty variant idx off agg_lay shape fld variants ins_base lp_b lay_eq sh_eq fld_eq vars_eq ft_eq off_eq off_lt) wp =
-    let (p0, wf_eq, rp_b, pub0) = eval_place_ok {stk = stk} tgt lmatch lp_b wp in
+    let (p0, wf_eq, rp_b, pub0) = eval_place_ok {D = D} {stk = stk} tgt lmatch lp_b wp in
     let wf_body = subst (λ ml0. elim ml0 [
         some _ ↦ bind (shape_of ctx.declarations agg_ty) (λ s. bind (bind (get_elem? s.variants variant) (λ fs. get_elem? fs idx))
           (λ f. bind (variants_of ctx.declarations agg_ty) (λ vs. bind (bind (get_elem? vs variant) (λ ts. get_elem? ts idx))
@@ -530,13 +547,13 @@ eval_place_ok {ctx} {mem} {wlocals} {stk} {fp} {local_tys} {ml} {next} {act}
     (offset_by p0 off, n_eq',
      run_pure_append wlocals ins_base (add_offset_instrs off) stk (vi32 (p0.address % W32) ∷ stk) rp_b ∙ rp_off,
      pub0)
-eval_place_ok {ctx} {mem} {wlocals} {stk} {fp} {local_tys} {ml} {next} {act}
+eval_place_ok {D} {ctx} {mem} {wlocals} {stk} {fp} {local_tys} {ml} {next} {act}
     tgt lmatch (lp_element base idx_op elem_ty idx_ty count stride arr_lay elem_lay ins_base ins_idx lp_b lso_i lay_eq sh_eq str_eq str_lt) wp =
     let (idx_n, h_idx, wp_b) = bind_found (bind (read ctx ml idx_op) (as_usize ctx)) _ wp in
     let (v_i, rd_i, h_as) = bind_found (read ctx ml idx_op) (as_usize ctx) h_idx in
-    let (p0, wf_eq, rp_b, pub0) = eval_place_ok {stk = stk} tgt lmatch lp_b wp_b in
-    let (w_i, rp_i, lvr_i) = eval_scalar_op_ok {stk = vi32 (p0.address % W32) ∷ stk} tgt lmatch lso_i rd_i in
-    let (idx_lt, eq_wi) = as_usize_wasm32 {ctx = ctx} {mem = mem} tgt h_as lvr_i in
+    let (p0, wf_eq, rp_b, pub0) = eval_place_ok {D = D} {stk = stk} tgt lmatch lp_b wp_b in
+    let (w_i, rp_i, lvr_i) = eval_scalar_op_ok {D = D} {stk = vi32 (p0.address % W32) ∷ stk} tgt lmatch lso_i rd_i in
+    let (idx_lt, eq_wi) = as_usize_wasm32 {D = D} {ctx = ctx} {mem = mem} tgt h_as lvr_i in
     let wf_body = subst (λ ml0. elim ml0 [
         some _ ↦ bind (shape_of ctx.declarations (array_of elem_ty count)) (λ s. bind (bind (get_elem? s.variants 0) (λ fs. get_elem? fs idx_n))
           (λ f. bind (variants_of ctx.declarations (array_of elem_ty count)) (λ vs. bind (bind (get_elem? vs 0) (λ ts. get_elem? ts idx_n))
@@ -568,13 +585,13 @@ eval_place_ok {ctx} {mem} {wlocals} {stk} {fp} {local_tys} {ml} {next} {act}
       ∙ run_pure_append wlocals ins_idx (add_scaled_instrs stride) (vi32 (p0.address % W32) ∷ stk) (w_i ∷ vi32 (p0.address % W32) ∷ stk) rp_i
       ∙ rp_sc in
     (offset_by p0 (idx_n * stride), n_eq', rp_all, pub0)
-eval_place_ok {ctx} {mem} {wlocals} {stk} {fp} {local_tys} {ml} {next} {act}
+eval_place_ok {D} {ctx} {mem} {wlocals} {stk} {fp} {local_tys} {ml} {next} {act}
     tgt lmatch (lp_further base idx_op elem_ty idx_ty stride elem_lay ins_base ins_idx lp_b lso_i lay_eq str_eq str_lt) wp =
     let (cnt_z, h_cnt, wp_b) = bind_found (bind (read ctx ml idx_op) (as_word ctx)) _ wp in
     let (v_i, rd_i, h_aw) = bind_found (read ctx ml idx_op) (as_word ctx) h_cnt in
-    let (p0, wl_eq, rp_b, pub0) = eval_place_ok {stk = stk} tgt lmatch lp_b wp_b in
-    let (w_i, rp_i, lvr_i) = eval_scalar_op_ok {stk = vi32 (p0.address % W32) ∷ stk} tgt lmatch lso_i rd_i in
-    let (wn, wn_lt, eq_wi, mod_eq) = as_word_wasm32 {ctx = ctx} {mem = mem} tgt h_aw lvr_i in
+    let (p0, wl_eq, rp_b, pub0) = eval_place_ok {D = D} {stk = stk} tgt lmatch lp_b wp_b in
+    let (w_i, rp_i, lvr_i) = eval_scalar_op_ok {D = D} {stk = vi32 (p0.address % W32) ∷ stk} tgt lmatch lso_i rd_i in
+    let (wn, wn_lt, eq_wi, mod_eq) = as_word_wasm32 {D = D} {ctx = ctx} {mem = mem} tgt h_aw lvr_i in
     let n_eq : next (moved_by ctx p0 (cnt_z *ℤ pos elem_lay.size)) elem_ty ≡ some act =
       subst (λ ml0. elim ml0 [
           some lay ↦ next (moved_by ctx p0 (cnt_z *ℤ pos lay.size)) elem_ty
@@ -600,5 +617,5 @@ eval_place_ok {ctx} {mem} {wlocals} {stk} {fp} {local_tys} {ml} {next} {act}
       ∙ run_pure_append wlocals ins_idx (add_scaled_instrs stride) (vi32 (p0.address % W32) ∷ stk) (w_i ∷ vi32 (p0.address % W32) ∷ stk) rp_i
       ∙ rp_sc in
     (p_res, n_eq, rp_all, pub0)
-eval_place_ok tgt lmatch (lp_unaligned _ _ _ lp_b) wp =
-    eval_place_ok tgt lmatch lp_b wp
+eval_place_ok {D} tgt lmatch (lp_unaligned _ _ _ lp_b) wp =
+    eval_place_ok {D = D} tgt lmatch lp_b wp

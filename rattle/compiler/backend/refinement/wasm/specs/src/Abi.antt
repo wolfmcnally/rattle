@@ -23,8 +23,8 @@ from RattleLanguage.Options use all, bind
 from RattleLanguage.Syntax use StaticId, Ty, i16, i32, i64, i8, u16, u32, u64, u8
 from RattleLanguage.Types use Concrete, Declarations, instance_of, maybe_uninit_of, no_args, scalar
 from RattleLanguage.Value use
-    Callee, Value, aggregate, any_bytes, bool, byte, fits, float, int, maybe_nan, ptr, to_bits,
-    unit
+    Callee, Provenance, Value, aggregate, any_bytes, bool, byte, fits, float, int, maybe_nan, ptr,
+    to_bits, to_function, to_table, unit
 from RattleWasmModel.Semantics use
     W32, WFrame, WMemInBounds, WState, WVal, closed_host, expand_locals, mem_size, sign_extend,
     vi32, w_exited, w_overflowed, w_running, w_trapped
@@ -239,6 +239,35 @@ pub record LinearCalleeTable : Type 0 where
   pub func_body : ℕ → Option FuncBody
   pub param_types : ℕ → List Concrete
   pub result_type : ℕ → Option Concrete
+  pub elem_slot : ℕ → Option ℕ
+  pub vtable_base : Concrete → Option ℕ
+  pub elem_slot_zero : elem_slot 0 ≡ none
+  pub elem_slot_pos : (s cidx : ℕ) → elem_slot s ≡ some cidx → 0 < cidx
+
+-- Provenance description for function pointers and `&dyn` witness tables in linear-memory Wasm.
+-- Function pointers carry their 1-based Wasm table slot `origin` pointing to a defined non-main
+-- callee (`0 < cidx`); witness tables carry their 1-based contiguous table base `origin`.
+abbrev pub LinearDescribes : LinearCalleeTable → Provenance → Type 0
+LinearDescribes table (to_function origin callee) =
+    (0 < origin) × (origin < W32)
+    × (cidx : ℕ) × (0 < cidx)
+    × (table.lookup callee ≡ some cidx)
+    × (table.elem_slot origin ≡ some cidx)
+LinearDescribes table (to_table origin witness) =
+    (0 < origin) × (origin < W32)
+    × (table.vtable_base witness ≡ some origin)
+LinearDescribes _ _ = ⊥
+
+abbrev pub linear_cache : LinearCalleeTable → Program → Image → Cache (Unit {0})
+linear_cache table _ _ = record {
+  empty = tt;
+  bytes = λ _ _. 0;
+  Update = λ _ _ _. ⊥;
+  is_fixed = λ _ _. false;
+  Describes = λ _. LinearDescribes table;
+  stays_fixed = λ _ _ _ _ impossible _. absurd impossible;
+  stays_described = λ _ _ _ _ impossible _. absurd impossible;
+}
 
 abbrev pub is_by_address_pass : Option WasmPassKind → Bool
 is_by_address_pass (some wp_by_address) = true
@@ -421,7 +450,7 @@ linear_abi table = record {
   frame_top = λ _ _ _ start. start.registers.sp;
   next_sp = wasm_next_sp true;
   is_lent = linear_is_lent;
-  cache = empty_cache;
+  cache = linear_cache table;
 }
 
 -- Positive nonempty-stack witness: when `$sp = 131040` sits below `end_of (range 65536 65536) = 131072`,

@@ -85,9 +85,51 @@ collect_statics = record {
       ≡ (all_code (map code_of now.args.crates.now)).statics;
 }
 
+abbrev pub intern_vtable : goal.intern_vtable-given
+intern_vtable = record {
+  loop-existing = λ _. ⊤;
+  loop-mi = λ now.
+      AllInCrates (map code_of now.args.crates.now) now.specs.old
+      × (0 < length now.specs.old)
+      × (length now.specs.old ≤ MAX_LINEAR_SPECS)
+      × (get_elem? now.specs.old 0 ≡ get_elem? now.args.specs.old 0)
+      × Learns now.args.ty_table.old now.ty_table.old λ _. ⊤;
+}
+
+abbrev pub collect_constant : goal.collect_constant-given
+collect_constant = record {
+  loop-tidx = λ _. ⊤;
+  loop-fields = λ now.
+      AllInCrates (map code_of now.args.crates.now) now.specs.old
+      × (0 < length now.specs.old)
+      × (length now.specs.old ≤ MAX_LINEAR_SPECS)
+      × (get_elem? now.specs.old 0 ≡ get_elem? now.args.specs.old 0)
+      × Learns now.args.ty_table.old now.ty_table.old λ _. ⊤;
+}
+
+abbrev pub collect_statics_refs : goal.collect_statics_refs-given
+collect_statics_refs = record {
+  loop-entry = λ now.
+      AllInCrates (map code_of now.args.crates.now) now.specs.old
+      × (0 < length now.specs.old)
+      × (length now.specs.old ≤ MAX_LINEAR_SPECS)
+      × (get_elem? now.specs.old 0 ≡ get_elem? now.args.specs.old 0)
+      × Learns now.args.ty_table.old now.ty_table.old λ _. ⊤;
+}
+
 abbrev pub collect_stmt : goal.collect_stmt-given
 collect_stmt = record {
   loop-arm = λ now.
+      AllInCrates (map code_of now.args.crates.now) now.specs.old
+      × (0 < length now.specs.old)
+      × (length now.specs.old ≤ MAX_LINEAR_SPECS)
+      × (get_elem? now.specs.old 0 ≡ get_elem? now.args.specs.old 0)
+      × Learns now.args.ty_table.old now.ty_table.old λ _. ⊤;
+}
+
+abbrev pub collect_body : goal.collect_body-given
+collect_body = record {
+  loop-body = λ now.
       AllInCrates (map code_of now.args.crates.now) now.specs.old
       × (0 < length now.specs.old)
       × (length now.specs.old ≤ MAX_LINEAR_SPECS)
