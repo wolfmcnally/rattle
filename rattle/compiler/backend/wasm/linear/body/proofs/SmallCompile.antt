@@ -1,0 +1,97 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod SmallCompile {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.layout.specs.Handles use Meaning, value_of
+from Rattle.layout.specs.Interpreting use IsMeaningOf, Owns
+from Rattle.layout.specs.Shape use at_field, types_in
+from Rattle.layout.types use concrete-Concrete as LayoutConcrete
+from Rattle.wasm_binary.specs use functype_of
+from Rattle.wasm_linear_body.crate.needs {𝓁} use
+    compile-check_sigs_distinct-gargs_differ-requires-goal,
+    compile-clone_functype-returns-goal,
+    compile-concrete_differs-returns-then-concrete_differs-goal,
+    compile-gargs_differ-concrete_differs-requires-goal,
+    compile-gargs_differ-returns-then-concrete_differs-goal
+from Rattle.wasm_linear_body.crate.proofs.Helpers {𝓁} use default_tactic
+from Rattle.wasm_linear_types.specs use each_at
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Types use Concrete as MirConcrete, variants_of
+from native.List use get_elem?, length
+from std.List use List, [], append-nil, map, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+get_elem?_map : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x → get_elem? (map f xs) i ≡ some (f x)
+get_elem?_map _ [] zero _ bad = absurd (cc only bad)
+get_elem?_map _ [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_map f (a ∷ _) zero _ hit = ap (λ z. some (f z)) (grind_qf only hit)
+get_elem?_map f (_ ∷ xs) (suc i) x hit = get_elem?_map f xs i x hit
+
+pub compile-clone_functype-returns : compile-clone_functype-returns-goal
+compile-clone_functype-returns known =
+    let it_p_nil : known.loop-p.p-iterator ≡ [] = grind default_tactic in
+    let it_r_nil : known.loop-r.r-iterator ≡ [] = grind default_tactic in
+    let hp : known.loop-p.params ≡ known.args.ft.now.params =
+      sym (append-nil known.loop-p.params) ∙ rw it_p_nil at known.loop-p.invariant in
+    let hr : known.loop-r.results ≡ known.args.ft.now.results =
+      sym (append-nil known.loop-r.results) ∙ rw it_r_nil at known.loop-r.invariant in
+    λ i. record {
+      params = map Rattle.wasm_binary.specs.valtype_of (hp i);
+      results = map Rattle.wasm_binary.specs.valtype_of (hr i);
+    }
+
+pub compile-concrete_differs-returns-then-concrete_differs : compile-concrete_differs-returns-then-concrete_differs-goal
+compile-concrete_differs-returns-then-concrete_differs known _ m hm eq_ab =
+    let hsa = known.try_shape.ensures.value m hm in
+    let hsb = known.try_shape-in-Instance.ensures.value m hm in
+    let va_eq = rw known.in-Some.is at hsa in
+    let vb_eq = rw known.in-Some-2.is at hsb in
+    let fa_at : at_field (types_in known.in-Some.field-0.now.parts) known.loop-v.v known.loop-f.f
+                ≡ some known.in-Some-5.field-0.1 =
+      sym (rw known.in-Some-5.is at known.field.ensures.ty) in
+    let fb_at : at_field (types_in known.in-Some-2.field-0.now.parts) known.loop-v.v known.loop-f.f
+                ≡ some known.in-Some-6.field-0.1 =
+      sym (rw known.in-Some-6.is at known.field-in-Instance.ensures.ty) in
+    let (vsa, vsa_hit, ta_hit) = bind_found (get_elem? (types_in known.in-Some.field-0.now.parts) known.loop-v.v) _ fa_at in
+    let (vsb, vsb_hit, tb_hit) = bind_found (get_elem? (types_in known.in-Some-2.field-0.now.parts) known.loop-v.v) _ fb_at in
+    let vw_a = known.view.ensures.value m hm in
+    let vw_b = known.view-2.ensures.value m hm in
+    let vars_eq : map (map (value_of m)) (types_in known.in-Some.field-0.now.parts)
+                  ≡ map (map (value_of m)) (types_in known.in-Some-2.field-0.now.parts) =
+      grind (va_eq.shape.variants, vb_eq.shape.variants, vw_a, vw_b, ap (variants_of m.program) eq_ab) in
+    let mv_a = get_elem?_map (map (value_of m)) (types_in known.in-Some.field-0.now.parts) known.loop-v.v vsa vsa_hit in
+    let mv_b = get_elem?_map (map (value_of m)) (types_in known.in-Some-2.field-0.now.parts) known.loop-v.v vsb vsb_hit in
+    let mv_eq : map (value_of m) vsa ≡ map (value_of m) vsb =
+      grind_qf only (sym mv_a ∙ ap (λ xs. get_elem? xs known.loop-v.v) vars_eq ∙ mv_b) in
+    let mf_a = get_elem?_map (value_of m) vsa known.loop-f.f known.in-Some-5.field-0.1 ta_hit in
+    let mf_b = get_elem?_map (value_of m) vsb known.loop-f.f known.in-Some-6.field-0.1 tb_hit in
+    let ft_eq : value_of m known.in-Some-5.field-0.1 ≡ value_of m known.in-Some-6.field-0.1 =
+      grind_qf only (sym mf_a ∙ ap (λ xs. get_elem? xs known.loop-f.f) mv_eq ∙ mf_b) in
+    known.concrete_differs-then-owns-3.ensures.value known.if-concrete_differs-then-owns-3.is m hm ft_eq
+
+pub compile-gargs_differ-concrete_differs-requires : compile-gargs_differ-concrete_differs-requires-goal
+compile-gargs_differ-concrete_differs-requires known =
+    (each_at known.args.xs.now known.loop-k.k known.element-xs.value known.requires.0 known.element-xs.is,
+     each_at known.args.ys.now known.loop-k.k known.element-ys.value known.requires.1 known.element-ys.is)
+
+pub compile-gargs_differ-returns-then-concrete_differs : compile-gargs_differ-returns-then-concrete_differs-goal
+compile-gargs_differ-returns-then-concrete_differs known _ m hm eq_maps =
+    let hx = get_elem?_map (value_of m) known.args.xs.now known.loop-k.k known.element-xs.value known.element-xs.is in
+    let hy = get_elem?_map (value_of m) known.args.ys.now known.loop-k.k known.element-ys.value known.element-ys.is in
+    let eq_el : value_of m known.element-xs.value ≡ value_of m known.element-ys.value =
+      grind_qf only (sym hx ∙ ap (λ zs. get_elem? zs known.loop-k.k) eq_maps ∙ hy) in
+    known.concrete_differs.ensures.value known.if-concrete_differs.is m hm eq_el
+
+pub compile-check_sigs_distinct-gargs_differ-requires : compile-check_sigs_distinct-gargs_differ-requires-goal
+compile-check_sigs_distinct-gargs_differ-requires known =
+    let sm_i = known.requires known.loop-i.i known.element-sigs.value known.element-sigs.is in
+    let sm_j = known.requires known.loop-j.j known.element-sigs-2.value known.element-sigs-2.is in
+    let eq_i : known.as_slice.result.now ≡ known.element-sigs.value.generic_args = grind default_tactic in
+    let eq_j : known.as_slice-then-to_bits-to_bits.result.now ≡ known.element-sigs-2.value.generic_args = grind default_tactic in
+    (rw eq_i sm_i.gargs_owned,
+     rw eq_j sm_j.gargs_owned)

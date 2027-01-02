@@ -8,7 +8,9 @@ from Rattle.layout.specs.Handles use Meaning, value_of
 from Rattle.layout.specs.Interpreting use IsMeaningOf
 from Rattle.layout.specs.Shape use at_field, offsets_in, types_in
 use Rattle.wasm_linear_types.crate.given {𝓁} as goal
-from Rattle.wasm_linear_types.specs use eqb_handles, lookup_linear_spec, lookup_linear_spec_from
+from Rattle.wasm_linear_types.specs use
+    eqb_handles, lookup_linear_spec, lookup_linear_spec_from, static_addr_lookup,
+    static_addr_lookup_from
 from RattleLanguage.Layout use Layout as MirLayout, layout_of
 from RattleLanguage.Wasm32 use wasm32
 from RattleWasmRefinement.Lower.LinearRvalue use NoNanLayout
@@ -45,6 +47,14 @@ eq_handles = record {
       (now.i ≤ length now.args.xs.now)
       × (eqb_handles (drop now.i now.args.xs.now) (drop now.i now.args.ys.now)
          ≡ eqb_handles now.args.xs.now now.args.ys.now);
+}
+
+abbrev pub lookup_static_addr : goal.lookup_static_addr-given
+lookup_static_addr = record {
+  loop-entry = λ now.
+      (now.i + length now.entry-iterator ≡ length now.args.addrs.now)
+      × (static_addr_lookup_from now.i now.entry-iterator now.args.target
+         ≡ static_addr_lookup now.args.addrs.now now.args.target);
 }
 
 abbrev pub lookup_linear_spec_rt : goal.lookup_linear_spec_rt-given

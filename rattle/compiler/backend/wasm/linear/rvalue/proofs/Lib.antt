@@ -1,0 +1,49 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+pub mod RvalueA
+pub mod RvalueB
+pub mod Store
+
+pub from Rattle.wasm_linear_rvalue.crate.proofs.RvalueA {𝓁} use
+    lower_fields-check_no_nan-else-src_sz-fsz-requires,
+    lower_fields-check_no_nan-requires,
+    lower_fields-lower_fields-rest-requires,
+    lower_fields-lower_scalar_op-op_ty-requires,
+    lower_fields-lower_scalar_op-op_ty-then-fsz-eq4-requires,
+    lower_fields-returns,
+    lower_fields-returns-then-fsz-eq0,
+    lower_fields-returns-then-fsz-eq1,
+    lower_fields-returns-then-fsz-eq4,
+    lower_fields-returns-then-idx-fcount,
+    lower_rvalue_binary-returns,
+    lower_rvalue_cast-returns,
+    lower_rvalue_load-returns,
+    lower_rvalue_not_bool-returns,
+    lower_rvalue_operand-returns,
+    lower_rvalue_operand-returns-then-src-dst,
+    lower_rvalue_trunc_cast-returns
+pub from Rattle.wasm_linear_rvalue.crate.proofs.RvalueB {𝓁} use
+    lower_rvalue-returns,
+    lower_rvalue_construct-lower_fields-ins_fields-requires,
+    lower_rvalue_construct-returns,
+    lower_rvalue_extract-plain_agg_shape-shape-in-Slot-requires,
+    lower_rvalue_extract-plain_agg_shape-shape-requires,
+    lower_rvalue_extract-returns,
+    lower_rvalue_intrinsic-returns,
+    lower_rvalue_variant_at-returns,
+    lower_rvalue_variant_of-returns
+pub from Rattle.wasm_linear_rvalue.crate.proofs.Store {𝓁} use
+    lower_store-lower_scalar_op-op_ty-requires,
+    lower_store-lower_scalar_op-op_ty-then-is_i32_or_ptr-requires,
+    lower_store-returns,
+    lower_store-returns-then-is_i32_or_ptr,
+    lower_store-returns-then-is_u8_or_bool,
+    lower_store-returns-then-size-eq0
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc)

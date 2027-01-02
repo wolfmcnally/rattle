@@ -14,7 +14,7 @@ ghost { from Rattle.mir.types use item-Declaration as DeclVariants };
 ghost {
     from Rattle.wasm_linear_types.specs use
         FramePlanModel, FramePlanValid, LinearSpecModel, StaticAddrModel, eqb_handles,
-        lookup_linear_spec, static_of_decl
+        lookup_linear_spec, static_addr_lookup, static_of_decl
 };
 ghost { from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of, shape_of };
 ghost { from RattleLanguage.Layout.Shapes use Shape as MirShape, aggregate_layout, tags_differ };
@@ -233,6 +233,19 @@ pub fn eq_handles(xs: &[Concrete], ys: &[Concrete]) -> bool
         i += 1;
     }
     true
+}
+
+pub fn lookup_static_addr(addrs: &[StaticAddr], target: ItemId) -> Option<(usize, u32)>
+    ensures { result ≡ static_addr_lookup addrs.now target }
+{
+    let mut i: usize = 0;
+    for entry in addrs {
+        if entry.id.to_bits() == target.to_bits() {
+            return Some((i, entry.addr));
+        }
+        i += 1;
+    }
+    None
 }
 
 pub fn lookup_linear_spec_rt(

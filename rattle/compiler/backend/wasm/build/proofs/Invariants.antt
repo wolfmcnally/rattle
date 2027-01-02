@@ -1,32 +1,24 @@
 -- SPDX-License-Identifier: Apache-2.0
 
-from RattleGenerated.Prelude use ThisTarget
+from RattleGenerated.Prelude use ThisTarget, ⊤
 mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
-from Rattle.codegen.specs.Crate use as_static, as_type, code_of, function_entry, selected
+from Rattle.codegen.specs.Crate use
+    as_impl, as_static, as_type, code_of, function_entry, selected, without_id
+from Rattle.layout.specs.Internal.Memos use Includes
+from Rattle.layout.specs.Interpreting use Learns
 from Rattle.mir.specs.Items use function_of
 use Rattle.wasm_build.crate.given {𝓁} as goal
-from Rattle.wasm_build.specs use AllInCrates, EmptyTypesValid
+from Rattle.wasm_build.specs use AllInCrates
+from Rattle.wasm_linear_types.specs use LinearSpecModel
 from RattleGuarantees.Crates use all_code, with_id
-from RattleLanguage.Syntax use Function, TypeDefinition
-from RattleWasmRefinement.Lower.Types use SpecEntry
+from RattleLanguage.Syntax use Function, Impl, TypeDefinition
+from RattleWasmRefinement.Program use wasm_program_of
 from native.List use get_elem?, length
 from std.List use List, [], map, ◌++◌
 from std.Option use some
 from std.Path use ◌≡◌
-
-abbrev pub check_declarations : goal.check_declarations-given
-check_declarations = record {
-  loop-item = λ now. selected as_static now.item-iterator ≡ selected as_static now.items.now;
-}
-
-abbrev pub check_no_statics : goal.check_no_statics-given
-check_no_statics = record {
-  loop-unit = λ now.
-      (all_code (map code_of now.unit-iterator)).statics
-      ≡ (all_code (map code_of now.crates.now)).statics;
-}
 
 abbrev pub lookup : goal.lookup-given
 lookup = record {
@@ -42,32 +34,73 @@ find_function = record {
       ≡ with_id (all_code (map code_of now.crates.now)).functions now.target;
 }
 
-abbrev pub collect_specs : goal.collect_specs-given
-collect_specs = record {
-  loop-cursor = λ now.
-      (0 < length now.specs)
-      × (length now.specs ≤ 4096)
-      × ((e0 : SpecEntry) → get_elem? now.specs 0 ≡ some e0
-          → (e0.id ≡ now.args.main) × (e0.generic_args ≡ []))
-      × AllInCrates (map code_of now.args.crates.now) now.specs;
-}
-
-abbrev pub lookup_type_empty : goal.lookup_type_empty-given
-lookup_type_empty = record {
+abbrev pub lookup_type_decl : goal.lookup_type_decl-given
+lookup_type_decl = record {
   loop-item = λ now. (tail : List (ℕ × TypeDefinition)) →
       with_id (selected as_type now.item-iterator ++ tail) now.target
       ≡ with_id (selected as_type now.items.now ++ tail) now.target;
 }
 
-abbrev pub is_declared_empty_type : goal.is_declared_empty_type-given
-is_declared_empty_type = record {
+abbrev pub find_type_decl : goal.find_type_decl-given
+find_type_decl = record {
   loop-unit = λ now.
       with_id (all_code (map code_of now.unit-iterator)).types now.target
       ≡ with_id (all_code (map code_of now.crates.now)).types now.target;
 }
 
-abbrev pub collect_empty_types : goal.collect_empty_types-given
-collect_empty_types = record {
-  loop-unit = λ now. EmptyTypesValid (map code_of now.args.crates.now) now.out;
-  loop-item = λ now. EmptyTypesValid (map code_of now.args.crates.now) now.out;
+abbrev pub lookup_impl_decl : goal.lookup_impl_decl-given
+lookup_impl_decl = record {
+  loop-item = λ now. (tail : List (ℕ × Impl)) →
+      with_id (selected as_impl now.item-iterator ++ tail) now.target
+      ≡ with_id (selected as_impl now.items.now ++ tail) now.target;
+}
+
+abbrev pub find_impl_decl : goal.find_impl_decl-given
+find_impl_decl = record {
+  loop-unit = λ now.
+      with_id (all_code (map code_of now.unit-iterator)).impls now.target
+      ≡ with_id (all_code (map code_of now.crates.now)).impls now.target;
+}
+
+abbrev pub build_item_map : goal.build_item_map-given
+build_item_map = record {
+  loop-unit = λ now.
+      Includes (wasm_program_of now.args.limits (map code_of now.args.crates.now)).declarations now.items;
+  loop-item = λ now.
+      Includes (wasm_program_of now.args.limits (map code_of now.args.crates.now)).declarations now.items;
+}
+
+abbrev pub collect_statics_unit : goal.collect_statics_unit-given
+collect_statics_unit = record {
+  loop-item = λ now.
+      now.out ++ map without_id (selected as_static now.item-iterator)
+      ≡ now.args.out ++ map without_id (selected as_static now.args.items.now);
+}
+
+abbrev pub collect_statics : goal.collect_statics-given
+collect_statics = record {
+  loop-unit = λ now.
+      now.out ++ (all_code (map code_of now.unit-iterator)).statics
+      ≡ (all_code (map code_of now.args.crates.now)).statics;
+}
+
+abbrev pub collect_stmt : goal.collect_stmt-given
+collect_stmt = record {
+  loop-arm = λ now.
+      AllInCrates (map code_of now.args.crates.now) now.specs.old
+      × (0 < length now.specs.old)
+      × (length now.specs.old ≤ 4096)
+      × (get_elem? now.specs.old 0 ≡ get_elem? now.args.specs.old 0)
+      × Learns now.args.ty_table.old now.ty_table.old λ _. ⊤;
+}
+
+abbrev pub collect_specs : goal.collect_specs-given
+collect_specs = record {
+  loop-cursor = λ now.
+      (0 < length now.specs)
+      × (length now.specs ≤ 4096)
+      × ((e0 : LinearSpecModel) → get_elem? now.specs 0 ≡ some e0
+          → (e0.id ≡ now.args.main) × (e0.generic_args ≡ []))
+      × AllInCrates (map code_of now.args.crates.now) now.specs
+      × Learns now.args.ty_table.old now.ty_table.old λ _. ⊤;
 }

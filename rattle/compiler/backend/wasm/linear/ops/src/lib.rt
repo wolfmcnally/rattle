@@ -21,7 +21,7 @@ ghost { from RattleLanguage.Wasm32 use wasm32 };
 ghost { from RattleLemmas.Results use IfOk };
 ghost { from RattleWasmModel.Semantics use W32 };
 ghost { from RattleWasmModel.Syntax use Instrs as MirInstrs, icons, inil };
-ghost { from RattleWasmRefinement.Lower.Codegen use u32_binop_instr, u8_binop_instr };
+ghost { from RattleWasmRefinement.Lower.Codegen use bool_binop_instr, u32_binop_instr, u8_binop_instr };
 ghost { from RattleWasmRefinement.Lower.LinearBody use callee_overflow_check, callee_sp_sub, main_prologue };
 ghost { from RattleWasmRefinement.Lower.LinearControl use match_keys_instrs };
 ghost { from RattleWasmRefinement.Lower.LinearMemory use copy_bytes_at };
@@ -42,12 +42,11 @@ ghost { from std.Bool use true };
 ghost { from std.List use map, ◌∷◌ };
 ghost { from std.Option use none, some };
 
-use base::ItemId;
-use layout::{Concrete, Environment, Layout, Shape, Types, View};
+use layout::{Concrete, Environment, Shape, Types, View};
 use mir::{BinaryOp, IntTy, Mode, Operand, Place, Projection, Ty};
-use wasm_binary::{BlockType, FuncType, Instr, Instrs};
+use wasm_binary::{BlockType, Instr, Instrs};
 
-use wasm_linear_types::{FramePlanRt, Home, LinearError, PassKind};
+use wasm_linear_types::{FramePlanRt, Home, LinearError};
 
 /// Append two Wasm instruction lists.
 pub fn iappend_rt(a: Instrs, b: Instrs) -> Instrs
@@ -118,22 +117,22 @@ fn lower_u8_binop_instr(bop: BinaryOp) -> Option<(Instr, bool)>
     }
 }
 
-/// Pre-computed per-specialization signature and local-type summary.
-#[derive(Drop)]
-pub struct SpecSig {
-    pub id: ItemId,
-    pub generic_args: Vec<Concrete>,
-    pub env: Environment,
-    pub param_tys: Vec<Concrete>,
-    pub param_passings: Vec<PassKind>,
-    pub param_layouts: Vec<Layout>,
-    pub local_tys: Vec<Concrete>,
-    pub local_passings: Vec<PassKind>,
-    pub local_layouts: Vec<Layout>,
-    pub res_ty: Concrete,
-    pub res_passing: PassKind,
-    pub res_layout: Layout,
-    pub ft: FuncType,
+pub fn lower_bool_binop(op: BinaryOp) -> Option<Instr>
+    ensures {
+        elim result [
+          None ↦ bool_binop_instr (binary_op_of op) ≡ none
+        | Some ins ↦ bool_binop_instr (binary_op_of op) ≡ some (instr_of ins)
+        ]
+    }
+{
+    match op {
+        BinaryOp::BitAnd => Some(Instr::I32And),
+        BinaryOp::BitOr => Some(Instr::I32Or),
+        BinaryOp::BitXor => Some(Instr::I32Xor),
+        BinaryOp::Eq => Some(Instr::I32Eq),
+        BinaryOp::Ne => Some(Instr::I32Ne),
+        _ => None,
+    }
 }
 
 // =============================================================================

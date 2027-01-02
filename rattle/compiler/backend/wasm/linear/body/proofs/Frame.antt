@@ -1,0 +1,277 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod Frame {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Handles use Meaning, value_of
+from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, Owns, OwnsAll
+from Rattle.wasm_linear_body.crate.needs {𝓁} use
+    frame-build_copy_params-returns-goal,
+    frame-build_copy_params-returns-then-pi-len-goal,
+    frame-check_ret_ptr_safe-returns-goal,
+    frame-plan_frame-build_copy_params-ins_copy-requires-goal,
+    frame-plan_frame-scan_body_go-2-requires-goal,
+    frame-scan_body_go-scan_body_go-requires-goal
+from Rattle.wasm_linear_body.crate.proofs.Helpers {𝓁} use
+    default_tactic, div_32_align, div_32_align_add, extent_align_eq, extent_size_eq, get_or_cases,
+    get_or_some
+from Rattle.wasm_linear_body.specs use SigMetaOk, sig_meta_weaken
+from Rattle.wasm_linear_types.specs use drop_all, drop_step, learns_owns_all, learns_trans
+from RattleGenerated.Prelude use ⊤
+from RattleWasmRefinement.Lower.LinearBody use lcp_by_addr, lcp_i32, lcp_nil, lcp_none
+from RattleWasmRefinement.Lower.LinearStep use lh_empty, lh_reg
+from native.List use drop, get_elem?, get_or, length
+from std.Bool use false
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub frame-scan_body_go-scan_body_go-requires : frame-scan_body_go-scan_body_go-requires-goal
+frame-scan_body_go-scan_body_go-requires known =
+    let l1 : Learns known.args.types.old known.loop-body.types (λ _. ⊤) = known.loop-body.invariant in
+    let l2 = known.layout-lay.ensures.value in
+    learns_owns_all (learns_trans l1 l2) known.requires
+
+pub frame-check_ret_ptr_safe-returns : frame-check_ret_ptr_safe-returns-goal
+frame-check_ret_ptr_safe-returns known =
+    let (le_len, ok_lt) = known.loop-i.invariant in
+    let hm_eq : known.fields_of-fp.homes ≡ known.args.fp.now.homes = grind default_tactic in
+    let eq_i : known.loop-i.i ≡ length known.args.fp.now.homes =
+      omega (le_len, known.loop-i-test.is, known.len.ensures.value, ap length hm_eq) in
+    let no_one : (l r : ℕ) → get_or known.args.fp.now.homes l lh_empty ≡ lh_reg r → r ≢ 1 =
+      λ l r h.
+        elim (get_or_cases known.args.fp.now.homes l lh_empty (lh_reg r) h) [
+          inl (_, bad) ↦ absurd (cc only bad)
+        | inr hit ↦
+            let lt_l : l < length known.args.fp.now.homes = get_lt known.args.fp.now.homes l (lh_reg r) hit in
+            ok_lt l r (omega (lt_l, eq_i)) hit
+        ] in
+    (grind default_tactic,
+     grind default_tactic,
+     no_one)
+  where
+    get_lt : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → i < length xs
+    get_lt [] zero _ bad = absurd (cc only bad)
+    get_lt [] (suc _) _ bad = absurd (cc only bad)
+    get_lt (_ ∷ _) zero _ _ = omega
+    get_lt (_ ∷ xs) (suc i) x h = omega (get_lt xs i x h)
+
+pub frame-build_copy_params-returns-then-pi-len : frame-build_copy_params-returns-then-pi-len-goal
+frame-build_copy_params-returns-then-pi-len known m me fpv _ _ =
+    let pt_eq : known.fields_of-sig.param_tys ≡ known.args.sig.now.param_tys = grind default_tactic in
+    let pi_eq : known.args.pi ≡ length (map (value_of m) known.args.sig.now.param_tys) =
+      known.if-pi-len.is ∙ known.len.ensures.value ∙ ap length pt_eq ∙ sym (native.List.length-map known.args.sig.now.param_tys (value_of m)) in
+    let dr_nil : drop known.args.pi (map (value_of m) known.args.sig.now.param_tys) ≡ [] =
+      drop_all (map (value_of m) known.args.sig.now.param_tys) known.args.pi (omega pi_eq) in
+    subst (λ ts. RattleWasmRefinement.Lower.LinearBody.LowersCopyParams
+              (record { declarations = m.program; environment = me })
+              (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+              (map (value_of m) known.args.sig.now.local_tys)
+              known.args.pi known.args.wpi ts RattleWasmModel.Syntax.inil)
+      (sym dr_nil) (lcp_nil known.args.pi known.args.wpi)
+
+get_elem?_lt_some_f : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (x : A) × (get_elem? xs i ≡ some x)
+get_elem?_lt_some_f [] _ bad = absurd (omega bad)
+get_elem?_lt_some_f (x ∷ _) zero _ = (x, refl)
+get_elem?_lt_some_f (_ ∷ xs) (suc i) lt = get_elem?_lt_some_f xs i (omega lt)
+
+get_elem?_map_f : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x → get_elem? (map f xs) i ≡ some (f x)
+get_elem?_map_f _ [] zero _ bad = absurd (cc only bad)
+get_elem?_map_f _ [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_map_f f (a ∷ _) zero _ hit = ap (λ z. some (f z)) (grind_qf only hit)
+get_elem?_map_f f (_ ∷ xs) (suc i) x hit = get_elem?_map_f f xs i x hit
+
+pub frame-build_copy_params-returns : frame-build_copy_params-returns-goal
+frame-build_copy_params-returns known =
+    let sm = known.requires.0 in
+    let pi = known.args.pi in
+    let wpi = known.args.wpi in
+    let pt_eq : known.fields_of-sig.param_tys ≡ known.args.sig.now.param_tys = grind default_tactic in
+    let pi_lt : pi < length known.args.sig.now.param_tys =
+      omega (known.requires.1, known.if-pi-len.is, known.len.ensures.value, ap length pt_eq) in
+    let (pty, pty_at) = get_elem?_lt_some_f known.args.sig.now.param_tys pi pi_lt in
+    let pk_at : get_elem? known.args.sig.now.param_passings pi ≡ some known.in-Some.field-0.now =
+      grind default_tactic in
+    let play_at : get_elem? known.args.sig.now.param_layouts pi ≡ some known.in-Some-get.field-0.now =
+      grind default_tactic in
+    let hm_at : get_elem? known.args.fp.now.homes pi ≡ some known.in-Some-get-2.field-0.now =
+      grind default_tactic in
+    elim known.match-pk.branch [
+      inl w ↦
+        let pi_suc : known.args.pi + 1 ≡ suc known.args.pi = omega in
+        let rec = w.build_copy_params.ensures.value in
+        rw w.value-is
+          (elim w.build_copy_params.result
+            as (λ r. w.build_copy_params.result ≡ r
+                → RattleLemmas.Results.IfOk r (λ ins. (m : Meaning) (me : RattleLanguage.Types.Environment) (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now)
+                    → IsMeaningOf m known.args.types.now → m.program.target ≡ RattleLanguage.Wasm32.wasm32
+                    → RattleWasmRefinement.Lower.LinearBody.LowersCopyParams
+                        (record { declarations = m.program; environment = me })
+                        (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                        (map (value_of m) known.args.sig.now.local_tys)
+                        (known.args.pi + 1) wpi (drop (known.args.pi + 1) (map (value_of m) known.args.sig.now.param_tys))
+                        (Rattle.wasm_binary.specs.instrs_of ins))
+                → RattleLemmas.Results.IfOk r (λ ins. (m : Meaning) (me : RattleLanguage.Types.Environment) (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now)
+                    → IsMeaningOf m known.args.types.now → m.program.target ≡ RattleLanguage.Wasm32.wasm32
+                    → RattleWasmRefinement.Lower.LinearBody.LowersCopyParams
+                        (record { declarations = m.program; environment = me })
+                        (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                        (map (value_of m) known.args.sig.now.local_tys)
+                        pi wpi (drop pi (map (value_of m) known.args.sig.now.param_tys))
+                        (Rattle.wasm_binary.specs.instrs_of ins))) [
+            RattleGenerated.Prelude.Err _ ↦ λ _ _. tt
+          | RattleGenerated.Prelude.Ok ins ↦ λ _ h_rec m me fpv hm tgt.
+              let (ml, hl, ext_eq, pk_eq) =
+                sm.locals_meaning m hm tgt pi pty known.in-Some.field-0.now known.in-Some-get.field-0.now
+                  (sm.params_prefix pi pty pty_at) (sm.param_pks_prefix pi _ pk_at) (sm.param_lays_prefix pi _ play_at) in
+              let p_map = get_elem?_map_f (value_of m) known.args.sig.now.param_tys pi pty pty_at in
+              let l_map = get_elem?_map_f (value_of m) known.args.sig.now.local_tys pi pty (sm.params_prefix pi pty pty_at) in
+              let dr_eq = drop_step (map (value_of m) known.args.sig.now.param_tys) pi (value_of m pty) p_map in
+              let hm_emp : get_or known.args.fp.now.homes pi lh_empty ≡ lh_empty =
+                elim w.matches!match-home.branch [
+                  inl e ↦ get_or_some known.args.fp.now.homes pi lh_empty lh_empty (hm_at ∙ ap some e.matches!in-Empty.is)
+                | inr e ↦ absurd (grind_qf only (e.value-is, w.if-not-matches.is))
+                ] in
+              let (al_pos, al_le, al_div) = w.align_ok_32.ensures.value w.if-not-align_ok_32.is in
+              let al_eq : ml.align ≡ w.align.result =
+                extent_align_eq ml known.in-Some-get.field-0.now ext_eq ∙ sym w.align.ensures.value in
+              let sz_eq : ml.size ≡ 0 =
+                extent_size_eq ml known.in-Some-get.field-0.now ext_eq ∙ sym w.size.ensures.value ∙ w.if-size-ne0.is in
+              subst (λ ts. RattleWasmRefinement.Lower.LinearBody.LowersCopyParams
+                  (record { declarations = m.program; environment = me })
+                  (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                  (map (value_of m) known.args.sig.now.local_tys)
+                  pi wpi ts (Rattle.wasm_binary.specs.instrs_of ins))
+                (sym dr_eq)
+                (lcp_none pi wpi (value_of m pty) _ ml _
+                  (pk_eq ∙ ap some w.in-None-pk.is) hl sz_eq l_map hm_emp
+                  (λ sp sp32. subst (λ a. sp % a ≡ 0) (sym al_eq) (div_32_align sp w.align.result sp32 al_pos al_le al_div))
+                  (rw pi_suc at (h_rec m me fpv hm tgt)))
+          ] refl rec)
+    | inr (inl w) ↦
+        let pi_suc : known.args.pi + 1 ≡ suc known.args.pi = omega in
+        let rec = w.build_copy_params-in-I32.ensures.value in
+        rw w.value-is
+          (elim w.build_copy_params-in-I32.result
+            as (λ r. w.build_copy_params-in-I32.result ≡ r
+                → RattleLemmas.Results.IfOk r (λ ins. (m : Meaning) (me : RattleLanguage.Types.Environment) (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now)
+                    → IsMeaningOf m known.args.types.now → m.program.target ≡ RattleLanguage.Wasm32.wasm32
+                    → RattleWasmRefinement.Lower.LinearBody.LowersCopyParams
+                        (record { declarations = m.program; environment = me })
+                        (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                        (map (value_of m) known.args.sig.now.local_tys)
+                        (known.args.pi + 1) w.in-Some-checked_add.field-0 (drop (known.args.pi + 1) (map (value_of m) known.args.sig.now.param_tys))
+                        (Rattle.wasm_binary.specs.instrs_of ins))
+                → RattleLemmas.Results.IfOk r (λ ins. (m : Meaning) (me : RattleLanguage.Types.Environment) (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now)
+                    → IsMeaningOf m known.args.types.now → m.program.target ≡ RattleLanguage.Wasm32.wasm32
+                    → RattleWasmRefinement.Lower.LinearBody.LowersCopyParams
+                        (record { declarations = m.program; environment = me })
+                        (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                        (map (value_of m) known.args.sig.now.local_tys)
+                        pi wpi (drop pi (map (value_of m) known.args.sig.now.param_tys))
+                        (Rattle.wasm_binary.specs.instrs_of ins))) [
+            RattleGenerated.Prelude.Err _ ↦ λ _ _. tt
+          | RattleGenerated.Prelude.Ok ins ↦ λ _ h_rec m me fpv hm tgt.
+              let (_, _, _, pk_eq) =
+                sm.locals_meaning m hm tgt pi pty known.in-Some.field-0.now known.in-Some-get.field-0.now
+                  (sm.params_prefix pi pty pty_at) (sm.param_pks_prefix pi _ pk_at) (sm.param_lays_prefix pi _ play_at) in
+              let p_map = get_elem?_map_f (value_of m) known.args.sig.now.param_tys pi pty pty_at in
+              let l_map = get_elem?_map_f (value_of m) known.args.sig.now.local_tys pi pty (sm.params_prefix pi pty pty_at) in
+              let dr_eq = drop_step (map (value_of m) known.args.sig.now.param_tys) pi (value_of m pty) p_map in
+              let nw_eq : w.in-Some-checked_add.field-0 ≡ suc wpi = grind default_tactic in
+              let hm_reg : get_or known.args.fp.now.homes pi lh_empty ≡ lh_reg wpi =
+                get_or_some known.args.fp.now.homes pi lh_empty (lh_reg wpi) (hm_at ∙ ap some (w.in-Reg.is ∙ ap lh_reg w.if-r-wpi.is)) in
+              subst (λ ts. RattleWasmRefinement.Lower.LinearBody.LowersCopyParams
+                  (record { declarations = m.program; environment = me })
+                  (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                  (map (value_of m) known.args.sig.now.local_tys)
+                  pi wpi ts (Rattle.wasm_binary.specs.instrs_of ins))
+                (sym dr_eq)
+                (lcp_i32 pi wpi (value_of m pty) _ _
+                  (pk_eq ∙ ap some w.in-I32.is) l_map hm_reg
+                  (subst (λ nw. RattleWasmRefinement.Lower.LinearBody.LowersCopyParams
+                      (record { declarations = m.program; environment = me })
+                      (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                      (map (value_of m) known.args.sig.now.local_tys)
+                      (suc pi) nw (drop (suc pi) (map (value_of m) known.args.sig.now.param_tys))
+                      (Rattle.wasm_binary.specs.instrs_of ins)) nw_eq (rw pi_suc at (h_rec m me fpv hm tgt))))
+          ] refl rec)
+    | inr (inr w) ↦
+        rw w.value-is
+          (λ m me fpv hm tgt.
+            let pi_suc : known.args.pi + 1 ≡ suc known.args.pi = omega in
+            let (ml, hl, ext_eq, pk_eq) =
+              sm.locals_meaning m hm tgt pi pty known.in-Some.field-0.now known.in-Some-get.field-0.now
+                (sm.params_prefix pi pty pty_at) (sm.param_pks_prefix pi _ pk_at) (sm.param_lays_prefix pi _ play_at) in
+            let p_map = get_elem?_map_f (value_of m) known.args.sig.now.param_tys pi pty pty_at in
+            let l_map = get_elem?_map_f (value_of m) known.args.sig.now.local_tys pi pty (sm.params_prefix pi pty pty_at) in
+            let dr_eq = drop_step (map (value_of m) known.args.sig.now.param_tys) pi (value_of m pty) p_map in
+            let dst_off = w.in-Slot.field-0 in
+            let sz = w.in-Slot.field-1 in
+            let hm_slot : get_or known.args.fp.now.homes pi lh_empty ≡ RattleWasmRefinement.Lower.LinearStep.lh_slot dst_off sz =
+              get_or_some known.args.fp.now.homes pi lh_empty (RattleWasmRefinement.Lower.LinearStep.lh_slot dst_off sz) (hm_at ∙ ap some w.in-Slot.is) in
+            let (al_pos, al_le, al_div) = w.align_ok_32-else-size-sz.ensures.value w.if-not-align_ok_32-else-size-sz.is in
+            let al_eq : ml.align ≡ w.align-al.result =
+              extent_align_eq ml known.in-Some-get.field-0.now ext_eq ∙ sym w.align-al.ensures.value in
+            let sz_eq : ml.size ≡ sz =
+              extent_size_eq ml known.in-Some-get.field-0.now ext_eq ∙ sym w.size-in-ByAddress.ensures.value ∙ w.if-size-sz.is in
+            let nw_eq : w.in-Some-checked_add-2.field-0 ≡ suc wpi = grind default_tactic in
+            let h_rec = rw w.in_ok-rest.is at w.build_copy_params-rest.ensures.value in
+            let cp_eq : Rattle.wasm_binary.specs.instrs_of w.in_ok-cp.field-0 ≡ RattleWasmRefinement.Lower.LinearMemory.copy_bytes_at 0 sz wpi known.args.fp.now.tmp1 =
+              grind default_tactic in
+            let ins_eq : Rattle.wasm_binary.specs.instrs_of w.iappend_rt-in-ByAddress.result
+                ≡ RattleWasmRefinement.Lower.Types.iappend
+                    (RattleWasmRefinement.Lower.LinearRvalue.set_sp_offset_instrs dst_off known.args.fp.now.tmp1)
+                    (RattleWasmRefinement.Lower.Types.iappend
+                      (RattleWasmRefinement.Lower.LinearMemory.copy_bytes_at 0 sz wpi known.args.fp.now.tmp1)
+                      (Rattle.wasm_binary.specs.instrs_of w.in_ok-rest.field-0)) =
+              grind default_tactic in
+            let nw_eq_fp : known.fields_of-fp.num_wlocals ≡ known.args.fp.now.num_wlocals = grind default_tactic in
+            let t0_eq_fp : known.fields_of-fp.tmp0 ≡ known.args.fp.now.tmp0 = grind default_tactic in
+            let t1_eq_fp : known.fields_of-fp.tmp1 ≡ known.args.fp.now.tmp1 = grind default_tactic in
+            subst (λ ins. RattleWasmRefinement.Lower.LinearBody.LowersCopyParams
+                (record { declarations = m.program; environment = me })
+                (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                (map (value_of m) known.args.sig.now.local_tys)
+                pi wpi (drop pi (map (value_of m) known.args.sig.now.param_tys)) ins)
+              (sym ins_eq)
+              (subst (λ ts. RattleWasmRefinement.Lower.LinearBody.LowersCopyParams
+                  (record { declarations = m.program; environment = me })
+                  (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                  (map (value_of m) known.args.sig.now.local_tys)
+                  pi wpi ts
+                  (RattleWasmRefinement.Lower.Types.iappend
+                    (RattleWasmRefinement.Lower.LinearRvalue.set_sp_offset_instrs dst_off known.args.fp.now.tmp1)
+                    (RattleWasmRefinement.Lower.Types.iappend
+                      (RattleWasmRefinement.Lower.LinearMemory.copy_bytes_at 0 sz wpi known.args.fp.now.tmp1)
+                      (Rattle.wasm_binary.specs.instrs_of w.in_ok-rest.field-0))))
+                (sym dr_eq)
+                (lcp_by_addr pi wpi dst_off sz (value_of m pty) _ ml _
+                  (pk_eq ∙ ap some w.in-ByAddress.is) hl sz_eq l_map hm_slot
+                  (omega w.if-wpi-eq0.is) (omega (w.if-wpi-num_wlocals.is, nw_eq_fp))
+                  (rw t0_eq_fp at w.if-wpi-tmp0.is) (rw t1_eq_fp at w.if-wpi-tmp1.is)
+                  (λ sp sp32. subst (λ a. (sp + dst_off) % a ≡ 0) (sym al_eq) (div_32_align_add sp dst_off w.align-al.result sp32 al_pos al_le al_div w.if-dst_off-ne0.is))
+                  (subst (λ nw. RattleWasmRefinement.Lower.LinearBody.LowersCopyParams
+                      (record { declarations = m.program; environment = me })
+                      (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                      (map (value_of m) known.args.sig.now.local_tys)
+                      (suc pi) nw (drop (suc pi) (map (value_of m) known.args.sig.now.param_tys))
+                      (Rattle.wasm_binary.specs.instrs_of w.in_ok-rest.field-0)) nw_eq (rw pi_suc at (h_rec m me fpv hm tgt))))))
+    ]
+
+pub frame-plan_frame-scan_body_go-2-requires : frame-plan_frame-scan_body_go-2-requires-goal
+frame-plan_frame-scan_body_go-2-requires known =
+    let l1 = rw known.in_ok-scan_body_go.is at known.scan_body_go.ensures.value in
+    let eq_env : known.args.sig.now.env ≡ known.fields_of-sig.env = grind default_tactic in
+    subst (OwnsAll known.borrow-scan_body_go-2.new) eq_env (learns_owns_all l1 known.requires.0.env_owned)
+
+pub frame-plan_frame-build_copy_params-ins_copy-requires : frame-plan_frame-build_copy_params-ins_copy-requires-goal
+frame-plan_frame-build_copy_params-ins_copy-requires known =
+    let l1 = rw known.in_ok-scan_body_go.is at known.scan_body_go.ensures.value in
+    let l2 = rw known.in_ok-scan_body_go-2.is at known.scan_body_go-2.ensures.value in
+    let sm0 : SigMetaOk known.args.types.old false known.args.sig.now =
+      subst (λ b. SigMetaOk known.args.types.old b known.args.sig.now) known.if-is_main-2.is known.requires.0 in
+    (sig_meta_weaken (learns_trans l1 l2) sm0, omega)

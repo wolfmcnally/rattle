@@ -1,0 +1,621 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Specifications and whole-module assembly lemmas for `wasm_linear_body`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
+from Rattle.layout.specs.Interpreting use IsMeaningOf, Known, Learns, Owns, OwnsAll
+from Rattle.layout.specs.Shape use as_extent
+from Rattle.layout.types use
+    concrete-Concrete as LayoutConcrete, error-Error as LayoutError, layout-Layout as OwnLayout
+from Rattle.wasm_binary.specs use dataseg_of, funcbody_of, functype_of, module_of
+from Rattle.wasm_linear_types.specs use
+    FramePlanModel, FramePlanValid, LinearSpecModel, SpecSigModel, TableAgrees, eqb_handles,
+    fp_of, learns_owns_all
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use can_start, context_of
+from RattleDenotation.Program use Program
+from RattleGenerated.Prelude use Result, ⊤
+from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Syntax use Function, FunctionId, Local, StaticId, Ty as MirTy, local_types, u8
+from RattleLanguage.Types use Concrete as MirConcrete, Environment as MirEnv, instantiate, same_type, scalar
+from RattleLanguage.Value use Callee
+from RattleLanguage.Wasm32 use wasm32
+from RattleUsable.Conditions use Each
+from RattleWasmModel.Binary use Bytes, EncodesAs
+from RattleWasmModel.Semantics use expand_locals, func_body_of, func_type_of, length_expand_locals
+from RattleWasmModel.Syntax use
+    FuncBody, FuncType, Instrs, ValType, WasmModule, icons, inil, vt_i32, w_call, w_unreachable
+from RattleWasmModel.Validate use
+    AllCodeLocalsBounded, AllLocalGroupsI32, AllValTypesI32, HasMainExport, PAGE_SIZE, ValidModule,
+    W32_LIMIT
+from RattleWasmRefinement.Abi use
+    LinearCalleeTable, WasmPassKind, is_by_address_pass, wasm_passing_of_linear, wp_by_address,
+    wp_i32, wp_none
+from RattleWasmRefinement.Executable use WasmIsCompiledFrom
+from RattleWasmRefinement.Lower.LinearBody use
+    LowersLinearFunc, count_wparams, lowered_linear_func_implements
+from RattleWasmRefinement.Lower.LinearModule use
+    LinearModuleSpec, linear_module_is_compiled, linear_module_locals_core_valid
+from RattleWasmRefinement.Lower.LinearStatics use
+    PlansOrdered, StaticPlan, StaticsMatch, static_addr_of, static_mem_limits, static_segs
+from RattleWasmRefinement.Lower.LinearStep use lh_reg
+from RattleWasmRefinement.Platform use bare_wasm_calls
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none as None, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- 1. Full `SpecSig` model, lookup, and semantic distinctness
+-- =============================================================================
+
+pub record SpecSigFullModel : Type 0 where
+  pub id : FunctionId
+  pub generic_args : List LayoutConcrete
+  pub env : List (Result LayoutConcrete LayoutError)
+  pub param_tys : List LayoutConcrete
+  pub param_passings : List WasmPassKind
+  pub param_layouts : List OwnLayout
+  pub local_tys : List LayoutConcrete
+  pub local_passings : List WasmPassKind
+  pub local_layouts : List OwnLayout
+  pub res_ty : LayoutConcrete
+  pub res_passing : WasmPassKind
+  pub res_layout : OwnLayout
+  pub ft : FuncType
+
+abbrev pub spec_sig_summary : SpecSigFullModel → SpecSigModel
+spec_sig_summary s = record {
+  id = s.id;
+  generic_args = s.generic_args;
+  param_tys = s.param_tys;
+  res_ty = s.res_ty;
+  ft = s.ft;
+}
+
+abbrev pub sig_models : List SpecSigFullModel → List SpecSigModel
+sig_models = map spec_sig_summary
+
+abbrev pub sig_lookup_from : ℕ → List SpecSigFullModel → FunctionId → List LayoutConcrete → Option ℕ
+sig_lookup_from _ [] _ _ = None
+sig_lookup_from idx (s ∷ rest) fid gargs =
+    cond (eqb s.id fid && eqb_handles s.generic_args gargs) (Some idx)
+      (sig_lookup_from (suc idx) rest fid gargs)
+
+abbrev pub sig_lookup : List SpecSigFullModel → FunctionId → List LayoutConcrete → Option ℕ
+sig_lookup = sig_lookup_from 0
+
+pub sig_lookup_hit : (idx : ℕ) (sigs : List SpecSigFullModel) (fid : FunctionId)
+    (gargs : List LayoutConcrete) (k : ℕ)
+    → sig_lookup_from idx sigs fid gargs ≡ Some k
+    → (idx ≤ k)
+      × (s : SpecSigFullModel)
+      × (get_elem? sigs (k - idx) ≡ Some s)
+      × (s.id ≡ fid)
+      × (eqb_handles s.generic_args gargs ≡ true)
+sig_lookup_hit _ [] _ _ _ bad = absurd (cc only bad)
+sig_lookup_hit idx (s ∷ rest) fid gargs k eq =
+    elim (eqb s.id fid && eqb_handles s.generic_args gargs)
+      as (λ b. (eqb s.id fid && eqb_handles s.generic_args gargs) ≡ b
+          → cond b (Some idx) (sig_lookup_from (suc idx) rest fid gargs) ≡ Some k
+          → (idx ≤ k) × (s0 : SpecSigFullModel) × (get_elem? (s ∷ rest) (k - idx) ≡ Some s0)
+            × (s0.id ≡ fid) × (eqb_handles s0.generic_args gargs ≡ true)) [
+      true ↦ λ bt h.
+        let eq_k : idx ≡ k = grind_qf only h in
+        let d0 : k - idx ≡ 0 = omega eq_k in
+        (omega eq_k, s, rw d0 refl, grind_qf only bt, grind_qf only bt)
+    | false ↦ λ _ h.
+        let (le_r, s0, hit_r, id_r, eq_r) = sig_lookup_hit (suc idx) rest fid gargs k h in
+        let step : k - idx ≡ suc (k - suc idx) = omega le_r in
+        (omega le_r, s0, rw step hit_r, id_r, eq_r)
+    ] refl eq
+
+pub eqb_handles_eq : (xs ys : List LayoutConcrete)
+    → eqb_handles xs ys ≡ true → xs ≡ ys
+eqb_handles_eq [] [] _ = refl
+eqb_handles_eq [] (_ ∷ _) bad = absurd (cc only bad)
+eqb_handles_eq (_ ∷ _) [] bad = absurd (cc only bad)
+eqb_handles_eq (a ∷ xs) (b ∷ ys) eq =
+    let eq_i : a.index ≡ b.index = grind_qf only eq in
+    let eq_ab : a ≡ b = λ i. record { index = eq_i i } in
+    let eq_tl = eqb_handles_eq xs ys (grind_qf only eq) in
+    λ i. eq_ab i ∷ eq_tl i
+
+abbrev pub same_concretes : List MirConcrete → List MirConcrete → Bool
+same_concretes [] [] = true
+same_concretes (a ∷ xs) (b ∷ ys) = same_type a b && same_concretes xs ys
+same_concretes _ _ = false
+
+pub same_concretes_refl : (xs : List MirConcrete) → same_concretes xs xs ≡ true
+same_concretes_refl [] = refl
+same_concretes_refl (a ∷ xs) =
+    let sa : same_type a a ≡ true = (same_type_iff a a).1 refl in
+    let ih = same_concretes_refl xs in
+    rw (sa, ih) refl
+
+pub same_concretes_eq : (xs ys : List MirConcrete) → same_concretes xs ys ≡ true → xs ≡ ys
+same_concretes_eq [] [] _ = refl
+same_concretes_eq [] (_ ∷ _) bad = absurd (cc only bad)
+same_concretes_eq (_ ∷ _) [] bad = absurd (cc only bad)
+same_concretes_eq (a ∷ xs) (b ∷ ys) h =
+    let ha : a ≡ b = (same_type_iff a b).0 (grind_qf only h) in
+    let htl = same_concretes_eq xs ys (grind_qf only h) in
+    λ i. ha i ∷ htl i
+
+abbrev pub SigsDistinct : Meaning → List SpecSigFullModel → Type 0
+SigsDistinct m sigs =
+    (i j : ℕ) (si sj : SpecSigFullModel)
+    → get_elem? sigs i ≡ some si
+    → get_elem? sigs j ≡ some sj
+    → i ≢ j
+    → si.id ≡ sj.id
+    → map (value_of m) si.generic_args ≢ map (value_of m) sj.generic_args
+
+abbrev pub callee_lookup_from : ℕ → List SpecSigFullModel → Meaning → Callee → Option ℕ
+callee_lookup_from _ [] _ _ = none
+callee_lookup_from idx (s ∷ rest) m cal =
+    cond (eqb s.id cal.id && same_concretes (map (value_of m) s.generic_args) cal.generic_args)
+      (some idx)
+      (callee_lookup_from (suc idx) rest m cal)
+
+pub callee_lookup_hit : (base : ℕ) (sigs : List SpecSigFullModel) (m : Meaning)
+    (cal : Callee) (k : ℕ)
+    → callee_lookup_from base sigs m cal ≡ some k
+    → (base ≤ k)
+      × (s : SpecSigFullModel)
+      × (get_elem? sigs (k - base) ≡ some s)
+      × (s.id ≡ cal.id)
+      × (map (value_of m) s.generic_args ≡ cal.generic_args)
+callee_lookup_hit _ [] _ _ _ bad = absurd (cc only bad)
+callee_lookup_hit base (s ∷ rest) m cal k eq =
+    elim (eqb s.id cal.id && same_concretes (map (value_of m) s.generic_args) cal.generic_args)
+      as (λ b. (eqb s.id cal.id && same_concretes (map (value_of m) s.generic_args) cal.generic_args) ≡ b
+          → cond b (some base) (callee_lookup_from (suc base) rest m cal) ≡ some k
+          → (base ≤ k) × (s0 : SpecSigFullModel) × (get_elem? (s ∷ rest) (k - base) ≡ some s0)
+            × (s0.id ≡ cal.id) × (map (value_of m) s0.generic_args ≡ cal.generic_args)) [
+      true ↦ λ bt h.
+        let eq_k : base ≡ k = grind_qf only h in
+        let d0 : k - base ≡ 0 = omega eq_k in
+        (omega eq_k, s, rw d0 refl, grind_qf only bt,
+         same_concretes_eq (map (value_of m) s.generic_args) cal.generic_args (grind_qf only bt))
+    | false ↦ λ _ h.
+        let (le_r, s0, hit_r, id_r, ga_r) = callee_lookup_hit (suc base) rest m cal k h in
+        let step : k - base ≡ suc (k - suc base) = omega le_r in
+        (omega le_r, s0, rw step hit_r, id_r, ga_r)
+    ] refl eq
+
+pub callee_lookup_at_distinct : (base : ℕ) (sigs : List SpecSigFullModel) (m : Meaning)
+    → SigsDistinct m sigs
+    → (i : ℕ) (si : SpecSigFullModel)
+    → get_elem? sigs i ≡ some si
+    → callee_lookup_from base sigs m (record { id = si.id; generic_args = map (value_of m) si.generic_args })
+      ≡ some (base + i)
+callee_lookup_at_distinct _ [] _ _ zero _ bad = absurd (cc only bad)
+callee_lookup_at_distinct _ [] _ _ (suc _) _ bad = absurd (cc only bad)
+callee_lookup_at_distinct base (s ∷ _) m _ zero si hit =
+    let eq_s : s ≡ si = grind_qf only hit in
+    let eq_id : eqb s.id si.id ≡ true = rw eq_s (grind_qf) in
+    let eq_ga : same_concretes (map (value_of m) s.generic_args) (map (value_of m) si.generic_args) ≡ true =
+      rw eq_s (same_concretes_refl (map (value_of m) si.generic_args)) in
+    rw (eq_id, eq_ga) (ap some omega)
+callee_lookup_at_distinct base (s ∷ rest) m dist (suc i) si hit =
+    let test = eqb s.id si.id && same_concretes (map (value_of m) s.generic_args) (map (value_of m) si.generic_args) in
+    let test_f : test ≡ false =
+      elim test as (λ b. test ≡ b → b ≡ false) [
+        false ↦ λ _. refl
+      | true ↦ λ bt.
+          let id_eq : s.id ≡ si.id = grind_qf only bt in
+          let ga_eq : map (value_of m) s.generic_args ≡ map (value_of m) si.generic_args =
+            same_concretes_eq _ _ (grind_qf only bt) in
+          absurd (dist 0 (suc i) s si refl hit omega id_eq ga_eq)
+      ] refl in
+    let dist_r : SigsDistinct m rest =
+      λ a b sa sb ha hb neq. dist (suc a) (suc b) sa sb ha hb (λ e. neq (omega e)) in
+    rw test_f (callee_lookup_at_distinct (suc base) rest m dist_r i si hit ∙ ap some omega)
+
+-- =============================================================================
+-- 2. `SigMetaOk` (independent of `LinearSpecModel`) & `SigMatchesSpec`
+-- =============================================================================
+
+pub record SigMetaOk (k : Known) (is_main : Bool) (sig : SpecSigFullModel) : Type 0 where
+  pub gargs_owned : Each (Owns k) sig.generic_args
+  pub env_owned : OwnsAll k sig.env
+  pub res_owned : Owns k sig.res_ty
+  pub params_owned : Each (Owns k) sig.param_tys
+  pub locals_owned : Each (Owns k) sig.local_tys
+  pub param_lens : (length sig.param_passings ≡ length sig.param_tys) × (length sig.param_layouts ≡ length sig.param_tys)
+  pub local_lens : (length sig.local_passings ≡ length sig.local_tys) × (length sig.local_layouts ≡ length sig.local_tys)
+  pub params_le_locals : length sig.param_tys ≤ length sig.local_tys
+  pub params_prefix : (i : ℕ) (ty : LayoutConcrete)
+      → get_elem? sig.param_tys i ≡ some ty → get_elem? sig.local_tys i ≡ some ty
+  pub param_pks_prefix : (i : ℕ) (pk : WasmPassKind)
+      → get_elem? sig.param_passings i ≡ some pk → get_elem? sig.local_passings i ≡ some pk
+  pub param_lays_prefix : (i : ℕ) (l : OwnLayout)
+      → get_elem? sig.param_layouts i ≡ some l → get_elem? sig.local_layouts i ≡ some l
+  pub params_i32 : AllValTypesI32 sig.ft.params
+  pub results_i32 : AllValTypesI32 sig.ft.results
+  pub ret_arity : elim sig.res_passing [
+      wp_i32 ↦ length sig.ft.results ≡ 1
+    | _ ↦ length sig.ft.results ≡ 0
+    ]
+  pub res_passing_valid : (sig.res_passing ≡ wp_none) ⊎ (sig.res_passing ≡ wp_i32) ⊎ (sig.res_passing ≡ wp_by_address)
+  pub res_meaning : (m : Meaning) → IsMeaningOf m k → m.program.target ≡ wasm32
+      → (rl : MirLayout) × (layout_of m.program (value_of m sig.res_ty) ≡ some rl)
+        × (extent_of rl ≡ as_extent sig.res_layout)
+        × (wasm_passing_of_linear m.program (value_of m sig.res_ty) ≡ some sig.res_passing)
+  pub locals_meaning : (m : Meaning) → IsMeaningOf m k → m.program.target ≡ wasm32
+      → (i : ℕ) (cty : LayoutConcrete) (pk : WasmPassKind) (lay : OwnLayout)
+      → get_elem? sig.local_tys i ≡ some cty
+      → get_elem? sig.local_passings i ≡ some pk
+      → get_elem? sig.local_layouts i ≡ some lay
+      → (ml : MirLayout) × (layout_of m.program (value_of m cty) ≡ some ml)
+        × (extent_of ml ≡ as_extent lay)
+        × (wasm_passing_of_linear m.program (value_of m cty) ≡ some pk)
+  pub ft_params_len : (m : Meaning) → IsMeaningOf m k → m.program.target ≡ wasm32
+      → elim is_main [
+          true ↦ (sig.ft ≡ record { params = []; results = [ vt_i32 ] }) × (sig.res_passing ≡ wp_i32)
+        | false ↦ length sig.ft.params ≡ cond (is_by_address_pass (some sig.res_passing)) 2 1 + count_wparams m.program (map (value_of m) sig.param_tys)
+        ]
+
+pub sig_meta_weaken : {k1 k2 : Known} {P : Meaning → Type 0} {im : Bool} {sig : SpecSigFullModel}
+    → Learns k1 k2 P → SigMetaOk k1 im sig → SigMetaOk k2 im sig
+sig_meta_weaken l sm = record {
+  gargs_owned = λ x h. l.owns x (sm.gargs_owned x h);
+  env_owned = learns_owns_all l sm.env_owned;
+  res_owned = l.owns _ sm.res_owned;
+  params_owned = λ x h. l.owns x (sm.params_owned x h);
+  locals_owned = λ x h. l.owns x (sm.locals_owned x h);
+  param_lens = sm.param_lens;
+  local_lens = sm.local_lens;
+  params_le_locals = sm.params_le_locals;
+  params_prefix = sm.params_prefix;
+  param_pks_prefix = sm.param_pks_prefix;
+  param_lays_prefix = sm.param_lays_prefix;
+  params_i32 = sm.params_i32;
+  results_i32 = sm.results_i32;
+  ret_arity = sm.ret_arity;
+  res_passing_valid = sm.res_passing_valid;
+  res_meaning = λ m hm. sm.res_meaning m (l.at m hm).0;
+  locals_meaning = λ m hm. sm.locals_meaning m (l.at m hm).0;
+  ft_params_len = λ m hm. sm.ft_params_len m (l.at m hm).0;
+}
+
+abbrev pub SigsMetaOk : Known → List SpecSigFullModel → Type 0
+SigsMetaOk k sigs =
+    (i : ℕ) (s : SpecSigFullModel) → get_elem? sigs i ≡ some s → SigMetaOk k (eqb i 0) s
+
+pub sigs_meta_weaken : {k1 k2 : Known} {P : Meaning → Type 0} {sigs : List SpecSigFullModel}
+    → Learns k1 k2 P → SigsMetaOk k1 sigs → SigsMetaOk k2 sigs
+sigs_meta_weaken l sm i s hit = sig_meta_weaken l (sm i s hit)
+
+pub record SigMatchesSpec (k : Known) (is_main : Bool) (spec : LinearSpecModel) (sig : SpecSigFullModel) : Type 0 where
+  pub id_eq : sig.id ≡ spec.id
+  pub gargs_eq : sig.generic_args ≡ spec.generic_args
+  pub params_len : length sig.param_tys ≡ length spec.func.parameters
+  pub locals_len : length sig.local_tys ≡ length (local_types spec.func)
+  pub main_spec : is_main ≡ true
+      → (spec.func.generics.parameter_count ≡ 0)
+        × (spec.func.parameters ≡ [])
+        × (spec.func.result ≡ MirTy.int u8)
+  pub spec_meaning : (m : Meaning) → IsMeaningOf m k → m.program.target ≡ wasm32
+      → (me : MirEnv)
+        × (instantiate m.program spec.func.generics (map (value_of m) spec.generic_args) ≡ some me)
+        × Agrees m sig.env me
+        × (can_start (record { declarations = m.program; environment = me }) spec.func ≡ true)
+        × (concrete (record { declarations = m.program; environment = me }) spec.func.result ≡ some (value_of m sig.res_ty))
+        × ((l : Local) (rty : MirTy) (cty : LayoutConcrete)
+            → get_elem? (local_types spec.func) l ≡ some rty
+            → get_elem? sig.local_tys l ≡ some cty
+            → concrete (record { declarations = m.program; environment = me }) rty ≡ some (value_of m cty))
+
+pub sig_matches_weaken : {k1 k2 : Known} {P : Meaning → Type 0} {im : Bool}
+    {sp : LinearSpecModel} {sg : SpecSigFullModel}
+    → Learns k1 k2 P → SigMatchesSpec k1 im sp sg → SigMatchesSpec k2 im sp sg
+sig_matches_weaken l sm = record {
+  id_eq = sm.id_eq;
+  gargs_eq = sm.gargs_eq;
+  params_len = sm.params_len;
+  locals_len = sm.locals_len;
+  main_spec = sm.main_spec;
+  spec_meaning = λ m hm. sm.spec_meaning m (l.at m hm).0;
+}
+
+-- =============================================================================
+-- 3. `LoweredPrefix` and whole-module assembly (`assemble_linear_module`)
+-- =============================================================================
+
+pub record LoweredSlot (m : Meaning) (program : Program) (specs : List LinearSpecModel)
+    (sigs : List SpecSigFullModel) (plans : List StaticPlan) (ov : ℕ)
+    (ft : FuncType) (fb : FuncBody) (k : ℕ) : Type 0 where
+  pub spec : LinearSpecModel
+  pub sig : SpecSigFullModel
+  pub spec_hit : get_elem? specs k ≡ some spec
+  pub sig_hit : get_elem? sigs k ≡ some sig
+  pub id_eq : sig.id ≡ spec.id
+  pub gargs_eq : sig.generic_args ≡ spec.generic_args
+  pub ft_eq : ft ≡ sig.ft
+  pub llf_for : (m_wasm : WasmModule) (table : LinearCalleeTable)
+      → TableAgrees m (sig_models sigs) m_wasm table
+      → LowersLinearFunc m_wasm table ov program (static_addr_of plans)
+          (record { id = spec.id; generic_args = map (value_of m) spec.generic_args })
+          k (value_of m sig.res_ty) ft fb
+
+abbrev pub LoweredPrefix : Meaning → Program → List LinearSpecModel
+    → List SpecSigFullModel → List StaticPlan → ℕ
+    → List FuncType → List ℕ → List FuncBody → ℕ → Type 0
+LoweredPrefix m program specs sigs plans ov types_l funcs_l codes_l n =
+    (length types_l ≡ n)
+    × (length funcs_l ≡ n)
+    × (length codes_l ≡ n)
+    × ((k : ℕ) → k < n
+        → (ft : FuncType) × (fb : FuncBody)
+          × (get_elem? types_l k ≡ some ft)
+          × (get_elem? funcs_l k ≡ some k)
+          × (get_elem? codes_l k ≡ some fb)
+          × LoweredSlot m program specs sigs plans ov ft fb k)
+
+get_elem?_append_left : {A : Type 0} (xs ys : List A) (i : ℕ)
+    → i < length xs → get_elem? (xs ++ ys) i ≡ get_elem? xs i
+get_elem?_append_left [] _ _ bad = absurd (omega bad)
+get_elem?_append_left (_ ∷ _) _ zero _ = refl
+get_elem?_append_left (_ ∷ xs) ys (suc i) lt = get_elem?_append_left xs ys i (omega lt)
+
+get_elem?_append_right : {A : Type 0} (xs ys : List A) (i : ℕ)
+    → get_elem? (xs ++ ys) (length xs + i) ≡ get_elem? ys i
+get_elem?_append_right [] ys i = ap (get_elem? ys) omega
+get_elem?_append_right (x ∷ xs) ys i =
+    let e : suc (length xs) + i ≡ suc (length xs + i) = omega in
+    ap (get_elem? (x ∷ (xs ++ ys))) e ∙ get_elem?_append_right xs ys i
+
+pub get_elem?_snoc_lt : {A : Type 0} (xs : List A) (x : A) (i : ℕ)
+    → i < length xs → get_elem? (xs ++ [ x ]) i ≡ get_elem? xs i
+get_elem?_snoc_lt = λ xs x i lt. get_elem?_append_left xs [ x ] i lt
+
+pub get_elem?_snoc_end : {A : Type 0} (xs : List A) (x : A)
+    → get_elem? (xs ++ [ x ]) (length xs) ≡ some x
+get_elem?_snoc_end xs x =
+    let e : length xs ≡ length xs + 0 = omega in
+    ap (get_elem? (xs ++ [ x ])) e ∙ get_elem?_append_right xs [ x ] 0
+
+abbrev pub build_linear_callee_table : Meaning → List SpecSigFullModel
+    → List FuncBody → LinearCalleeTable
+build_linear_callee_table m sigs codes_l = record {
+  lookup = callee_lookup_from 0 sigs m;
+  func_type = λ idx. RattleLanguage.Options.bind (get_elem? sigs idx) (λ s. some s.ft);
+  func_body = λ idx. get_elem? codes_l idx;
+  param_types = λ idx. elim (get_elem? sigs idx) [
+      none ↦ []
+    | some s ↦ map (value_of m) s.param_tys
+    ];
+  result_type = λ idx. RattleLanguage.Options.bind (get_elem? sigs idx) (λ s. some (value_of m s.res_ty));
+}
+
+sig_of_summary_go : (xs : List SpecSigFullModel) (i : ℕ) (y : SpecSigModel)
+    → get_elem? (map spec_sig_summary xs) i ≡ some y
+    → (x : SpecSigFullModel) × (get_elem? xs i ≡ some x) × (spec_sig_summary x ≡ y)
+sig_of_summary_go [] zero _ bad = absurd (cc only bad)
+sig_of_summary_go [] (suc _) _ bad = absurd (cc only bad)
+sig_of_summary_go (x ∷ _) zero _ h = (x, refl, grind_qf only h)
+sig_of_summary_go (_ ∷ xs) (suc i) y h = sig_of_summary_go xs i y h
+
+get_lt_go : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → i < length xs
+get_lt_go [] zero _ bad = absurd (cc only bad)
+get_lt_go [] (suc _) _ bad = absurd (cc only bad)
+get_lt_go (_ ∷ _) zero _ _ = omega
+get_lt_go (_ ∷ xs) (suc i) x h = omega (get_lt_go xs i x h)
+
+pub assemble_linear_compiled :
+    {config : RuntimeConfig} {program : Program} {main_id : FunctionId}
+    {m : Meaning} {k_end : Known} {min_pages ov : ℕ}
+    {specs : List LinearSpecModel} {sigs : List SpecSigFullModel}
+    {plans : List StaticPlan}
+    {types_l : List FuncType} {funcs_l : List ℕ} {codes_l : List FuncBody}
+    {m_wasm : WasmModule} {bs : Bytes}
+    → (tgt : program.declarations.target ≡ wasm32)
+    → program.declarations ≡ m.program
+    → program.system_calls ≡ bare_wasm_calls
+    → config.inputs ≡ none
+    → 2 ≤ min_pages → min_pages ≤ 65534
+    → PlansOrdered 131072 (min_pages * PAGE_SIZE) plans
+    → StaticsMatch program tgt plans plans program.statics
+    → 0 < ov
+    → length specs ≡ ov
+    → length sigs ≡ ov
+    → SigsDistinct m sigs
+    → ((e0 : LinearSpecModel) → get_elem? specs 0 ≡ some e0 → (e0.id ≡ main_id) × (e0.generic_args ≡ []))
+    → ((i : ℕ) (e : LinearSpecModel) → get_elem? specs i ≡ some e → program.functions e.id ≡ some e.func)
+    → ((s0 : SpecSigFullModel) → get_elem? sigs 0 ≡ some s0
+        → (s0.ft ≡ record { params = []; results = [ vt_i32 ] })
+          × (s0.param_tys ≡ [])
+          × (value_of m s0.res_ty ≡ scalar (MirTy.int u8)))
+    → ((f : Function) → program.functions main_id ≡ some f
+        → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ MirTy.int u8))
+    → LoweredPrefix m program specs sigs plans ov types_l funcs_l codes_l ov
+    → m_wasm.imports ≡ []
+    → m_wasm.types ≡ types_l ++ [ record { params = []; results = [] } ]
+    → m_wasm.funcs ≡ funcs_l ++ [ ov ]
+    → m_wasm.codes ≡ codes_l ++ [ record { locals = []; body = icons (w_call ov) (icons w_unreachable inil) } ]
+    → m_wasm.memory ≡ some (static_mem_limits min_pages)
+    → m_wasm.datas ≡ static_segs plans
+    → m_wasm.exports ≡ [ record { name = RattleWasmModel.Validate.name_main; kind = RattleWasmModel.Syntax.exp_func; idx = 0 } ]
+    → ValidModule m_wasm
+    → HasMainExport m_wasm
+    → EncodesAs m_wasm bs
+    → WasmIsCompiledFrom config program main_id bs
+assemble_linear_compiled {config} {program} {main_id} {m} {min_pages} {ov}
+    {specs} {sigs} {plans} {types_l} {funcs_l} {codes_l} {m_wasm} {bs}
+    tgt _ calls_bare no_in ge2 le_max p_ord sm ov_pos len_sp len_sg dist
+    e0_main all_fns s0_main main_sig pref imp_eq ty_eq fn_eq cd_eq mem_eq dat_eq exp_eq
+    valid has_m enc =
+    let (l_ty, l_fn, l_cd, at_k) = pref in
+    let table = build_linear_callee_table m sigs codes_l in
+    let ft_ov : FuncType = record { params = []; results = [] } in
+    let fb_ov : FuncBody = record { locals = []; body = icons (w_call ov) (icons w_unreachable inil) } in
+    let ft_at_lt : (idx : ℕ) (lt : idx < ov) → func_type_of m_wasm idx ≡ some (at_k idx lt).0 =
+      λ idx lt.
+        let (ft, _, ty_h, fn_h, _, _) = at_k idx lt in
+        let lt_fn : idx < length funcs_l = omega (lt, l_fn) in
+        let lt_ty : idx < length types_l = omega (lt, l_ty) in
+        let fn_m : get_elem? m_wasm.funcs idx ≡ some idx =
+          rw fn_eq (get_elem?_snoc_lt funcs_l ov idx lt_fn ∙ fn_h) in
+        let ty_m : get_elem? m_wasm.types idx ≡ some ft =
+          rw ty_eq (get_elem?_snoc_lt types_l ft_ov idx lt_ty ∙ ty_h) in
+        let sub0 : idx - 0 ≡ idx = omega in
+        let lt0 : native.Bool.ltb idx 0 ≡ false = grind_qf in
+        rw (imp_eq, lt0, sub0, fn_m, ty_m) refl in
+    let fb_at_lt : (idx : ℕ) (lt : idx < ov) → func_body_of m_wasm idx ≡ some (at_k idx lt).1 =
+      λ idx lt.
+        let (_, fb, _, _, cd_h, _) = at_k idx lt in
+        let lt_cd : idx < length codes_l = omega (lt, l_cd) in
+        let cd_m : get_elem? m_wasm.codes idx ≡ some fb =
+          rw cd_eq (get_elem?_snoc_lt codes_l fb_ov idx lt_cd ∙ cd_h) in
+        let sub0 : idx - 0 ≡ idx = omega in
+        let lt0 : native.Bool.ltb idx 0 ≡ false = grind_qf in
+        rw (imp_eq, lt0, sub0, cd_m) refl in
+    let ov_type : func_type_of m_wasm ov ≡ some ft_ov =
+      let fn_ov : get_elem? m_wasm.funcs ov ≡ some ov =
+        rw fn_eq (subst (λ n. get_elem? (funcs_l ++ [ ov ]) n ≡ some ov) l_fn (get_elem?_snoc_end funcs_l ov)) in
+      let ty_ov : get_elem? m_wasm.types ov ≡ some ft_ov =
+        rw ty_eq (subst (λ n. get_elem? (types_l ++ [ ft_ov ]) n ≡ some ft_ov) l_ty (get_elem?_snoc_end types_l ft_ov)) in
+      let sub0 : ov - 0 ≡ ov = omega in
+      let lt0 : native.Bool.ltb ov 0 ≡ false = grind_qf in
+      rw (imp_eq, lt0, sub0, fn_ov, ty_ov) refl in
+    let ov_body : func_body_of m_wasm ov ≡ some fb_ov =
+      let cd_ov : get_elem? m_wasm.codes ov ≡ some fb_ov =
+        rw cd_eq (subst (λ n. get_elem? (codes_l ++ [ fb_ov ]) n ≡ some fb_ov) l_cd (get_elem?_snoc_end codes_l fb_ov)) in
+      let sub0 : ov - 0 ≡ ov = omega in
+      let lt0 : native.Bool.ltb ov 0 ≡ false = grind_qf in
+      rw (imp_eq, lt0, sub0, cd_ov) refl in
+    let agrees : TableAgrees m (sig_models sigs) m_wasm table = record {
+      lookup_at = λ idx sm0 hit.
+        let (s, s_hit, eq_sm) = sig_of_summary_go sigs idx sm0 hit in
+        let c1 : Callee = record { id = s.id; generic_args = map (value_of m) s.generic_args } in
+        let c2 : Callee = record { id = sm0.id; generic_args = map (value_of m) sm0.generic_args } in
+        let cal_eq : c1 ≡ c2 =
+          ap (λ (x : SpecSigModel). record { id = x.id; generic_args = map (value_of m) x.generic_args }) eq_sm in
+        subst (λ c. callee_lookup_from 0 sigs m c ≡ some idx) cal_eq
+          (callee_lookup_at_distinct 0 sigs m dist idx s s_hit ∙ ap some omega);
+      ft_at = λ idx sm0 hit.
+        let (s, s_hit, eq_sm) = sig_of_summary_go sigs idx sm0 hit in
+        let lt : idx < ov = omega (get_lt_go sigs idx s s_hit, len_sg) in
+        let slot = (at_k idx lt).5 in
+        let eq_s : slot.sig ≡ s = grind_qf only (slot.sig_hit, s_hit) in
+        let eq_ft : (at_k idx lt).0 ≡ sm0.ft =
+          slot.ft_eq ∙ ap (λ (x : SpecSigFullModel). x.ft) eq_s ∙ ap (λ (x : SpecSigModel). x.ft) eq_sm in
+        (rw s_hit (ap some (ap (λ (x : SpecSigModel). x.ft) eq_sm)),
+         ft_at_lt idx lt ∙ ap some eq_ft);
+      fb_at = λ idx sm0 hit.
+        let (s, s_hit, _) = sig_of_summary_go sigs idx sm0 hit in
+        let lt : idx < ov = omega (get_lt_go sigs idx s s_hit, len_sg) in
+        let (_, fb, _, _, cd_h, _) = at_k idx lt in
+        (fb, cd_h, fb_at_lt idx lt);
+      params_at = λ idx sm0 hit.
+        let (s, s_hit, eq_sm) = sig_of_summary_go sigs idx sm0 hit in
+        rw s_hit (ap (λ (x : SpecSigModel). map (value_of m) x.param_tys) eq_sm);
+      res_at = λ idx sm0 hit.
+        let (s, s_hit, eq_sm) = sig_of_summary_go sigs idx sm0 hit in
+        rw s_hit (ap (λ (x : SpecSigModel). some (value_of m x.res_ty)) eq_sm);
+    } in
+    let (ft0, fb0, _, _, cd0_h, slot0) = at_k 0 ov_pos in
+    let (e0_id, e0_ga) = e0_main slot0.spec slot0.spec_hit in
+    let (s0_ft, s0_pt, s0_rt) = s0_main slot0.sig slot0.sig_hit in
+    let mc1 : Callee = record { id = slot0.sig.id; generic_args = map (value_of m) slot0.sig.generic_args } in
+    let mc2 : Callee = record { id = main_id; generic_args = [] } in
+    let main_cal_eq : mc1 ≡ mc2 =
+      let eq_id : slot0.sig.id ≡ main_id = slot0.id_eq ∙ e0_id in
+      let eq_ga : slot0.sig.generic_args ≡ [] = slot0.gargs_eq ∙ e0_ga in
+      λ i. record { id = eq_id i; generic_args = map (value_of m) (eq_ga i) } in
+    let main_idx : table.lookup (record { id = main_id; generic_args = [] }) ≡ some 0 =
+      subst (λ c. callee_lookup_from 0 sigs m c ≡ some 0) main_cal_eq
+        (callee_lookup_at_distinct 0 sigs m dist 0 slot0.sig slot0.sig_hit) in
+    let ov_not_callee : (cal : Callee) (idx : ℕ) → table.lookup cal ≡ some idx → idx ≢ ov =
+      λ cal idx hit.
+        let (_, s, s_hit, _, _) = callee_lookup_hit 0 sigs m cal idx hit in
+        let lt : idx < ov = omega (get_lt_go sigs idx s (subst (λ n. get_elem? sigs n ≡ some s) omega s_hit), len_sg) in
+        omega lt in
+    let callee_has_fn : (cal : Callee) (idx : ℕ) → table.lookup cal ≡ some idx
+        → (f : Function) × (program.functions cal.id ≡ some f) =
+      λ cal idx hit.
+        let (_, s, s_hit0, s_id, _) = callee_lookup_hit 0 sigs m cal idx hit in
+        let s_hit : get_elem? sigs idx ≡ some s = subst (λ n. get_elem? sigs n ≡ some s) omega s_hit0 in
+        let lt : idx < ov = omega (get_lt_go sigs idx s s_hit, len_sg) in
+        let slot = (at_k idx lt).5 in
+        let eq_s : slot.sig ≡ s = grind_qf only (slot.sig_hit, s_hit) in
+        let eq_id : slot.spec.id ≡ cal.id = sym slot.id_eq ∙ ap (λ (x : SpecSigFullModel). x.id) eq_s ∙ s_id in
+        (slot.spec.func, subst (λ id0. program.functions id0 ≡ some slot.spec.func) eq_id (all_fns idx slot.spec slot.spec_hit)) in
+    let all_llf : (cal : Callee) (idx : ℕ) (res_ty : MirConcrete) (ft : FuncType) (fb : FuncBody)
+        → table.lookup cal ≡ some idx
+        → table.func_type idx ≡ some ft
+        → table.func_body idx ≡ some fb
+        → table.result_type idx ≡ some res_ty
+        → LowersLinearFunc m_wasm table ov program (static_addr_of plans) cal idx res_ty ft fb =
+      λ cal idx res_ty ft fb h_lk h_ft h_fb h_res.
+        let (_, s, s_hit0, s_id, s_ga) = callee_lookup_hit 0 sigs m cal idx h_lk in
+        let s_hit : get_elem? sigs idx ≡ some s = subst (λ n. get_elem? sigs n ≡ some s) omega s_hit0 in
+        let lt : idx < ov = omega (get_lt_go sigs idx s s_hit, len_sg) in
+        let (ft_k, fb_k, _, _, cd_h, slot) = at_k idx lt in
+        let eq_s : slot.sig ≡ s = grind_qf only (slot.sig_hit, s_hit) in
+        let sc1 : Callee = record { id = slot.spec.id; generic_args = map (value_of m) slot.spec.generic_args } in
+        let eq_cal : sc1 ≡ cal =
+          let eq_id : slot.spec.id ≡ cal.id = sym slot.id_eq ∙ ap (λ (x : SpecSigFullModel). x.id) eq_s ∙ s_id in
+          let eq_ga : map (value_of m) slot.spec.generic_args ≡ cal.generic_args =
+            ap (map (value_of m)) (sym slot.gargs_eq ∙ ap (λ (x : SpecSigFullModel). x.generic_args) eq_s) ∙ s_ga in
+          λ i. record { id = eq_id i; generic_args = eq_ga i } in
+        let h_ft' : some slot.sig.ft ≡ some ft = rw slot.sig_hit at h_ft in
+        let eq_ft : ft_k ≡ ft = slot.ft_eq ∙ grind_qf only h_ft' in
+        let eq_fb : fb_k ≡ fb = grind_qf only (cd_h, h_fb) in
+        let h_res' : some (value_of m slot.sig.res_ty) ≡ some res_ty = rw slot.sig_hit at h_res in
+        let eq_res : value_of m slot.sig.res_ty ≡ res_ty = grind_qf only h_res' in
+        let llf0 = slot.llf_for m_wasm table agrees in
+        subst (λ c. LowersLinearFunc m_wasm table ov program (static_addr_of plans) c idx res_ty ft fb) eq_cal
+          (subst (λ rt. LowersLinearFunc m_wasm table ov program (static_addr_of plans) _ idx rt ft fb) eq_res
+            (subst (λ ft00. LowersLinearFunc m_wasm table ov program (static_addr_of plans) _ idx _ ft00 fb) eq_ft
+              (subst (λ fb00. LowersLinearFunc m_wasm table ov program (static_addr_of plans) _ idx _ _ fb00) eq_fb llf0))) in
+    let each_impl = lowered_linear_func_implements tgt ge2 le_max ov_type ov_body ov_not_callee callee_has_fn all_llf in
+    let funcs_len : length m_wasm.funcs ≡ suc ov =
+      ap length fn_eq ∙ native.List.length-append funcs_l [ ov ] ∙ omega l_fn in
+    let lms : LinearModuleSpec config program main_id = record {
+      tgt = tgt;
+      calls_bare = calls_bare;
+      no_inputs = no_in;
+      min_pages = min_pages;
+      ge2 = ge2;
+      le_max = le_max;
+      plans = plans;
+      plans_ord = p_ord;
+      sm = sm;
+      table = table;
+      m_wasm = m_wasm;
+      valid = valid;
+      has_main = has_m;
+      mem_eq = mem_eq;
+      data_eq = dat_eq;
+      ov = ov;
+      funcs_len = funcs_len;
+      ov_type = ov_type;
+      ov_body = ov_body;
+      each_emitted = λ idx lt.
+        let (ft_k, fb_k, _, _, _, slot) = at_k idx lt in
+        (record { id = slot.spec.id; generic_args = map (value_of m) slot.spec.generic_args },
+         value_of m slot.sig.res_ty, ft_k, fb_k, ft_at_lt idx lt, fb_at_lt idx lt,
+         slot.llf_for m_wasm table agrees);
+      main_sig = main_sig;
+      main_idx = main_idx;
+      main_ft = rw (slot0.sig_hit, s0_ft) refl;
+      main_ft_m = ft_at_lt 0 ov_pos ∙ ap some (slot0.ft_eq ∙ s0_ft);
+      main_fb = fb0;
+      main_fb_t = cd0_h;
+      main_fb_m = fb_at_lt 0 ov_pos;
+      main_exports = exp_eq;
+      main_params = rw (slot0.sig_hit, s0_pt) refl;
+      main_res = rw (slot0.sig_hit, s0_rt) refl;
+      each_impl = each_impl;
+    } in
+    let core_ok = linear_module_locals_core_valid lms in
+    linear_module_is_compiled lms bs enc

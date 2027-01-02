@@ -333,6 +333,7 @@ unique_exit (suc (suc i)) d got name = absurd (cc only got)
 abbrev valid_command : (arg : ℕ) → ValidModule (command_with arg)
 valid_command _ = record {
   funcs_match_codes = refl;
+  code_locals_bounded = (omega, tt);
   imports_valid = (omega, (omega, tt));
   funcs_valid = (omega, tt);
   table_valid = (omega, tt);
@@ -373,6 +374,12 @@ wrong_count valid = cc only valid.command_valid
 
 bad_slot : ValidModule (record example { table = [ 3 ] }) → ⊥
 bad_slot valid = omega only valid.table_valid.0
+
+-- WebAssembly Core 3.0 bounds the aggregate expanded local count per function strictly below 2^32.
+too_many_locals : ValidModule (record example {
+  codes = [ record { locals = [ (4294967295, vt_i32), (1, vt_i32) ]; body = inil } ];
+}) → ⊥
+too_many_locals valid = omega only valid.code_locals_bounded.0
 
 -- No choice of entry index makes a closed main export a command.
 wrong_entry : (bytes : Bytes) →

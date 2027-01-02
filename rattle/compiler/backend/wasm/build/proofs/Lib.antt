@@ -1,23 +1,28 @@
 -- SPDX-License-Identifier: Apache-2.0
 
-from RattleGenerated.Prelude use ThisTarget
+from RattleGenerated.Prelude use ThisTarget, ⊤
 mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
-from Rattle.codegen.specs.Crate use as_type, code_of, selected
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.codegen.specs.Crate use as_impl, as_static, as_type, code_of, selected, without_id
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.wasm_build.crate.needs {𝓁} use is_declared_empty_type-returns-in-Some-goal
+from Rattle.layout.specs.Handles use Meaning
+from Rattle.layout.specs.Internal.Memos use Includes
+from Rattle.layout.specs.Interpreting use IsMeaningOf, Known, Learns
+from Rattle.layout.specs.Sources use Declares
+from Rattle.wasm_build.crate.needs {𝓁} use
+    build-returns-goal, build_item_map-loop-item-preserved-goal,
+    find_impl_decl-returns-in-Some-goal, find_type_decl-returns-in-Some-goal
+from Rattle.wasm_linear_types.specs use
+    learns_owns_all, learns_refl, learns_trans, learns_weaken
 from RattleGuarantees.Crates use all_code, with_id
-from RattleLanguage.Syntax use TypeDefinition
-from RattleWasmRefinement.Lower.Types use in_ids, is_empty_type_def
-from RattleWasmRefinement.Program use mk_wasm_is_built_from
-from native.Bool use eqb
+from RattleWasmRefinement.Platform use wasm_runtime_config
+from RattleWasmRefinement.Program use mk_wasm_is_built_from, wasm_program_of
 from native.List use get_elem?, length
-from std.Bool use false, true, ◌||◌
-from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
-from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub get_elem?_push_zero : {A : Type 0} (xs : List A) (x : A)
     → 0 < length xs → get_elem? (xs ++ [ x ]) 0 ≡ get_elem? xs 0
@@ -33,31 +38,95 @@ get_elem?_push_cases [] _ (suc (suc _)) _ bad = absurd (cc only bad)
 get_elem?_push_cases (_ ∷ _) _ zero _ h = inl h
 get_elem?_push_cases (_ ∷ xs) x (suc i) v h = get_elem?_push_cases xs x i v h
 
-pub in_ids_push_cases : (xs : List ℕ) (x id : ℕ)
-    → in_ids (xs ++ [ x ]) id ≡ true
-    → (in_ids xs id ≡ true) ⊎ (x ≡ id)
-in_ids_push_cases [] x id h = inr (grind only h)
-in_ids_push_cases (a ∷ xs) x id h =
-    elim (eqb a id)
-      as (λ b. (b || in_ids (xs ++ [ x ]) id) ≡ true
-          → ((b || in_ids xs id) ≡ true) ⊎ (x ≡ id)) [
-      true ↦ λ _. inl refl
-    | false ↦ λ h'.
-        elim (in_ids_push_cases xs x id h') [
-          inl hit ↦ inl hit
-        | inr eq_x ↦ inr eq_x
-        ]
-    ] h
+pub learns_drop : {k1 k2 : Known} {P : Meaning → Type 0}
+    → Learns k1 k2 P → Learns k1 k2 λ _. ⊤
+learns_drop l = learns_weaken (λ _ _ _. tt) l
 
 pub ruleset default_tactic =
-    (auto, mk_wasm_is_built_from, get_elem?_push_zero, get_elem?_push_cases, in_ids_push_cases)
+    (auto, append-nil, append_assoc, mk_wasm_is_built_from,
+     get_elem?_push_zero, get_elem?_push_cases,
+     learns_refl, learns_trans, learns_drop, learns_owns_all)
 
-pub is_declared_empty_type-returns-in-Some : is_declared_empty_type-returns-in-Some-goal
-is_declared_empty_type-returns-in-Some known is_true =
+pub find_type_decl-returns-in-Some : find_type_decl-returns-in-Some-goal
+find_type_decl-returns-in-Some known decls eq_types =
     let tail = (all_code (map code_of known.borrow-next.new)).types in
-    let hit = rw known.in-Some-lookup_type_empty.is at known.lookup_type_empty.ensures.value tail in
-    let (td, eq_td, eq_ok) = hit in
+    let (td, d_eq, hit) = rw known.in-Some-lookup_type_decl.is at known.lookup_type_decl.ensures.value tail in
     let step_eq : with_id (all_code (map code_of known.args.crates.now)).types known.args.target
         ≡ with_id (selected as_type known.declarations.result.now ++ tail) known.args.target =
       grind default_tactic in
-    (td, step_eq ∙ eq_td, eq_ok ∙ is_true)
+    rw d_eq (ap (λ f. f known.args.target) eq_types ∙ step_eq ∙ hit)
+
+pub find_impl_decl-returns-in-Some : find_impl_decl-returns-in-Some-goal
+find_impl_decl-returns-in-Some known decls eq_impls =
+    let tail = (all_code (map code_of known.borrow-next.new)).impls in
+    let (im, d_eq, hit) = rw known.in-Some-lookup_impl_decl.is at known.lookup_impl_decl.ensures.value tail in
+    let step_eq : with_id (all_code (map code_of known.args.crates.now)).impls known.args.target
+        ≡ with_id (selected as_impl known.declarations.result.now ++ tail) known.args.target =
+      grind default_tactic in
+    rw d_eq (ap (λ f. f known.args.target) eq_impls ∙ step_eq ∙ hit)
+
+pub build_item_map-loop-item-preserved : build_item_map-loop-item-preserved-goal
+build_item_map-loop-item-preserved known =
+    let decls = (wasm_program_of known.args.limits (map code_of known.args.crates.now)).declarations in
+    elim known.if-is_none.branch [
+      inl way_if ↦
+        rw way_if.items-is
+          (elim way_if.match-get.branch [
+            inl way_ty ↦
+              rw way_ty.items-is
+                (elim way_ty.after-match-find_type_decl.branch [
+                  inl way_some ↦
+                    let decl_ok = (rw way_some.in-Some-find_type_decl.is at way_ty.find_type_decl.ensures.value) decls refl in
+                    let id_eq : way_some.id-in-Some.result ≡ way_ty.id-in-Type.result =
+                      way_some.id-in-Some.ensures.value ∙ sym way_ty.id-in-Type.ensures.value in
+                    let decl_ok' = subst (λ i. Declares decls i way_some.in-Some-find_type_decl.field-0) (sym id_eq) decl_ok in
+                    rw way_some.items-is
+                      (known.loop-item.invariant.0 ∙ sym way_some.insert.ensures.limits,
+                       way_some.insert.ensures.items decls decl_ok' known.loop-item.invariant.1)
+                | inr way_none ↦ rw way_none.items-is known.loop-item.invariant
+                ])
+          | inr (inl way_im) ↦
+              rw way_im.items-is
+                (elim way_im.after-match-find_impl_decl.branch [
+                  inl way_some ↦
+                    let decl_ok = (rw way_some.in-Some-find_impl_decl.is at way_im.find_impl_decl.ensures.value) decls refl in
+                    let id_eq : way_some.id-in-Some-2.result ≡ way_im.id-in-Impl.result =
+                      way_some.id-in-Some-2.ensures.value ∙ sym way_im.id-in-Impl.ensures.value in
+                    let decl_ok' = subst (λ i. Declares decls i way_some.in-Some-find_impl_decl.field-0) (sym id_eq) decl_ok in
+                    rw way_some.items-is
+                      (known.loop-item.invariant.0 ∙ sym way_some.insert-in-Some.ensures.limits,
+                       way_some.insert-in-Some.ensures.items decls decl_ok' known.loop-item.invariant.1)
+                | inr way_none ↦ rw way_none.items-is known.loop-item.invariant
+                ])
+          | inr (inr way_def) ↦ rw way_def.items-is known.loop-item.invariant
+          ])
+    | inr way_else ↦ rw way_else.items-is known.loop-item.invariant
+    ]
+
+pub build-returns : build-returns-goal
+build-returns known =
+    let (sp_pos, e0_main, all_fns, l_collect) = rw known.in_ok-specs.is at known.collect_specs-specs.ensures.value in
+    let l_compile = rw known.in_ok-bytes.is at known.compile_linear_program-bytes.ensures.value in
+    let prog = wasm_program_of known.args.program.limits (map code_of known.args.program.crates.now) in
+    let t_end = known.borrow-compile_linear_program.new in
+    let items_eq : t_end.items ≡ known.build_item_map-items.result =
+      l_compile.items ∙ l_collect.items ∙ known.new_wasm32-types.ensures.value.0 in
+    let mode_eq : t_end.memo.logical_words ≡ std.Bool.false =
+      l_compile.mode ∙ l_collect.mode ∙ known.new_wasm32-types.ensures.value.1 in
+    let (m, hm_prog, hm_expl) = known.ranges-returned-types-2.types-facts prog.declarations (rw mode_eq refl) in
+    let hm_inc : Includes m.program t_end.items =
+      subst (λ d. Includes d t_end.items) (sym hm_prog)
+        (subst (Includes prog.declarations) (sym items_eq) known.build_item_map-items.ensures.value) in
+    let hm_tgt : m.program.target ≡ Rattle.layout.specs.Handles.target_of t_end.memo.logical_words =
+      subst (λ d. d.target ≡ Rattle.layout.specs.Handles.target_of t_end.memo.logical_words) (sym hm_prog)
+        (rw mode_eq refl) in
+    let hm : IsMeaningOf m t_end = (hm_inc, hm_expl, hm_tgt) in
+    let (_, compiled_fn) = l_compile.at m hm in
+    let stat_eq : prog.statics ≡ known.as_slice.result.now =
+      sym known.collect_statics-statics.ensures.value ∙ sym known.as_slice.ensures.value in
+    let compiled = compiled_fn (wasm_runtime_config known.args.program.stack_size) prog known.args.program.main
+      (sym hm_prog) refl refl refl stat_eq
+      (rw known.as_slice-2.ensures.value sp_pos)
+      (λ e0 h0. e0_main e0 (rw known.as_slice-2.ensures.value at h0))
+      (λ i e hi. all_fns i e (rw known.as_slice-2.ensures.value at hi)) in
+    mk_wasm_is_built_from compiled

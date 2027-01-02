@@ -1,0 +1,228 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
+from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, Owns, OwnsAll
+from Rattle.layout.specs.Shape use as_extent
+from Rattle.layout.types use concrete-Concrete as LayoutConcrete, layout-Layout as OwnLayout
+from Rattle.mir.specs.Meaning use generic_arg_of, ty_of
+from Rattle.wasm_binary.specs use funcbody_of, functype_of, valtype_of
+use Rattle.wasm_linear_body.crate.given {𝓁} as goal
+from Rattle.wasm_linear_body.specs use
+    LoweredPrefix, SigMatchesSpec, SigsMetaOk, SpecSigFullModel, sig_lookup, sig_lookup_from
+from Rattle.wasm_linear_types.specs use LinearSpecModel, static_addr_lookup
+from RattleDenotation.Context use concrete
+from RattleDenotation.Expressions use Locals, read_known
+from RattleDenotation.Program use Program
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of
+from RattleLanguage.Options use traverse
+from RattleLanguage.Syntax use Ty as MirTy
+from RattleLanguage.Types use Concrete as MirConcrete, Environment as MirEnv
+from RattleLanguage.Wasm32 use wasm32
+from RattleUsable.Conditions use Each
+from RattleWasmModel.Validate use AllValTypesI32
+from RattleWasmRefinement.Abi use WasmPassKind, wasm_passing_of_linear, wp_by_address, wp_i32, wp_none
+from RattleWasmRefinement.Lower.LinearBody use count_wparams
+from RattleWasmRefinement.Lower.LinearStatics use StaticPlan, static_addr_of
+from RattleWasmRefinement.Lower.LinearStep use lh_reg
+from native.Bool use eqb
+from native.List use drop, get_elem?, length
+from std.Bool use true
+from std.List use List, [], map, ◌++◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub call-resolve_call_target : goal.call-resolve_call_target-given
+call-resolve_call_target = record {
+  loop-ga = λ now.
+      Each (Owns now.args.types.old) now.out
+      × ((m : Meaning) (me : MirEnv) (ml : Locals) (ys : List MirConcrete)
+          → IsMeaningOf m now.args.types.old
+          → Agrees m now.args.env.now me
+          → traverse (read_known (record { declarations = m.program; environment = me }) ml)
+              (map generic_arg_of now.ga-iterator) ≡ some ys
+          → traverse (read_known (record { declarations = m.program; environment = me }) ml)
+              (map generic_arg_of now.ga-iterator-initial)
+              ≡ some (map (value_of m) now.out ++ ys));
+  loop-ga-in-Method = λ now.
+      Each (Owns now.types.old) now.out
+      × ((m : Meaning) (me : MirEnv) (ml : Locals) (ys : List MirConcrete)
+          → IsMeaningOf m now.types.old
+          → Agrees m now.args.env.now me
+          → traverse (read_known (record { declarations = m.program; environment = me }) ml)
+              (map generic_arg_of now.ga-iterator) ≡ some ys
+          → (more : List MirConcrete)
+            × (traverse (read_known (record { declarations = m.program; environment = me }) ml)
+                (map generic_arg_of now.ga-iterator-initial) ≡ some more)
+            × (map (value_of m) now.out ++ ys ≡ map (value_of m) now.out-initial ++ more));
+}
+
+abbrev pub call-find_sig : goal.call-find_sig-given
+call-find_sig = record {
+  loop-s = λ now.
+      (now.i + length now.s-iterator ≡ length now.args.sigs.now)
+      × (sig_lookup_from now.i now.s-iterator now.args.fid now.args.gargs.now
+         ≡ sig_lookup now.args.sigs.now now.args.fid now.args.gargs.now);
+}
+
+abbrev pub compile-make_i32_vec : goal.compile-make_i32_vec-given
+compile-make_i32_vec = record {
+  loop-i = λ now.
+      (now.i ≤ now.args.n)
+      × (length now.out ≡ now.i)
+      × AllValTypesI32 (map valtype_of now.out);
+}
+
+abbrev pub compile-clone_functype : goal.compile-clone_functype-given
+compile-clone_functype = record {
+  loop-p = λ now. now.params ++ now.p-iterator ≡ now.args.ft.now.params;
+  loop-r = λ now. now.results ++ now.r-iterator ≡ now.args.ft.now.results;
+}
+
+abbrev pub compile-concrete_differs : goal.compile-concrete_differs-given
+compile-concrete_differs = record {
+  loop-v = λ _. ⊤;
+  loop-f = λ _. ⊤;
+  loop-k = λ _. ⊤;
+}
+
+abbrev pub compile-gargs_differ : goal.compile-gargs_differ-given
+compile-gargs_differ = record {
+  loop-k = λ _. ⊤;
+}
+
+abbrev pub compile-check_sigs_distinct : goal.compile-check_sigs_distinct-given
+compile-check_sigs_distinct = record {
+  loop-i = λ now.
+      (now.i ≤ length now.args.sigs.now)
+      × ((m : Meaning) → IsMeaningOf m now.args.types.now
+          → (a b : ℕ) (sa sb : SpecSigFullModel)
+          → a < now.i → a < b
+          → get_elem? now.args.sigs.now a ≡ some sa
+          → get_elem? now.args.sigs.now b ≡ some sb
+          → sa.id ≡ sb.id
+          → map (value_of m) sa.generic_args ≢ map (value_of m) sb.generic_args);
+  loop-j = λ now.
+      (now.i < now.j)
+      × (now.j ≤ length now.args.sigs.now)
+      × ((m : Meaning) → IsMeaningOf m now.args.types.now
+          → (b : ℕ) (sa sb : SpecSigFullModel)
+          → now.i < b → b < now.j
+          → get_elem? now.args.sigs.now now.i ≡ some sa
+          → get_elem? now.args.sigs.now b ≡ some sb
+          → sa.id ≡ sb.id
+          → map (value_of m) sa.generic_args ≢ map (value_of m) sb.generic_args);
+}
+
+abbrev pub frame-scan_call_scratch : goal.frame-scan_call_scratch-given
+frame-scan_call_scratch = record {
+  loop-i = λ _. ⊤;
+}
+
+abbrev pub frame-scan_body_go : goal.frame-scan_body_go-given
+frame-scan_body_go = record {
+  loop-body = λ now. Learns now.args.types.old now.types.old λ _. ⊤;
+  loop-arms = λ now. Learns now.args.types.old now.types.old λ _. ⊤;
+}
+
+abbrev pub frame-check_ret_ptr_safe : goal.frame-check_ret_ptr_safe-given
+frame-check_ret_ptr_safe = record {
+  loop-i = λ now.
+      (now.i ≤ length now.args.fp.now.homes)
+      × ((l r : ℕ) → l < now.i → get_elem? now.args.fp.now.homes l ≡ some (lh_reg r) → r ≢ 1);
+}
+
+abbrev pub frame-plan_frame : goal.frame-plan_frame-given
+frame-plan_frame = record {
+  loop-i = λ _. ⊤;
+}
+
+abbrev pub compile-build_spec_sigs : goal.compile-build_spec_sigs-given
+compile-build_spec_sigs = record {
+  loop-idx = λ now.
+      (now.idx ≤ length now.args.specs.now)
+      × (length now.sigs ≡ now.idx)
+      × SigsMetaOk now.types.old now.sigs
+      × ((i : ℕ) (sp : LinearSpecModel) (sg : SpecSigFullModel)
+          → get_elem? now.args.specs.now i ≡ some sp
+          → get_elem? now.sigs i ≡ some sg
+          → SigMatchesSpec now.types.old (eqb i 0) sp sg)
+      × (Learns now.args.types.old now.types.old (λ _. ⊤));
+  loop-p_raw = λ now.
+      (length now.param_passings ≡ length now.param_tys)
+      × (length now.param_layouts ≡ length now.param_tys)
+      × (now.local_tys ≡ now.param_tys)
+      × (now.local_passings ≡ now.param_passings)
+      × (now.local_layouts ≡ now.param_layouts)
+      × (drop (length now.param_tys) now.f.parameters ≡ now.p_raw-iterator)
+      × (length now.param_tys ≤ length now.f.parameters)
+      × Each (Owns now.types.old) now.param_tys
+      × Each (λ pk. (pk ≡ wp_none) ⊎ (pk ≡ wp_i32) ⊎ (pk ≡ wp_by_address)) now.param_passings
+      × (Learns now.types-initial.old now.types.old (λ _. ⊤))
+      × ((m : Meaning) (me : MirEnv) → IsMeaningOf m now.types.old → m.program.target ≡ wasm32
+          → Agrees m now.env me
+          → ((i : ℕ) (rty : MirTy) (cty : LayoutConcrete)
+              → get_elem? (map ty_of now.f.parameters) i ≡ some rty
+              → get_elem? now.param_tys i ≡ some cty
+              → concrete (record { declarations = m.program; environment = me }) rty ≡ some (value_of m cty))
+            × ((i : ℕ) (cty : LayoutConcrete) (pk : WasmPassKind) (lay : OwnLayout)
+                → get_elem? now.param_tys i ≡ some cty
+                → get_elem? now.param_passings i ≡ some pk
+                → get_elem? now.param_layouts i ≡ some lay
+                → (ml : MirLayout) × (layout_of m.program (value_of m cty) ≡ some ml)
+                  × (extent_of ml ≡ as_extent lay)
+                  × (wasm_passing_of_linear m.program (value_of m cty) ≡ some pk))
+            × (now.n_wparams ≡ count_wparams m.program (map (value_of m) now.param_tys)));
+  loop-v_raw = λ now.
+      (length now.local_passings ≡ length now.local_tys)
+      × (length now.local_layouts ≡ length now.local_tys)
+      × (length now.param_tys ≤ length now.local_tys)
+      × (drop (length now.local_tys - length now.param_tys) now.f.variables ≡ now.v_raw-iterator)
+      × (length now.local_tys - length now.param_tys ≤ length now.f.variables)
+      × ((i : ℕ) (ty : LayoutConcrete) → get_elem? now.param_tys i ≡ some ty → get_elem? now.local_tys i ≡ some ty)
+      × ((i : ℕ) (pk : WasmPassKind) → get_elem? now.param_passings i ≡ some pk → get_elem? now.local_passings i ≡ some pk)
+      × ((i : ℕ) (l : OwnLayout) → get_elem? now.param_layouts i ≡ some l → get_elem? now.local_layouts i ≡ some l)
+      × Each (Owns now.types.old) now.local_tys
+      × (Learns now.types-initial.old now.types.old (λ _. ⊤))
+      × ((m : Meaning) (me : MirEnv) → IsMeaningOf m now.types.old → m.program.target ≡ wasm32
+          → Agrees m now.env me
+          → ((i : ℕ) (rty : MirTy) (cty : LayoutConcrete)
+              → get_elem? (map ty_of now.f.parameters ++ map ty_of now.f.variables) i ≡ some rty
+              → get_elem? now.local_tys i ≡ some cty
+              → concrete (record { declarations = m.program; environment = me }) rty ≡ some (value_of m cty))
+            × ((i : ℕ) (cty : LayoutConcrete) (pk : WasmPassKind) (lay : OwnLayout)
+                → get_elem? now.local_tys i ≡ some cty
+                → get_elem? now.local_passings i ≡ some pk
+                → get_elem? now.local_layouts i ≡ some lay
+                → (ml : MirLayout) × (layout_of m.program (value_of m cty) ≡ some ml)
+                  × (extent_of ml ≡ as_extent lay)
+                  × (wasm_passing_of_linear m.program (value_of m cty) ≡ some pk)));
+  loop-g = λ now.
+      now.gargs_owned ++ now.g-iterator ≡ now.gargs.now;
+}
+
+abbrev pub compile-compile_linear_program : goal.compile-compile_linear_program-given
+compile-compile_linear_program = record {
+  loop-idx = λ now.
+      (now.idx ≤ length now.args.specs.now)
+      × SigsMetaOk now.types.old now.sigs
+      × Learns now.types-initial.old now.types.old λ m.
+          (program : Program) (tgt : program.declarations.target ≡ wasm32)
+          (plans : List StaticPlan)
+          → program.declarations ≡ m.program
+          → ((i : ℕ) (e : LinearSpecModel)
+              → get_elem? now.args.specs.now i ≡ some e
+              → program.functions e.id ≡ some e.func)
+          → ((sid pos addr : ℕ)
+              → static_addr_lookup now.planned.addrs sid ≡ some (pos, addr)
+              → static_addr_of plans sid ≡ addr)
+          → ((sid : ℕ) → static_addr_of plans sid < RattleWasmModel.Semantics.W32)
+          → LoweredPrefix m program now.args.specs.now now.sigs plans
+              (length now.args.specs.now)
+              (map functype_of now.mod_types) now.mod_funcs (map funcbody_of now.mod_codes) now.idx;
+}

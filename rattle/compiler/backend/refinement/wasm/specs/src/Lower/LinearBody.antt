@@ -60,7 +60,7 @@ from RattleWasmModel.Syntax use
     FuncBody, FuncType, Instr, Instrs, WasmModule, bt_empty, icons, inil, w_block, w_br, w_call,
     w_i32_const, w_i32_lt_u, w_i32_sub, w_if, w_local_get, w_local_set, w_loop, w_return,
     w_unreachable
-from RattleWasmModel.Validate use MAX_WASM_PAGES
+from RattleWasmModel.Validate use AllLocalGroupsI32, AllValTypesI32, MAX_WASM_PAGES, W32_LIMIT
 from RattleWasmRefinement.Abi use
     ArgRel, Holds, LinearCalleeTable, LinearCallEntry, LinearCallReturn, LinearValRel, RetRel,
     align_up, holds_copy, is_by_address_pass, linear_abi, linear_arg_lent_end,
@@ -553,6 +553,10 @@ pub record LowersLinearFunc (m : WasmModule) (table : LinearCalleeTable) (ov : �
     | _ ↦ length ft.results ≡ 0
     ]
   pub wlocals_len : length ft.params + length (expand_locals fb.locals) ≡ fp.num_wlocals
+  pub params_i32 : AllValTypesI32 ft.params
+  pub results_i32 : AllValTypesI32 ft.results
+  pub locals_i32 : AllLocalGroupsI32 fb.locals
+  pub wlocals_lt_w32 : fp.num_wlocals < W32_LIMIT
   pub body_ok : LowersBody m table ov res_ty ctx fp local_tys static_addr [] 0 [] func.body ins_body
   pub shape_ok : elim idx [
       zero ↦

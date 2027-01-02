@@ -98,12 +98,12 @@ where
     worded_wasm(arguments, wasm_build::build_checked(program))
 }
 
-/// Unified scalar build attempt for explicitly unverified (`--unproved`) freestanding browser
-/// builds. Uses the exact same `wasm_build::build_checked` lowering and encoding path as verified
-/// builds, returning `Ok(None)` for unsupported-subset errors — including the proved specialization
-/// table cap (`TooManyFunctions`, 4096 entries) — while propagating encoding and structural lowering
-/// errors (`TooManyLocals`, `NestingTooDeep`, `Encode`). Verified builds (`build_wasm`) fail closed
-/// on every `LowerError`.
+/// Unified linear-memory build attempt for explicitly unverified (`--unproved`) freestanding
+/// browser builds. Uses the exact same `wasm_build::build_checked` lowering and encoding path as
+/// verified builds, returning `Ok(None)` for unsupported-subset errors — including the proved
+/// specialization table cap (`TooManyFunctions`, 4096 entries) — while propagating encoding and
+/// structural lowering errors (`InvalidFramePlan`, `TooManyLocals`, `NestingTooDeep`, `Encode`).
+/// Verified builds (`build_wasm`) fail closed on every `LowerError`.
 #[never_panics]
 pub fn try_build_proved(
     arguments: &Arguments<'_>,
@@ -159,22 +159,25 @@ fn describe_lower_error(error: LowerError) -> &'static str {
         LowerError::MissingMain => "missing `main` function in checked MIR units",
         LowerError::MissingFunction => "direct call targets a function missing from checked MIR units",
         LowerError::UnsupportedStatic => {
-            "static items are not yet in the proved wasm32 subset (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
+            "static initializer is outside the proved wasm32 linear-memory subset (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
         }
         LowerError::UnsupportedGenerics => {
-            "generic parameters or terms are outside the proved wasm32 scalar specialization subset (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
+            "generic parameters or terms are outside the proved wasm32 specialization subset (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
         }
         LowerError::UnsupportedSignature => {
-            "function signature is outside the proved wasm32 scalar subset; `main` must be `fn main() -> u8` and callees must use scalar `()`, `bool`, `u8`, `u32`, or `usize` parameters and results (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
+            "function signature is outside the proved wasm32 linear-memory subset; `main` must be `fn main() -> u8` and callees must use supported scalar, zero-sized, or linear-memory aggregate parameters and results (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
         }
         LowerError::UnsupportedLocalType => {
-            "local type is not yet in the proved wasm32 scalar subset (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
+            "local type is outside the proved wasm32 linear-memory subset (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
         }
         LowerError::UnsupportedCall => {
-            "call form is outside the proved wasm32 direct-call subset (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
+            "call form is outside the proved wasm32 direct/method-call subset (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
         }
         LowerError::UnsupportedBody => {
-            "body contains an unsupported statement or rvalue outside the proved wasm32 scalar/control-flow/direct-call subset (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
+            "body contains an unsupported statement or rvalue outside the proved wasm32 linear-memory subset (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
+        }
+        LowerError::InvalidFramePlan => {
+            "internal frame-plan invariant violation during proved wasm32 lowering"
         }
         LowerError::TooManyFunctions => {
             "too many specialized functions for proved wasm32 lowering (pass `--unproved` or set `proved = False` for unverified wasm32 emission)"
@@ -196,6 +199,7 @@ fn describe_encode_error(error: EncodeError) -> &'static str {
         EncodeError::InvalidDataBounds => "wasm encoding failed: invalid data bounds",
         EncodeError::MissingMainExport => "wasm encoding failed: missing main export",
         EncodeError::InvalidCommand => "wasm encoding failed: invalid command",
+        EncodeError::TooManyLocals => "wasm encoding failed: function local count exceeds 2^32 - 1",
         EncodeError::LengthOverflow => "wasm encoding failed: section or vector length overflow",
     }
 }

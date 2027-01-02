@@ -1,7 +1,0 @@
--- SPDX-License-Identifier: Apache-2.0
-
--- Use the same interpretation of packed MIR as the program verdict.
-pub from Rattle.mir.specs.Bodies use body_of, statement_of
-pub from Rattle.mir.specs.Items use function_of, generics_of, written_function_of
-pub from Rattle.mir.specs.Meaning use
-    binary_op_of, function_ref_of, generic_arg_of, operand_of, rvalue_of, term_of, ty_of

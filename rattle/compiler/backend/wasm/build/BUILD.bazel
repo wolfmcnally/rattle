@@ -12,8 +12,10 @@ wasm_library(
     visibility = ["//compiler:__subpackages__"],
     deps = [
         "//library/std",
+        "//compiler/backend/abi/layout",
         "//compiler/backend/codegen",
-        "//compiler/backend/wasm/lower:wasm_lower",
+        "//compiler/backend/wasm/linear/body:wasm_linear_body",
+        "//compiler/backend/wasm/linear/types:wasm_linear_types",
         "//compiler/base",
         "//compiler/limits",
         "//compiler/mir",

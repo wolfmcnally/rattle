@@ -1,0 +1,533 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod Call {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
+from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, Owns, OwnsAll
+from Rattle.mir.specs.Meaning use generic_arg_of, operand_of
+from Rattle.wasm_binary.specs use instrs_of
+from Rattle.wasm_linear_body.crate.needs {𝓁} use
+    call-lower_call-lower_call_args-ins_stage-requires-goal,
+    call-lower_call-returns-goal,
+    call-lower_call_args-matches!view-requires-goal,
+    call-lower_call_args-returns-goal,
+    call-lower_call_args-returns-then-cur_off-scratch_size-goal,
+    call-resolve_call_target-loop-ga-in-Method-init-goal,
+    call-resolve_call_target-loop-ga-in-Method-preserved-goal,
+    call-resolve_call_target-loop-ga-preserved-goal,
+    call-resolve_call_target-returns-goal
+from Rattle.wasm_linear_body.crate.proofs.Helpers {𝓁} use
+    default_tactic, div_32_align, div_32_align_add, each_snoc, extent_align_eq, extent_size_eq,
+    get_or_some, map_snoc
+from Rattle.wasm_linear_body.specs use
+    SigMetaOk, eqb_handles_eq, sig_lookup_hit, sig_meta_weaken, sig_models
+from Rattle.wasm_linear_types.specs use
+    drop_all, drop_step, each_at, learns_owns_all, learns_refl, learns_trans, learns_weaken,
+    method_of_append
+from RattleDenotation.Expressions use Locals, read_known
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Ty as MirTy
+from RattleLanguage.Types use Concrete as MirConcrete, Environment as MirEnv, scalar
+from RattleLanguage.Wasm32 use wasm32
+from RattleWasmModel.Syntax use icons, inil
+from RattleWasmRefinement.Abi use is_by_address_pass, wasm_passing_of_linear, wp_by_address, wp_i32, wp_none
+from RattleWasmRefinement.Lower.LinearCall use
+    lca_by_addr, lca_i32, lca_nil, lca_none_local, lca_none_unit, lcr_by_addr, lcr_i32, lcr_none
+from RattleWasmRefinement.Lower.LinearStep use lh_empty, lh_reg, lh_slot
+from native.List use drop, get_elem?, get_or, length, length-map
+from std.Bool use cond, false, true
+from std.List use List, [], append_assoc, append-nil, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+get_elem?_map_c : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x → get_elem? (map f xs) i ≡ some (f x)
+get_elem?_map_c _ [] zero _ bad = absurd (cc only bad)
+get_elem?_map_c _ [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_map_c f (a ∷ _) zero _ hit = ap (λ z. some (f z)) (grind_qf only hit)
+get_elem?_map_c f (_ ∷ xs) (suc i) x hit = get_elem?_map_c f xs i x hit
+
+pub call-resolve_call_target-loop-ga-preserved : call-resolve_call_target-loop-ga-preserved-goal
+call-resolve_call_target-loop-ga-preserved known =
+    let (own_out, tr_inv) = known.loop-ga.invariant in
+    let own_ch = known.owns.ensures.owned known.if-not-owns.is in
+    let it_step : known.loop-ga.ga-iterator ≡ known.in-Some.field-0 ∷ known.borrow-next.new = grind default_tactic in
+    (rw known.push.ensures.value (each_snoc known.loop-ga.out known.in-Ok.field-0 own_out own_ch),
+     λ m me ml ys hm ag tr_tail.
+       let lu_ch : RattleLanguage.Types.lookup me known.in-Known.field-0 ≡ some (value_of m known.in-Ok.field-0) =
+         grind default_tactic in
+       let tr_it : traverse (read_known (record { declarations = m.program; environment = me }) ml)
+                     (map generic_arg_of known.loop-ga.ga-iterator) ≡ some (value_of m known.in-Ok.field-0 ∷ ys) =
+         rw (it_step, known.in-Known.is, lu_ch, tr_tail) refl in
+       let eq_m : map (value_of m) (known.loop-ga.out ++ [ known.in-Ok.field-0 ]) ++ ys
+                  ≡ map (value_of m) known.loop-ga.out ++ (value_of m known.in-Ok.field-0 ∷ ys) =
+         ap (λ xs. xs ++ ys) (map_snoc (value_of m) known.loop-ga.out known.in-Ok.field-0)
+         ∙ append_assoc (map (value_of m) known.loop-ga.out) [ value_of m known.in-Ok.field-0 ] ys in
+       rw known.push.ensures.value (tr_inv m me ml (value_of m known.in-Ok.field-0 ∷ ys) hm ag tr_it ∙ ap some (sym eq_m)))
+
+pub call-resolve_call_target-loop-ga-in-Method-init : call-resolve_call_target-loop-ga-in-Method-init-goal
+call-resolve_call_target-loop-ga-in-Method-init known =
+    let own_out = rw known.in-Ok-method.is at known.method-fid.ensures.owned in
+    (own_out, λ _ _ _ ys _ _ tr_all. (ys, tr_all, refl))
+
+pub call-resolve_call_target-loop-ga-in-Method-preserved : call-resolve_call_target-loop-ga-in-Method-preserved-goal
+call-resolve_call_target-loop-ga-in-Method-preserved known =
+    let (own_out, tr_inv) = known.loop-ga-in-Method.invariant in
+    let own_ch = known.owns-in-Method-2.ensures.owned known.if-not-owns-in-Method-2.is in
+    let it_step : known.loop-ga-in-Method.ga-iterator ≡ known.in-Some-next.field-0 ∷ known.borrow-next-in-Method.new = grind default_tactic in
+    (rw known.push-in-Method.ensures.value (each_snoc known.loop-ga-in-Method.out known.in-Ok-lookup-2.field-0 own_out own_ch),
+     λ m me ml ys hm ag tr_tail.
+       let lu_ch : RattleLanguage.Types.lookup me known.in-Known-ga.field-0 ≡ some (value_of m known.in-Ok-lookup-2.field-0) =
+         grind default_tactic in
+       let tr_it : traverse (read_known (record { declarations = m.program; environment = me }) ml)
+                     (map generic_arg_of known.loop-ga-in-Method.ga-iterator) ≡ some (value_of m known.in-Ok-lookup-2.field-0 ∷ ys) =
+         rw (it_step, known.in-Known-ga.is, lu_ch, tr_tail) refl in
+       let (more, tr_init, eq_app) = tr_inv m me ml (value_of m known.in-Ok-lookup-2.field-0 ∷ ys) hm ag tr_it in
+       let eq_m : map (value_of m) (known.loop-ga-in-Method.out ++ [ known.in-Ok-lookup-2.field-0 ]) ++ ys
+                  ≡ map (value_of m) known.loop-ga-in-Method.out ++ (value_of m known.in-Ok-lookup-2.field-0 ∷ ys) =
+         ap (λ xs. xs ++ ys) (map_snoc (value_of m) known.loop-ga-in-Method.out known.in-Ok-lookup-2.field-0)
+         ∙ append_assoc (map (value_of m) known.loop-ga-in-Method.out) [ value_of m known.in-Ok-lookup-2.field-0 ] ys in
+       (more, tr_init, rw known.push-in-Method.ensures.value (eq_m ∙ eq_app)))
+
+pub call-resolve_call_target-returns : call-resolve_call_target-returns-goal
+call-resolve_call_target-returns known =
+    elim known.match-callee.branch [
+      inl w ↦
+        let (own_out, tr_inv) = w.loop-ga.invariant in
+        let it_nil : w.loop-ga.ga-iterator ≡ [] = grind default_tactic in
+        let eq_t : known.args.types.old ≡ known.args.types.new = grind default_tactic in
+        rw (w.value-is, sym eq_t)
+          (own_out,
+           learns_weaken (λ m hm _ me dst args _ ag.
+             (rw w.in-Function.is refl,
+              λ _. rw w.in-Function.is refl,
+              λ ml.
+                let tr0 = tr_inv m me ml [] hm ag (rw it_nil refl) in
+                let tr1 : traverse (read_known (record { declarations = m.program; environment = me }) ml)
+                            (map generic_arg_of w.in-Function.field-1) ≡ some (map (value_of m) w.loop-ga.out) =
+                  tr0 ∙ ap some (append-nil (map (value_of m) w.loop-ga.out)) in
+                rw (w.in-Function.is, tr1) refl))
+             learns_refl)
+    | inr (inl w) ↦
+        let (own_out, tr_inv) = w.loop-ga-in-Method.invariant in
+        let it_nil : w.loop-ga-in-Method.ga-iterator ≡ [] = grind default_tactic in
+        let l_m = w.method-fid.ensures.value in
+        let eq_tm : w.borrow-method.new ≡ known.args.types.new = grind default_tactic in
+        rw (w.value-is, sym eq_tm)
+          (own_out,
+           learns_weaken (λ m hm h_meth me dst args _ ag.
+             let lu_wit : RattleLanguage.Types.lookup me w.in-Known-wit_arg.field-0 ≡ some (value_of m w.in-Ok-lookup.field-0) =
+               grind default_tactic in
+             let m0 : RattleDenotation.Expressions.method_of m.program (value_of m w.in-Ok-lookup.field-0) w.in-Method.field-1 w.in-Method.field-2 []
+                      ≡ some (record { id = w.in-Ok-method.field-0.0; generic_args = map (value_of m) w.in-Ok-method.field-0.1 }) =
+               rw w.in-Ok-method.is at h_meth in
+             (rw (w.in-Method.is, w.in-Known-wit_arg.is) refl,
+              λ _. rw (w.in-Method.is, w.in-Known-wit_arg.is, lu_wit, m0) refl,
+              λ ml.
+                let (more, tr_more, eq_out) = tr_inv m me ml [] hm ag (rw it_nil refl) in
+                let eq_ga : map (value_of m) w.loop-ga-in-Method.out ≡ map (value_of m) w.in-Ok-method.field-0.1 ++ more =
+                  sym (append-nil (map (value_of m) w.loop-ga-in-Method.out)) ∙ eq_out in
+                let m_all = method_of_append m.program (value_of m w.in-Ok-lookup.field-0) w.in-Method.field-1 w.in-Method.field-2
+                  w.in-Ok-method.field-0.0 (map (value_of m) w.in-Ok-method.field-0.1) more m0 in
+                rw (w.in-Method.is, w.in-Known-wit_arg.is, lu_wit, tr_more)
+                  (m_all ∙ ap (λ ga. some (record { id = w.in-Ok-method.field-0.0; generic_args = ga })) (sym eq_ga))))
+             l_m)
+    | inr (inr w) ↦ rw w.value-is tt
+    ]
+
+pub call-lower_call_args-returns-then-cur_off-scratch_size : call-lower_call_args-returns-then-cur_off-scratch_size-goal
+call-lower_call_args-returns-then-cur_off-scratch_size known =
+    let a_nil : known.args.args ≡ [] = grind default_tactic in
+    let eq_t : known.args.types.old ≡ known.args.types.new = grind default_tactic in
+    let sc_eq : known.fields_of-fp.scratch_size ≡ known.args.fp.now.scratch_size = grind default_tactic in
+    rw (sym eq_t)
+      (learns_weaken (λ m _ _ me fpv _ _.
+        let idx_eq : known.args.idx ≡ length (map (value_of m) known.args.param_tys.now) =
+          known.if-idx-len.is ∙ known.len.ensures.value ∙ sym (length-map known.args.param_tys.now (value_of m)) in
+        let dr_nil : drop known.args.idx (map (value_of m) known.args.param_tys.now) ≡ [] =
+          drop_all (map (value_of m) known.args.param_tys.now) known.args.idx (omega idx_eq) in
+        (known.args.cur_off,
+         rw (a_nil, dr_nil) (lca_nil known.args.cur_off (omega (known.if-cur_off-scratch_size.is, sc_eq)))))
+        learns_refl)
+
+pub call-lower_call_args-matches!view-requires : call-lower_call_args-matches!view-requires-goal
+call-lower_call_args-matches!view-requires known =
+    let hit : get_elem? known.args.param_tys.now known.args.idx ≡ some known.in-Some-get.field-0.now = grind default_tactic in
+    each_at known.args.param_tys.now known.args.idx known.in-Some-get.field-0.now known.requires.1 hit
+
+pub call-lower_call_args-returns : call-lower_call_args-returns-goal
+call-lower_call_args-returns known =
+    let idx = known.args.idx in
+    let pty = known.in-Some-get.field-0.now in
+    let pk = known.in-Some-get-2.field-0.now in
+    let play = known.in-Some-get-3.field-0.now in
+    let a_cons : known.args.args ≡ known.in-Some.field-0 ∷ known.borrow-next.new = grind default_tactic in
+    let pty_at : get_elem? known.args.param_tys.now idx ≡ some pty = grind default_tactic in
+    let pk_at : get_elem? known.args.param_passings.now idx ≡ some pk = grind default_tactic in
+    let play_at : get_elem? known.args.param_layouts.now idx ≡ some play = grind default_tactic in
+    elim known.match-pk.branch [
+      inl wn ↦
+        rw wn.value-is
+          (elim wn.after-match-arg.branch [
+            inl wc ↦
+              rw wc.value-is
+                (let h = wc.lower_call_args.ensures.value in
+                elim wc.lower_call_args.result as (λ r. wc.lower_call_args.result ≡ r → RattleLemmas.Results.IfOk r (λ p.
+                    Learns known.args.types.old known.args.types.new (λ m.
+                      (me : MirEnv) (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now)
+                      → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+                      → (end_off : ℕ)
+                        × RattleWasmRefinement.Lower.LinearCall.LowersCallArgs
+                            (record { declarations = m.program; environment = me })
+                            (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                            (map (value_of m) known.args.local_tys.now)
+                            (drop known.args.idx (map (value_of m) known.args.param_tys.now))
+                            (map operand_of known.args.args)
+                            known.args.cur_off end_off
+                            (RattleWasmRefinement.Lower.LinearBody.count_wparams m.program (drop known.args.idx (map (value_of m) known.args.param_tys.now)))
+                            (instrs_of p.0) (instrs_of p.1)))) [
+                  RattleGenerated.Prelude.Err _ ↦ λ _. tt
+                | RattleGenerated.Prelude.Ok p ↦ λ ok_eq.
+                    let lr = rw ok_eq at h in
+                    let (al_pos, al_le, al_div) = wc.align_ok_32.ensures.value wc.if-not-align_ok_32.is in
+                    let l_hit : get_elem? known.args.local_tys.now wc.in-Copy.field-0 ≡ some wc.in-Some-get-4.field-0.now = grind default_tactic in
+                    let hm_at : get_elem? known.args.fp.now.homes wc.in-Copy.field-0 ≡ some lh_empty = grind default_tactic in
+                    let hm_emp : get_or known.args.fp.now.homes wc.in-Copy.field-0 lh_empty ≡ lh_empty =
+                      get_or_some known.args.fp.now.homes wc.in-Copy.field-0 lh_empty lh_empty hm_at in
+                    learns_weaken (λ m hm hr me fpv tgt ag.
+                      let (hm0, _) = lr.at m hm in
+                      let (ml, hl, ext_eq, pk_eq) = known.requires.5 m hm0 tgt idx pty pk play pty_at pk_at play_at in
+                      let pk_n : wasm_passing_of_linear m.program (value_of m pty) ≡ some wp_none = pk_eq ∙ ap some wn.in-None-pk.is in
+                      let dr_eq = drop_step (map (value_of m) known.args.param_tys.now) idx (value_of m pty) (get_elem?_map_c (value_of m) known.args.param_tys.now idx pty pty_at) in
+                      let (eo, lca_r) = hr me fpv tgt ag in
+                      let idx_suc : known.args.idx + 1 ≡ suc known.args.idx = omega in
+                      let lca_r' = rw idx_suc at lca_r in
+                      let al_eq : ml.align ≡ wc.align.result = extent_align_eq ml play ext_eq ∙ sym wc.align.ensures.value in
+                      let sz_eq : ml.size ≡ 0 = extent_size_eq ml play ext_eq ∙ sym wn.size.ensures.value ∙ wn.if-size-ne0.is in
+                      let eq_ty_c : wc.in-Some-get-4.field-0.now ≡ pty = grind default_tactic in
+                      let l_map = rw eq_ty_c at (get_elem?_map_c (value_of m) known.args.local_tys.now wc.in-Copy.field-0 _ l_hit) in
+                      let al_same : wc.align-else-not-align_ok_32.result ≡ wc.align.result = grind default_tactic in
+                      (eo,
+                       rw (a_cons, wc.in-Copy.is, dr_eq, pk_n)
+                         (lca_none_local (value_of m pty) wc.in-Copy.field-0 _ _ known.args.cur_off eo _ ml _ _
+                           pk_n hl sz_eq l_map hm_emp
+                           (λ sp sp32. subst (λ a. (sp + known.args.cur_off) % a ≡ 0) (sym al_eq)
+                             (div_32_align_add sp known.args.cur_off wc.align.result sp32 al_pos al_le al_div (rw al_same at wc.if-cur_off-ne0.is)))
+                           lca_r'))) lr
+                ] refl)
+          | inr (inl wu) ↦
+              rw wu.value-is
+                (let h = wu.lower_call_args-then-arg-eq0.ensures.value in
+                elim wu.lower_call_args-then-arg-eq0.result as (λ r. wu.lower_call_args-then-arg-eq0.result ≡ r → RattleLemmas.Results.IfOk r (λ p.
+                    Learns known.args.types.old known.args.types.new (λ m.
+                      (me : MirEnv) (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now)
+                      → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+                      → (end_off : ℕ)
+                        × RattleWasmRefinement.Lower.LinearCall.LowersCallArgs
+                            (record { declarations = m.program; environment = me })
+                            (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                            (map (value_of m) known.args.local_tys.now)
+                            (drop known.args.idx (map (value_of m) known.args.param_tys.now))
+                            (map operand_of known.args.args)
+                            known.args.cur_off end_off
+                            (RattleWasmRefinement.Lower.LinearBody.count_wparams m.program (drop known.args.idx (map (value_of m) known.args.param_tys.now)))
+                            (instrs_of p.0) (instrs_of p.1)))) [
+                  RattleGenerated.Prelude.Err _ ↦ λ _. tt
+                | RattleGenerated.Prelude.Ok p ↦ λ ok_eq.
+                    let lr = rw ok_eq at h in
+                    learns_weaken (λ m hm hr me fpv tgt ag.
+                      let (hm0, _) = lr.at m hm in
+                      let u_eq : value_of m pty ≡ scalar MirTy.unit = grind default_tactic in
+                      let dr_eq = drop_step (map (value_of m) known.args.param_tys.now) idx (value_of m pty) (get_elem?_map_c (value_of m) known.args.param_tys.now idx pty pty_at) in
+                      let dr_u : drop idx (map (value_of m) known.args.param_tys.now) ≡ scalar MirTy.unit ∷ drop (suc idx) (map (value_of m) known.args.param_tys.now) =
+                        rw u_eq at dr_eq in
+                      let (_, _, _, pk_eq) = known.requires.5 m hm0 tgt idx pty pk play pty_at pk_at play_at in
+                      let pk_u : wasm_passing_of_linear m.program (scalar MirTy.unit) ≡ some wp_none =
+                        rw u_eq at (pk_eq ∙ ap some wn.in-None-pk.is) in
+                      let (eo, lca_r) = hr me fpv tgt ag in
+                      let idx_suc : known.args.idx + 1 ≡ suc known.args.idx = omega in
+                      (eo, rw (a_cons, wu.in-Constant.is, wu.in-Unit.is, wu.if-arg-eq0.is, dr_u)
+                        (lca_none_unit _ _ known.args.cur_off eo _ _ _ (rw idx_suc at lca_r)))) lr
+                ] refl)
+          | inr (inr we) ↦ rw we.value-is tt
+          ])
+    | inr (inl wi) ↦
+        rw wi.value-is
+          (let lr = rw wi.in_ok-st_r.is at wi.lower_call_args-st_r.ensures.value in
+          let h_op : (m : Meaning) (me : MirEnv) (fpv : Rattle.wasm_linear_types.specs.FramePlanValid known.args.fp.now)
+              → IsMeaningOf m known.args.types.old → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+              → RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp (record { declarations = m.program; environment = me })
+                  (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  (operand_of known.in-Some.field-0) (value_of m wi.in_ok-op_ty.field-0.0) (instrs_of wi.in_ok-op_ty.field-0.1) =
+            grind default_tactic in
+          learns_weaken (λ m hm hr me fpv tgt ag.
+            let (hm0, _) = lr.at m hm in
+            let (_, _, _, pk_eq) = known.requires.5 m hm0 tgt idx pty pk play pty_at pk_at play_at in
+            let pk_i : wasm_passing_of_linear m.program (value_of m pty) ≡ some wp_i32 = pk_eq ∙ ap some wi.in-I32.is in
+            let dr_eq = drop_step (map (value_of m) known.args.param_tys.now) idx (value_of m pty) (get_elem?_map_c (value_of m) known.args.param_tys.now idx pty pty_at) in
+            let (eo, lca_r) = hr me fpv tgt ag in
+            let idx_suc : known.args.idx + 1 ≡ suc known.args.idx = omega in
+            let eq_ty_i : wi.in_ok-op_ty.field-0.0 ≡ pty = grind default_tactic in
+            let lso = subst (λ t. RattleWasmRefinement.Lower.LinearPlace.LowersScalarOp
+                (record { declarations = m.program; environment = me })
+                (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                (map (value_of m) known.args.local_tys.now)
+                (operand_of known.in-Some.field-0) t (instrs_of wi.in_ok-op_ty.field-0.1))
+              (ap (value_of m) eq_ty_i) (h_op m me fpv hm0 tgt ag) in
+            (eo, rw (a_cons, dr_eq, pk_i, wi.iappend_rt.ensures.value)
+              (lca_i32 (value_of m pty) _ _ _ known.args.cur_off eo _ _ _ _ pk_i lso (rw idx_suc at lca_r)))) lr)
+    | inr (inr wb) ↦
+        rw wb.value-is
+          (let lr = rw wb.in_ok-st_r-2.is at wb.lower_call_args-st_r-in-ByAddress.ensures.value in
+          let (al_pos, al_le, al_div) = wb.align_ok_32-else-size-sz.ensures.value wb.if-not-align_ok_32-else-size-sz.is in
+          let (dst_eq, _, _) = rw wb.in-Some-align_up_u32.is at wb.align_up_u32-dst_off.ensures.value in
+          let nxt_eq : wb.in-Some-checked_add.field-0 ≡ wb.in-Some-align_up_u32.field-0 + wb.in-Slot.field-1 = grind default_tactic in
+          let l_hit : get_elem? known.args.local_tys.now wb.in-Copy-arg.field-0 ≡ some wb.in-Some-get-6.field-0.now = grind default_tactic in
+          let hm_at : get_elem? known.args.fp.now.homes wb.in-Copy-arg.field-0 ≡ some (lh_slot wb.in-Slot.field-0 wb.in-Slot.field-1) = grind default_tactic in
+          let hm_sl : get_or known.args.fp.now.homes wb.in-Copy-arg.field-0 lh_empty ≡ lh_slot wb.in-Slot.field-0 wb.in-Slot.field-1 =
+            get_or_some known.args.fp.now.homes wb.in-Copy-arg.field-0 lh_empty (lh_slot wb.in-Slot.field-0 wb.in-Slot.field-1) hm_at in
+          let eq_ty_b : wb.in-Some-get-6.field-0.now ≡ pty = grind default_tactic in
+          let sc_eq : known.fields_of-fp.scratch_size ≡ known.args.fp.now.scratch_size = grind default_tactic in
+          learns_weaken (λ m hm hr me fpv tgt ag.
+            let (hm0, _) = lr.at m hm in
+            let (ml, hl, ext_eq, pk_eq) = known.requires.5 m hm0 tgt idx pty pk play pty_at pk_at play_at in
+            let pk_b : wasm_passing_of_linear m.program (value_of m pty) ≡ some wp_by_address = pk_eq ∙ ap some wb.in-ByAddress.is in
+            let dr_eq = drop_step (map (value_of m) known.args.param_tys.now) idx (value_of m pty) (get_elem?_map_c (value_of m) known.args.param_tys.now idx pty pty_at) in
+            let (eo, lca_r) = hr me fpv tgt ag in
+            let al_eq : ml.align ≡ wb.align-else-size-sz.result = extent_align_eq ml play ext_eq ∙ sym wb.align-else-size-sz.ensures.value in
+            let al_eq2 : ml.align ≡ wb.align-in-ByAddress.result = extent_align_eq ml play ext_eq ∙ sym wb.align-in-ByAddress.ensures.value in
+            let sz_eq : ml.size ≡ wb.in-Slot.field-1 = extent_size_eq ml play ext_eq ∙ sym wb.size-else-not-eq.ensures.value ∙ wb.if-size-sz.is in
+            let l_map = rw eq_ty_b at (get_elem?_map_c (value_of m) known.args.local_tys.now wb.in-Copy-arg.field-0 _ l_hit) in
+            let idx_suc : known.args.idx + 1 ≡ suc known.args.idx = omega in
+            let lca_r' = rw (nxt_eq, idx_suc) at lca_r in
+            let cp_ok : wb.copy_slot_rt.result ≡ RattleGenerated.Prelude.Ok wb.in_ok-cp.field-0 = grind default_tactic in
+            let cp_eq0 = rw cp_ok at wb.copy_slot_rt.ensures.value in
+            let st_eq : instrs_of wb.iappend_rt-in-ByAddress.result
+                ≡ RattleWasmRefinement.Lower.Types.iappend
+                    (RattleWasmRefinement.Lower.LinearRvalue.copy_slot_instrs (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) wb.in-Slot.field-0 wb.in-Some-align_up_u32.field-0 wb.in-Slot.field-1)
+                    (instrs_of wb.in_ok-st_r-2.field-0.0) =
+              grind (default_tactic, cp_eq0) in
+            let pu_eq : instrs_of wb.iappend_rt-in-ByAddress-2.result
+                ≡ RattleWasmRefinement.Lower.Types.iappend
+                    (icons (RattleWasmModel.Syntax.w_local_get 0) (RattleWasmRefinement.Lower.LinearPlace.add_offset_instrs wb.in-Some-align_up_u32.field-0))
+                    (instrs_of wb.in_ok-st_r-2.field-0.1) =
+              grind default_tactic in
+            (eo, rw (a_cons, wb.in-Copy-arg.is, dr_eq, pk_b, st_eq, pu_eq)
+              (lca_by_addr (value_of m pty) wb.in-Copy-arg.field-0 wb.in-Slot.field-0 wb.in-Slot.field-1 _ _ known.args.cur_off wb.in-Some-align_up_u32.field-0 eo _ ml _ _
+                pk_b hl sz_eq l_map hm_sl (dst_eq ∙ ap (RattleWasmRefinement.Abi.align_up known.args.cur_off) (sym al_eq2))
+                (omega (nxt_eq, wb.if-next_off-scratch_size.is, sc_eq))
+                (λ sp sp32 _. subst (λ a. sp % a ≡ 0) (sym al_eq) (div_32_align sp wb.align-else-size-sz.result sp32 al_pos al_le al_div))
+                lca_r'))) lr)
+    ]
+
+pub call-lower_call-lower_call_args-ins_stage-requires : call-lower_call-lower_call_args-ins_stage-requires-goal
+call-lower_call-lower_call_args-ins_stage-requires known =
+    let (_, l_res) = rw known.in_ok-fid.is at known.resolve_call_target-fid.ensures.value in
+    let sm_c = sig_meta_weaken l_res (known.requires.1 known.in-Some.field-0 known.in-Some-get.field-0.now (grind default_tactic)) in
+    let eq_pt : known.as_slice-2.result.now ≡ known.in-Some-get.field-0.now.param_tys = grind default_tactic in
+    let eq_pp : known.as_slice-3.result.now ≡ known.in-Some-get.field-0.now.param_passings = grind default_tactic in
+    let eq_pl : known.as_slice-4.result.now ≡ known.in-Some-get.field-0.now.param_layouts = grind default_tactic in
+    (learns_owns_all l_res known.requires.0,
+     rw eq_pt sm_c.params_owned,
+     omega,
+     rw (eq_pt, eq_pp) sm_c.param_lens.0,
+     rw (eq_pt, eq_pl) sm_c.param_lens.1,
+     λ m hm tgt i cty pk lay hc hp hl.
+       sm_c.locals_meaning m hm tgt i cty pk lay
+         (sm_c.params_prefix i cty (rw eq_pt at hc))
+         (sm_c.param_pks_prefix i pk (rw eq_pp at hp))
+         (sm_c.param_lays_prefix i lay (rw eq_pl at hl)))
+
+pub call-lower_call-returns : call-lower_call-returns-goal
+call-lower_call-returns known =
+    let (_, l_res) = rw known.in_ok-fid.is at known.resolve_call_target-fid.ensures.value in
+    let l_args = rw known.in_ok-ins_stage.is at known.lower_call_args-ins_stage.ensures.value in
+    let cidx = known.in-Some.field-0 in
+    let csig = known.in-Some-get.field-0.now in
+    let csig_at : get_elem? known.args.sigs.now cidx ≡ some csig = grind default_tactic in
+    let (_, s_hit, hit_at, id_eq, ga_eq_b) = sig_lookup_hit 0 known.args.sigs.now known.in_ok-fid.field-0.0 known.in_ok-fid.field-0.1 cidx (grind default_tactic) in
+    let hit_at' : get_elem? known.args.sigs.now cidx ≡ some s_hit = subst (λ n. get_elem? known.args.sigs.now n ≡ some s_hit) omega hit_at in
+    let eq_cs : s_hit ≡ csig = grind_qf only (hit_at', csig_at) in
+    let ga_eq : csig.generic_args ≡ known.in_ok-fid.field-0.1 =
+      sym (ap (λ (x : Rattle.wasm_linear_body.specs.SpecSigFullModel). x.generic_args) eq_cs)
+      ∙ eqb_handles_eq s_hit.generic_args known.in_ok-fid.field-0.1 ga_eq_b in
+    let cid_eq : csig.id ≡ known.in_ok-fid.field-0.0 =
+      sym (ap (λ (x : Rattle.wasm_linear_body.specs.SpecSigFullModel). x.id) eq_cs) ∙ id_eq in
+    let sm_c = known.requires.1 cidx csig csig_at in
+    let cidx_ne0 : native.Bool.eqb cidx 0 ≡ false = grind only known.if-cidx-eq0.is in
+    let sm_c_f : SigMetaOk known.args.types.old false csig = subst (λ b. SigMetaOk known.args.types.old b csig) cidx_ne0 sm_c in
+    let dst_ty_at : get_elem? known.args.local_tys.now known.args.dst ≡ some known.in-Some-get-2.field-0.now = grind default_tactic in
+    let dst_hm_at : get_elem? known.args.fp.now.homes known.args.dst ≡ some known.in-Some-get-3.field-0.now = grind default_tactic in
+    learns_weaken (λ m hm (h_res, h_args) mw tb me fpv tgt ag ta.
+      let (hm_mid, _) = l_args.at m hm in
+      let (hm_0, _) = l_res.at m hm_mid in
+      let (nl, nd, rc) = h_res me known.args.dst (map operand_of known.args.args) tgt ag in
+      let (rl, hl, ext_eq, pk_eq) = sm_c_f.res_meaning m hm_0 tgt in
+      let ft_len_eq = sm_c_f.ft_params_len m hm_0 tgt in
+      let sm_hit = get_elem?_map_c Rattle.wasm_linear_body.specs.spec_sig_summary known.args.sigs.now cidx csig csig_at in
+      let cal_eq : record { id = csig.id; generic_args = map (value_of m) csig.generic_args }
+                   ≡ record { id = known.in_ok-fid.field-0.0; generic_args = map (value_of m) known.in_ok-fid.field-0.1 } =
+        λ i. record { id = cid_eq i; generic_args = map (value_of m) (ga_eq i) } in
+      let tbl_hit = subst (λ c. tb.lookup c ≡ some cidx) cal_eq (ta.lookup_at cidx _ sm_hit) in
+      let (ft_t, ft_m) = ta.ft_at cidx _ sm_hit in
+      let (fb, fb_t, fb_m) = ta.fb_at cidx _ sm_hit in
+      let params_t = ta.params_at cidx _ sm_hit in
+      let res_t = ta.res_at cidx _ sm_hit in
+      let (eo, lca0) = h_args me fpv tgt ag in
+      let pt_eq_c : known.as_slice-2.result.now ≡ csig.param_tys = grind default_tactic in
+      let lca = rw pt_eq_c at lca0 in
+      let eq_dst : known.in-Some-get-2.field-0.now ≡ csig.res_ty = grind default_tactic in
+      let dst_map = rw eq_dst at (get_elem?_map_c (value_of m) known.args.local_tys.now known.args.dst _ dst_ty_at) in
+      let rl_eq : csig.res_layout ≡ known.fields_of-csig.res_layout = grind default_tactic in
+      let rp_eq : csig.res_passing ≡ known.fields_of-csig.res_passing = grind default_tactic in
+      let ext_eq' = rw rl_eq at ext_eq in
+      let pk_eq' = rw rp_eq at pk_eq in
+      elim known.match-res_passing.branch [
+        inl wn ↦
+          let (al_pos, al_le, al_div) = wn.align_ok_32.ensures.value wn.if-not-align_ok_32.is in
+          let al_eq : rl.align ≡ wn.align.result = extent_align_eq rl known.fields_of-csig.res_layout ext_eq' ∙ sym wn.align.ensures.value in
+          let sz_eq : rl.size ≡ 0 = extent_size_eq rl known.fields_of-csig.res_layout ext_eq' ∙ sym wn.size.ensures.value ∙ wn.if-size-ne0.is in
+          let hm_e : get_or known.args.fp.now.homes known.args.dst lh_empty ≡ lh_empty =
+            elim wn.matches!match-dst_home.branch [
+              inl e ↦ get_or_some known.args.fp.now.homes known.args.dst lh_empty lh_empty (dst_hm_at ∙ ap some e.matches!in-Empty.is)
+            | inr e ↦ absurd (grind_qf only (e.value-is, wn.if-not-matches.is))
+            ] in
+          let pk_n : wasm_passing_of_linear m.program (value_of m csig.res_ty) ≡ some wp_none = pk_eq' ∙ ap some wn.in-None-res_passing.is in
+          let f0_n : known.match-res_passing.value-field-0 ≡ 0 = grind default_tactic in
+          record {
+            callee = record { id = known.in_ok-fid.field-0.0; generic_args = map (value_of m) known.in_ok-fid.field-0.1 };
+            callee_idx = cidx;
+            callee_pos = omega known.if-cidx-eq0.is;
+            ft = csig.ft;
+            fb = fb;
+            param_tys = map (value_of m) csig.param_tys;
+            res_ty = value_of m csig.res_ty;
+            ret_off = 0;
+            ret_end = 0;
+            end_off = eo;
+            n_ret_params = 0;
+            n_arg_params = RattleWasmRefinement.Lower.LinearBody.count_wparams m.program (map (value_of m) csig.param_tys);
+            ins_stage = instrs_of known.in_ok-ins_stage.field-0.0;
+            ins_push = instrs_of known.in_ok-ins_stage.field-0.1;
+            ins_ret = inil;
+            not_late = nl;
+            not_deep = nd;
+            callee_eq = rc;
+            table_hit = tbl_hit;
+            ft_t = ft_t;
+            fb_t = fb_t;
+            ft_m = ft_m;
+            fb_m = fb_m;
+            params_t = params_t;
+            res_t = res_t;
+            params_len = (rw (rp_eq, wn.in-None-res_passing.is) at ft_len_eq) ∙ omega;
+            dst_ty = dst_map;
+            args_ok = rw f0_n at lca;
+            ret_ok = lcr_none known.args.dst (value_of m csig.res_ty) rl dst_map hm_e pk_n hl sz_eq
+              (λ sp sp32. subst (λ a. sp % a ≡ 0) (sym al_eq) (div_32_align sp wn.align.result sp32 al_pos al_le al_div));
+            ins_eq = rw pk_n (grind default_tactic);
+          }
+      | inr (inl wi) ↦
+          let hm_r : get_or known.args.fp.now.homes known.args.dst lh_empty ≡ lh_reg wi.in-Reg.field-0 =
+            get_or_some known.args.fp.now.homes known.args.dst lh_empty (lh_reg wi.in-Reg.field-0) (dst_hm_at ∙ ap some wi.in-Reg.is) in
+          let pk_i : wasm_passing_of_linear m.program (value_of m csig.res_ty) ≡ some wp_i32 = pk_eq' ∙ ap some wi.in-I32.is in
+          let f0_i : known.match-res_passing.value-field-0 ≡ 0 = grind default_tactic in
+          record {
+            callee = record { id = known.in_ok-fid.field-0.0; generic_args = map (value_of m) known.in_ok-fid.field-0.1 };
+            callee_idx = cidx;
+            callee_pos = omega known.if-cidx-eq0.is;
+            ft = csig.ft;
+            fb = fb;
+            param_tys = map (value_of m) csig.param_tys;
+            res_ty = value_of m csig.res_ty;
+            ret_off = 0;
+            ret_end = 0;
+            end_off = eo;
+            n_ret_params = 0;
+            n_arg_params = RattleWasmRefinement.Lower.LinearBody.count_wparams m.program (map (value_of m) csig.param_tys);
+            ins_stage = instrs_of known.in_ok-ins_stage.field-0.0;
+            ins_push = instrs_of known.in_ok-ins_stage.field-0.1;
+            ins_ret = icons (RattleWasmModel.Syntax.w_local_set wi.in-Reg.field-0) inil;
+            not_late = nl;
+            not_deep = nd;
+            callee_eq = rc;
+            table_hit = tbl_hit;
+            ft_t = ft_t;
+            fb_t = fb_t;
+            ft_m = ft_m;
+            fb_m = fb_m;
+            params_t = params_t;
+            res_t = res_t;
+            params_len = (rw (rp_eq, wi.in-I32.is) at ft_len_eq) ∙ omega;
+            dst_ty = dst_map;
+            args_ok = rw f0_i at lca;
+            ret_ok = lcr_i32 known.args.dst (value_of m csig.res_ty) wi.in-Reg.field-0 dst_map hm_r pk_i;
+            ins_eq = rw pk_i (grind default_tactic);
+          }
+      | inr (inr wb) ↦
+          let (al_pos, al_le, al_div) = wb.align_ok_32-else-size-dst_sz.ensures.value wb.if-not-align_ok_32-else-size-dst_sz.is in
+          let al_eq : rl.align ≡ wb.align-ral.result = extent_align_eq rl known.fields_of-csig.res_layout ext_eq' ∙ sym wb.align-ral.ensures.value in
+          let sz_eq : rl.size ≡ wb.in-Slot.field-1 = extent_size_eq rl known.fields_of-csig.res_layout ext_eq' ∙ sym wb.size-in-ByAddress.ensures.value ∙ wb.if-size-dst_sz.is in
+          let hm_s : get_or known.args.fp.now.homes known.args.dst lh_empty ≡ lh_slot wb.in-Slot.field-0 wb.in-Slot.field-1 =
+            get_or_some known.args.fp.now.homes known.args.dst lh_empty (lh_slot wb.in-Slot.field-0 wb.in-Slot.field-1) (dst_hm_at ∙ ap some wb.in-Slot.is) in
+          let pk_b : wasm_passing_of_linear m.program (value_of m csig.res_ty) ≡ some wp_by_address = pk_eq' ∙ ap some wb.in-ByAddress.is in
+          let cp_eq : instrs_of wb.in_ok-cp.field-0
+              ≡ RattleWasmRefinement.Lower.LinearRvalue.copy_slot_instrs (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) 0 wb.in-Slot.field-0 wb.in-Slot.field-1 =
+            grind default_tactic in
+          let sc_eq : known.fields_of-fp.scratch_size ≡ known.args.fp.now.scratch_size = grind default_tactic in
+          let align0 : 0 ≡ RattleWasmRefinement.Abi.align_up 0 rl.align =
+            subst (λ a. 0 ≡ RattleWasmRefinement.Abi.align_up 0 a) (sym al_eq) (grind only al_pos) in
+          let f0_b : known.match-res_passing.value-field-0 ≡ wb.in-Slot.field-1 = grind default_tactic in
+          record {
+            callee = record { id = known.in_ok-fid.field-0.0; generic_args = map (value_of m) known.in_ok-fid.field-0.1 };
+            callee_idx = cidx;
+            callee_pos = omega known.if-cidx-eq0.is;
+            ft = csig.ft;
+            fb = fb;
+            param_tys = map (value_of m) csig.param_tys;
+            res_ty = value_of m csig.res_ty;
+            ret_off = 0;
+            ret_end = wb.in-Slot.field-1;
+            end_off = eo;
+            n_ret_params = 1;
+            n_arg_params = RattleWasmRefinement.Lower.LinearBody.count_wparams m.program (map (value_of m) csig.param_tys);
+            ins_stage = instrs_of known.in_ok-ins_stage.field-0.0;
+            ins_push = instrs_of known.in_ok-ins_stage.field-0.1;
+            ins_ret = instrs_of wb.in_ok-cp.field-0;
+            not_late = nl;
+            not_deep = nd;
+            callee_eq = rc;
+            table_hit = tbl_hit;
+            ft_t = ft_t;
+            fb_t = fb_t;
+            ft_m = ft_m;
+            fb_m = fb_m;
+            params_t = params_t;
+            res_t = res_t;
+            params_len = (rw (rp_eq, wb.in-ByAddress.is) at ft_len_eq) ∙ omega;
+            dst_ty = dst_map;
+            args_ok = rw f0_b at lca;
+            ret_ok = subst (λ ins. RattleWasmRefinement.Lower.LinearCall.LowersCallRet
+                (record { declarations = m.program; environment = me })
+                (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                (map (value_of m) known.args.local_tys.now)
+                known.args.dst (value_of m csig.res_ty) 0 wb.in-Slot.field-1 1 ins) (sym cp_eq)
+              (let e_add : 0 + wb.in-Slot.field-1 ≡ wb.in-Slot.field-1 = omega in
+               subst (λ re. RattleWasmRefinement.Lower.LinearCall.LowersCallRet
+                 (record { declarations = m.program; environment = me })
+                 (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)
+                 (map (value_of m) known.args.local_tys.now)
+                 known.args.dst (value_of m csig.res_ty) 0 re 1
+                 (RattleWasmRefinement.Lower.LinearRvalue.copy_slot_instrs (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) 0 wb.in-Slot.field-0 wb.in-Slot.field-1)) e_add
+                (lcr_by_addr known.args.dst (value_of m csig.res_ty) 0 wb.in-Slot.field-0 wb.in-Slot.field-1 rl
+                  dst_map hm_s pk_b hl sz_eq align0 (omega (wb.if-dst_sz-scratch_size.is, sc_eq))
+                  (λ sp sp32 _. subst (λ a. sp % a ≡ 0) (sym al_eq) (div_32_align sp wb.align-ral.result sp32 al_pos al_le al_div))
+                  (λ sp sp32. subst (λ a. (sp + wb.in-Slot.field-0) % a ≡ 0) (sym al_eq) (div_32_align_add sp wb.in-Slot.field-0 wb.align-ral.result sp32 al_pos al_le al_div wb.if-dst_off-ne0.is))));
+            ins_eq = rw pk_b (grind default_tactic);
+          }
+      ])
+      (learns_trans l_res l_args)

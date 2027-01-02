@@ -5,7 +5,7 @@
 -- into a `BridgeModule`, discharging `WasmIsCompiledFrom` and `WasmIsBuiltFrom`
 -- through `RattleWasmRefinement.Bridge` (`functions_compose` + `ToMir`).
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from RattleBehavior.Budget use RuntimeConfig
 from RattleDenotation.Operations use Builtin
 from RattleDenotation.Program use Program
@@ -19,18 +19,22 @@ from RattleGuarantees.Crates use CrateCode
 from RattleIntegers.Integer use pos
 from RattleLanguage.Limits use CompilationConfig
 from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
-from RattleLanguage.Types use scalar
-from RattleLanguage.Value use Value, fits, int, to_bits
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Callee, Value, fits, int, to_bits
 from RattleLanguage.Wasm32 use wasm32
 from RattleMemory.Memory use Block, Memory, static
 from RattleTrees.Tree use pure
 from RattleWasmModel.Binary use Bytes, EncodesAs
 from RattleWasmModel.Semantics use
     IsStart, WFrame, WMemInBounds, WState, closed_host, expand_locals, func_body_of, func_type_of,
-    init_memory, mem_size, vi32, w_exited, w_running
+    init_memory, length_expand_locals, mem_size, vi32, w_exited, w_running
 from RattleWasmModel.Syntax use
-    FuncBody, FuncType, WasmModule, icons, inil, vt_i32, w_call, w_unreachable
-from RattleWasmModel.Validate use HasMainExport, PAGE_SIZE, ValidModule
+    FuncBody, FuncType, Instr, Instrs, WasmModule, bt_empty, icons, inil, vt_i32, w_call,
+    w_i32_add, w_i32_const, w_i32_eq, w_i32_load, w_i32_load8_u, w_i32_lt_u, w_i32_mul, w_i32_or,
+    w_i32_store, w_i32_store8, w_i32_sub, w_if, w_local_get, w_local_set, w_unreachable
+from RattleWasmModel.Validate use
+    AllLocalGroupsI32, AllValTypesI32, HasMainExport, InstrLocalI32Safe, InstrsLocalI32Safe,
+    PAGE_SIZE, ValidModule, W32_LIMIT, local_groups_count
 from RattleWasmRefinement.Abi use
     LinearCalleeTable, LinearCallEntry, LinearCallReturn, LinearValRel, RetRel, linear_abi,
     linear_call_lent_end, linear_setting
@@ -38,19 +42,51 @@ from RattleWasmRefinement.Bridge use
     BridgeModule, bridge_module_is_built, bridge_module_is_compiled, empty_world,
     main_call_site, main_invocation
 from RattleWasmRefinement.Executable use WasmIsCompiledFrom
+from RattleWasmRefinement.Lower.Codegen use bool_binop_instr, u32_binop_instr, u8_binop_instr
+from RattleWasmRefinement.Lower.Eval use u8_binop_tail
+from RattleWasmRefinement.Lower.LinearBody use
+    LowersCopyParams, LowersLinearFunc, callee_overflow_check, callee_sp_sub, lcp_by_addr,
+    lcp_i32, lcp_nil, lcp_none, main_prologue
+from RattleWasmRefinement.Lower.LinearCall use
+    LowersCall, LowersCallArgs, LowersCallRet, lca_by_addr, lca_i32, lca_nil, lca_none_local,
+    lca_none_unit, lcr_by_addr, lcr_i32, lcr_none
+from RattleWasmRefinement.Lower.LinearControl use
+    LowersArms, LowersBody, LowersStmt, la_arm, la_otherwise, lb_seq, lb_skip, ls_abort_overflow,
+    ls_abort_panic, ls_assign, ls_block, ls_call, ls_cond, ls_exit, ls_label, ls_loop,
+    ls_return_by_addr, ls_return_empty_local, ls_return_empty_unit, ls_return_i32, ls_store,
+    ls_switch, ls_unreachable, ls_with_storage, match_keys_instrs
+from RattleWasmRefinement.Lower.LinearMemory use copy_bytes_at
+from RattleWasmRefinement.Lower.LinearOps use
+    lin_u32_binop_instr, lin_u8_binop_instr, store_const_le, tag_decode_instrs, tag_hit_sum,
+    tag_match_sum
+from RattleWasmRefinement.Lower.LinearPlace use
+    LowersPlace, LowersScalarOp, add_offset_instrs, add_scaled_instrs, lp_deref, lp_element,
+    lp_field, lp_further, lp_unaligned, lso_const_bool, lso_const_ptr, lso_const_u32,
+    lso_const_u8, lso_copy
+from RattleWasmRefinement.Lower.LinearRvalue use
+    LowersFields, LowersRvalue, LowersStore, copy_slot_instrs, lf_empty, lf_nil, lf_reg_i32,
+    lf_reg_u8, lf_slot, lr_address_of, lr_align_of, lr_bin_bool, lr_bin_u32, lr_bin_u8,
+    lr_cast_to_u8, lr_cast_widen, lr_const_value, lr_construct_empty, lr_construct_slot,
+    lr_extract_empty, lr_extract_i32, lr_extract_slot, lr_extract_u8, lr_intr_addr,
+    lr_intr_bb_empty, lr_intr_bb_reg, lr_intr_offset, lr_intr_select_reg, lr_intr_with_addr,
+    lr_load_empty, lr_load_i32, lr_load_slot, lr_load_u8, lr_not_bool, lr_op_empty, lr_op_reg,
+    lr_op_slot, lr_op_slot_self, lr_size_of, lr_static_ptr, lr_trunc_u32_u8, lr_variant_at,
+    lr_variant_of, ls_empty, ls_i32, ls_slot, ls_u8, set_sp_offset_instrs
 from RattleWasmRefinement.Lower.LinearStatics use
     PlansOrdered, StaticPlan, StaticsMatch, block_of_match, init_mem_exposed_real, init_mem_of,
     sm_cons, sm_nil, static_addr_of, static_mem_limits, static_segs, statics_in_sync,
     statics_starts_in, statics_well_formed
+from RattleWasmRefinement.Lower.LinearStep use FramePlan, lh_reg
+from RattleWasmRefinement.Lower.Types use iappend
 from RattleWasmRefinement.Platform use bare_wasm_calls, wasm_runtime_config
 from RattleWasmRefinement.Processor use
     PC_FUNC_BASE, PC_OVERFLOW, PC_PANIC, cpu_of_wstate, to_wstate, wasm_processor
 from RattleWasmRefinement.Program use WasmIsBuiltFrom, wasm_program_of
 from native.List use get_elem?, length
-from std.Bool use false, true
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use ◌≢◌
-from std.Option use none, some
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- =============================================================================
@@ -143,10 +179,16 @@ pub record LinearModuleSpec (config : RuntimeConfig) (program : Program) (main_i
   pub mem_eq : m_wasm.memory ≡ some (static_mem_limits min_pages)
   pub data_eq : m_wasm.datas ≡ static_segs plans
   pub ov : ℕ
+  pub funcs_len : length m_wasm.funcs ≡ suc ov
   pub ov_type : func_type_of m_wasm ov ≡ some (record { params = []; results = [] })
   pub ov_body :
       func_body_of m_wasm ov
       ≡ some (record { locals = []; body = icons (w_call ov) (icons w_unreachable inil) })
+  pub each_emitted : (idx : ℕ) → idx < ov
+      → (callee : Callee) × (res_ty : Concrete) × (ft : FuncType) × (fb : FuncBody)
+        × (func_type_of m_wasm idx ≡ some ft)
+        × (func_body_of m_wasm idx ≡ some fb)
+        × LowersLinearFunc m_wasm table ov program (static_addr_of plans) callee idx res_ty ft fb
   pub main_sig : (f : Function)
       → program.functions main_id ≡ some f
       → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
@@ -366,3 +408,605 @@ pub linear_module_is_built :
 unfolding linear_bridge_module
 linear_module_is_built _ _ _ _ lms _ enc =
     bridge_module_is_built (linear_bridge_module lms) lms.each_impl enc
+
+-- =============================================================================
+-- 3. WebAssembly Core 3.0 local-typing, bounds, and emitted-function coverage
+-- =============================================================================
+
+record SafeI (b : ℕ) (xs : Instrs) : Type 0 where
+  ok : InstrsLocalI32Safe b xs
+
+instrs_safe_append : {b : ℕ} (x y : Instrs)
+    → InstrsLocalI32Safe b x → InstrsLocalI32Safe b y → InstrsLocalI32Safe b (iappend x y)
+instrs_safe_append inil _ _ sy = sy
+instrs_safe_append (icons _ xs) y (sh, st) sy = (sh, instrs_safe_append xs y st sy)
+
+s_app : {b : ℕ} {x y : Instrs} → SafeI b x → SafeI b y → SafeI b (iappend x y)
+s_app {x} {y} sx sy = record { ok = instrs_safe_append x y sx.ok sy.ok }
+
+s_nil : {b : ℕ} → SafeI b inil
+s_nil = record { ok = tt }
+
+s_one : (b : ℕ) (i : Instr) → InstrLocalI32Safe b i → SafeI b (icons i inil)
+s_one _ _ h = record { ok = (h, tt) }
+
+s_cons : (b : ℕ) (i : Instr) {xs : Instrs} → InstrLocalI32Safe b i → SafeI b xs → SafeI b (icons i xs)
+s_cons _ _ h t = record { ok = (h, t.ok) }
+
+add_offset_safe : (b off : ℕ) → SafeI b (add_offset_instrs off)
+add_offset_safe _ zero = record { ok = tt }
+add_offset_safe _ (suc _) = record { ok = (tt, (tt, tt)) }
+
+set_sp_offset_safe : (b off r : ℕ) → 0 < b → r < b → SafeI b (set_sp_offset_instrs off r)
+set_sp_offset_safe b off r b_pos r_lt =
+    s_app (s_cons b (w_local_get 0) b_pos (add_offset_safe b off)) (s_one b (w_local_set r) r_lt)
+
+copy_bytes_at_safe : (b off n src dst : ℕ) → src < b → dst < b
+    → SafeI b (copy_bytes_at off n src dst)
+copy_bytes_at_safe _ _ zero _ _ _ _ = record { ok = tt }
+copy_bytes_at_safe b off (suc n) src dst s_lt d_lt =
+    record { ok = (d_lt, (s_lt, (tt, (tt, (copy_bytes_at_safe b (suc off) n src dst s_lt d_lt).ok)))) }
+
+copy_slot_safe : (fp : FramePlan) (src_off dst_off sz : ℕ)
+    → SafeI fp.num_wlocals (copy_slot_instrs fp src_off dst_off sz)
+copy_slot_safe fp src_off dst_off sz =
+    let b_pos : 0 < fp.num_wlocals = omega fp.tmps_ok in
+    let t0_lt : fp.tmp0 < fp.num_wlocals = omega fp.tmps_ok in
+    let t1_lt : fp.tmp1 < fp.num_wlocals = fp.tmps_ok.2 in
+    s_app
+      (set_sp_offset_safe fp.num_wlocals src_off fp.tmp0 b_pos t0_lt)
+      (s_app
+        (set_sp_offset_safe fp.num_wlocals dst_off fp.tmp1 b_pos t1_lt)
+        (copy_bytes_at_safe fp.num_wlocals 0 sz fp.tmp0 fp.tmp1 t0_lt t1_lt))
+
+store_const_le_safe : (b off n val base : ℕ) → base < b
+    → SafeI b (store_const_le off n val base)
+store_const_le_safe _ _ zero _ _ _ = record { ok = tt }
+store_const_le_safe b off (suc n) val base b_lt =
+    record { ok = (b_lt, (tt, (tt, (store_const_le_safe b (suc off) n (val / 256) base b_lt).ok))) }
+
+tag_match_sum_safe : (b reg idx : ℕ) (ts : List (Option ℕ)) → reg < b
+    → SafeI b (tag_match_sum reg idx ts)
+tag_match_sum_safe _ _ _ [] _ = record { ok = (tt, tt) }
+tag_match_sum_safe b reg idx (none ∷ ts) r_lt = tag_match_sum_safe b reg (suc idx) ts r_lt
+tag_match_sum_safe b reg idx (some tv ∷ ts) r_lt =
+    let hd = s_cons b (w_local_get reg) r_lt
+          (s_cons b (w_i32_const tv) tt
+            (s_cons b w_i32_eq tt
+              (s_cons b (w_i32_const idx) tt
+                (s_one b w_i32_mul tt)))) in
+    s_app hd (s_app (tag_match_sum_safe b reg (suc idx) ts r_lt) (s_one b w_i32_add tt))
+
+tag_hit_sum_safe : (b reg : ℕ) (ts : List (Option ℕ)) → reg < b
+    → SafeI b (tag_hit_sum reg ts)
+tag_hit_sum_safe _ _ [] _ = record { ok = (tt, tt) }
+tag_hit_sum_safe b reg (none ∷ ts) r_lt = tag_hit_sum_safe b reg ts r_lt
+tag_hit_sum_safe b reg (some tv ∷ ts) r_lt =
+    let hd = s_cons b (w_local_get reg) r_lt
+          (s_cons b (w_i32_const tv) tt (s_one b w_i32_eq tt)) in
+    s_app hd (s_app (tag_hit_sum_safe b reg ts r_lt) (s_one b w_i32_add tt))
+
+tag_decode_safe : (b reg : ℕ) (ts : List (Option ℕ)) (unt : Option ℕ) → reg < b
+    → SafeI b (tag_decode_instrs reg ts unt)
+tag_decode_safe b reg ts none r_lt = tag_match_sum_safe b reg 0 ts r_lt
+tag_decode_safe b reg ts (some u) r_lt =
+    let tail = s_cons b w_i32_sub tt (s_cons b (w_i32_const u) tt (s_one b w_i32_mul tt)) in
+    let unk = s_cons b (w_i32_const 1) tt (s_app (tag_hit_sum_safe b reg ts r_lt) tail) in
+    s_app (tag_match_sum_safe b reg 0 ts r_lt) (s_app unk (s_one b w_i32_add tt))
+
+match_keys_safe : (b loc : ℕ) (ks : List ℕ) → loc < b
+    → SafeI b (match_keys_instrs loc ks)
+match_keys_safe _ _ [] _ = record { ok = (tt, tt) }
+match_keys_safe _ _ (_ ∷ []) l_lt = record { ok = (l_lt, (tt, (tt, tt))) }
+match_keys_safe b loc (k1 ∷ k2 ∷ ks) l_lt =
+    let hd = s_cons b (w_local_get loc) l_lt
+          (s_cons b (w_i32_const k1) tt (s_one b w_i32_eq tt)) in
+    s_app hd (s_app (match_keys_safe b loc (k2 ∷ ks) l_lt) (s_one b w_i32_or tt))
+
+safe_of_eq : {b : ℕ} {x wi : Instr} → InstrLocalI32Safe b x → some x ≡ some wi → InstrLocalI32Safe b wi
+safe_of_eq {b} s eq = subst (InstrLocalI32Safe b) (grind_qf only eq) s
+
+safe_of_pair_eq : {b : ℕ} {x wi : Instr} {m1 m2 : Bool}
+    → InstrLocalI32Safe b x → ◌≡◌ {A = Option (Instr × Bool)} (some (x, m1)) (some (wi, m2)) → InstrLocalI32Safe b wi
+safe_of_pair_eq {b} {x} {wi} s eq =
+    let eq_w : x ≡ wi = grind_qf only eq in
+    subst (InstrLocalI32Safe b) eq_w s
+
+lin_u32_binop_safe : (b : ℕ) (op : RattleLanguage.Syntax.BinaryOp) (wi : Instr)
+    → lin_u32_binop_instr op ≡ some wi → InstrLocalI32Safe b wi
+lin_u32_binop_safe b op wi e =
+    elim op as (λ o. lin_u32_binop_instr o ≡ some wi → InstrLocalI32Safe b wi) [
+      RattleLanguage.Syntax.BinaryOp.add m ↦ elim m as (λ m0. lin_u32_binop_instr (RattleLanguage.Syntax.BinaryOp.add m0) ≡ some wi → InstrLocalI32Safe b wi) [
+        RattleLanguage.Syntax.strict ↦ safe_of_eq tt
+      | RattleLanguage.Syntax.wrapping ↦ safe_of_eq tt
+      | _ ↦ λ bad. absurd (cc only bad)
+      ]
+    | RattleLanguage.Syntax.BinaryOp.sub m ↦ elim m as (λ m0. lin_u32_binop_instr (RattleLanguage.Syntax.BinaryOp.sub m0) ≡ some wi → InstrLocalI32Safe b wi) [
+        RattleLanguage.Syntax.strict ↦ safe_of_eq tt
+      | RattleLanguage.Syntax.wrapping ↦ safe_of_eq tt
+      | _ ↦ λ bad. absurd (cc only bad)
+      ]
+    | RattleLanguage.Syntax.BinaryOp.mul m ↦ elim m as (λ m0. lin_u32_binop_instr (RattleLanguage.Syntax.BinaryOp.mul m0) ≡ some wi → InstrLocalI32Safe b wi) [
+        RattleLanguage.Syntax.strict ↦ safe_of_eq tt
+      | RattleLanguage.Syntax.wrapping ↦ safe_of_eq tt
+      | _ ↦ λ bad. absurd (cc only bad)
+      ]
+    | RattleLanguage.Syntax.BinaryOp.shl m ↦ elim m as (λ m0. lin_u32_binop_instr (RattleLanguage.Syntax.BinaryOp.shl m0) ≡ some wi → InstrLocalI32Safe b wi) [
+        RattleLanguage.Syntax.wrapping ↦ safe_of_eq tt
+      | _ ↦ λ bad. absurd (cc only bad)
+      ]
+    | RattleLanguage.Syntax.BinaryOp.shr m ↦ elim m as (λ m0. lin_u32_binop_instr (RattleLanguage.Syntax.BinaryOp.shr m0) ≡ some wi → InstrLocalI32Safe b wi) [
+        RattleLanguage.Syntax.wrapping ↦ safe_of_eq tt
+      | _ ↦ λ bad. absurd (cc only bad)
+      ]
+    | RattleLanguage.Syntax.BinaryOp.bit_and ↦ safe_of_eq tt
+    | RattleLanguage.Syntax.BinaryOp.bit_or ↦ safe_of_eq tt
+    | RattleLanguage.Syntax.BinaryOp.bit_xor ↦ safe_of_eq tt
+    | RattleLanguage.Syntax.BinaryOp.eq ↦ safe_of_eq tt
+    | RattleLanguage.Syntax.BinaryOp.ne ↦ safe_of_eq tt
+    | RattleLanguage.Syntax.BinaryOp.lt ↦ safe_of_eq tt
+    | RattleLanguage.Syntax.BinaryOp.le ↦ safe_of_eq tt
+    | RattleLanguage.Syntax.BinaryOp.gt ↦ safe_of_eq tt
+    | RattleLanguage.Syntax.BinaryOp.ge ↦ safe_of_eq tt
+    | _ ↦ λ bad. absurd (cc only bad)
+    ] e
+
+lin_u8_binop_safe : (b : ℕ) (op : RattleLanguage.Syntax.BinaryOp) (wi : Instr) (msk : Bool)
+    → lin_u8_binop_instr op ≡ some (wi, msk) → InstrLocalI32Safe b wi
+lin_u8_binop_safe b op wi msk e =
+    elim op as (λ o. lin_u8_binop_instr o ≡ some (wi, msk) → InstrLocalI32Safe b wi) [
+      RattleLanguage.Syntax.BinaryOp.add m ↦ elim m as (λ m0. lin_u8_binop_instr (RattleLanguage.Syntax.BinaryOp.add m0) ≡ some (wi, msk) → InstrLocalI32Safe b wi) [
+        RattleLanguage.Syntax.strict ↦ safe_of_pair_eq tt
+      | RattleLanguage.Syntax.wrapping ↦ safe_of_pair_eq tt
+      | _ ↦ λ bad. absurd (cc only bad)
+      ]
+    | RattleLanguage.Syntax.BinaryOp.sub m ↦ elim m as (λ m0. lin_u8_binop_instr (RattleLanguage.Syntax.BinaryOp.sub m0) ≡ some (wi, msk) → InstrLocalI32Safe b wi) [
+        RattleLanguage.Syntax.strict ↦ safe_of_pair_eq tt
+      | RattleLanguage.Syntax.wrapping ↦ safe_of_pair_eq tt
+      | _ ↦ λ bad. absurd (cc only bad)
+      ]
+    | RattleLanguage.Syntax.BinaryOp.mul m ↦ elim m as (λ m0. lin_u8_binop_instr (RattleLanguage.Syntax.BinaryOp.mul m0) ≡ some (wi, msk) → InstrLocalI32Safe b wi) [
+        RattleLanguage.Syntax.strict ↦ safe_of_pair_eq tt
+      | RattleLanguage.Syntax.wrapping ↦ safe_of_pair_eq tt
+      | _ ↦ λ bad. absurd (cc only bad)
+      ]
+    | RattleLanguage.Syntax.BinaryOp.bit_and ↦ safe_of_pair_eq tt
+    | RattleLanguage.Syntax.BinaryOp.bit_or ↦ safe_of_pair_eq tt
+    | RattleLanguage.Syntax.BinaryOp.bit_xor ↦ safe_of_pair_eq tt
+    | RattleLanguage.Syntax.BinaryOp.eq ↦ safe_of_pair_eq tt
+    | RattleLanguage.Syntax.BinaryOp.ne ↦ safe_of_pair_eq tt
+    | RattleLanguage.Syntax.BinaryOp.lt ↦ safe_of_pair_eq tt
+    | RattleLanguage.Syntax.BinaryOp.le ↦ safe_of_pair_eq tt
+    | RattleLanguage.Syntax.BinaryOp.gt ↦ safe_of_pair_eq tt
+    | RattleLanguage.Syntax.BinaryOp.ge ↦ safe_of_pair_eq tt
+    | _ ↦ λ bad. absurd (cc only bad)
+    ] e
+
+bool_binop_safe : (b : ℕ) (op : RattleLanguage.Syntax.BinaryOp) (wi : Instr)
+    → bool_binop_instr op ≡ some wi → InstrLocalI32Safe b wi
+bool_binop_safe b op wi e =
+    elim op as (λ o. bool_binop_instr o ≡ some wi → InstrLocalI32Safe b wi) [
+      RattleLanguage.Syntax.BinaryOp.bit_and ↦ safe_of_eq tt
+    | RattleLanguage.Syntax.BinaryOp.bit_or ↦ safe_of_eq tt
+    | RattleLanguage.Syntax.BinaryOp.bit_xor ↦ safe_of_eq tt
+    | RattleLanguage.Syntax.BinaryOp.eq ↦ safe_of_eq tt
+    | RattleLanguage.Syntax.BinaryOp.ne ↦ safe_of_eq tt
+    | _ ↦ λ bad. absurd (cc only bad)
+    ] e
+
+u8_tail_safe : (b : ℕ) (wi : Instr) (msk : Bool) → InstrLocalI32Safe b wi
+    → SafeI b (u8_binop_tail wi msk)
+u8_tail_safe _ _ true s = record { ok = (s, (tt, (tt, tt))) }
+u8_tail_safe _ _ false s = record { ok = (s, tt) }
+
+home_reg_lt : (fp : FramePlan) (l wloc : ℕ) → fp.home l ≡ lh_reg wloc → wloc < fp.num_wlocals
+home_reg_lt fp l wloc eq_h =
+    (subst (λ hm. elim hm [
+        RattleWasmRefinement.Lower.LinearStep.lh_empty ↦ Unit {0}
+      | lh_reg w ↦ (0 < w) × (w < fp.num_wlocals) × (w ≢ fp.tmp0) × (w ≢ fp.tmp1)
+      | RattleWasmRefinement.Lower.LinearStep.lh_slot off sz ↦ (fp.scratch_size ≤ off) × (off + sz ≤ fp.locals_end)
+      ]) eq_h (fp.homes_valid l)).1
+
+lowers_scalar_op_safe : {ctx : RattleDenotation.Context.Context} {fp : FramePlan}
+    {local_tys : List Concrete} {op : RattleLanguage.Syntax.Operand} {ty : Concrete} {ins : Instrs}
+    → LowersScalarOp ctx fp local_tys op ty ins
+    → SafeI fp.num_wlocals ins
+lowers_scalar_op_safe {fp} (lso_copy l wloc _ _ eq_h) = record { ok = (home_reg_lt fp l wloc eq_h, tt) }
+lowers_scalar_op_safe (lso_const_bool _ _ _ _) = record { ok = (tt, tt) }
+lowers_scalar_op_safe (lso_const_u8 _ _ _ _) = record { ok = (tt, tt) }
+lowers_scalar_op_safe (lso_const_u32 _ _ _ _) = record { ok = (tt, tt) }
+lowers_scalar_op_safe (lso_const_ptr _ _ _ _) = record { ok = (tt, tt) }
+
+lowers_place_safe : {ctx : RattleDenotation.Context.Context} {fp : FramePlan}
+    {local_tys : List Concrete} {pl : RattleLanguage.Syntax.Place} {ty : Concrete} {ins : Instrs}
+    → LowersPlace ctx fp local_tys pl ty ins
+    → SafeI fp.num_wlocals ins
+lowers_place_safe (lp_deref _ _ _ _ _ lso _) = lowers_scalar_op_safe lso
+lowers_place_safe {fp} (lp_field _ _ _ _ _ off _ _ _ _ _ lp _ _ _ _ _ _ _) =
+    s_app (lowers_place_safe lp) (add_offset_safe fp.num_wlocals off)
+lowers_place_safe (lp_element _ _ _ _ _ _ _ _ _ _ lp lso _ _ _ _) =
+    s_app (lowers_place_safe lp)
+      (s_app (lowers_scalar_op_safe lso) (record { ok = (tt, (tt, (tt, tt))) }))
+lowers_place_safe (lp_further _ _ _ _ _ _ _ _ lp lso _ _ _) =
+    s_app (lowers_place_safe lp)
+      (s_app (lowers_scalar_op_safe lso) (record { ok = (tt, (tt, (tt, tt))) }))
+lowers_place_safe (lp_unaligned _ _ _ lp) = lowers_place_safe lp
+
+lowers_fields_safe : {ctx : RattleDenotation.Context.Context} {fp : FramePlan}
+    {local_tys : List Concrete} {dst dst_off dst_sz : ℕ}
+    {fs : List RattleLanguage.Layout.Shapes.Field} {ops : List RattleLanguage.Syntax.Operand}
+    {ins : Instrs}
+    → LowersFields ctx fp local_tys dst dst_off dst_sz fs ops ins
+    → SafeI fp.num_wlocals ins
+lowers_fields_safe lf_nil = s_nil
+lowers_fields_safe (lf_empty _ _ _ _ _ _ _ rest) = lowers_fields_safe rest
+lowers_fields_safe {fp} {dst_off} (lf_reg_u8 fld _ _ _ _ _ _ lso _ _ _ _ rest) =
+    s_app
+      (s_app
+        (s_cons fp.num_wlocals (w_local_get 0) (omega fp.tmps_ok) (add_offset_safe fp.num_wlocals (dst_off + fld.offset)))
+        (s_app (lowers_scalar_op_safe lso) (s_one fp.num_wlocals (w_i32_store8 0 0) tt)))
+      (lowers_fields_safe rest)
+lowers_fields_safe {fp} {dst_off} (lf_reg_i32 fld _ _ _ _ _ _ lso _ _ _ _ _ rest) =
+    s_app
+      (s_app
+        (s_cons fp.num_wlocals (w_local_get 0) (omega fp.tmps_ok) (add_offset_safe fp.num_wlocals (dst_off + fld.offset)))
+        (s_app (lowers_scalar_op_safe lso) (s_one fp.num_wlocals (w_i32_store 0 0) tt)))
+      (lowers_fields_safe rest)
+lowers_fields_safe {fp} {dst_off} (lf_slot fld _ src_off sz _ _ _ _ _ _ _ _ _ _ _ rest) =
+    s_app (copy_slot_safe fp src_off (dst_off + fld.offset) sz) (lowers_fields_safe rest)
+
+lowers_rvalue_safe : {ctx : RattleDenotation.Context.Context} {fp : FramePlan}
+    {local_tys : List Concrete} {sa : RattleLanguage.Syntax.StaticId → ℕ}
+    {dst : RattleLanguage.Syntax.Local} {rv : RattleLanguage.Syntax.Rvalue} {ins : Instrs}
+    → LowersRvalue ctx fp local_tys sa dst rv ins
+    → SafeI fp.num_wlocals ins
+lowers_rvalue_safe {fp} {dst} (lr_op_reg _ _ wloc _ eq_h lso) =
+    s_app (lowers_scalar_op_safe lso) (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h))
+lowers_rvalue_safe (lr_op_empty _ _ _ _ _ _ _ _) = s_nil
+lowers_rvalue_safe (lr_op_slot_self _ _ _) = s_nil
+lowers_rvalue_safe {fp} (lr_op_slot _ src_off dst_off sz _ _ _ _ _ _ _ _ _ _ _) =
+    copy_slot_safe fp src_off dst_off sz
+lowers_rvalue_safe {fp} {dst} (lr_not_bool _ _ wloc _ eq_h _ lso) =
+    s_app (lowers_scalar_op_safe lso) (record { ok = (tt, (home_reg_lt fp dst wloc eq_h, tt)) })
+lowers_rvalue_safe {fp} {dst} (lr_bin_u32 op _ _ _ wloc _ _ w_op eq_h _ eq_op l_l l_r) =
+    s_app (lowers_scalar_op_safe l_l)
+      (s_app (lowers_scalar_op_safe l_r)
+        (record { ok = (lin_u32_binop_safe fp.num_wlocals op w_op eq_op, (home_reg_lt fp dst wloc eq_h, tt)) }))
+lowers_rvalue_safe {fp} {dst} (lr_bin_u8 op _ _ _ wloc _ _ w_op msk eq_h _ eq_op l_l l_r) =
+    s_app (lowers_scalar_op_safe l_l)
+      (s_app (lowers_scalar_op_safe l_r)
+        (s_app
+          (u8_tail_safe fp.num_wlocals w_op msk (lin_u8_binop_safe fp.num_wlocals op w_op msk eq_op))
+          (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h))))
+lowers_rvalue_safe {fp} {dst} (lr_bin_bool op _ _ _ wloc _ _ w_op eq_h _ eq_op l_l l_r) =
+    s_app (lowers_scalar_op_safe l_l)
+      (s_app (lowers_scalar_op_safe l_r)
+        (record { ok = (bool_binop_safe fp.num_wlocals op w_op eq_op, (home_reg_lt fp dst wloc eq_h, tt)) }))
+lowers_rvalue_safe {fp} {dst} (lr_cast_widen _ _ _ _ wloc _ eq_h _ _ _ lso) =
+    s_app (lowers_scalar_op_safe lso) (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h))
+lowers_rvalue_safe {fp} {dst} (lr_cast_to_u8 _ _ _ _ wloc _ eq_h _ _ _ lso) =
+    s_app (lowers_scalar_op_safe lso) (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h))
+lowers_rvalue_safe {fp} {dst} (lr_trunc_u32_u8 _ _ _ wloc _ eq_h _ _ lso) =
+    s_app (lowers_scalar_op_safe lso) (record { ok = (tt, (tt, (home_reg_lt fp dst wloc eq_h, tt))) })
+lowers_rvalue_safe {fp} {dst} (lr_address_of _ _ wloc _ eq_h lp) =
+    s_app (lowers_place_safe lp) (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h))
+lowers_rvalue_safe (lr_load_empty _ _ _ _ _ _ _ _ _ _) = s_nil
+lowers_rvalue_safe {fp} {dst} (lr_load_u8 _ _ wloc _ _ eq_h _ lp) =
+    s_app (lowers_place_safe lp) (record { ok = (tt, (home_reg_lt fp dst wloc eq_h, tt)) })
+lowers_rvalue_safe {fp} {dst} (lr_load_i32 _ _ wloc _ _ eq_h _ lp) =
+    s_app (lowers_place_safe lp) (record { ok = (tt, (home_reg_lt fp dst wloc eq_h, tt)) })
+lowers_rvalue_safe {fp} (lr_load_slot _ _ _ dst_off sz _ _ _ lp _ _ _ _) =
+    s_app (lowers_place_safe lp)
+      (s_app (s_one fp.num_wlocals (w_local_set fp.tmp0) (omega fp.tmps_ok))
+        (s_app (set_sp_offset_safe fp.num_wlocals dst_off fp.tmp1 (omega fp.tmps_ok) fp.tmps_ok.2)
+          (copy_bytes_at_safe fp.num_wlocals 0 sz fp.tmp0 fp.tmp1 (omega fp.tmps_ok) fp.tmps_ok.2)))
+lowers_rvalue_safe {fp} {dst} (lr_variant_of _ src_off _ wloc _ sh _ _ eq_h _ _ _ _ _ _ _) =
+    let load_s : SafeI fp.num_wlocals (elim sh.tag.size [
+          zero ↦ icons (w_i32_const 0) inil
+        | suc zero ↦ iappend (icons (w_local_get 0) (add_offset_instrs (src_off + sh.tag.start))) (icons (w_i32_load8_u 0 0) inil)
+        | _ ↦ iappend (icons (w_local_get 0) (add_offset_instrs (src_off + sh.tag.start))) (icons (w_i32_load 0 0) inil)
+        ]) =
+      elim sh.tag.size as (λ k. SafeI fp.num_wlocals (elim k [
+          zero ↦ icons (w_i32_const 0) inil
+        | suc zero ↦ iappend (icons (w_local_get 0) (add_offset_instrs (src_off + sh.tag.start))) (icons (w_i32_load8_u 0 0) inil)
+        | _ ↦ iappend (icons (w_local_get 0) (add_offset_instrs (src_off + sh.tag.start))) (icons (w_i32_load 0 0) inil)
+        ])) [
+        zero ↦ record { ok = (tt, tt) }
+      | suc zero ↦ s_app (s_cons fp.num_wlocals (w_local_get 0) (omega fp.tmps_ok) (add_offset_safe fp.num_wlocals (src_off + sh.tag.start))) (s_one fp.num_wlocals (w_i32_load8_u 0 0) tt)
+      | suc (suc _) ↦ s_app (s_cons fp.num_wlocals (w_local_get 0) (omega fp.tmps_ok) (add_offset_safe fp.num_wlocals (src_off + sh.tag.start))) (s_one fp.num_wlocals (w_i32_load 0 0) tt)
+      ] in
+    s_app load_s
+      (s_app (s_one fp.num_wlocals (w_local_set fp.tmp0) (omega fp.tmps_ok))
+        (s_app (tag_decode_safe fp.num_wlocals fp.tmp0 sh.tags sh.untagged (omega fp.tmps_ok))
+          (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h))))
+lowers_rvalue_safe {fp} {dst} (lr_variant_at _ _ sh wloc ins_pl eq_h lp _ _ _ _ _ _ _ _) =
+    let load_s : SafeI fp.num_wlocals (elim sh.tag.size [
+          zero ↦ icons (w_i32_const 0) inil
+        | suc zero ↦ iappend ins_pl (iappend (add_offset_instrs sh.tag.start) (icons (w_i32_load8_u 0 0) inil))
+        | _ ↦ iappend ins_pl (iappend (add_offset_instrs sh.tag.start) (icons (w_i32_load 0 0) inil))
+        ]) =
+      elim sh.tag.size as (λ k. SafeI fp.num_wlocals (elim k [
+          zero ↦ icons (w_i32_const 0) inil
+        | suc zero ↦ iappend ins_pl (iappend (add_offset_instrs sh.tag.start) (icons (w_i32_load8_u 0 0) inil))
+        | _ ↦ iappend ins_pl (iappend (add_offset_instrs sh.tag.start) (icons (w_i32_load 0 0) inil))
+        ])) [
+        zero ↦ record { ok = (tt, tt) }
+      | suc zero ↦ s_app (lowers_place_safe lp) (s_app (add_offset_safe fp.num_wlocals sh.tag.start) (s_one fp.num_wlocals (w_i32_load8_u 0 0) tt))
+      | suc (suc _) ↦ s_app (lowers_place_safe lp) (s_app (add_offset_safe fp.num_wlocals sh.tag.start) (s_one fp.num_wlocals (w_i32_load 0 0) tt))
+      ] in
+    s_app load_s
+      (s_app (s_one fp.num_wlocals (w_local_set fp.tmp0) (omega fp.tmps_ok))
+        (s_app (tag_decode_safe fp.num_wlocals fp.tmp0 sh.tags sh.untagged (omega fp.tmps_ok))
+          (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h))))
+lowers_rvalue_safe (lr_extract_empty _ _ _ _ _ _ _ _ _ _) = s_nil
+lowers_rvalue_safe {fp} {dst} (lr_extract_u8 _ src_off _ _ _ wloc _ _ _ _ fld _ _ _ eq_h _ _ _ _ _ _) =
+    s_app (s_cons fp.num_wlocals (w_local_get 0) (omega fp.tmps_ok) (add_offset_safe fp.num_wlocals (src_off + fld.offset)))
+      (s_cons fp.num_wlocals (w_i32_load8_u 0 0) tt (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h)))
+lowers_rvalue_safe {fp} {dst} (lr_extract_i32 _ src_off _ _ _ wloc _ _ _ _ fld _ _ _ eq_h _ _ _ _ _ _ _) =
+    s_app (s_cons fp.num_wlocals (w_local_get 0) (omega fp.tmps_ok) (add_offset_safe fp.num_wlocals (src_off + fld.offset)))
+      (s_cons fp.num_wlocals (w_i32_load 0 0) tt (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h)))
+lowers_rvalue_safe {fp} (lr_extract_slot _ src_off _ dst_off dst_sz _ _ _ _ _ _ fld _ _ _ _ _ _ _ _ _ _ _ _ _) =
+    copy_slot_safe fp (src_off + fld.offset) dst_off dst_sz
+lowers_rvalue_safe (lr_construct_empty _ _ _ _ _ _ _ _ _ _ _) = s_nil
+lowers_rvalue_safe {fp} (lr_construct_slot _ variant dst_off _ _ _ sh _ _ _ _ _ _ _ _ _ _ _ lf) =
+    let tag_s : SafeI fp.num_wlocals (elim (RattleLanguage.Layout.Shapes.tag_of_variant sh variant) [
+          none ↦ inil
+        | some tv ↦ iappend (set_sp_offset_instrs dst_off fp.tmp0) (store_const_le sh.tag.start sh.tag.size tv fp.tmp0)
+        ]) =
+      elim (RattleLanguage.Layout.Shapes.tag_of_variant sh variant) as (λ o. SafeI fp.num_wlocals (elim o [
+          none ↦ inil
+        | some tv ↦ iappend (set_sp_offset_instrs dst_off fp.tmp0) (store_const_le sh.tag.start sh.tag.size tv fp.tmp0)
+        ])) [
+        none ↦ s_nil
+      | some tv ↦
+          s_app (set_sp_offset_safe fp.num_wlocals dst_off fp.tmp0 (omega fp.tmps_ok) (omega fp.tmps_ok))
+            (store_const_le_safe fp.num_wlocals sh.tag.start sh.tag.size tv fp.tmp0 (omega fp.tmps_ok))
+      ] in
+    s_app (lowers_fields_safe lf) tag_s
+lowers_rvalue_safe {fp} {dst} (lr_size_of _ _ _ wloc eq_h _ _ _) = record { ok = (tt, (home_reg_lt fp dst wloc eq_h, tt)) }
+lowers_rvalue_safe {fp} {dst} (lr_align_of _ _ _ wloc eq_h _ _ _) = record { ok = (tt, (home_reg_lt fp dst wloc eq_h, tt)) }
+lowers_rvalue_safe {fp} {dst} (lr_const_value _ _ wloc eq_h _ _) = record { ok = (tt, (home_reg_lt fp dst wloc eq_h, tt)) }
+lowers_rvalue_safe {fp} {dst} (lr_static_ptr _ wloc eq_h _) = record { ok = (tt, (home_reg_lt fp dst wloc eq_h, tt)) }
+lowers_rvalue_safe {fp} {dst} (lr_intr_addr _ _ wloc _ eq_h lso) =
+    s_app (lowers_scalar_op_safe lso) (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h))
+lowers_rvalue_safe {fp} {dst} (lr_intr_with_addr _ _ _ _ wloc _ _ eq_h _ lso_a) =
+    s_app (lowers_scalar_op_safe lso_a) (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h))
+lowers_rvalue_safe {fp} {dst} (lr_intr_offset _ _ _ _ wloc _ _ eq_h lso_p lso_d) =
+    s_app (lowers_scalar_op_safe lso_p)
+      (s_app (lowers_scalar_op_safe lso_d) (record { ok = (tt, (home_reg_lt fp dst wloc eq_h, tt)) }))
+lowers_rvalue_safe {fp} {dst} (lr_intr_select_reg _ _ _ _ _ wloc _ _ _ eq_h lso_c lso_a lso_b) =
+    s_app (lowers_scalar_op_safe lso_a)
+      (s_app (lowers_scalar_op_safe lso_b)
+        (s_app (lowers_scalar_op_safe lso_c) (record { ok = (tt, (home_reg_lt fp dst wloc eq_h, tt)) })))
+lowers_rvalue_safe {fp} {dst} (lr_intr_bb_reg _ _ _ wloc _ eq_h lso) =
+    s_app (lowers_scalar_op_safe lso) (s_one fp.num_wlocals (w_local_set wloc) (home_reg_lt fp dst wloc eq_h))
+lowers_rvalue_safe (lr_intr_bb_empty _ _ _ _ _ _ _ _ _) = s_nil
+
+lowers_store_safe : {ctx : RattleDenotation.Context.Context} {fp : FramePlan}
+    {local_tys : List Concrete} {pl : RattleLanguage.Syntax.Place}
+    {src : RattleLanguage.Syntax.Operand} {ins : Instrs}
+    → LowersStore ctx fp local_tys pl src ins
+    → SafeI fp.num_wlocals ins
+lowers_store_safe (ls_empty _ _ _ _ _ _ _ _) = s_nil
+lowers_store_safe (ls_u8 _ _ _ _ _ lp _ lso) =
+    s_app (lowers_place_safe lp) (s_app (lowers_scalar_op_safe lso) (record { ok = (tt, tt) }))
+lowers_store_safe (ls_i32 _ _ _ _ _ lp _ lso) =
+    s_app (lowers_place_safe lp) (s_app (lowers_scalar_op_safe lso) (record { ok = (tt, tt) }))
+lowers_store_safe {fp} (ls_slot _ _ src_off sz _ _ _ lp _ _ _ _ _) =
+    s_app (lowers_place_safe lp)
+      (s_app (s_one fp.num_wlocals (w_local_set fp.tmp1) fp.tmps_ok.2)
+        (s_app (set_sp_offset_safe fp.num_wlocals src_off fp.tmp0 (omega fp.tmps_ok) (omega fp.tmps_ok))
+          (copy_bytes_at_safe fp.num_wlocals 0 sz fp.tmp0 fp.tmp1 (omega fp.tmps_ok) fp.tmps_ok.2)))
+
+lowers_call_args_safe : {ctx : RattleDenotation.Context.Context} {fp : FramePlan}
+    {local_tys : List Concrete} {ts : List Concrete} {ops : List RattleLanguage.Syntax.Operand}
+    {co eo nw : ℕ} {ins_st ins_pu : Instrs}
+    → LowersCallArgs ctx fp local_tys ts ops co eo nw ins_st ins_pu
+    → SafeI fp.num_wlocals ins_st × SafeI fp.num_wlocals ins_pu
+lowers_call_args_safe (lca_nil _ _) = (s_nil, s_nil)
+lowers_call_args_safe (lca_none_local _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ rest) = lowers_call_args_safe rest
+lowers_call_args_safe (lca_none_unit _ _ _ _ _ _ _ rest) = lowers_call_args_safe rest
+lowers_call_args_safe (lca_i32 _ _ _ _ _ _ _ _ _ _ _ lso rest) =
+    let (s_st, s_pu) = lowers_call_args_safe rest in
+    (s_st, s_app (lowers_scalar_op_safe lso) s_pu)
+lowers_call_args_safe {fp} (lca_by_addr _ _ src_off sz _ _ _ dst_off _ _ _ _ _ _ _ _ _ _ _ _ _ rest) =
+    let (s_st, s_pu) = lowers_call_args_safe rest in
+    (s_app (copy_slot_safe fp src_off dst_off sz) s_st,
+     s_app (s_cons fp.num_wlocals (w_local_get 0) (omega fp.tmps_ok) (add_offset_safe fp.num_wlocals dst_off)) s_pu)
+
+lowers_call_ret_safe : {ctx : RattleDenotation.Context.Context} {fp : FramePlan}
+    {local_tys : List Concrete} {dst : RattleLanguage.Syntax.Local} {rty : Concrete}
+    {ro re nr : ℕ} {ins_ret : Instrs}
+    → LowersCallRet ctx fp local_tys dst rty ro re nr ins_ret
+    → SafeI fp.num_wlocals ins_ret
+lowers_call_ret_safe (lcr_none _ _ _ _ _ _ _ _ _) = s_nil
+lowers_call_ret_safe {fp} (lcr_i32 dst _ wloc _ eq_h _) = record { ok = (home_reg_lt fp dst wloc eq_h, tt) }
+lowers_call_ret_safe {fp} (lcr_by_addr _ _ ret_off dst_off sz _ _ _ _ _ _ _ _ _ _) =
+    copy_slot_safe fp ret_off dst_off sz
+
+lowers_call_safe : {m : WasmModule} {table : LinearCalleeTable}
+    {ctx : RattleDenotation.Context.Context} {fp : FramePlan}
+    {local_tys : List Concrete} {dst : RattleLanguage.Syntax.Local}
+    {name : RattleLanguage.Syntax.FunctionRef} {args : List RattleLanguage.Syntax.Operand}
+    {ins : Instrs}
+    → LowersCall m table ctx fp local_tys dst name args ins
+    → SafeI fp.num_wlocals ins
+lowers_call_safe {ctx} {fp} lc =
+    let (s_st, s_pu) = lowers_call_args_safe lc.args_ok in
+    let s_ret = lowers_call_ret_safe lc.ret_ok in
+    let s_ret_ptr : SafeI fp.num_wlocals
+          (cond (RattleWasmRefinement.Abi.is_by_address_pass
+                  (RattleWasmRefinement.Abi.wasm_passing_of_linear ctx.declarations lc.res_ty))
+            (icons (w_local_get 0) (add_offset_instrs lc.ret_off)) inil) =
+      elim (RattleWasmRefinement.Abi.is_by_address_pass
+             (RattleWasmRefinement.Abi.wasm_passing_of_linear ctx.declarations lc.res_ty))
+        as (λ b. SafeI fp.num_wlocals
+            (cond b (icons (w_local_get 0) (add_offset_instrs lc.ret_off)) inil)) [
+          true ↦ s_cons fp.num_wlocals (w_local_get 0) (omega fp.tmps_ok) (add_offset_safe fp.num_wlocals lc.ret_off)
+        | false ↦ s_nil
+        ] in
+    subst (SafeI fp.num_wlocals) (sym lc.ins_eq)
+      (s_app s_st
+        (s_app
+          (s_app (s_one fp.num_wlocals (w_local_get 0) (omega fp.tmps_ok))
+            (s_app s_ret_ptr s_pu))
+          (s_cons fp.num_wlocals (w_call lc.callee_idx) tt s_ret)))
+
+mutual
+  lowers_stmt_safe : {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {res_ty : Concrete}
+      {ctx : RattleDenotation.Context.Context} {fp : FramePlan} {local_tys : List Concrete}
+      {sa : RattleLanguage.Syntax.StaticId → ℕ} {z3 : List RattleLanguage.Bytes.Range}
+      {d : ℕ} {sh : List ℕ} {s : RattleLanguage.Syntax.Statement} {ins : Instrs}
+      → LowersStmt m table ov res_ty ctx fp local_tys sa z3 d sh s ins
+      → SafeI fp.num_wlocals ins
+  lowers_stmt_safe (ls_assign _ _ _ lr) = lowers_rvalue_safe lr
+  lowers_stmt_safe (ls_store _ _ _ ls) = lowers_store_safe ls
+  lowers_stmt_safe (ls_call _ _ _ _ lc) = lowers_call_safe lc
+  lowers_stmt_safe {fp} (ls_with_storage target _ _ _ z3_off _ target_wloc _ _ _ _ _ eq_h _ _ _ _ _ lb) =
+      s_app
+        (set_sp_offset_safe fp.num_wlocals z3_off target_wloc (omega fp.tmps_ok) (home_reg_lt fp target target_wloc eq_h))
+        (lowers_body_safe lb)
+  lowers_stmt_safe (ls_cond _ _ _ _ _ _ lso lbt lbe) =
+      s_app (lowers_scalar_op_safe lso)
+        (record { ok = ((tt, (lowers_body_safe lbt).ok, (lowers_body_safe lbe).ok), tt) })
+  lowers_stmt_safe {fp} (ls_switch _ _ _ _ _ lso _ la) =
+      s_app (lowers_scalar_op_safe lso) (s_cons fp.num_wlocals (w_local_set fp.tmp0) (omega fp.tmps_ok) (lowers_arms_safe la))
+  lowers_stmt_safe (ls_block _ _ lb) = record { ok = ((tt, (lowers_body_safe lb).ok), tt) }
+  lowers_stmt_safe (ls_loop _ _ lb) = record { ok = ((tt, (s_app (lowers_body_safe lb) (record { ok = (tt, tt) })).ok), tt) }
+  lowers_stmt_safe (ls_exit _ _ _ _) = record { ok = (tt, tt) }
+  lowers_stmt_safe (ls_return_empty_local _ _ _ _ _ _ _ _) = record { ok = (tt, tt) }
+  lowers_stmt_safe (ls_return_empty_unit _) = record { ok = (tt, tt) }
+  lowers_stmt_safe (ls_return_i32 _ _ _ lso) = s_app (lowers_scalar_op_safe lso) (record { ok = (tt, tt) })
+  lowers_stmt_safe {fp} (ls_return_by_addr _ src_off sz _ _ _ _ _ _ _ _) =
+      s_app (set_sp_offset_safe fp.num_wlocals src_off fp.tmp0 (omega fp.tmps_ok) (omega fp.tmps_ok))
+        (s_app
+          (copy_bytes_at_safe fp.num_wlocals 0 sz fp.tmp0 1 (omega fp.tmps_ok) (omega fp.tmps_ok))
+          (record { ok = (tt, tt) }))
+  lowers_stmt_safe (ls_label _) = s_nil
+  lowers_stmt_safe ls_abort_panic = record { ok = (tt, tt) }
+  lowers_stmt_safe ls_abort_overflow = record { ok = (tt, (tt, tt)) }
+  lowers_stmt_safe ls_unreachable = record { ok = (tt, tt) }
+
+  lowers_arms_safe : {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {res_ty : Concrete}
+      {ctx : RattleDenotation.Context.Context} {fp : FramePlan} {local_tys : List Concrete}
+      {sa : RattleLanguage.Syntax.StaticId → ℕ} {z3 : List RattleLanguage.Bytes.Range}
+      {d : ℕ} {sh : List ℕ} {arms : RattleLanguage.Syntax.Arms} {ins : Instrs}
+      → LowersArms m table ov res_ty ctx fp local_tys sa z3 d sh arms ins
+      → SafeI fp.num_wlocals ins
+  lowers_arms_safe (la_otherwise _ _ lb) = lowers_body_safe lb
+  lowers_arms_safe {fp} (la_arm keys _ _ _ _ _ lb la) =
+      s_app (match_keys_safe fp.num_wlocals fp.tmp0 keys (omega fp.tmps_ok))
+        (record { ok = ((tt, (lowers_body_safe lb).ok, (lowers_arms_safe la).ok), tt) })
+
+  lowers_body_safe : {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {res_ty : Concrete}
+      {ctx : RattleDenotation.Context.Context} {fp : FramePlan} {local_tys : List Concrete}
+      {sa : RattleLanguage.Syntax.StaticId → ℕ} {z3 : List RattleLanguage.Bytes.Range}
+      {d : ℕ} {sh : List ℕ} {b : RattleLanguage.Syntax.Body} {ins : Instrs}
+      → LowersBody m table ov res_ty ctx fp local_tys sa z3 d sh b ins
+      → SafeI fp.num_wlocals ins
+  lowers_body_safe lb_skip = s_nil
+  lowers_body_safe (lb_seq _ _ _ _ ls lb) = s_app (lowers_stmt_safe ls) (lowers_body_safe lb)
+
+lowers_copy_params_safe : {ctx : RattleDenotation.Context.Context} {fp : FramePlan}
+    {local_tys : List Concrete} {pi wpi : ℕ} {ts : List Concrete} {ins : Instrs}
+    → LowersCopyParams ctx fp local_tys pi wpi ts ins
+    → SafeI fp.num_wlocals ins
+lowers_copy_params_safe (lcp_nil _ _) = s_nil
+lowers_copy_params_safe (lcp_none _ _ _ _ _ _ _ _ _ _ _ _ rest) = lowers_copy_params_safe rest
+lowers_copy_params_safe (lcp_i32 _ _ _ _ _ _ _ _ rest) = lowers_copy_params_safe rest
+lowers_copy_params_safe {fp} (lcp_by_addr _ wpi dst_off sz _ _ _ _ _ _ _ _ _ _ wpi_lt _ _ _ rest) =
+    s_app
+      (set_sp_offset_safe fp.num_wlocals dst_off fp.tmp1 (omega fp.tmps_ok) fp.tmps_ok.2)
+      (s_app
+        (copy_bytes_at_safe fp.num_wlocals 0 sz wpi fp.tmp1 wpi_lt fp.tmps_ok.2)
+        (lowers_copy_params_safe rest))
+
+callee_sp_sub_safe : (b fs : ℕ) → 0 < b → SafeI b (callee_sp_sub fs)
+callee_sp_sub_safe _ zero _ = s_nil
+callee_sp_sub_safe _ (suc _) b_pos = record { ok = (b_pos, (tt, (tt, (b_pos, tt)))) }
+
+pub lowers_linear_func_i32_safe :
+    {m : WasmModule} {table : LinearCalleeTable} {ov : ℕ} {program : Program}
+    {sa : RattleLanguage.Syntax.StaticId → ℕ} {cal : Callee} {idx : ℕ} {rty : Concrete}
+    {ft : FuncType} {fb : FuncBody}
+    (llf : LowersLinearFunc m table ov program sa cal idx rty ft fb)
+    → AllValTypesI32 ft.params
+      × AllValTypesI32 ft.results
+      × AllLocalGroupsI32 fb.locals
+      × (local_groups_count fb.locals < W32_LIMIT)
+      × (length ft.params + length (expand_locals fb.locals) < W32_LIMIT)
+      × InstrsLocalI32Safe (length ft.params + length (expand_locals fb.locals)) fb.body
+      × (0 < length ft.params + length (expand_locals fb.locals))
+lowers_linear_func_i32_safe {ov} {idx} {rty} {ft} {fb} llf =
+    let b = llf.fp.num_wlocals in
+    let b_pos : 0 < b = omega llf.fp.tmps_ok in
+    let body_s : SafeI b fb.body =
+      elim idx as (λ k.
+          elim k [
+            zero ↦ (ft.params ≡ []) × (fb.body ≡ iappend (main_prologue llf.fp.frame_size) (iappend llf.ins_body (icons w_unreachable inil)))
+          | suc _ ↦
+              let wpi0 = cond (RattleWasmRefinement.Abi.is_by_address_pass (RattleWasmRefinement.Abi.wasm_passing_of_linear llf.ctx.declarations rty)) 2 1 in
+              (length ft.params ≡ wpi0 + RattleWasmRefinement.Lower.LinearBody.count_wparams llf.ctx.declarations llf.param_tys)
+              × LowersCopyParams llf.ctx llf.fp llf.local_tys 0 wpi0 llf.param_tys llf.ins_copy
+              × (fb.body ≡ iappend (callee_overflow_check ov llf.fp.frame_size)
+                   (iappend (callee_sp_sub llf.fp.frame_size)
+                     (iappend llf.ins_copy (iappend llf.ins_body (icons w_unreachable inil)))))
+          ] → SafeI b fb.body) [
+        zero ↦ λ (_, eq_b).
+          subst (SafeI b) (sym eq_b)
+            (s_app
+              (s_cons b (w_i32_const (131072 - llf.fp.frame_size)) tt (s_one b (w_local_set 0) b_pos))
+              (s_app (lowers_body_safe llf.body_ok) (s_one b w_unreachable tt)))
+      | suc _ ↦ λ (_, cp_ok, eq_b).
+          let ov_chk = s_cons b (w_local_get 0) b_pos
+                (s_cons b (w_i32_const (65536 + llf.fp.frame_size)) tt
+                  (s_cons b w_i32_lt_u tt
+                    (s_one b (w_if bt_empty (icons (w_call ov) (icons w_unreachable inil)) inil)
+                      (tt, (tt, (tt, tt)), tt)))) in
+          subst (SafeI b) (sym eq_b)
+            (s_app ov_chk
+              (s_app (callee_sp_sub_safe b llf.fp.frame_size b_pos)
+                (s_app (lowers_copy_params_safe cp_ok)
+                  (s_app (lowers_body_safe llf.body_ok) (s_one b w_unreachable tt)))))
+      ] llf.shape_ok in
+    let tot_lt : length ft.params + length (expand_locals fb.locals) < W32_LIMIT =
+      subst (λ x. x < W32_LIMIT) (sym llf.wlocals_len) llf.wlocals_lt_w32 in
+    let lg_lt : local_groups_count fb.locals < W32_LIMIT =
+      omega (length_expand_locals fb.locals, tot_lt) in
+    (llf.params_i32, llf.results_i32, llf.locals_i32, lg_lt, tot_lt,
+     subst (λ x. InstrsLocalI32Safe x fb.body) (sym llf.wlocals_len) body_s.ok,
+     subst (λ x. 0 < x) (sym llf.wlocals_len) b_pos)
+
+-- Every emitted function `0 .. length m_wasm.funcs` (including `$overflow` at `ov`, with zero
+-- unreferenced extra functions via `funcs_len`) satisfies WebAssembly Core 3.0 local-count
+-- bounds (`< 2^32`), all-`i32` param/result/local declarations (`local 0 : i32` for `idx < ov`),
+-- and in-bounds `InstrsLocalI32Safe` body typing.
+pub linear_module_locals_core_valid :
+    {config : RuntimeConfig} {program : Program} {main_id : FunctionId}
+    (lms : LinearModuleSpec config program main_id)
+    → (idx : ℕ) → idx < length lms.m_wasm.funcs
+    → (ft : FuncType) × (fb : FuncBody)
+      × (func_type_of lms.m_wasm idx ≡ some ft)
+      × (func_body_of lms.m_wasm idx ≡ some fb)
+      × AllValTypesI32 ft.params
+      × AllValTypesI32 ft.results
+      × AllLocalGroupsI32 fb.locals
+      × (local_groups_count fb.locals < W32_LIMIT)
+      × (length ft.params + length (expand_locals fb.locals) < W32_LIMIT)
+      × InstrsLocalI32Safe (length ft.params + length (expand_locals fb.locals)) fb.body
+      × (idx < lms.ov → 0 < length ft.params + length (expand_locals fb.locals))
+linear_module_locals_core_valid lms idx idx_lt =
+    let cs : (idx < lms.ov) ⊎ (idx ≡ lms.ov) = omega (idx_lt, lms.funcs_len) in
+    elim cs [
+      inl lt_ov ↦
+        let (_, _, ft, fb, ft_h, fb_h, llf) = lms.each_emitted idx lt_ov in
+        let (p32, r32, l32, lg_lt, tot_lt, bs, pos0) = lowers_linear_func_i32_safe llf in
+        (ft, fb, ft_h, fb_h, p32, r32, l32, lg_lt, tot_lt, bs, λ _. pos0)
+    | inr eq_ov ↦
+        let ft_ov : FuncType = record { params = []; results = [] } in
+        let fb_ov : FuncBody = record { locals = []; body = icons (w_call lms.ov) (icons w_unreachable inil) } in
+        (ft_ov, fb_ov,
+         subst (λ k. func_type_of lms.m_wasm k ≡ some ft_ov) (sym eq_ov) lms.ov_type,
+         subst (λ k. func_body_of lms.m_wasm k ≡ some fb_ov) (sym eq_ov) lms.ov_body,
+         tt, tt, tt, omega, omega, (tt, (tt, tt)), λ lt. absurd (omega (eq_ov, lt)))
+    ]

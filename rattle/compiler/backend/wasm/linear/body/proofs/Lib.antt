@@ -1,0 +1,63 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+pub mod Helpers
+pub mod Frame
+pub mod SmallCompile
+pub mod Body
+pub mod Call
+pub mod Compile
+
+pub from Rattle.wasm_linear_body.crate.proofs.Helpers {𝓁} use default_tactic
+
+pub from Rattle.wasm_linear_body.crate.proofs.Frame {𝓁} use
+    frame-build_copy_params-returns,
+    frame-build_copy_params-returns-then-pi-len,
+    frame-check_ret_ptr_safe-returns,
+    frame-plan_frame-build_copy_params-ins_copy-requires,
+    frame-plan_frame-scan_body_go-2-requires,
+    frame-scan_body_go-scan_body_go-requires
+
+pub from Rattle.wasm_linear_body.crate.proofs.SmallCompile {𝓁} use
+    compile-check_sigs_distinct-gargs_differ-requires,
+    compile-clone_functype-returns,
+    compile-concrete_differs-returns-then-concrete_differs,
+    compile-gargs_differ-concrete_differs-requires,
+    compile-gargs_differ-returns-then-concrete_differs
+
+pub from Rattle.wasm_linear_body.crate.proofs.Body {𝓁} use
+    body-is_switch_int-returns,
+    body-lower_arms-lower_arms-ins_r-requires,
+    body-lower_arms-returns,
+    body-lower_arms-returns-else-next,
+    body-lower_body-lower_body-ins_r-requires,
+    body-lower_body-returns,
+    body-lower_body-returns-else-next,
+    body-lower_stmt-lower_body-ins_body-requires,
+    body-lower_stmt-lower_body-ins_e-requires,
+    body-lower_stmt-returns
+
+pub from Rattle.wasm_linear_body.crate.proofs.Call {𝓁} use
+    call-lower_call-lower_call_args-ins_stage-requires,
+    call-lower_call-returns,
+    call-lower_call_args-matches!view-requires,
+    call-lower_call_args-returns,
+    call-lower_call_args-returns-then-cur_off-scratch_size,
+    call-resolve_call_target-loop-ga-in-Method-init,
+    call-resolve_call_target-loop-ga-in-Method-preserved,
+    call-resolve_call_target-loop-ga-preserved,
+    call-resolve_call_target-returns
+
+pub from Rattle.wasm_linear_body.crate.proofs.Compile {𝓁} use
+    compile-build_spec_sigs-classify_passing-ppk-requires,
+    compile-build_spec_sigs-classify_passing-vpk-requires,
+    compile-build_spec_sigs-loop-idx-preserved,
+    compile-build_spec_sigs-loop-p_raw-preserved,
+    compile-build_spec_sigs-loop-v_raw-init,
+    compile-build_spec_sigs-loop-v_raw-preserved,
+    compile-compile_linear_program-loop-idx-init,
+    compile-compile_linear_program-loop-idx-preserved,
+    compile-compile_linear_program-lower_body-ins_body-requires,
+    compile-compile_linear_program-returns

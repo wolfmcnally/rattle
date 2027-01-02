@@ -1,0 +1,535 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linear-memory Wasm32 statement, `switch` arms, and body lowering
+//! (`LowersArms`, `LowersStmt`, `LowersBody`).
+
+ghost { from Prim.Native.Nat use ℕ, ◌≤◌ };
+ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, value_of };
+ghost { from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, Owns, OwnsAll };
+ghost { from Rattle.layout.specs.Shape use as_extent };
+ghost { from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of };
+ghost { from Rattle.wasm_binary.specs use instrs_of };
+ghost { from Rattle.wasm_linear_body.specs use SigsMetaOk, sig_models };
+ghost {
+    from Rattle.wasm_linear_types.specs use
+        AllBelow, FramePlanValid, TableAgrees, fp_of, static_addr_lookup
+};
+ghost { from RattleLanguage.Bytes use Range };
+ghost { from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of };
+ghost { from RattleLanguage.Syntax use StaticId };
+ghost { from RattleLanguage.Types use Environment as MirEnv };
+ghost { from RattleLanguage.Wasm32 use wasm32 };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleWasmModel.Semantics use W32 };
+ghost { from RattleWasmModel.Syntax use WasmModule };
+ghost { from RattleWasmRefinement.Abi use LinearCalleeTable, wasm_passing_of_linear };
+ghost {
+    from RattleWasmRefinement.Lower.LinearControl use
+        IsSwitchInt, LowersArms, LowersBody, LowersStmt
+};
+ghost { from RattleWasmRefinement.Lower.LinearStatics use StaticPlan, static_addr_of };
+ghost { from native.List use length };
+ghost { from std.List use List, map };
+ghost { from std.Option use some };
+
+use layout::{Concrete, Environment, Layout, Types, View};
+use mir::{AbortKind, Arm, Body, IntTy, Operand, Statement, Ty};
+use wasm_binary::{BlockType, Instr, Instrs};
+use wasm_linear_ops::{
+    align_ok_32, bump_shift, copy_bytes_at_rt, iappend_rt, lower_scalar_op, match_keys_rt,
+    one_instr, push_shift_zero, set_sp_offset_rt,
+};
+use wasm_linear_rvalue::{lower_rvalue, lower_store};
+use wasm_linear_types::{FramePlanRt, Home, PassKind, StaticAddr, align_up_u32};
+
+use crate::call::lower_call;
+use crate::{LowerError, SpecSig, map_linear_error};
+
+const MAX_FRAME_BYTES: u32 = 65_536;
+
+fn is_switch_int(types: &Types<'_>, ty: Concrete) -> bool
+    ensures {
+        result ≡ true
+        → Owns types.now ty
+          × ((m : Meaning) → IsMeaningOf m types.now → IsSwitchInt (value_of m ty))
+    }
+{
+    if !types.owns(ty) {
+        return false;
+    }
+    matches!(
+        types.view(ty),
+        View::Scalar(
+            Ty::Int(IntTy::U8 | IntTy::U16 | IntTy::U32 | IntTy::I32) | Ty::Usize | Ty::Isize
+        )
+    )
+}
+
+fn lower_arms<'a, 'b>(
+    types: &mut Types<'a>,
+    sigs: &[SpecSig],
+    ov: u32,
+    res_ty: Concrete,
+    res_passing: PassKind,
+    res_layout: Layout,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    static_addrs: &[StaticAddr],
+    z3_cursor: u32,
+    shift: &[u32],
+    mut arms: mir::List<'b, Arm<'b>>,
+    otherwise: Body<'b>,
+) -> Result<Instrs, LowerError>
+    requires {
+        OwnsAll types.old env.now
+        × Owns types.old res_ty
+        × SigsMetaOk types.old sigs.now
+        × (fp.now.locals_end ≤ z3_cursor)
+        × ((m : Meaning) → IsMeaningOf m types.old → m.program.target ≡ wasm32
+            → (rl : MirLayout) × (layout_of m.program (value_of m res_ty) ≡ some rl)
+              × (extent_of rl ≡ as_extent res_layout)
+              × (wasm_passing_of_linear m.program (value_of m res_ty) ≡ some res_passing))
+    }
+    ensures {
+        IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (m_wasm : WasmModule) (table : LinearCalleeTable)
+                (plans : List StaticPlan) (me : MirEnv) (fpv : FramePlanValid fp.now)
+                (z3 : List Range)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → TableAgrees m (sig_models sigs.now) m_wasm table
+                → ((sid : StaticId) (pos addr : ℕ)
+                    → static_addr_lookup static_addrs.now sid ≡ Some (pos, addr)
+                    → static_addr_of plans sid ≡ addr)
+                → ((sid : StaticId) → static_addr_of plans sid < W32)
+                → AllBelow z3_cursor z3
+                → LowersArms m_wasm table ov (value_of m res_ty)
+                    (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    (static_addr_of plans) z3 (length shift.now) shift.now
+                    (arms_with body_of arms otherwise) (instrs_of ins)
+    }
+{
+    let Some(arm) = arms.next() else {
+        return lower_body(
+            types,
+            sigs,
+            ov,
+            res_ty,
+            res_passing,
+            res_layout,
+            env,
+            fp,
+            local_tys,
+            static_addrs,
+            z3_cursor,
+            shift,
+            otherwise,
+        );
+    };
+    let mk = match_keys_rt(fp.tmp0, arm.keys).map_err(map_linear_error)?;
+    let inner_shift = bump_shift(shift).map_err(map_linear_error)?;
+    let ins_b = lower_body(
+        types,
+        sigs,
+        ov,
+        res_ty,
+        res_passing,
+        res_layout,
+        env,
+        fp,
+        local_tys,
+        static_addrs,
+        z3_cursor,
+        inner_shift.as_slice(),
+        arm.body,
+    )?;
+    let ins_r = lower_arms(
+        types,
+        sigs,
+        ov,
+        res_ty,
+        res_passing,
+        res_layout,
+        env,
+        fp,
+        local_tys,
+        static_addrs,
+        z3_cursor,
+        inner_shift.as_slice(),
+        arms,
+        otherwise,
+    )?;
+    Ok(iappend_rt(
+        mk,
+        one_instr(Instr::If(BlockType::Empty, Box::new(ins_b), Box::new(ins_r))),
+    ))
+}
+
+fn lower_stmt<'a>(
+    types: &mut Types<'a>,
+    sigs: &[SpecSig],
+    ov: u32,
+    res_ty: Concrete,
+    res_passing: PassKind,
+    res_layout: Layout,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    static_addrs: &[StaticAddr],
+    z3_cursor: u32,
+    shift: &[u32],
+    stmt: Statement<'_>,
+) -> Result<Instrs, LowerError>
+    requires {
+        OwnsAll types.old env.now
+        × Owns types.old res_ty
+        × SigsMetaOk types.old sigs.now
+        × (fp.now.locals_end ≤ z3_cursor)
+        × ((m : Meaning) → IsMeaningOf m types.old → m.program.target ≡ wasm32
+            → (rl : MirLayout) × (layout_of m.program (value_of m res_ty) ≡ some rl)
+              × (extent_of rl ≡ as_extent res_layout)
+              × (wasm_passing_of_linear m.program (value_of m res_ty) ≡ some res_passing))
+    }
+    ensures {
+        IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (m_wasm : WasmModule) (table : LinearCalleeTable)
+                (plans : List StaticPlan) (me : MirEnv) (fpv : FramePlanValid fp.now)
+                (z3 : List Range)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → TableAgrees m (sig_models sigs.now) m_wasm table
+                → ((sid : StaticId) (pos addr : ℕ)
+                    → static_addr_lookup static_addrs.now sid ≡ Some (pos, addr)
+                    → static_addr_of plans sid ≡ addr)
+                → ((sid : StaticId) → static_addr_of plans sid < W32)
+                → AllBelow z3_cursor z3
+                → LowersStmt m_wasm table ov (value_of m res_ty)
+                    (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    (static_addr_of plans) z3 (length shift.now) shift.now
+                    (statement_of stmt) (instrs_of ins)
+    }
+{
+    match stmt {
+        Statement::Assign(dst, rv) => {
+            lower_rvalue(types, env, fp, local_tys, static_addrs, dst, rv).map_err(map_linear_error)
+        }
+        Statement::Store(pl, src) => {
+            lower_store(types, env, fp, local_tys, pl, src).map_err(map_linear_error)
+        }
+        Statement::Call(dst, callee, args) => {
+            lower_call(types, sigs, env, fp, local_tys, dst, callee, args)
+        }
+        Statement::WithStorage(target, raw_ty, body) => {
+            let Ok(conc_ty) = env.resolve_wasm32(raw_ty) else {
+                return Err(LowerError::UnsupportedBody);
+            };
+            if !types.owns(conc_ty) {
+                return Err(LowerError::UnsupportedBody);
+            }
+            let Ok(lay) = types.layout(conc_ty) else {
+                return Err(LowerError::UnsupportedBody);
+            };
+            let Some(&Home::Reg(target_wloc)) = fp.homes.get(target as usize) else {
+                return Err(LowerError::UnsupportedBody);
+            };
+            let al = lay.align();
+            let sz = lay.size();
+            if !align_ok_32(al) || sz > MAX_FRAME_BYTES as u64 || fp.frame_size == 0 {
+                return Err(LowerError::UnsupportedBody);
+            }
+            let Some(z3_off) = align_up_u32(z3_cursor, al as u32) else {
+                return Err(LowerError::UnsupportedBody);
+            };
+            let Some(next_cursor) = z3_off.checked_add(sz as u32) else {
+                return Err(LowerError::UnsupportedBody);
+            };
+            if z3_off < fp.locals_end || next_cursor > fp.frame_size {
+                return Err(LowerError::UnsupportedBody);
+            }
+            let ins_body = lower_body(
+                types,
+                sigs,
+                ov,
+                res_ty,
+                res_passing,
+                res_layout,
+                env,
+                fp,
+                local_tys,
+                static_addrs,
+                next_cursor,
+                shift,
+                body,
+            )?;
+            Ok(iappend_rt(set_sp_offset_rt(z3_off, target_wloc), ins_body))
+        }
+        Statement::Cond(c, thn, els) => {
+            let (c_ty, ins_c) =
+                lower_scalar_op(types, env, fp, local_tys, c).map_err(map_linear_error)?;
+            if !types.owns(c_ty) || !matches!(types.view(c_ty), View::Scalar(Ty::Bool)) {
+                return Err(LowerError::UnsupportedBody);
+            }
+            let inner_shift = bump_shift(shift).map_err(map_linear_error)?;
+            let ins_t = lower_body(
+                types,
+                sigs,
+                ov,
+                res_ty,
+                res_passing,
+                res_layout,
+                env,
+                fp,
+                local_tys,
+                static_addrs,
+                z3_cursor,
+                inner_shift.as_slice(),
+                thn,
+            )?;
+            let ins_e = lower_body(
+                types,
+                sigs,
+                ov,
+                res_ty,
+                res_passing,
+                res_layout,
+                env,
+                fp,
+                local_tys,
+                static_addrs,
+                z3_cursor,
+                inner_shift.as_slice(),
+                els,
+            )?;
+            Ok(iappend_rt(
+                ins_c,
+                one_instr(Instr::If(BlockType::Empty, Box::new(ins_t), Box::new(ins_e))),
+            ))
+        }
+        Statement::Switch(src, arms, otherwise) => {
+            let (src_ty, ins_s) =
+                lower_scalar_op(types, env, fp, local_tys, src).map_err(map_linear_error)?;
+            if !is_switch_int(types, src_ty) {
+                return Err(LowerError::UnsupportedBody);
+            }
+            let ins_arms = lower_arms(
+                types,
+                sigs,
+                ov,
+                res_ty,
+                res_passing,
+                res_layout,
+                env,
+                fp,
+                local_tys,
+                static_addrs,
+                z3_cursor,
+                shift,
+                arms,
+                otherwise,
+            )?;
+            Ok(iappend_rt(
+                ins_s,
+                Instrs::Cons(Box::new(Instr::LocalSet(fp.tmp0)), Box::new(ins_arms)),
+            ))
+        }
+        Statement::Block(body) => {
+            let inner_shift = push_shift_zero(shift).map_err(map_linear_error)?;
+            let ins_b = lower_body(
+                types,
+                sigs,
+                ov,
+                res_ty,
+                res_passing,
+                res_layout,
+                env,
+                fp,
+                local_tys,
+                static_addrs,
+                z3_cursor,
+                inner_shift.as_slice(),
+                body,
+            )?;
+            Ok(one_instr(Instr::Block(BlockType::Empty, Box::new(ins_b))))
+        }
+        Statement::Loop(body) => {
+            let inner_shift = push_shift_zero(shift).map_err(map_linear_error)?;
+            let ins_b = lower_body(
+                types,
+                sigs,
+                ov,
+                res_ty,
+                res_passing,
+                res_layout,
+                env,
+                fp,
+                local_tys,
+                static_addrs,
+                z3_cursor,
+                inner_shift.as_slice(),
+                body,
+            )?;
+            Ok(one_instr(Instr::Loop(
+                BlockType::Empty,
+                Box::new(iappend_rt(ins_b, one_instr(Instr::Br(0)))),
+            )))
+        }
+        Statement::Exit(k) => {
+            let Some(&widx) = shift.get(k as usize) else {
+                return Err(LowerError::UnsupportedBody);
+            };
+            Ok(one_instr(Instr::Br(widx)))
+        }
+        Statement::Return(src) => match res_passing {
+            PassKind::None => match src {
+                Operand::Copy(l) => {
+                    let Some(&lty) = local_tys.get(l as usize) else {
+                        return Err(LowerError::UnsupportedBody);
+                    };
+                    let Some(&Home::Empty) = fp.homes.get(l as usize) else {
+                        return Err(LowerError::UnsupportedBody);
+                    };
+                    if lty != res_ty
+                        || res_layout.size() != 0
+                        || !align_ok_32(res_layout.align())
+                    {
+                        return Err(LowerError::UnsupportedBody);
+                    }
+                    Ok(one_instr(Instr::Return))
+                }
+                Operand::Constant(Ty::Unit, 0) => {
+                    if !matches!(types.view(res_ty), View::Scalar(Ty::Unit)) {
+                        return Err(LowerError::UnsupportedBody);
+                    }
+                    Ok(one_instr(Instr::Return))
+                }
+                _ => Err(LowerError::UnsupportedBody),
+            },
+            PassKind::I32 => {
+                let (op_ty, ins_s) =
+                    lower_scalar_op(types, env, fp, local_tys, src).map_err(map_linear_error)?;
+                if op_ty != res_ty {
+                    return Err(LowerError::UnsupportedBody);
+                }
+                Ok(iappend_rt(ins_s, one_instr(Instr::Return)))
+            }
+            PassKind::ByAddress => {
+                let Operand::Copy(l) = src else {
+                    return Err(LowerError::UnsupportedBody);
+                };
+                let Some(&lty) = local_tys.get(l as usize) else {
+                    return Err(LowerError::UnsupportedBody);
+                };
+                let Some(&Home::Slot(src_off, sz)) = fp.homes.get(l as usize) else {
+                    return Err(LowerError::UnsupportedBody);
+                };
+                if lty != res_ty
+                    || res_layout.size() != sz as u64
+                    || fp.tmp0 == 1
+                    || fp.tmp1 == 1
+                {
+                    return Err(LowerError::UnsupportedBody);
+                }
+                let cp = copy_bytes_at_rt(0, sz, fp.tmp0, 1).map_err(map_linear_error)?;
+                Ok(iappend_rt(
+                    set_sp_offset_rt(src_off, fp.tmp0),
+                    iappend_rt(cp, one_instr(Instr::Return)),
+                ))
+            }
+        },
+        Statement::Label(_) => Ok(Instrs::Nil),
+        Statement::Abort(AbortKind::UserAbort) => Ok(one_instr(Instr::Unreachable)),
+        Statement::Abort(AbortKind::StackOverflow) => Ok(Instrs::Cons(
+            Box::new(Instr::Call(ov)),
+            Box::new(one_instr(Instr::Unreachable)),
+        )),
+        Statement::Unreachable => Ok(one_instr(Instr::Unreachable)),
+        _ => Err(LowerError::UnsupportedBody),
+    }
+}
+
+pub(crate) fn lower_body<'a>(
+    types: &mut Types<'a>,
+    sigs: &[SpecSig],
+    ov: u32,
+    res_ty: Concrete,
+    res_passing: PassKind,
+    res_layout: Layout,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    static_addrs: &[StaticAddr],
+    z3_cursor: u32,
+    shift: &[u32],
+    mut body: Body<'_>,
+) -> Result<Instrs, LowerError>
+    requires {
+        OwnsAll types.old env.now
+        × Owns types.old res_ty
+        × SigsMetaOk types.old sigs.now
+        × (fp.now.locals_end ≤ z3_cursor)
+        × ((m : Meaning) → IsMeaningOf m types.old → m.program.target ≡ wasm32
+            → (rl : MirLayout) × (layout_of m.program (value_of m res_ty) ≡ some rl)
+              × (extent_of rl ≡ as_extent res_layout)
+              × (wasm_passing_of_linear m.program (value_of m res_ty) ≡ some res_passing))
+    }
+    ensures {
+        IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (m_wasm : WasmModule) (table : LinearCalleeTable)
+                (plans : List StaticPlan) (me : MirEnv) (fpv : FramePlanValid fp.now)
+                (z3 : List Range)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → TableAgrees m (sig_models sigs.now) m_wasm table
+                → ((sid : StaticId) (pos addr : ℕ)
+                    → static_addr_lookup static_addrs.now sid ≡ Some (pos, addr)
+                    → static_addr_of plans sid ≡ addr)
+                → ((sid : StaticId) → static_addr_of plans sid < W32)
+                → AllBelow z3_cursor z3
+                → LowersBody m_wasm table ov (value_of m res_ty)
+                    (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    (static_addr_of plans) z3 (length shift.now) shift.now
+                    (body_of body) (instrs_of ins)
+    }
+{
+    let Some(first) = body.next() else {
+        return Ok(Instrs::Nil);
+    };
+    let ins_f = lower_stmt(
+        types,
+        sigs,
+        ov,
+        res_ty,
+        res_passing,
+        res_layout,
+        env,
+        fp,
+        local_tys,
+        static_addrs,
+        z3_cursor,
+        shift,
+        first,
+    )?;
+    let ins_r = lower_body(
+        types,
+        sigs,
+        ov,
+        res_ty,
+        res_passing,
+        res_layout,
+        env,
+        fp,
+        local_tys,
+        static_addrs,
+        z3_cursor,
+        shift,
+        body,
+    )?;
+    Ok(iappend_rt(ins_f, ins_r))
+}

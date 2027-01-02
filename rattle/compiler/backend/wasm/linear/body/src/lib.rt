@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linear-memory Wasm32 call, control-flow, body, frame planning, and whole-program
+//! compilation (`compile_linear_program`) proving `WasmIsCompiledFrom`.
+
+#![never_panics]
+
+ghost { from Rattle.wasm_binary.specs use functype_of };
+ghost { from Rattle.wasm_linear_body.specs use SpecSigFullModel };
+
+use base::ItemId;
+use layout::{Concrete, Environment, Layout};
+use std::marker::Model;
+pub use wasm_binary::EncodeError;
+use wasm_binary::FuncType;
+use wasm_linear_types::{LinearError, PassKind};
+
+mod body;
+mod call;
+mod compile;
+mod frame;
+
+pub use call::resolve_call_target;
+pub use compile::compile_linear_program;
+
+#[derive(Clone, Copy)]
+pub enum LowerError {
+    MissingMain,
+    MissingFunction,
+    UnsupportedStatic,
+    UnsupportedGenerics,
+    UnsupportedSignature,
+    UnsupportedLocalType,
+    UnsupportedCall,
+    UnsupportedBody,
+    InvalidFramePlan,
+    TooManyFunctions,
+    TooManyLocals,
+    NestingTooDeep,
+    Encode(EncodeError),
+}
+
+pub(crate) fn map_linear_error(e: LinearError) -> LowerError {
+    match e {
+        LinearError::UnsupportedBody => LowerError::UnsupportedBody,
+        LinearError::UnsupportedStatic => LowerError::UnsupportedStatic,
+        LinearError::InvalidFramePlan => LowerError::InvalidFramePlan,
+    }
+}
+
+/// Pre-computed per-specialization signature and local-type summary.
+#[derive(Drop)]
+pub(crate) struct SpecSig {
+    pub id: ItemId,
+    pub generic_args: Vec<Concrete>,
+    pub env: Environment,
+    pub param_tys: Vec<Concrete>,
+    pub param_passings: Vec<PassKind>,
+    pub param_layouts: Vec<Layout>,
+    pub local_tys: Vec<Concrete>,
+    pub local_passings: Vec<PassKind>,
+    pub local_layouts: Vec<Layout>,
+    pub res_ty: Concrete,
+    pub res_passing: PassKind,
+    pub res_layout: Layout,
+    pub ft: FuncType,
+}
+
+impl Model for SpecSig {
+    ghost Value = { SpecSigFullModel };
+
+    ghost SpecSig = {
+        λ id generic_args env param_tys param_passings param_layouts
+          local_tys local_passings local_layouts res_ty res_passing res_layout ft.
+        record {
+          id = id;
+          generic_args = generic_args;
+          env = env;
+          param_tys = param_tys;
+          param_passings = param_passings;
+          param_layouts = param_layouts;
+          local_tys = local_tys;
+          local_passings = local_passings;
+          local_layouts = local_layouts;
+          res_ty = res_ty;
+          res_passing = res_passing;
+          res_layout = res_layout;
+          ft = functype_of ft;
+        }
+    };
+}

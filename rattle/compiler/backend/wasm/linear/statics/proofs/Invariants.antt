@@ -7,7 +7,7 @@ from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, 
 from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
 from Rattle.layout.specs.Interpreting use Learns, Owns, OwnsAll
 use Rattle.wasm_linear_statics.crate.given {𝓁} as goal
-from Rattle.wasm_linear_types.specs use StaticAddrModel, static_addr_lookup, static_addr_lookup_from
+from Rattle.wasm_linear_types.specs use StaticAddrModel, static_addr_lookup
 from RattleDenotation.Context use concrete
 from RattleDenotation.Program use Program
 from RattleLanguage.Bytes use Bytes
@@ -23,14 +23,6 @@ from std.List use List, [], ◌++◌
 from std.Logic use ◌≢◌, ◌⊎◌
 from std.Option use some
 from std.Path use ◌≡◌
-
-abbrev pub lookup_static_addr : goal.lookup_static_addr-given
-lookup_static_addr = record {
-  loop-entry = λ now.
-      (now.i + length now.entry-iterator ≡ length now.args.addrs.now)
-      × (static_addr_lookup_from now.i now.entry-iterator now.args.target
-         ≡ static_addr_lookup now.args.addrs.now now.args.target);
-}
 
 abbrev pub write_le_u64 : goal.write_le_u64-given
 write_le_u64 = record {

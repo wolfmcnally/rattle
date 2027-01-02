@@ -49,24 +49,6 @@ ValRel (Value.int u8 (pos n)) (vi32 w) = (n < 256) × (w ≡ n)
 ValRel (Value.int u32 (pos n)) (vi32 w) = (n < W32) × (w ≡ n)
 ValRel _ _ = ⊥
 
-abbrev pub ValsRel : List Value → List WVal → Type 0
-ValsRel [] [] = Unit {0}
-ValsRel (v ∷ vs) (wv ∷ wvs) = ValRel v wv × ValsRel vs wvs
-ValsRel _ _ = ⊥
-
-pub vals_rel_len : {vs : List Value} {wvs : List WVal} → ValsRel vs wvs → length wvs ≡ length vs
-vals_rel_len {vs = []} {wvs = []} _ = refl
-vals_rel_len {vs = []} {wvs = _ ∷ _} bad = absurd bad
-vals_rel_len {vs = _ ∷ _} {wvs = []} bad = absurd bad
-vals_rel_len {vs = _ ∷ vs} {wvs = _ ∷ wvs} (_, rest) = ap suc (vals_rel_len {vs = vs} {wvs = wvs} rest)
-
-abbrev pub LocalsRel : ℕ → Locals → List WVal → Type 0
-LocalsRel n_locals mlocals wlocals =
-    (length wlocals ≡ n_locals)
-    × ((i : ℕ) (v : Value)
-        → mlocals i ≡ some v
-        → (wv : WVal) × (get_elem? wlocals i ≡ some wv) × ValRel v wv)
-
 -- Pure straight-line stack step (used for operands and rvalues; never traps or branches).
 abbrev pub step_pure_instr : List WVal → Instr → List WVal → Option (List WVal)
 step_pure_instr _ (w_i32_const n) stk = some (vi32 (n % W32) ∷ stk)

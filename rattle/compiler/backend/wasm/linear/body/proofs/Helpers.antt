@@ -1,0 +1,176 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod Helpers {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
+from Rattle.layout.specs.Interpreting use Known, Learns, Owns
+from Rattle.layout.specs.Shape use as_extent
+from Rattle.layout.types use
+    concrete-Concrete as LayoutConcrete, error-Error as LayoutError, layout-Layout as OwnLayout
+from Rattle.wasm_binary.specs use valtype_of
+from Rattle.wasm_linear_body.specs use
+    get_elem?_snoc_end, get_elem?_snoc_lt, sig_matches_weaken, sig_meta_weaken, sigs_meta_weaken
+from Rattle.wasm_linear_types.specs use
+    all_below_cons, all_below_disjoint, drop_all, drop_step, each_at, get_elem?_none,
+    learns_owns_all, learns_refl, learns_trans, learns_weaken
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleGenerated.Prelude use Ok, Result
+from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Syntax use Ty as MirTy
+from RattleLanguage.Types use Concrete as MirConcrete, Declarations, Environment as MirEnv
+from RattleLemmas.Results use is_ok
+from RattleUsable.Conditions use Each
+from RattleWasmModel.Syntax use ValType, vt_i32
+from RattleWasmModel.Validate use AllValTypesI32
+from RattleWasmRefinement.Abi use WasmPassKind, wasm_passing_of_linear, wp_by_address, wp_i32, wp_none
+from RattleWasmRefinement.Lower.LinearBody use count_wparams
+from RattleWasmRefinement.Lower.Types use iappend_assoc, iappend_nil
+from native.List use drop, get_elem?, get_or, length
+from native.Nat use div-add-mod, mul-add-mod_self_right
+from std.Bool use true
+from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub all_i32_snoc : (xs : List ValType) → AllValTypesI32 xs → AllValTypesI32 (xs ++ [ vt_i32 ])
+all_i32_snoc [] _ = (refl, tt)
+all_i32_snoc (_ ∷ xs) (h, t) = (h, all_i32_snoc xs t)
+
+pub map_snoc : {A B : Type 0} (f : A → B) (xs : List A) (x : A)
+    → map f (xs ++ [ x ]) ≡ map f xs ++ [ f x ]
+map_snoc _ [] _ = refl
+map_snoc f (a ∷ xs) x = λ i. f a ∷ map_snoc f xs x i
+
+pub snoc_append : {A : Type 0} (xs ys : List A) (x : A)
+    → (xs ++ [ x ]) ++ ys ≡ xs ++ (x ∷ ys)
+snoc_append xs ys x = append_assoc xs [ x ] ys
+
+pub learns_owns : {a b : Known} {P : Meaning → Type 0} {h : LayoutConcrete}
+    → Learns a b P → Owns a h → Owns b h
+learns_owns l o = l.owns _ o
+
+pub each_snoc : {A : Type 0} {P : A → Type 0} (xs : List A) (x : A)
+    → Each P xs → P x → Each P (xs ++ [ x ])
+each_snoc {P} [] x _ px y (zero, hit) = subst P (grind_qf only hit) px
+each_snoc [] _ _ _ _ (suc zero, bad) = absurd (cc only bad)
+each_snoc [] _ _ _ _ (suc (suc _), bad) = absurd (cc only bad)
+each_snoc (a ∷ xs) x all_xs px y (zero, hit) = all_xs y (0, hit)
+each_snoc (_ ∷ xs) x all_xs px y (suc i, hit) =
+    each_snoc xs x (λ z (k, hk). all_xs z (suc k, hk)) px y (i, hit)
+
+pub get_elem?_snoc_cases : {A : Type 0} (xs : List A) (x : A) (i : ℕ) (v : A)
+    → get_elem? (xs ++ [ x ]) i ≡ some v
+    → ((i < length xs) × (get_elem? xs i ≡ some v)) ⊎ ((i ≡ length xs) × (x ≡ v))
+get_elem?_snoc_cases [] x zero v h = inr (refl, grind_qf only h)
+get_elem?_snoc_cases [] _ (suc zero) _ bad = absurd (cc only bad)
+get_elem?_snoc_cases [] _ (suc (suc _)) _ bad = absurd (cc only bad)
+get_elem?_snoc_cases (_ ∷ _) _ zero _ h = inl (omega, h)
+get_elem?_snoc_cases (_ ∷ xs) x (suc i) v h =
+    elim (get_elem?_snoc_cases xs x i v h) [
+      inl (lt, hit) ↦ inl (omega lt, hit)
+    | inr (eq_i, eq_x) ↦ inr (ap suc eq_i, eq_x)
+    ]
+
+pub div_32_align : (sp al : ℕ)
+    → sp % 32 ≡ 0 → 0 < al → al ≤ 32 → 32 % al ≡ 0 → sp % al ≡ 0
+div_32_align sp al sp32 pos_al _ d32 =
+    let q32 : 32 ≡ (32 / al) * al = omega (div-add-mod 32 al, d32) in
+    let qsp : sp ≡ (sp / 32) * 32 = omega (div-add-mod sp 32, sp32) in
+    let sp_mul : sp ≡ ((sp / 32) * (32 / al)) * al =
+      qsp ∙ ap (λ x. (sp / 32) * x) q32 ∙ omega in
+    ap (λ x. x % al) (sp_mul ∙ omega) ∙ mul-add-mod_self_right ((sp / 32) * (32 / al)) al 0 ∙ omega pos_al
+
+pub div_32_align_add : (sp off al : ℕ)
+    → sp % 32 ≡ 0 → 0 < al → al ≤ 32 → 32 % al ≡ 0 → off % al ≡ 0 → (sp + off) % al ≡ 0
+div_32_align_add sp off al sp32 pos_al le32 d32 off_al =
+    let sp_al = div_32_align sp al sp32 pos_al le32 d32 in
+    let sp_mul : sp ≡ (sp / al) * al = omega (div-add-mod sp al, sp_al) in
+    ap (λ x. (x + off) % al) sp_mul ∙ mul-add-mod_self_right (sp / al) al off ∙ off_al
+
+pub count_wparams_snoc : (decls : Declarations) (xs : List MirConcrete) (t : MirConcrete)
+    (pk : WasmPassKind)
+    → ((i : ℕ) (a : MirConcrete) → get_elem? xs i ≡ some a
+        → (wasm_passing_of_linear decls a ≡ some wp_none)
+          ⊎ (wasm_passing_of_linear decls a ≡ some wp_i32)
+          ⊎ (wasm_passing_of_linear decls a ≡ some wp_by_address))
+    → wasm_passing_of_linear decls t ≡ some pk
+    → count_wparams decls (xs ++ [ t ])
+      ≡ count_wparams decls xs + elim pk [ wp_none ↦ 0 | wp_i32 ↦ 1 | wp_by_address ↦ 1 | _ ↦ 0 ]
+count_wparams_snoc decls [] t pk _ h = rw h (elim pk as (λ k. elim k [ wp_none ↦ 0 | wp_i32 ↦ 1 | wp_by_address ↦ 1 | _ ↦ 0 ] ≡ 0 + elim k [ wp_none ↦ 0 | wp_i32 ↦ 1 | wp_by_address ↦ 1 | _ ↦ 0 ]) [
+    wp_none ↦ refl | wp_i32 ↦ refl | wp_by_address ↦ refl | _ ↦ refl
+  ])
+count_wparams_snoc decls (a ∷ xs) t pk ok_xs h =
+    let ih = count_wparams_snoc decls xs t pk (λ i. ok_xs (suc i)) h in
+    elim (ok_xs 0 a refl) [
+      inl e ↦ rw e ih
+    | inr (inl e) ↦ rw e (ap suc ih ∙ omega)
+    | inr (inr e) ↦ rw e (ap suc ih ∙ omega)
+    ]
+
+pub all_is_some_of_agrees : (m : Meaning) (xs : List (Result LayoutConcrete LayoutError))
+    (me : MirEnv)
+    → Agrees m xs me → all is_ok xs ≡ true → all is_some me ≡ true
+all_is_some_of_agrees _ [] [] _ _ = refl
+all_is_some_of_agrees _ [] (_ ∷ _) ag _ = absurd ag.each
+all_is_some_of_agrees _ (_ ∷ _) [] ag _ = absurd ag.each
+all_is_some_of_agrees m (x ∷ xs) (o ∷ os) ag ok =
+    let (h0, ht) = ag.each in
+    let h_o : is_some o ≡ true =
+      elim x as (λ r. is_ok r ≡ true → Rattle.layout.specs.Errors.Gives r (value_of m) o → is_some o ≡ true) [
+        Ok c ↦ λ _ eq. rw eq refl
+      | RattleGenerated.Prelude.Err _ ↦ λ bad _. absurd (cc only bad)
+      ] (grind_qf only ok) h0 in
+    let ih = all_is_some_of_agrees m xs os (record { each = ht }) (grind_qf only ok) in
+    rw (h_o, ih) refl
+
+pub all_type_layout_of_pointwise : (ctx : Context) (tys : List MirTy)
+    → ((i : ℕ) (ty : MirTy) → get_elem? tys i ≡ some ty
+        → (c : MirConcrete) × (l : MirLayout) × (concrete ctx ty ≡ some c) × (layout_of ctx.declarations c ≡ some l))
+    → all (λ ty. is_some (type_layout ctx ty)) tys ≡ true
+all_type_layout_of_pointwise _ [] _ = refl
+all_type_layout_of_pointwise ctx (t ∷ ts) ok =
+    let (_, _, hc, hl) = ok 0 t refl in
+    let ht : is_some (type_layout ctx t) ≡ true = rw (hc, hl) refl in
+    let ih = all_type_layout_of_pointwise ctx ts (λ i. ok (suc i)) in
+    rw (ht, ih) refl
+
+pub drop_cons_head : {A : Type 0} (xs ys : List A) (n : ℕ) (x : A)
+    → drop n xs ≡ x ∷ ys → (get_elem? xs n ≡ some x) × (drop (suc n) xs ≡ ys)
+drop_cons_head [] _ zero _ bad = absurd (cc only bad)
+drop_cons_head [] _ (suc _) _ bad = absurd (cc only bad)
+drop_cons_head (a ∷ _) _ zero _ eq = (ap some (grind_qf only eq), grind_qf only eq)
+drop_cons_head (_ ∷ xs) ys (suc n) x eq = drop_cons_head xs ys n x eq
+
+pub extent_align_eq : (ml : MirLayout) (lay : OwnLayout)
+    → extent_of ml ≡ as_extent lay → ml.align ≡ (as_extent lay).align
+extent_align_eq _ _ e = ap (λ x. x.align) e
+
+pub extent_size_eq : (ml : MirLayout) (lay : OwnLayout)
+    → extent_of ml ≡ as_extent lay → ml.size ≡ (as_extent lay).size
+extent_size_eq _ _ e = ap (λ x. x.size) e
+
+pub get_or_some : {A : Type 0} (xs : List A) (i : ℕ) (d x : A)
+    → get_elem? xs i ≡ some x → get_or xs i d ≡ x
+get_or_some [] zero _ _ bad = absurd (cc only bad)
+get_or_some [] (suc _) _ _ bad = absurd (cc only bad)
+get_or_some (_ ∷ _) zero _ _ h = grind_qf only h
+get_or_some (_ ∷ xs) (suc i) d x h = get_or_some xs i d x h
+
+pub get_or_cases : {A : Type 0} (xs : List A) (i : ℕ) (d y : A)
+    → get_or xs i d ≡ y → ((get_elem? xs i ≡ none) × (d ≡ y)) ⊎ (get_elem? xs i ≡ some y)
+get_or_cases [] zero _ _ h = inl (refl, h)
+get_or_cases [] (suc _) _ _ h = inl (refl, h)
+get_or_cases (_ ∷ _) zero _ _ h = inr (ap some h)
+get_or_cases (_ ∷ xs) (suc i) d y h = get_or_cases xs i d y h
+
+pub ruleset default_tactic =
+    (auto, all_i32_snoc, map_snoc, snoc_append, learns_owns, sig_meta_weaken, sigs_meta_weaken,
+     sig_matches_weaken, each_snoc, get_elem?_snoc_lt, get_elem?_snoc_end, get_or_some,
+     iappend_assoc, iappend_nil,
+     all_below_cons, all_below_disjoint, drop_all, drop_step, each_at, get_elem?_none,
+     learns_owns_all, learns_refl, learns_trans, learns_weaken)

@@ -23,9 +23,9 @@ ghost { use RattleWasmRefinement.Command as Command };
 ghost { use RattleWasmModel.Syntax as WasmSyntax };
 ghost {
     from RattleWasmModel.Validate use
-        AllDataInBounds, AllExportsValid, AllFuncTypesValid, AllImportTypesValid, ExportValid,
-        HasMainExport, HasNoWritableCode, MAX_WASM_PAGES, PAGE_SIZE, ValidMemLimits, ValidModule,
-        name_main
+        AllCodeLocalsBounded, AllDataInBounds, AllExportsValid, AllFuncTypesValid,
+        AllImportTypesValid, ExportValid, HasMainExport, HasNoWritableCode, MAX_WASM_PAGES,
+        PAGE_SIZE, ValidMemLimits, ValidModule, local_groups_count, name_main
 };
 ghost { from RattleLemmas.Results use IfOk };
 ghost { from native.List use get_elem? };
@@ -310,6 +310,7 @@ pub enum EncodeError {
     InvalidDataBounds,
     MissingMainExport,
     InvalidCommand,
+    TooManyLocals,
     LengthOverflow,
 }
 
@@ -1184,6 +1185,31 @@ fn check_has_main(n_funcs: usize, exports: &[ExportDesc]) -> Result<(), EncodeEr
     Err(EncodeError::MissingMainExport)
 }
 
+fn check_local_groups(locals: &[(u32, ValType)]) -> Result<(), EncodeError>
+    ensures {
+        IfOk result λ _. local_groups_count (map specs.local_group_of locals.now) < 4294967296
+    }
+{
+    let mut total: u64 = 0;
+    for group in locals {
+        let (cnt, _) = *group;
+        total += cnt as u64;
+        if total >= 0x1_0000_0000 {
+            return Err(EncodeError::TooManyLocals);
+        }
+    }
+    Ok(())
+}
+
+fn check_code_locals(codes: &[FuncBody]) -> Result<(), EncodeError>
+    ensures { IfOk result λ _. AllCodeLocalsBounded (map specs.funcbody_of codes.now) }
+{
+    for fb in codes {
+        check_local_groups(fb.locals.as_slice())?;
+    }
+    Ok(())
+}
+
 fn validate_structure(m: &WasmModule) -> Result<(), EncodeError>
     ensures { IfOk result λ _. ValidModule (specs.module_of m.now) }
 {
@@ -1196,6 +1222,7 @@ fn validate_structure(m: &WasmModule) -> Result<(), EncodeError>
     };
     check_imports(n_types, m.imports.as_slice())?;
     check_funcs(n_types, m.funcs.as_slice())?;
+    check_code_locals(m.codes.as_slice())?;
     check_memory(m.memory)?;
     check_exports(n_funcs, m.memory, m.exports.as_slice())?;
     check_datas(m.memory, m.datas.as_slice())?;
@@ -1211,8 +1238,10 @@ fn validate_structure(m: &WasmModule) -> Result<(), EncodeError>
 /// Validates structural well-formedness and `"main"` export presence.
 pub fn validate_module(m: &WasmModule) -> Result<(), EncodeError>
     ensures {
-        IfOk result λ _. ValidModule (specs.module_of m.now)
-          × HasMainExport (specs.module_of m.now) × (m.now.command ≡ none)
+        IfOk result λ _.
+            ValidModule (specs.module_of m.now)
+            × HasMainExport (specs.module_of m.now)
+            × (m.now.command ≡ none)
     }
 {
     validate_structure(m)?;
@@ -1328,7 +1357,11 @@ pub fn validate_and_encode_command(m: &WasmModule, exit: usize) -> Result<Vec<u8
 pub fn validate_and_encode(m: &WasmModule) -> Result<Vec<u8>, EncodeError>
     ensures {
         IfOk result λ bs.
-            Loadable bs × HasNoWritableCode bs × EncodesAs (specs.module_of m.now) bs
+            Loadable bs
+            × HasNoWritableCode bs
+            × EncodesAs (specs.module_of m.now) bs
+            × ValidModule (specs.module_of m.now)
+            × HasMainExport (specs.module_of m.now)
     }
 {
     validate_module(m)?;

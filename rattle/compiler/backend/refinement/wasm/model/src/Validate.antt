@@ -2,10 +2,16 @@
 
 -- Structural validation and Harvard code/memory separation for WebAssembly modules.
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleWasmModel.Binary use Bytes, EncodesAs
 from RattleWasmModel.Syntax use
-    DataSeg, ExportDesc, ImportDesc, MemLimits, WasmModule, exp_func, exp_mem, imp_func
+    BlockType, DataSeg, ExportDesc, FuncBody, ImportDesc, Instr, Instrs, MemLimits, ValType,
+    WasmModule, bt_empty, bt_val, exp_func, exp_mem, icons, imp_func, inil, vt_i32, w_block, w_br,
+    w_br_if, w_call, w_drop, w_i32_add, w_i32_and, w_i32_const, w_i32_div_s, w_i32_div_u, w_i32_eq,
+    w_i32_eqz, w_i32_ge_s, w_i32_ge_u, w_i32_gt_s, w_i32_gt_u, w_i32_le_s, w_i32_le_u, w_i32_load,
+    w_i32_load8_u, w_i32_lt_s, w_i32_lt_u, w_i32_mul, w_i32_ne, w_i32_or, w_i32_rem_s, w_i32_rem_u,
+    w_i32_shl, w_i32_shr_s, w_i32_shr_u, w_i32_store, w_i32_store8, w_i32_sub, w_i32_xor, w_if,
+    w_local_get, w_local_set, w_local_tee, w_loop, w_nop, w_return, w_select, w_unreachable
 from native.List use get_elem?, length
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -16,6 +22,86 @@ PAGE_SIZE = 65536
 
 abbrev pub MAX_WASM_PAGES : ℕ
 MAX_WASM_PAGES = 65536
+
+abbrev pub W32_LIMIT : ℕ
+W32_LIMIT = 2 ^ 32
+
+-- Aggregate count of declared locals in a `FuncBody` (`Bfunc` requires `< 2^32`).
+abbrev pub local_groups_count : List (ℕ × ValType) → ℕ
+local_groups_count [] = 0
+local_groups_count ((n, _) ∷ rest) = n + local_groups_count rest
+
+abbrev pub AllCodeLocalsBounded : List FuncBody → Type 0
+AllCodeLocalsBounded [] = Unit
+AllCodeLocalsBounded (fb ∷ rest) =
+    (local_groups_count fb.locals < W32_LIMIT) × AllCodeLocalsBounded rest
+
+abbrev pub AllValTypesI32 : List ValType → Type 0
+AllValTypesI32 [] = Unit
+AllValTypesI32 (vt ∷ rest) = (vt ≡ vt_i32) × AllValTypesI32 rest
+
+abbrev pub AllLocalGroupsI32 : List (ℕ × ValType) → Type 0
+AllLocalGroupsI32 [] = Unit
+AllLocalGroupsI32 ((_, vt) ∷ rest) = (vt ≡ vt_i32) × AllLocalGroupsI32 rest
+
+abbrev pub BlockTypeI32Safe : BlockType → Type 0
+BlockTypeI32Safe bt_empty = Unit
+BlockTypeI32Safe (bt_val vt) = vt ≡ vt_i32
+
+-- Fail-closed whitelist proving every local access in `ins` is `< bound` and only `i32`/control/
+-- memory/call instructions appear (no `i64`/`f32`/`f64` values can reach any local).
+abbrev mutual
+  pub InstrsLocalI32Safe : ℕ → Instrs → Type 0
+  InstrsLocalI32Safe _ inil = Unit
+  InstrsLocalI32Safe bound (icons ins rest) =
+      InstrLocalI32Safe bound ins × InstrsLocalI32Safe bound rest
+
+  pub InstrLocalI32Safe : ℕ → Instr → Type 0
+  InstrLocalI32Safe _ w_unreachable = Unit
+  InstrLocalI32Safe _ w_nop = Unit
+  InstrLocalI32Safe bound (w_block bt body) = BlockTypeI32Safe bt × InstrsLocalI32Safe bound body
+  InstrLocalI32Safe bound (w_loop bt body) = BlockTypeI32Safe bt × InstrsLocalI32Safe bound body
+  InstrLocalI32Safe bound (w_if bt thn els) =
+      BlockTypeI32Safe bt × InstrsLocalI32Safe bound thn × InstrsLocalI32Safe bound els
+  InstrLocalI32Safe _ (w_br _) = Unit
+  InstrLocalI32Safe _ (w_br_if _) = Unit
+  InstrLocalI32Safe _ w_return = Unit
+  InstrLocalI32Safe _ (w_call _) = Unit
+  InstrLocalI32Safe _ w_drop = Unit
+  InstrLocalI32Safe _ w_select = Unit
+  InstrLocalI32Safe bound (w_local_get idx) = idx < bound
+  InstrLocalI32Safe bound (w_local_set idx) = idx < bound
+  InstrLocalI32Safe bound (w_local_tee idx) = idx < bound
+  InstrLocalI32Safe _ (w_i32_load _ _) = Unit
+  InstrLocalI32Safe _ (w_i32_load8_u _ _) = Unit
+  InstrLocalI32Safe _ (w_i32_store _ _) = Unit
+  InstrLocalI32Safe _ (w_i32_store8 _ _) = Unit
+  InstrLocalI32Safe _ (w_i32_const _) = Unit
+  InstrLocalI32Safe _ w_i32_eqz = Unit
+  InstrLocalI32Safe _ w_i32_eq = Unit
+  InstrLocalI32Safe _ w_i32_ne = Unit
+  InstrLocalI32Safe _ w_i32_lt_u = Unit
+  InstrLocalI32Safe _ w_i32_lt_s = Unit
+  InstrLocalI32Safe _ w_i32_gt_u = Unit
+  InstrLocalI32Safe _ w_i32_gt_s = Unit
+  InstrLocalI32Safe _ w_i32_le_u = Unit
+  InstrLocalI32Safe _ w_i32_le_s = Unit
+  InstrLocalI32Safe _ w_i32_ge_u = Unit
+  InstrLocalI32Safe _ w_i32_ge_s = Unit
+  InstrLocalI32Safe _ w_i32_add = Unit
+  InstrLocalI32Safe _ w_i32_sub = Unit
+  InstrLocalI32Safe _ w_i32_mul = Unit
+  InstrLocalI32Safe _ w_i32_div_u = Unit
+  InstrLocalI32Safe _ w_i32_div_s = Unit
+  InstrLocalI32Safe _ w_i32_rem_u = Unit
+  InstrLocalI32Safe _ w_i32_rem_s = Unit
+  InstrLocalI32Safe _ w_i32_and = Unit
+  InstrLocalI32Safe _ w_i32_or = Unit
+  InstrLocalI32Safe _ w_i32_xor = Unit
+  InstrLocalI32Safe _ w_i32_shl = Unit
+  InstrLocalI32Safe _ w_i32_shr_u = Unit
+  InstrLocalI32Safe _ w_i32_shr_s = Unit
+  InstrLocalI32Safe _ _ = ⊥
 
 abbrev pub AllImportTypesValid : ℕ → List ImportDesc → Type 0
 AllImportTypesValid _ [] = Unit
@@ -62,6 +148,7 @@ ValidCommand (some names) (some _) count = length names ≡ count
 -- Module structural well-formedness (WebAssembly Core validation subset).
 pub record ValidModule (m : WasmModule) : Type 0 where
   pub funcs_match_codes : length m.funcs ≡ length m.codes
+  pub code_locals_bounded : AllCodeLocalsBounded m.codes
   pub imports_valid : AllImportTypesValid (length m.types) m.imports
   pub funcs_valid : AllFuncTypesValid (length m.types) m.funcs
   pub table_valid : AllFuncTypesValid (length m.imports + length m.funcs) m.table

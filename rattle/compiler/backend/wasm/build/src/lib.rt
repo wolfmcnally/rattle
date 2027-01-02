@@ -2,40 +2,50 @@
 
 //! Whole-program build entry point for the proved freestanding Wasm32 compiler backend.
 //!
-//! Mirrors `compiler/backend/build`: collects reachable scalar specializations starting
-//! from `main` across all verdict crates, lowers and validates the resulting multi-function
-//! module via `wasm_lower::compile_program`, and returns bytes guaranteed to satisfy
+//! Mirrors `compiler/backend/build`: builds the `layout::ItemMap` and `StaticEntry` table
+//! from verdict crates, collects reachable linear-memory specializations starting from `main`
+//! across all verdict crates, lowers and validates the resulting multi-function module via
+//! `wasm_linear_body::compile_linear_program`, and returns bytes guaranteed to satisfy
 //! `WasmIsBuiltFrom` — which transfers every `IsVerified` MIR claim to `WasmMeetsClaim`.
 
 #![never_panics]
 
 ghost { from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌ };
-ghost { from Rattle.codegen.specs.Crate use as_static, as_type, code_of, function_entry, selected };
-ghost { from Rattle.mir.specs.Items use function_of, type_definition_of };
-ghost { from Rattle.wasm_build.specs use AllInCrates, EmptyTypesValid };
+ghost {
+    from Rattle.codegen.specs.Crate use
+        as_impl, as_static, as_type, code_of, function_entry, selected, without_id
+};
+ghost { from Rattle.layout.specs.Internal.Memos use Includes };
+ghost { from Rattle.layout.specs.Interpreting use Learns, OwnsAll };
+ghost { from Rattle.layout.specs.Sources use Declares };
+ghost { from Rattle.mir.specs.Items use function_of, impl_of, type_definition_of };
+ghost { from Rattle.mir.specs.Types.Items.ItemImpl use Impl as MirItemImpl };
+ghost {
+    from Rattle.mir.specs.Types.Items.ItemTypeDefinition use
+        TypeDefinition as MirItemTypeDefinition
+};
+ghost { from Rattle.mir.types use item-Declaration as DeclVariants };
+ghost { from Rattle.wasm_build.specs use AllInCrates };
+ghost { from Rattle.wasm_linear_types.specs use LinearSpecModel };
 ghost { from RattleGuarantees.Crates use all_code, with_id };
-ghost { from RattleLanguage.Syntax use Function, TypeDefinition, TypeId };
+ghost { from RattleLanguage.Syntax use Function, Impl, TypeDefinition };
+ghost { from RattleLanguage.Types use Declarations };
+ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Results use IfOk };
-ghost { from RattleWasmRefinement.Lower.Types use SpecEntry as MirSpecEntry, in_ids, is_empty_type_def };
 ghost { from RattleWasmRefinement.Platform use wasm_runtime_config };
-ghost { from RattleWasmRefinement.Program use WasmIsBuiltFrom };
+ghost { from RattleWasmRefinement.Program use WasmIsBuiltFrom, wasm_program_of };
 ghost { from native.List use get_elem?, length };
-ghost { from std.Bool use true };
-ghost { from std.List use map };
+ghost { from std.List use map, ◌++◌ };
 ghost { from std.Option use none, some };
 
 use base::ItemId;
 use codegen::{Named, Unit};
+use layout::{Concrete, Environment, ItemMap, Types};
 use limits::CompilationConfig;
-use mir::{
-    Body, Declaration, Entry, FunctionRef, PackedDeclaration, PackedFunction, Statement,
-    TypeDefinition,
-};
-pub use wasm_lower::{EncodeError, LowerError};
-use wasm_lower::{
-    NormTy, SpecEntry, compile_program, lookup_spec_rt, resolve_generic_args_rt,
-    resolve_generics_rt,
-};
+use mir::{Body, Declaration, Entry, PackedDeclaration, PackedFunction, Statement};
+pub use wasm_linear_body::{EncodeError, LowerError};
+use wasm_linear_body::{compile_linear_program, resolve_call_target};
+use wasm_linear_types::{LinearSpec, StaticEntry, lookup_linear_spec_rt};
 
 const MAX_SPECS: usize = 4096;
 
@@ -50,26 +60,6 @@ pub struct Program<'a> {
 #[derive(Drop)]
 pub struct WasmBuilt {
     pub bytes: Vec<u8>,
-}
-
-fn check_declarations(items: &[Named<PackedDeclaration>]) -> Result<(), LowerError>
-    ensures { IfOk result λ _. selected as_static items.now ≡ [] }
-{
-    for item in items {
-        if matches!(item.item().get(), Declaration::Static(_)) {
-            return Err(LowerError::UnsupportedStatic);
-        }
-    }
-    Ok(())
-}
-
-fn check_no_statics(crates: &[Unit]) -> Result<(), LowerError>
-    ensures { IfOk result λ _. (all_code (map code_of crates.now)).statics ≡ [] }
-{
-    for unit in crates {
-        check_declarations(unit.declarations())?;
-    }
-    Ok(())
 }
 
 // Linking uses the first matching id in crate order. The tail represents later crates.
@@ -108,11 +98,146 @@ fn find_function(crates: &[Unit], target: ItemId) -> Option<&PackedFunction>
     None
 }
 
+fn lookup_type_decl<'a>(
+    items: &'a [Named<PackedDeclaration>],
+    target: ItemId,
+) -> Option<Declaration<'a>>
+    ensures {
+        (tail : List (ℕ × TypeDefinition)) →
+          elim result [
+            Some d ↦
+              (td : MirItemTypeDefinition) × (d ≡ DeclVariants.«Type» td)
+              × (with_id (selected as_type items.now ++ tail) target ≡ some (type_definition_of td))
+          | None ↦
+              with_id (selected as_type items.now ++ tail) target ≡ with_id tail target
+          ]
+    }
+{
+    for item in items {
+        if let Declaration::Type(td) = item.item().get() {
+            if item.id().to_bits() == target.to_bits() {
+                return Some(Declaration::Type(td));
+            }
+        }
+    }
+    None
+}
+
+fn find_type_decl<'a>(crates: &'a [Unit], target: ItemId) -> Option<Declaration<'a>>
+    ensures {
+        IfSome result λ d.
+            (decls : Declarations)
+            → decls.types ≡ with_id (all_code (map code_of crates.now)).types
+            → Declares decls target d
+    }
+{
+    for unit in crates {
+        if let Some(found) = lookup_type_decl(unit.declarations(), target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn lookup_impl_decl<'a>(
+    items: &'a [Named<PackedDeclaration>],
+    target: ItemId,
+) -> Option<Declaration<'a>>
+    ensures {
+        (tail : List (ℕ × Impl)) →
+          elim result [
+            Some d ↦
+              (im : MirItemImpl) × (d ≡ DeclVariants.Impl im)
+              × (with_id (selected as_impl items.now ++ tail) target ≡ some (impl_of im))
+          | None ↦
+              with_id (selected as_impl items.now ++ tail) target ≡ with_id tail target
+          ]
+    }
+{
+    for item in items {
+        if let Declaration::Impl(im) = item.item().get() {
+            if item.id().to_bits() == target.to_bits() {
+                return Some(Declaration::Impl(im));
+            }
+        }
+    }
+    None
+}
+
+fn find_impl_decl<'a>(crates: &'a [Unit], target: ItemId) -> Option<Declaration<'a>>
+    ensures {
+        IfSome result λ d.
+            (decls : Declarations)
+            → decls.impls ≡ with_id (all_code (map code_of crates.now)).impls
+            → Declares decls target d
+    }
+{
+    for unit in crates {
+        if let Some(found) = lookup_impl_decl(unit.declarations(), target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn build_item_map<level l>(crates: &[Unit], limits: CompilationConfig) -> ItemMap
+where
+    l >= 1,
+    logic l
+    ensures { Includes (wasm_program_of limits (map code_of crates.now)).declarations result }
+{
+    let mut items = ItemMap::new(limits);
+    for unit in crates {
+        for item in unit.declarations() {
+            if items.find(item.id()).is_none() {
+                match item.item().get() {
+                    Declaration::Type(_) => {
+                        if let Some(d) = find_type_decl(crates, item.id()) {
+                            items.insert(item.id(), &d);
+                        }
+                    }
+                    Declaration::Impl(_) => {
+                        if let Some(d) = find_impl_decl(crates, item.id()) {
+                            items.insert(item.id(), &d);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    items
+}
+
+fn collect_statics_unit<'a>(
+    items: &'a [Named<PackedDeclaration>],
+    mut out: Vec<StaticEntry<'a>>,
+) -> Vec<StaticEntry<'a>>
+    ensures { result ≡ out ++ map without_id (selected as_static items.now) }
+{
+    for item in items {
+        if let Some(st) = StaticEntry::from_decl(item.item()) {
+            out.push(st);
+        }
+    }
+    out
+}
+
+fn collect_statics<'a>(crates: &'a [Unit]) -> Vec<StaticEntry<'a>>
+    ensures { result ≡ (all_code (map code_of crates.now)).statics }
+{
+    let mut out: Vec<StaticEntry<'a>> = Vec::new();
+    for unit in crates {
+        out = collect_statics_unit(unit.declarations(), out);
+    }
+    out
+}
+
 fn intern_spec<'a>(
     crates: &'a [Unit],
     callee_id: ItemId,
-    generic_args: Vec<NormTy>,
-    specs: &mut Vec<SpecEntry<'a>>,
+    generic_args: Vec<Concrete>,
+    specs: &mut Vec<LinearSpec<'a>>,
 ) -> Result<(), LowerError>
     requires {
         AllInCrates (map code_of crates.now) specs.old
@@ -126,7 +251,7 @@ fn intern_spec<'a>(
         × (get_elem? specs.new 0 ≡ get_elem? specs.old 0)
     }
 {
-    if lookup_spec_rt(specs.as_slice(), callee_id, generic_args.as_slice()).is_some() {
+    if lookup_linear_spec_rt(specs.as_slice(), callee_id, generic_args.as_slice()).is_some() {
         return Ok(());
     }
     if specs.len() >= MAX_SPECS {
@@ -135,90 +260,107 @@ fn intern_spec<'a>(
     let Some(callee_fn) = find_function(crates, callee_id) else {
         return Err(LowerError::MissingFunction);
     };
-    specs.push(SpecEntry::new(callee_id, generic_args, callee_fn));
+    specs.push(LinearSpec::new(callee_id, generic_args, callee_fn));
     Ok(())
 }
 
-fn collect_stmt<'a>(
+fn collect_stmt<'a, 'b>(
     crates: &'a [Unit],
-    env: &[NormTy],
+    ty_table: &mut Types<'b>,
+    env: &Environment,
     s: Statement<'_>,
-    specs: &mut Vec<SpecEntry<'a>>,
+    specs: &mut Vec<LinearSpec<'a>>,
 ) -> Result<(), LowerError>
     requires {
-        AllInCrates (map code_of crates.now) specs.old
+        OwnsAll ty_table.old env.now
+        × AllInCrates (map code_of crates.now) specs.old
         × (0 < length specs.old)
         × (length specs.old ≤ types.MAX_SPECS)
     }
     ensures {
-        AllInCrates (map code_of crates.now) specs.new
-        × (0 < length specs.new)
-        × (length specs.new ≤ types.MAX_SPECS)
-        × (get_elem? specs.new 0 ≡ get_elem? specs.old 0)
+        IfOk result λ _.
+            AllInCrates (map code_of crates.now) specs.new
+            × (0 < length specs.new)
+            × (length specs.new ≤ types.MAX_SPECS)
+            × (get_elem? specs.new 0 ≡ get_elem? specs.old 0)
+            × Learns ty_table.old ty_table.new λ _. ⊤
     }
 {
     match s {
-        Statement::Call(_, callee, _) => match callee {
-            FunctionRef::Function(callee_id, gargs) => {
-                if let Some(rgargs) = resolve_generic_args_rt(env, gargs) {
-                    intern_spec(crates, callee_id, rgargs, specs)?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        },
-        Statement::Cond(_, thn, els) => {
-            collect_body(crates, env, thn, specs)?;
-            collect_body(crates, env, els, specs)
+        Statement::Call(_, callee, _) => {
+            let (callee_id, rgargs) = resolve_call_target(ty_table, env, callee)?;
+            intern_spec(crates, callee_id, rgargs, specs)
         }
-        Statement::Block(inner) | Statement::Loop(inner) => collect_body(crates, env, inner, specs),
+        Statement::WithStorage(_, _, inner) => collect_body(crates, ty_table, env, inner, specs),
+        Statement::Cond(_, thn, els) => {
+            collect_body(crates, ty_table, env, thn, specs)?;
+            collect_body(crates, ty_table, env, els, specs)
+        }
+        Statement::Switch(_, arms, otherwise) => {
+            for arm in arms {
+                collect_body(crates, ty_table, env, arm.body, specs)?;
+            }
+            collect_body(crates, ty_table, env, otherwise, specs)
+        }
+        Statement::Block(inner) | Statement::Loop(inner) => {
+            collect_body(crates, ty_table, env, inner, specs)
+        }
         _ => Ok(()),
     }
 }
 
-fn collect_body<'a>(
+fn collect_body<'a, 'b>(
     crates: &'a [Unit],
-    env: &[NormTy],
+    ty_table: &mut Types<'b>,
+    env: &Environment,
     mut body: Body<'_>,
-    specs: &mut Vec<SpecEntry<'a>>,
+    specs: &mut Vec<LinearSpec<'a>>,
 ) -> Result<(), LowerError>
     requires {
-        AllInCrates (map code_of crates.now) specs.old
+        OwnsAll ty_table.old env.now
+        × AllInCrates (map code_of crates.now) specs.old
         × (0 < length specs.old)
         × (length specs.old ≤ types.MAX_SPECS)
     }
     ensures {
-        AllInCrates (map code_of crates.now) specs.new
-        × (0 < length specs.new)
-        × (length specs.new ≤ types.MAX_SPECS)
-        × (get_elem? specs.new 0 ≡ get_elem? specs.old 0)
+        IfOk result λ _.
+            AllInCrates (map code_of crates.now) specs.new
+            × (0 < length specs.new)
+            × (length specs.new ≤ types.MAX_SPECS)
+            × (get_elem? specs.new 0 ≡ get_elem? specs.old 0)
+            × Learns ty_table.old ty_table.new λ _. ⊤
     }
 {
     match body.next() {
         None => Ok(()),
         Some(first) => {
-            collect_stmt(crates, env, first, specs)?;
-            collect_body(crates, env, body, specs)
+            collect_stmt(crates, ty_table, env, first, specs)?;
+            collect_body(crates, ty_table, env, body, specs)
         }
     }
 }
 
-// Interns `(id, normalized_generic_args)` entries in BFS order starting from `(main, [])`,
+// Interns `(id, concrete_generic_args)` entries in BFS order starting from `(main, [])`,
 // recording each entry before inspecting its body so direct and mutual recursion terminate.
-fn collect_specs<'a>(crates: &'a [Unit], main: ItemId) -> Result<Vec<SpecEntry<'a>>, LowerError>
+fn collect_specs<'a, 'b>(
+    crates: &'a [Unit],
+    ty_table: &mut Types<'b>,
+    main: ItemId,
+) -> Result<Vec<LinearSpec<'a>>, LowerError>
     ensures {
         IfOk result λ specs.
             (0 < length specs)
-            × ((e0 : MirSpecEntry) → get_elem? specs 0 ≡ some e0
+            × ((e0 : LinearSpecModel) → get_elem? specs 0 ≡ some e0
                 → (e0.id ≡ main) × (e0.generic_args ≡ []))
             × AllInCrates (map code_of crates.now) specs
+            × Learns ty_table.old ty_table.new λ _. ⊤
     }
 {
     let Some(main_fn) = find_function(crates, main) else {
         return Err(LowerError::MissingMain);
     };
-    let mut specs: Vec<SpecEntry<'a>> = Vec::new();
-    specs.push(SpecEntry::new(main, Vec::new(), main_fn));
+    let mut specs: Vec<LinearSpec<'a>> = Vec::new();
+    specs.push(LinearSpec::new(main, Vec::new(), main_fn));
     let mut cursor: usize = 0;
     while cursor < specs.len() {
         let Some(entry) = specs.get(cursor) else {
@@ -228,80 +370,18 @@ fn collect_specs<'a>(crates: &'a [Unit], main: ItemId) -> Result<Vec<SpecEntry<'
         if !matches!(&f.entry, Entry::Start) {
             return Err(LowerError::UnsupportedSignature);
         }
-        let Some(env) = resolve_generics_rt(&f.generics, entry.generic_args()) else {
+        let gargs = entry.generic_args();
+        if !ty_table.owns_all(gargs) {
+            return Err(LowerError::UnsupportedGenerics);
+        }
+        let Ok(env) = ty_table.instantiate(&f.generics, gargs) else {
             return Err(LowerError::UnsupportedGenerics);
         };
         let body = f.body;
-        collect_body(crates, env.as_slice(), body, &mut specs)?;
+        collect_body(crates, ty_table, &env, body, &mut specs)?;
         cursor += 1;
     }
     Ok(specs)
-}
-
-fn is_empty_type_def_rt(td: &TypeDefinition<'_>) -> bool
-    ensures { result ≡ is_empty_type_def (type_definition_of td.now) }
-{
-    td.generics.parameter_count == 0
-        && td.generics.terms.len() == 0
-        && td.variants.len() == 0
-        && td.repr.orders.len() == 0
-        && td.repr.discriminants.len() == 0
-        && td.repr.tag.is_none()
-        && td.repr.align == 1
-        && td.repr.valid.is_none()
-}
-
-fn lookup_type_empty(items: &[Named<PackedDeclaration>], target: ItemId) -> Option<bool>
-    ensures {
-        (tail : List (ℕ × TypeDefinition)) →
-          elim result [
-            Some ok ↦
-              (td : TypeDefinition) × (with_id (selected as_type items.now ++ tail) target ≡ some td)
-              × (is_empty_type_def td ≡ ok)
-          | None ↦
-              with_id (selected as_type items.now ++ tail) target ≡ with_id tail target
-          ]
-    }
-{
-    for item in items {
-        if let Declaration::Type(td) = item.item().get() {
-            if item.id().to_bits() == target.to_bits() {
-                return Some(is_empty_type_def_rt(&td));
-            }
-        }
-    }
-    None
-}
-
-fn is_declared_empty_type(crates: &[Unit], target: ItemId) -> bool
-    ensures {
-        result ≡ true
-        → (td : TypeDefinition) × (with_id (all_code (map code_of crates.now)).types target ≡ some td)
-          × (is_empty_type_def td ≡ true)
-    }
-{
-    for unit in crates {
-        if let Some(ok) = lookup_type_empty(unit.declarations(), target) {
-            return ok;
-        }
-    }
-    false
-}
-
-fn collect_empty_types(crates: &[Unit]) -> Vec<ItemId>
-    ensures { EmptyTypesValid (map code_of crates.now) result }
-{
-    let mut out: Vec<ItemId> = Vec::new();
-    for unit in crates {
-        for item in unit.declarations() {
-            if let Declaration::Type(td) = item.item().get() {
-                if is_empty_type_def_rt(&td) && is_declared_empty_type(crates, item.id()) {
-                    out.push(item.id());
-                }
-            }
-        }
-    }
-    out
 }
 
 /// Build only from the verdict's ordered units. The caller supplies no substitute body.
@@ -315,10 +395,11 @@ where
                 (map code_of program.crates.now) program.main built.bytes
     }
 {
-    check_no_statics(program.crates)?;
-    let empty_types = collect_empty_types(program.crates);
-    let specs = collect_specs(program.crates, program.main)?;
-    let bytes = compile_program(empty_types.as_slice(), specs.as_slice())?;
+    let items = build_item_map(program.crates, program.limits);
+    let statics = collect_statics(program.crates);
+    let mut types = Types::new_wasm32(&items);
+    let specs = collect_specs(program.crates, &mut types, program.main)?;
+    let bytes = compile_linear_program(&mut types, statics.as_slice(), specs.as_slice())?;
     Ok(WasmBuilt { bytes })
 }
 

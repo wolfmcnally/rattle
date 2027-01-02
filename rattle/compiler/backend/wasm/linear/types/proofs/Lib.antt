@@ -31,6 +31,13 @@ get_or_eq_some [] (suc _) _ _ bad = absurd (cc only bad)
 get_or_eq_some (a ∷ _) zero x _ hit = grind_qf only hit
 get_or_eq_some (_ ∷ xs) (suc k) x d hit = get_or_eq_some xs k x d hit
 
+pub get_elem?_map : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ)
+    → get_elem? (map f xs) i ≡ RattleLanguage.Options.bind (get_elem? xs i) (λ x. some (f x))
+get_elem?_map _ [] zero = refl
+get_elem?_map _ [] (suc _) = refl
+get_elem?_map _ (_ ∷ _) zero = refl
+get_elem?_map f (_ ∷ xs) (suc i) = get_elem?_map f xs i
+
 pub ruleset default_tactic =
     (auto, get_elem?_none, drop_step, drop_all, eqb_handles_diff_len)
 
@@ -146,8 +153,8 @@ check_no_nan-returns known is_true m l hm tgt hl =
               let v_lt : v < way.loop-v.v = omega only (v_lt_offs, way.variant_count-vcount.ensures.value, way.loop-v-test.is) in
               let at_off : Rattle.layout.specs.Shape.at_field (Rattle.layout.specs.Shape.offsets_in way.in-Some.field-0.now.parts) v k ≡ some f.offset =
                 subst (λ o. Rattle.layout.specs.Shape.at_field o v k ≡ some f.offset) (sym mt.offsets)
-                  (rw (RattleWasmRefinement.Lower.Types.get_elem?_map (map (λ (x : RattleLanguage.Layout.Shapes.Field). x.offset)) sh.variants v, fs_at,
-                       RattleWasmRefinement.Lower.Types.get_elem?_map (λ (x : RattleLanguage.Layout.Shapes.Field). x.offset) fs k, f_at) refl) in
+                  (rw (get_elem?_map (map (λ (x : RattleLanguage.Layout.Shapes.Field). x.offset)) sh.variants v, fs_at,
+                       get_elem?_map (λ (x : RattleLanguage.Layout.Shapes.Field). x.offset) fs k, f_at) refl) in
               let (fty_h, at_ty) : (ft : Rattle.layout.types.concrete-Concrete) × (Rattle.layout.specs.Shape.at_field (Rattle.layout.specs.Shape.types_in way.in-Some.field-0.now.parts) v k ≡ some ft) =
                 type_of_offset_hit way.in-Some.field-0.now.parts v k f.offset at_off in
               let (fs0, f0, fs0_at, f0_at, _, fl_lay, _) = field_of_matches {m = m} h_sh mt h_vars at_off at_ty in

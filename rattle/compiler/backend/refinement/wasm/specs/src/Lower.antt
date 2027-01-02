@@ -8,7 +8,6 @@ pub mod Values
 pub mod Eval
 pub mod Control
 pub mod Statements
-pub mod Function
 pub mod LinearMemory
 pub mod LinearStatics
 pub mod LinearStep

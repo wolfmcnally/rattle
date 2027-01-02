@@ -4,23 +4,28 @@ load("//compiler/backend/wasm:defs.bzl", "wasm_library")
 load("//tests:defs.bzl", "theorem_test")
 
 wasm_library(
-    name = "wasm_lower",
+    name = "wasm_linear_body",
     needs_type_depth = 10,
     proofs = glob(["proofs/**/*.antt"], allow_empty = False),
     specs = glob(["specs/**/*.antt"], allow_empty = False),
     visibility = ["//compiler:__subpackages__"],
     deps = [
         "//library/std",
+        "//compiler/backend/abi/layout",
         "//compiler/backend/wasm/binary:wasm_binary",
+        "//compiler/backend/wasm/linear/ops:wasm_linear_ops",
+        "//compiler/backend/wasm/linear/rvalue:wasm_linear_rvalue",
+        "//compiler/backend/wasm/linear/statics:wasm_linear_statics",
+        "//compiler/backend/wasm/linear/types:wasm_linear_types",
         "//compiler/base",
         "//compiler/mir",
     ],
 )
 
 theorem_test(
-    name = "wasm_lower_test",
+    name = "wasm_linear_body_test",
     size = "small",
     tags = ["manual"],
     visibility = ["//compiler:__pkg__"],
-    crate = ":wasm_lower",
+    crate = ":wasm_linear_body",
 )

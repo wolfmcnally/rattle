@@ -1,0 +1,1421 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linear-memory Wasm32 `Rvalue` (`LowersFields`, `LowersRvalue`) and `Statement::Store`
+//! (`LowersStore`) lowering.
+
+#![never_panics]
+
+ghost { from Prim.Native.Nat use ℕ, ◌≤◌ };
+ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, value_of };
+ghost { from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, Owns, OwnsAll };
+ghost { use Rattle.mir.specs.Meaning as MirMeaning };
+ghost { from Rattle.mir.specs.Meaning use operand_of, place_of, rvalue_of };
+ghost { from Rattle.wasm_binary.specs use instrs_of };
+ghost {
+    from Rattle.wasm_linear_types.specs use
+        FramePlanValid, fp_of, static_addr_lookup
+};
+ghost { from RattleLanguage.Layout use layout_of, shape_of };
+ghost { from RattleLanguage.Layout.Shapes use Field as MirField, Shape as MirShape, aggregate_layout };
+ghost { use RattleLanguage.Syntax };
+ghost { from RattleLanguage.Syntax use Rvalue as MirRvalue, StaticId, Ty as MirTy, u32, u8 };
+ghost { from RattleLanguage.Types use Environment as MirEnv, scalar };
+ghost { from RattleLanguage.Wasm32 use wasm32 };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleWasmModel.Semantics use W32 };
+ghost { from RattleWasmModel.Syntax use icons, inil, w_i32_and, w_i32_const };
+ghost { from RattleWasmRefinement.Lower.LinearRvalue use LowersFields, LowersRvalue, LowersStore };
+ghost { from native.List use drop, get_elem?, length };
+ghost { from std.Bool use true };
+ghost { from std.List use List, map };
+ghost { from std.Logic use ◌⊎◌ };
+ghost { from std.Option use some };
+
+use layout::{Concrete, Environment, Types, View};
+use mir::{IntTy, Intrinsic, Local, Operand, Place, Rvalue, Ty, UnaryOp};
+use wasm_binary::{Instr, Instrs};
+
+use wasm_linear_ops::{
+    add_offset_rt, align_ok_32, copy_bytes_at_rt, copy_slot_rt, iappend_rt, lower_bool_binop,
+    lower_lin_u8_binop, lower_lin_u32_binop, lower_place, lower_scalar_op, one_instr,
+    set_sp_offset_rt, store_const_le_rt, tag_decode_rt,
+};
+use wasm_linear_types::{
+    FramePlanRt, Home, LinearError, StaticAddr, check_no_nan, lookup_static_addr, plain_agg_shape,
+};
+
+const MAX_NO_NAN_DEPTH: u32 = 32;
+
+fn is_u8_or_bool(types: &Types<'_>, ty: Concrete) -> bool
+    ensures {
+        result ≡ true
+        → Owns types.now ty
+          × ((m : Meaning) → IsMeaningOf m types.now
+              → (value_of m ty ≡ scalar MirTy.bool) ⊎ (value_of m ty ≡ scalar (MirTy.int u8)))
+    }
+{
+    if !types.owns(ty) {
+        return false;
+    }
+    matches!(types.view(ty), View::Scalar(Ty::Bool | Ty::Int(IntTy::U8)))
+}
+
+fn is_i32_or_ptr(types: &Types<'_>, ty: Concrete) -> bool
+    ensures {
+        result ≡ true
+        → Owns types.now ty
+          × ((m : Meaning) → IsMeaningOf m types.now
+              → (value_of m ty ≡ scalar (MirTy.int u32))
+                ⊎ (value_of m ty ≡ scalar MirTy.raw_pointer)
+                ⊎ (value_of m ty ≡ scalar MirTy.non_null))
+    }
+{
+    if !types.owns(ty) {
+        return false;
+    }
+    matches!(
+        types.view(ty),
+        View::Scalar(Ty::Int(IntTy::U32) | Ty::RawPointer | Ty::NonNull)
+    )
+}
+
+fn mask_u8_rt() -> Instrs
+    ensures { instrs_of result ≡ icons (w_i32_const 255) (icons w_i32_and inil) }
+{
+    Instrs::Cons(
+        Box::new(Instr::I32Const(255)),
+        Box::new(one_instr(Instr::I32And)),
+    )
+}
+
+fn lower_fields<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    dst: Local,
+    dst_off: u32,
+    dst_sz: u32,
+    agg_ty: Concrete,
+    variant: u32,
+    idx: u64,
+    fcount: u64,
+    mut ops: mir::List<'_, Operand>,
+) -> Result<Instrs, LinearError>
+    requires { Owns types.old agg_ty × OwnsAll types.old env.now × (idx ≤ fcount) }
+    ensures {
+        IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (me : MirEnv) (fpv : FramePlanValid fp.now) (sh : MirShape) (fields : List MirField)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → layout_of m.program (value_of m agg_ty) ≡ some (aggregate_layout wasm32 (value_of m agg_ty) sh)
+                → shape_of m.program (value_of m agg_ty) ≡ some sh
+                → get_elem? sh.variants variant ≡ some fields
+                → length fields ≡ fcount
+                → LowersFields (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    dst dst_off dst_sz (drop idx fields) (map operand_of ops) (instrs_of ins)
+    }
+{
+    let Some(op) = ops.next() else {
+        if idx == fcount {
+            return Ok(Instrs::Nil);
+        }
+        return Err(LinearError::UnsupportedBody);
+    };
+    if idx >= fcount {
+        return Err(LinearError::UnsupportedBody);
+    }
+    let (foff_u64, fty) = {
+        let Some(shape) = plain_agg_shape(types, agg_ty) else {
+            return Err(LinearError::UnsupportedBody);
+        };
+        let Some(pair) = shape.field(variant, idx) else {
+            return Err(LinearError::UnsupportedBody);
+        };
+        pair
+    };
+    if !types.owns(fty) {
+        return Err(LinearError::UnsupportedBody);
+    }
+    let Ok(flay) = types.layout(fty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let fsz_u64 = flay.size();
+    let fal = flay.align();
+    let Some(fend) = foff_u64.checked_add(fsz_u64) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    if fend > dst_sz as u64 || foff_u64 >= 0x1_0000_0000 || fsz_u64 >= 0x1_0000_0000 {
+        return Err(LinearError::UnsupportedBody);
+    }
+    let foff = foff_u64 as u32;
+    let fsz = fsz_u64 as u32;
+    let Some(abs_off) = dst_off.checked_add(foff) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let rest = lower_fields(
+        types,
+        env,
+        fp,
+        local_tys,
+        dst,
+        dst_off,
+        dst_sz,
+        agg_ty,
+        variant,
+        idx + 1,
+        fcount,
+        ops,
+    )?;
+    if fsz == 0 {
+        if !check_no_nan(types, fty, MAX_NO_NAN_DEPTH) {
+            return Err(LinearError::UnsupportedBody);
+        }
+        return Ok(rest);
+    }
+    if is_u8_or_bool(types, fty) && fsz == 1 {
+        let (op_ty, ins_op) = lower_scalar_op(types, env, fp, local_tys, op)?;
+        if op_ty != fty {
+            return Err(LinearError::UnsupportedBody);
+        }
+        let addr_ins = Instrs::Cons(
+            Box::new(Instr::LocalGet(0)),
+            Box::new(add_offset_rt(abs_off)),
+        );
+        let one = iappend_rt(addr_ins, iappend_rt(ins_op, one_instr(Instr::I32Store8(0, 0))));
+        return Ok(iappend_rt(one, rest));
+    }
+    if is_i32_or_ptr(types, fty) && fsz == 4 {
+        if !align_ok_32(fal) || (abs_off as u64) % fal != 0 {
+            return Err(LinearError::UnsupportedBody);
+        }
+        let (op_ty, ins_op) = lower_scalar_op(types, env, fp, local_tys, op)?;
+        if op_ty != fty {
+            return Err(LinearError::UnsupportedBody);
+        }
+        let addr_ins = Instrs::Cons(
+            Box::new(Instr::LocalGet(0)),
+            Box::new(add_offset_rt(abs_off)),
+        );
+        let one = iappend_rt(addr_ins, iappend_rt(ins_op, one_instr(Instr::I32Store(0, 0))));
+        return Ok(iappend_rt(one, rest));
+    }
+    match op {
+        Operand::Copy(src) => {
+            if src == dst {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Some(&src_ty) = local_tys.get(src as usize) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if src_ty != fty {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Some(&Home::Slot(src_off, src_sz)) = fp.homes.get(src as usize) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if src_sz != fsz || !check_no_nan(types, fty, MAX_NO_NAN_DEPTH) {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let cp = copy_slot_rt(fp.tmp0, fp.tmp1, src_off, abs_off, fsz)?;
+            Ok(iappend_rt(cp, rest))
+        }
+        _ => Err(LinearError::UnsupportedBody),
+    }
+}
+
+fn lower_rvalue_operand<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    dst: Local,
+    dst_ty: Concrete,
+    dst_home: Home,
+    op: Operand,
+) -> Result<Instrs, LinearError>
+    requires {
+        OwnsAll types.old env.now
+        × (get_elem? local_tys.now dst ≡ some dst_ty)
+        × (get_elem? fp.now.homes dst ≡ some dst_home)
+    }
+    ensures {
+        IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → LowersRvalue (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    static_addr dst (RattleLanguage.Syntax.operand (operand_of op)) (instrs_of ins)
+    }
+{
+    match dst_home {
+        Home::Reg(wloc) => {
+            let (_, ins_op) = lower_scalar_op(types, env, fp, local_tys, op)?;
+            Ok(iappend_rt(ins_op, one_instr(Instr::LocalSet(wloc))))
+        }
+        Home::Empty => {
+            if !types.owns(dst_ty) {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Ok(lay) = types.layout(dst_ty) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if lay.size() != 0 || !align_ok_32(lay.align()) {
+                return Err(LinearError::UnsupportedBody);
+            }
+            Ok(Instrs::Nil)
+        }
+        Home::Slot(dst_off, dst_sz) => match op {
+            Operand::Copy(src) => {
+                if src == dst {
+                    return Ok(Instrs::Nil);
+                }
+                let Some(&src_ty) = local_tys.get(src as usize) else {
+                    return Err(LinearError::UnsupportedBody);
+                };
+                if src_ty != dst_ty {
+                    return Err(LinearError::UnsupportedBody);
+                }
+                let Some(&Home::Slot(src_off, src_sz)) = fp.homes.get(src as usize) else {
+                    return Err(LinearError::UnsupportedBody);
+                };
+                if src_sz != dst_sz || !types.owns(dst_ty) {
+                    return Err(LinearError::UnsupportedBody);
+                }
+                let Ok(lay) = types.layout(dst_ty) else {
+                    return Err(LinearError::UnsupportedBody);
+                };
+                if !align_ok_32(lay.align()) || (dst_off as u64) % lay.align() != 0 {
+                    return Err(LinearError::UnsupportedBody);
+                }
+                copy_slot_rt(fp.tmp0, fp.tmp1, src_off, dst_off, dst_sz)
+            }
+            _ => Err(LinearError::UnsupportedBody),
+        },
+    }
+}
+
+fn lower_rvalue_not_bool(
+    types: &Types<'_>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    dst: Local,
+    dst_home: Home,
+    raw_ty: Ty,
+    src: Operand,
+) -> Result<Instrs, LinearError>
+    requires {
+        OwnsAll types.now env.now
+        × (get_elem? fp.now.homes dst ≡ some dst_home)
+    }
+    ensures {
+        IfOk result λ ins.
+            (m : Meaning) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+            → IsMeaningOf m types.now
+            → m.program.target ≡ wasm32
+            → Agrees m env.now me
+            → LowersRvalue (record { declarations = m.program; environment = me })
+                (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                static_addr dst
+                (RattleLanguage.Syntax.unary RattleLanguage.Syntax.not (MirMeaning.ty_of raw_ty) (operand_of src))
+                (instrs_of ins)
+    }
+{
+    let Home::Reg(wloc) = dst_home else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Ok(cty) = env.resolve_wasm32(raw_ty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    if !types.owns(cty) || !matches!(types.view(cty), View::Scalar(Ty::Bool)) {
+        return Err(LinearError::UnsupportedBody);
+    }
+    let (op_ty, ins_s) = lower_scalar_op(types, env, fp, local_tys, src)?;
+    if op_ty != cty {
+        return Err(LinearError::UnsupportedBody);
+    }
+    Ok(iappend_rt(
+        ins_s,
+        Instrs::Cons(
+            Box::new(Instr::I32Eqz),
+            Box::new(one_instr(Instr::LocalSet(wloc))),
+        ),
+    ))
+}
+
+fn lower_rvalue_binary(
+    types: &Types<'_>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    dst: Local,
+    dst_home: Home,
+    bop: mir::BinaryOp,
+    raw_ty: Ty,
+    lhs: Operand,
+    rhs: Operand,
+) -> Result<Instrs, LinearError>
+    requires {
+        OwnsAll types.now env.now
+        × (get_elem? fp.now.homes dst ≡ some dst_home)
+    }
+    ensures {
+        IfOk result λ ins.
+            (m : Meaning) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+            → IsMeaningOf m types.now
+            → m.program.target ≡ wasm32
+            → Agrees m env.now me
+            → LowersRvalue (record { declarations = m.program; environment = me })
+                (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                static_addr dst
+                (RattleLanguage.Syntax.binary (MirMeaning.binary_op_of bop)
+                    (MirMeaning.ty_of raw_ty) (operand_of lhs) (operand_of rhs))
+                (instrs_of ins)
+    }
+{
+    let Home::Reg(wloc) = dst_home else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Ok(cty) = env.resolve_wasm32(raw_ty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    if !types.owns(cty) {
+        return Err(LinearError::UnsupportedBody);
+    }
+    match types.view(cty) {
+        View::Scalar(Ty::Int(IntTy::U32)) => {
+            let Some(w_op) = lower_lin_u32_binop(bop) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let (lt, ins_l) = lower_scalar_op(types, env, fp, local_tys, lhs)?;
+            let (rt, ins_r) = lower_scalar_op(types, env, fp, local_tys, rhs)?;
+            if lt != cty || rt != cty {
+                return Err(LinearError::UnsupportedBody);
+            }
+            Ok(iappend_rt(
+                ins_l,
+                iappend_rt(
+                    ins_r,
+                    Instrs::Cons(Box::new(w_op), Box::new(one_instr(Instr::LocalSet(wloc)))),
+                ),
+            ))
+        }
+        View::Scalar(Ty::Int(IntTy::U8)) => {
+            let Some((w_op, masked)) = lower_lin_u8_binop(bop) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let (lt, ins_l) = lower_scalar_op(types, env, fp, local_tys, lhs)?;
+            let (rt, ins_r) = lower_scalar_op(types, env, fp, local_tys, rhs)?;
+            if lt != cty || rt != cty {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let tail = if masked {
+                Instrs::Cons(Box::new(w_op), Box::new(mask_u8_rt()))
+            } else {
+                one_instr(w_op)
+            };
+            Ok(iappend_rt(
+                ins_l,
+                iappend_rt(ins_r, iappend_rt(tail, one_instr(Instr::LocalSet(wloc)))),
+            ))
+        }
+        View::Scalar(Ty::Bool) => {
+            let Some(w_op) = lower_bool_binop(bop) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let (lt, ins_l) = lower_scalar_op(types, env, fp, local_tys, lhs)?;
+            let (rt, ins_r) = lower_scalar_op(types, env, fp, local_tys, rhs)?;
+            if lt != cty || rt != cty {
+                return Err(LinearError::UnsupportedBody);
+            }
+            Ok(iappend_rt(
+                ins_l,
+                iappend_rt(
+                    ins_r,
+                    Instrs::Cons(Box::new(w_op), Box::new(one_instr(Instr::LocalSet(wloc)))),
+                ),
+            ))
+        }
+        _ => Err(LinearError::UnsupportedBody),
+    }
+}
+
+fn lower_rvalue_cast(
+    types: &Types<'_>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    dst: Local,
+    dst_home: Home,
+    from_ty: Ty,
+    to_ty: Ty,
+    src: Operand,
+) -> Result<Instrs, LinearError>
+    requires {
+        OwnsAll types.now env.now
+        × (get_elem? fp.now.homes dst ≡ some dst_home)
+    }
+    ensures {
+        IfOk result λ ins.
+            (m : Meaning) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+            → IsMeaningOf m types.now
+            → m.program.target ≡ wasm32
+            → Agrees m env.now me
+            → LowersRvalue (record { declarations = m.program; environment = me })
+                (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                static_addr dst
+                (RattleLanguage.Syntax.cast (MirMeaning.ty_of from_ty)
+                    (MirMeaning.ty_of to_ty) (operand_of src))
+                (instrs_of ins)
+    }
+{
+    let Home::Reg(wloc) = dst_home else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Ok(fty) = env.resolve_wasm32(from_ty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Ok(tty) = env.resolve_wasm32(to_ty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    if !types.owns(fty) || !types.owns(tty) {
+        return Err(LinearError::UnsupportedBody);
+    }
+    if !matches!(types.view(tty), View::Scalar(Ty::Int(IntTy::U32 | IntTy::U8))) {
+        return Err(LinearError::UnsupportedBody);
+    }
+    if !matches!(
+        types.view(fty),
+        View::Scalar(Ty::Int(IntTy::U8 | IntTy::U32) | Ty::Bool)
+    ) {
+        return Err(LinearError::UnsupportedBody);
+    }
+    let (op_ty, ins_s) = lower_scalar_op(types, env, fp, local_tys, src)?;
+    if op_ty != fty {
+        return Err(LinearError::UnsupportedBody);
+    }
+    Ok(iappend_rt(ins_s, one_instr(Instr::LocalSet(wloc))))
+}
+
+fn lower_rvalue_trunc_cast(
+    types: &Types<'_>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    dst: Local,
+    dst_home: Home,
+    from_ty: Ty,
+    to_ty: Ty,
+    src: Operand,
+) -> Result<Instrs, LinearError>
+    requires {
+        OwnsAll types.now env.now
+        × (get_elem? fp.now.homes dst ≡ some dst_home)
+    }
+    ensures {
+        IfOk result λ ins.
+            (m : Meaning) (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+            → IsMeaningOf m types.now
+            → m.program.target ≡ wasm32
+            → Agrees m env.now me
+            → LowersRvalue (record { declarations = m.program; environment = me })
+                (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                static_addr dst
+                (RattleLanguage.Syntax.truncating_cast (MirMeaning.ty_of from_ty)
+                    (MirMeaning.ty_of to_ty) (operand_of src))
+                (instrs_of ins)
+    }
+{
+    let Home::Reg(wloc) = dst_home else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Ok(fty) = env.resolve_wasm32(from_ty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Ok(tty) = env.resolve_wasm32(to_ty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    if !types.owns(fty) || !types.owns(tty) {
+        return Err(LinearError::UnsupportedBody);
+    }
+    if !matches!(types.view(fty), View::Scalar(Ty::Int(IntTy::U32)))
+        || !matches!(types.view(tty), View::Scalar(Ty::Int(IntTy::U8)))
+    {
+        return Err(LinearError::UnsupportedBody);
+    }
+    let (op_ty, ins_s) = lower_scalar_op(types, env, fp, local_tys, src)?;
+    if op_ty != fty {
+        return Err(LinearError::UnsupportedBody);
+    }
+    Ok(iappend_rt(
+        ins_s,
+        iappend_rt(mask_u8_rt(), one_instr(Instr::LocalSet(wloc))),
+    ))
+}
+
+fn lower_rvalue_load<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    dst: Local,
+    dst_ty: Concrete,
+    dst_home: Home,
+    pl: Place<'_>,
+) -> Result<Instrs, LinearError>
+    requires {
+        OwnsAll types.old env.now
+        × (get_elem? local_tys.now dst ≡ some dst_ty)
+        × (get_elem? fp.now.homes dst ≡ some dst_home)
+    }
+    ensures {
+        IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → LowersRvalue (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    static_addr dst (MirRvalue.load (place_of pl)) (instrs_of ins)
+    }
+{
+    let (pl_ty, ins_pl) = lower_place(types, env, fp, local_tys, pl)?;
+    if pl_ty != dst_ty {
+        return Err(LinearError::UnsupportedBody);
+    }
+    match dst_home {
+        Home::Empty => {
+            let Ok(lay) = types.layout(dst_ty) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if lay.size() != 0 || !align_ok_32(lay.align()) {
+                return Err(LinearError::UnsupportedBody);
+            }
+            Ok(Instrs::Nil)
+        }
+        Home::Reg(wloc) => {
+            if is_u8_or_bool(types, dst_ty) {
+                Ok(iappend_rt(
+                    ins_pl,
+                    Instrs::Cons(
+                        Box::new(Instr::I32Load8U(0, 0)),
+                        Box::new(one_instr(Instr::LocalSet(wloc))),
+                    ),
+                ))
+            } else if is_i32_or_ptr(types, dst_ty) {
+                Ok(iappend_rt(
+                    ins_pl,
+                    Instrs::Cons(
+                        Box::new(Instr::I32Load(0, 0)),
+                        Box::new(one_instr(Instr::LocalSet(wloc))),
+                    ),
+                ))
+            } else {
+                Err(LinearError::UnsupportedBody)
+            }
+        }
+        Home::Slot(dst_off, dst_sz) => {
+            let Ok(lay) = types.layout(dst_ty) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if lay.size() != dst_sz as u64
+                || dst_sz == 0
+                || !align_ok_32(lay.align())
+                || (dst_off as u64) % lay.align() != 0
+            {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let cp = copy_bytes_at_rt(0, dst_sz, fp.tmp0, fp.tmp1)?;
+            Ok(iappend_rt(
+                ins_pl,
+                iappend_rt(
+                    one_instr(Instr::LocalSet(fp.tmp0)),
+                    iappend_rt(set_sp_offset_rt(dst_off, fp.tmp1), cp),
+                ),
+            ))
+        }
+    }
+}
+
+fn lower_rvalue_variant_of<'a>(
+    types: &mut Types<'a>,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    dst: Local,
+    dst_home: Home,
+    src_op: Operand,
+) -> Result<Instrs, LinearError>
+    requires { get_elem? fp.now.homes dst ≡ some dst_home }
+    ensures {
+        IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                → m.program.target ≡ wasm32
+                → LowersRvalue (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    static_addr dst (RattleLanguage.Syntax.variant_of (operand_of src_op)) (instrs_of ins)
+    }
+{
+    let Operand::Copy(src) = src_op else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Home::Reg(wloc) = dst_home else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Some(&agg_ty) = local_tys.get(src as usize) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Some(&Home::Slot(src_off, _)) = fp.homes.get(src as usize) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    if !types.owns(agg_ty) {
+        return Err(LinearError::UnsupportedBody);
+    }
+    let Ok(agg_lay) = types.layout(agg_ty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Some(shape) = plain_agg_shape(types, agg_ty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let tag = shape.tag();
+    let tsz = tag.size();
+    let toff = tag.offset();
+    let Some(tend) = toff.checked_add(tsz) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    if tend > agg_lay.size()
+        || !(tsz == 0 || tsz == 1 || tsz == 4)
+        || toff >= 0x1_0000_0000
+    {
+        return Err(LinearError::UnsupportedBody);
+    }
+    let Some(tag_abs) = src_off.checked_add(toff as u32) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let load_tag = if tsz == 0 {
+        one_instr(Instr::I32Const(0))
+    } else if tsz == 1 {
+        iappend_rt(
+            Instrs::Cons(Box::new(Instr::LocalGet(0)), Box::new(add_offset_rt(tag_abs))),
+            one_instr(Instr::I32Load8U(0, 0)),
+        )
+    } else {
+        iappend_rt(
+            Instrs::Cons(Box::new(Instr::LocalGet(0)), Box::new(add_offset_rt(tag_abs))),
+            one_instr(Instr::I32Load(0, 0)),
+        )
+    };
+    let dec = tag_decode_rt(fp.tmp0, shape)?;
+    Ok(iappend_rt(
+        load_tag,
+        iappend_rt(
+            one_instr(Instr::LocalSet(fp.tmp0)),
+            iappend_rt(dec, one_instr(Instr::LocalSet(wloc))),
+        ),
+    ))
+}
+
+fn lower_rvalue_variant_at<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    dst: Local,
+    dst_home: Home,
+    pl: Place<'_>,
+) -> Result<Instrs, LinearError>
+    requires {
+        OwnsAll types.old env.now
+        × (get_elem? fp.now.homes dst ≡ some dst_home)
+    }
+    ensures {
+        IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → LowersRvalue (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    static_addr dst (RattleLanguage.Syntax.variant_at (place_of pl)) (instrs_of ins)
+    }
+{
+    let Home::Reg(wloc) = dst_home else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let (agg_ty, ins_pl) = lower_place(types, env, fp, local_tys, pl)?;
+    let Ok(agg_lay) = types.layout(agg_ty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Some(shape) = plain_agg_shape(types, agg_ty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let tag = shape.tag();
+    let tsz = tag.size();
+    let toff = tag.offset();
+    let Some(tend) = toff.checked_add(tsz) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    if tend > agg_lay.size()
+        || !(tsz == 0 || tsz == 1 || tsz == 4)
+        || toff >= 0x1_0000_0000
+    {
+        return Err(LinearError::UnsupportedBody);
+    }
+    let load_tag = if tsz == 0 {
+        one_instr(Instr::I32Const(0))
+    } else if tsz == 1 {
+        iappend_rt(
+            ins_pl,
+            iappend_rt(add_offset_rt(toff as u32), one_instr(Instr::I32Load8U(0, 0))),
+        )
+    } else {
+        iappend_rt(
+            ins_pl,
+            iappend_rt(add_offset_rt(toff as u32), one_instr(Instr::I32Load(0, 0))),
+        )
+    };
+    let dec = tag_decode_rt(fp.tmp0, shape)?;
+    Ok(iappend_rt(
+        load_tag,
+        iappend_rt(
+            one_instr(Instr::LocalSet(fp.tmp0)),
+            iappend_rt(dec, one_instr(Instr::LocalSet(wloc))),
+        ),
+    ))
+}
+
+fn lower_rvalue_extract<'a>(
+    types: &mut Types<'a>,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    dst: Local,
+    dst_ty: Concrete,
+    dst_home: Home,
+    src_op: Operand,
+    variant: u32,
+    idx: u32,
+) -> Result<Instrs, LinearError>
+    requires {
+        (get_elem? local_tys.now dst ≡ some dst_ty)
+        × (get_elem? fp.now.homes dst ≡ some dst_home)
+    }
+    ensures {
+        IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                → m.program.target ≡ wasm32
+                → LowersRvalue (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    static_addr dst (RattleLanguage.Syntax.extract (operand_of src_op) variant idx)
+                    (instrs_of ins)
+    }
+{
+    match dst_home {
+        Home::Empty => {
+            if !types.owns(dst_ty) {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Ok(lay) = types.layout(dst_ty) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if lay.size() != 0 || !align_ok_32(lay.align()) {
+                return Err(LinearError::UnsupportedBody);
+            }
+            Ok(Instrs::Nil)
+        }
+        Home::Reg(wloc) => {
+            let Operand::Copy(src) = src_op else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Some(&agg_ty) = local_tys.get(src as usize) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Some(&Home::Slot(src_off, _)) = fp.homes.get(src as usize) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if !types.owns(agg_ty) || !types.owns(dst_ty) {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Ok(agg_lay) = types.layout(agg_ty) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let (foff, fty) = {
+                let Some(shape) = plain_agg_shape(types, agg_ty) else {
+                    return Err(LinearError::UnsupportedBody);
+                };
+                let Some(pair) = shape.field(variant, idx as u64) else {
+                    return Err(LinearError::UnsupportedBody);
+                };
+                pair
+            };
+            if fty != dst_ty || foff >= 0x1_0000_0000 {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Ok(flay) = types.layout(dst_ty) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Some(fend) = foff.checked_add(flay.size()) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if fend > agg_lay.size() {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Some(abs_off) = src_off.checked_add(foff as u32) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let addr_ins = Instrs::Cons(
+                Box::new(Instr::LocalGet(0)),
+                Box::new(add_offset_rt(abs_off)),
+            );
+            if is_u8_or_bool(types, dst_ty) {
+                Ok(iappend_rt(
+                    addr_ins,
+                    Instrs::Cons(
+                        Box::new(Instr::I32Load8U(0, 0)),
+                        Box::new(one_instr(Instr::LocalSet(wloc))),
+                    ),
+                ))
+            } else if is_i32_or_ptr(types, dst_ty) {
+                if !align_ok_32(flay.align()) || (abs_off as u64) % flay.align() != 0 {
+                    return Err(LinearError::UnsupportedBody);
+                }
+                Ok(iappend_rt(
+                    addr_ins,
+                    Instrs::Cons(
+                        Box::new(Instr::I32Load(0, 0)),
+                        Box::new(one_instr(Instr::LocalSet(wloc))),
+                    ),
+                ))
+            } else {
+                Err(LinearError::UnsupportedBody)
+            }
+        }
+        Home::Slot(dst_off, dst_sz) => {
+            let Operand::Copy(src) = src_op else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if src == dst {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Some(&agg_ty) = local_tys.get(src as usize) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Some(&Home::Slot(src_off, _)) = fp.homes.get(src as usize) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if !types.owns(agg_ty) || !types.owns(dst_ty) {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Ok(agg_lay) = types.layout(agg_ty) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let (foff, fty) = {
+                let Some(shape) = plain_agg_shape(types, agg_ty) else {
+                    return Err(LinearError::UnsupportedBody);
+                };
+                let Some(pair) = shape.field(variant, idx as u64) else {
+                    return Err(LinearError::UnsupportedBody);
+                };
+                pair
+            };
+            if fty != dst_ty || foff >= 0x1_0000_0000 {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Ok(flay) = types.layout(dst_ty) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if flay.size() != dst_sz as u64 {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Some(fend) = foff.checked_add(flay.size()) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if fend > agg_lay.size() {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Some(abs_src) = src_off.checked_add(foff as u32) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let fal = flay.align();
+            if !align_ok_32(fal)
+                || (abs_src as u64) % fal != 0
+                || (dst_off as u64) % fal != 0
+            {
+                return Err(LinearError::UnsupportedBody);
+            }
+            copy_slot_rt(fp.tmp0, fp.tmp1, abs_src, dst_off, dst_sz)
+        }
+    }
+}
+
+fn lower_rvalue_construct<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    dst: Local,
+    dst_ty: Concrete,
+    dst_home: Home,
+    raw_ty: Ty,
+    variant: u32,
+    ops: mir::List<'_, Operand>,
+) -> Result<Instrs, LinearError>
+    requires {
+        OwnsAll types.old env.now
+        × (get_elem? local_tys.now dst ≡ some dst_ty)
+        × (get_elem? fp.now.homes dst ≡ some dst_home)
+    }
+    ensures {
+        IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → LowersRvalue (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    static_addr dst
+                    (RattleLanguage.Syntax.construct (MirMeaning.ty_of raw_ty) variant (map operand_of ops))
+                    (instrs_of ins)
+    }
+{
+    let Ok(cty) = env.resolve_wasm32(raw_ty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    if cty != dst_ty || !types.owns(dst_ty) {
+        return Err(LinearError::UnsupportedBody);
+    }
+    let Ok(lay) = types.layout(dst_ty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    match dst_home {
+        Home::Empty => {
+            if lay.size() != 0 || !align_ok_32(lay.align()) {
+                return Err(LinearError::UnsupportedBody);
+            }
+            Ok(Instrs::Nil)
+        }
+        Home::Slot(dst_off, dst_sz) => {
+            if lay.size() != dst_sz as u64
+                || !align_ok_32(lay.align())
+                || (dst_off as u64) % lay.align() != 0
+            {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let (fcount, tag_opt, tag_off, tag_sz) = {
+                let Some(shape) = plain_agg_shape(types, dst_ty) else {
+                    return Err(LinearError::UnsupportedBody);
+                };
+                let Some(fcount) = shape.field_count(variant) else {
+                    return Err(LinearError::UnsupportedBody);
+                };
+                let tag = shape.tag();
+                (fcount, shape.tag_of_variant(variant), tag.offset(), tag.size())
+            };
+            let Some(tend) = tag_off.checked_add(tag_sz) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if tend > dst_sz as u64 || tag_off >= 0x1_0000_0000 || tag_sz >= 0x1_0000_0000 {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let ins_fields = lower_fields(
+                types, env, fp, local_tys, dst, dst_off, dst_sz, dst_ty, variant, 0, fcount, ops,
+            )?;
+            match tag_opt {
+                None => Ok(ins_fields),
+                Some(tag_val) => {
+                    let tag_ins = iappend_rt(
+                        set_sp_offset_rt(dst_off, fp.tmp0),
+                        store_const_le_rt(tag_off as u32, tag_sz as u32, tag_val, fp.tmp0)?,
+                    );
+                    Ok(iappend_rt(ins_fields, tag_ins))
+                }
+            }
+        }
+        Home::Reg(_) => Err(LinearError::UnsupportedBody),
+    }
+}
+
+fn lower_rvalue_intrinsic<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    dst: Local,
+    dst_ty: Concrete,
+    dst_home: Home,
+    intr: Intrinsic,
+    mut args: mir::List<'_, Operand>,
+) -> Result<Instrs, LinearError>
+    requires {
+        OwnsAll types.old env.now
+        × (get_elem? local_tys.now dst ≡ some dst_ty)
+        × (get_elem? fp.now.homes dst ≡ some dst_home)
+    }
+    ensures {
+        IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → LowersRvalue (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    static_addr dst
+                    (RattleLanguage.Syntax.intrinsic (MirMeaning.intrinsic_of intr) (map operand_of args))
+                    (instrs_of ins)
+    }
+{
+    match intr {
+        Intrinsic::Addr => {
+            let Home::Reg(wloc) = dst_home else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Some(src) = args.next() else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if args.next().is_some() {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let (_, ins_s) = lower_scalar_op(types, env, fp, local_tys, src)?;
+            Ok(iappend_rt(ins_s, one_instr(Instr::LocalSet(wloc))))
+        }
+        Intrinsic::WithAddr => {
+            let Home::Reg(wloc) = dst_home else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Some(p_op) = args.next() else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Some(a_op) = args.next() else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if args.next().is_some() {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let _ = lower_scalar_op(types, env, fp, local_tys, p_op)?;
+            let (_, ins_a) = lower_scalar_op(types, env, fp, local_tys, a_op)?;
+            Ok(iappend_rt(ins_a, one_instr(Instr::LocalSet(wloc))))
+        }
+        Intrinsic::Offset => {
+            let Home::Reg(wloc) = dst_home else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Some(p_op) = args.next() else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Some(d_op) = args.next() else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if args.next().is_some() {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let (_, ins_p) = lower_scalar_op(types, env, fp, local_tys, p_op)?;
+            let (_, ins_d) = lower_scalar_op(types, env, fp, local_tys, d_op)?;
+            Ok(iappend_rt(
+                ins_p,
+                iappend_rt(
+                    ins_d,
+                    Instrs::Cons(
+                        Box::new(Instr::I32Add),
+                        Box::new(one_instr(Instr::LocalSet(wloc))),
+                    ),
+                ),
+            ))
+        }
+        Intrinsic::Select(_) => {
+            let Home::Reg(wloc) = dst_home else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Some(c_op) = args.next() else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Some(a_op) = args.next() else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Some(b_op) = args.next() else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if args.next().is_some() {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let (c_ty, ins_c) = lower_scalar_op(types, env, fp, local_tys, c_op)?;
+            if !types.owns(c_ty) || !matches!(types.view(c_ty), View::Scalar(Ty::Bool)) {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let (a_ty, ins_a) = lower_scalar_op(types, env, fp, local_tys, a_op)?;
+            let (b_ty, ins_b) = lower_scalar_op(types, env, fp, local_tys, b_op)?;
+            if a_ty != b_ty {
+                return Err(LinearError::UnsupportedBody);
+            }
+            Ok(iappend_rt(
+                ins_a,
+                iappend_rt(
+                    ins_b,
+                    iappend_rt(
+                        ins_c,
+                        Instrs::Cons(
+                            Box::new(Instr::Select),
+                            Box::new(one_instr(Instr::LocalSet(wloc))),
+                        ),
+                    ),
+                ),
+            ))
+        }
+        Intrinsic::BlackBox(_) => {
+            let Some(src) = args.next() else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if args.next().is_some() {
+                return Err(LinearError::UnsupportedBody);
+            }
+            match dst_home {
+                Home::Reg(wloc) => {
+                    let (_, ins_s) = lower_scalar_op(types, env, fp, local_tys, src)?;
+                    Ok(iappend_rt(ins_s, one_instr(Instr::LocalSet(wloc))))
+                }
+                Home::Empty => {
+                    if !types.owns(dst_ty) {
+                        return Err(LinearError::UnsupportedBody);
+                    }
+                    let Ok(lay) = types.layout(dst_ty) else {
+                        return Err(LinearError::UnsupportedBody);
+                    };
+                    if lay.size() != 0 || !align_ok_32(lay.align()) {
+                        return Err(LinearError::UnsupportedBody);
+                    }
+                    Ok(Instrs::Nil)
+                }
+                Home::Slot(_, _) => Err(LinearError::UnsupportedBody),
+            }
+        }
+        _ => Err(LinearError::UnsupportedBody),
+    }
+}
+
+pub fn lower_rvalue<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    static_addrs: &[StaticAddr],
+    dst: Local,
+    rv: Rvalue<'_>,
+) -> Result<Instrs, LinearError>
+    requires { OwnsAll types.old env.now }
+    ensures {
+        IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (me : MirEnv) (fpv : FramePlanValid fp.now) (static_addr : StaticId → ℕ)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → ((sid : StaticId) (pos addr : ℕ)
+                    → static_addr_lookup static_addrs.now sid ≡ Some (pos, addr)
+                    → (static_addr sid ≡ addr) × (addr < W32))
+                → LowersRvalue (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    static_addr dst (rvalue_of rv) (instrs_of ins)
+    }
+{
+    let Some(&dst_ty) = local_tys.get(dst as usize) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    let Some(&dst_home) = fp.homes.get(dst as usize) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    match rv {
+        Rvalue::Operand(op) => {
+            lower_rvalue_operand(types, env, fp, local_tys, dst, dst_ty, dst_home, op)
+        }
+        Rvalue::Unary(UnaryOp::Not, raw_ty, src) => {
+            lower_rvalue_not_bool(types, env, fp, local_tys, dst, dst_home, raw_ty, src)
+        }
+        Rvalue::Binary(bop, raw_ty, lhs, rhs) => {
+            lower_rvalue_binary(types, env, fp, local_tys, dst, dst_home, bop, raw_ty, lhs, rhs)
+        }
+        Rvalue::Cast(from_ty, to_ty, src) => {
+            lower_rvalue_cast(types, env, fp, local_tys, dst, dst_home, from_ty, to_ty, src)
+        }
+        Rvalue::TruncatingCast(from_ty, to_ty, src) => {
+            lower_rvalue_trunc_cast(types, env, fp, local_tys, dst, dst_home, from_ty, to_ty, src)
+        }
+        Rvalue::AddressOf(pl) => {
+            let Home::Reg(wloc) = dst_home else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let (_, ins_pl) = lower_place(types, env, fp, local_tys, pl)?;
+            Ok(iappend_rt(ins_pl, one_instr(Instr::LocalSet(wloc))))
+        }
+        Rvalue::Load(pl) => {
+            lower_rvalue_load(types, env, fp, local_tys, dst, dst_ty, dst_home, pl)
+        }
+        Rvalue::VariantOf(src_op) => {
+            lower_rvalue_variant_of(types, fp, local_tys, dst, dst_home, src_op)
+        }
+        Rvalue::VariantAt(pl) => {
+            lower_rvalue_variant_at(types, env, fp, local_tys, dst, dst_home, pl)
+        }
+        Rvalue::Extract(src_op, variant, idx) => {
+            lower_rvalue_extract(types, fp, local_tys, dst, dst_ty, dst_home, src_op, variant, idx)
+        }
+        Rvalue::Construct(raw_ty, variant, ops) => {
+            lower_rvalue_construct(types, env, fp, local_tys, dst, dst_ty, dst_home, raw_ty, variant, ops)
+        }
+        Rvalue::SizeOf(raw_ty) => {
+            let Home::Reg(wloc) = dst_home else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Ok(own) = env.resolve_wasm32(raw_ty) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if !types.owns(own) {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Ok(lay) = types.layout(own) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if lay.size() >= 0x1_0000_0000 {
+                return Err(LinearError::UnsupportedBody);
+            }
+            Ok(Instrs::Cons(
+                Box::new(Instr::I32Const(lay.size() as u32)),
+                Box::new(one_instr(Instr::LocalSet(wloc))),
+            ))
+        }
+        Rvalue::AlignOf(raw_ty) => {
+            let Home::Reg(wloc) = dst_home else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Ok(own) = env.resolve_wasm32(raw_ty) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if !types.owns(own) {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Ok(lay) = types.layout(own) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if lay.align() >= 0x1_0000_0000 {
+                return Err(LinearError::UnsupportedBody);
+            }
+            Ok(Instrs::Cons(
+                Box::new(Instr::I32Const(lay.align() as u32)),
+                Box::new(one_instr(Instr::LocalSet(wloc))),
+            ))
+        }
+        Rvalue::ConstValue(idx) => {
+            let Home::Reg(wloc) = dst_home else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Ok(ch) = env.lookup(idx) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if !types.owns(ch) {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let View::Const(val) = types.view(ch) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if val >= 0x1_0000_0000 {
+                return Err(LinearError::UnsupportedBody);
+            }
+            Ok(Instrs::Cons(
+                Box::new(Instr::I32Const(val as u32)),
+                Box::new(one_instr(Instr::LocalSet(wloc))),
+            ))
+        }
+        Rvalue::StaticPointer(sid) => {
+            let Home::Reg(wloc) = dst_home else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            let Some((_, addr)) = lookup_static_addr(static_addrs, sid) else {
+                return Err(LinearError::UnsupportedStatic);
+            };
+            Ok(Instrs::Cons(
+                Box::new(Instr::I32Const(addr)),
+                Box::new(one_instr(Instr::LocalSet(wloc))),
+            ))
+        }
+        Rvalue::Intrinsic(intr, args) => {
+            lower_rvalue_intrinsic(types, env, fp, local_tys, dst, dst_ty, dst_home, intr, args)
+        }
+        _ => Err(LinearError::UnsupportedBody),
+    }
+}
+
+pub fn lower_store<'a>(
+    types: &mut Types<'a>,
+    env: &Environment,
+    fp: &FramePlanRt,
+    local_tys: &[Concrete],
+    pl: Place<'_>,
+    src: Operand,
+) -> Result<Instrs, LinearError>
+    requires { OwnsAll types.old env.now }
+    ensures {
+        IfOk result λ ins.
+            Learns types.old types.new λ m.
+                (me : MirEnv) (fpv : FramePlanValid fp.now)
+                → m.program.target ≡ wasm32
+                → Agrees m env.now me
+                → LowersStore (record { declarations = m.program; environment = me })
+                    (fp_of fp.now fpv) (map (value_of m) local_tys.now)
+                    (place_of pl) (operand_of src) (instrs_of ins)
+    }
+{
+    let (pl_ty, ins_pl) = lower_place(types, env, fp, local_tys, pl)?;
+    let Ok(lay) = types.layout(pl_ty) else {
+        return Err(LinearError::UnsupportedBody);
+    };
+    if lay.size() == 0 {
+        return Ok(Instrs::Nil);
+    }
+    if is_u8_or_bool(types, pl_ty) {
+        let (op_ty, ins_s) = lower_scalar_op(types, env, fp, local_tys, src)?;
+        if op_ty != pl_ty {
+            return Err(LinearError::UnsupportedBody);
+        }
+        return Ok(iappend_rt(
+            ins_pl,
+            iappend_rt(ins_s, one_instr(Instr::I32Store8(0, 0))),
+        ));
+    }
+    if is_i32_or_ptr(types, pl_ty) {
+        let (op_ty, ins_s) = lower_scalar_op(types, env, fp, local_tys, src)?;
+        if op_ty != pl_ty {
+            return Err(LinearError::UnsupportedBody);
+        }
+        return Ok(iappend_rt(
+            ins_pl,
+            iappend_rt(ins_s, one_instr(Instr::I32Store(0, 0))),
+        ));
+    }
+    match src {
+        Operand::Copy(s_loc) => {
+            let Some(&s_ty) = local_tys.get(s_loc as usize) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if s_ty != pl_ty {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let Some(&Home::Slot(s_off, s_sz)) = fp.homes.get(s_loc as usize) else {
+                return Err(LinearError::UnsupportedBody);
+            };
+            if lay.size() != s_sz as u64 {
+                return Err(LinearError::UnsupportedBody);
+            }
+            let cp = copy_bytes_at_rt(0, s_sz, fp.tmp0, fp.tmp1)?;
+            Ok(iappend_rt(
+                ins_pl,
+                iappend_rt(
+                    one_instr(Instr::LocalSet(fp.tmp1)),
+                    iappend_rt(set_sp_offset_rt(s_off, fp.tmp0), cp),
+                ),
+            ))
+        }
+        _ => Err(LinearError::UnsupportedBody),
+    }
+}

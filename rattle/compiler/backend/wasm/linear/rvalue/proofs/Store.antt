@@ -1,0 +1,278 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod Store {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.layout.specs.Errors use Relates
+from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
+from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, Owns
+from Rattle.layout.specs.Shape use as_extent
+from Rattle.mir.specs.Meaning use operand_of, place_of
+from Rattle.wasm_binary.specs use instrs_of
+from Rattle.wasm_binary.types use Instrs as BinInstrs
+use Rattle.wasm_linear_rvalue.crate.needs {𝓁} as goal
+from Rattle.wasm_linear_types.specs use
+    FramePlanValid, fp_of, learns_owns_all, learns_trans, learns_weaken
+from Rattle.wasm_linear_types.types use LinearError
+from RattleLanguage.Layout use extent_of, layout_of
+from RattleLanguage.Syntax use copy
+from RattleLanguage.Types use Environment as MirEnv
+from RattleLanguage.Wasm32 use wasm32
+from RattleLemmas.Results use IfOk
+from RattleWasmModel.Syntax use icons, inil, w_i32_store, w_i32_store8, w_local_set
+from RattleWasmRefinement.Lower.LinearMemory use copy_bytes_at
+from RattleWasmRefinement.Lower.LinearPlace use LowersPlace, LowersScalarOp
+from RattleWasmRefinement.Lower.LinearRvalue use
+    LowersStore, ls_empty, ls_i32, ls_slot, ls_u8, set_sp_offset_instrs
+from RattleWasmRefinement.Lower.LinearStep use lh_empty, lh_slot
+from RattleWasmRefinement.Lower.Types use iappend
+from native.List use get_elem?, get_or
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+get_elem?_map_to : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x
+    → get_elem? (map f xs) i ≡ some (f x)
+get_elem?_map_to _ [] zero _ bad = absurd (cc only bad)
+get_elem?_map_to _ [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_map_to f (a ∷ _) zero x hit = ap (λ z. some (f z)) (grind_qf only hit)
+get_elem?_map_to f (_ ∷ xs) (suc i) x hit = get_elem?_map_to f xs i x hit
+
+get_or_of_get_elem? : {A : Type 0} (xs : List A) (i : ℕ) (x d : A)
+    → get_elem? xs i ≡ some x
+    → get_or xs i d ≡ x
+get_or_of_get_elem? [] zero _ _ bad = absurd (cc only bad)
+get_or_of_get_elem? [] (suc _) _ _ bad = absurd (cc only bad)
+get_or_of_get_elem? (a ∷ _) zero _ _ hit = grind_qf only hit
+get_or_of_get_elem? (_ ∷ xs) (suc i) x d hit = get_or_of_get_elem? xs i x d hit
+
+pub lower_store-returns-then-size-eq0 : goal.lower_store-returns-then-size-eq0-goal
+lower_store-returns-then-size-eq0 known =
+    let pl_ty = known.in_ok-pl_ty.field-0.0 in
+    let ins_pl = known.in_ok-pl_ty.field-0.1 in
+    let (_, lr_pl) = subst (λ r. IfOk r λ p.
+        Owns known.borrow-lower_place.new p.0
+        × Learns known.args.types.old known.borrow-lower_place.new λ m.
+            (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+            → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+            → LowersPlace (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                (place_of known.args.pl) (value_of m p.0) (instrs_of p.1))
+      known.in_ok-pl_ty.is known.lower_place-pl_ty.ensures.value in
+    let Q : Meaning → Type 0 =
+      λ m. (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+        → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+        → LowersStore (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (place_of known.args.pl) (operand_of known.args.src) inil in
+    let lr12 = learns_trans lr_pl known.layout-lay.ensures.value in
+    let lr : Learns known.args.types.old known.borrow-layout.new Q =
+      learns_weaken (λ m _ (f_pl, rel) me fpv tgt ag.
+        let (lay, hl, ext) =
+          subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m pl_ty)))
+            known.in-Ok.is rel in
+        let sz0 : lay.size ≡ 0 = grind_qf only (ext, known.size.ensures.value, known.if-size-eq0.is) in
+        ls_empty (place_of known.args.pl) (operand_of known.args.src) (value_of m pl_ty) lay (instrs_of ins_pl)
+          (f_pl me fpv tgt ag) hl sz0) lr12 in
+    subst (λ k. Learns known.args.types.old k Q) (sym known.end-types) lr
+
+pub lower_store-lower_scalar_op-op_ty-requires : goal.lower_store-lower_scalar_op-op_ty-requires-goal
+lower_store-lower_scalar_op-op_ty-requires known =
+    let (_, lr_pl) = subst (λ r. IfOk r λ p.
+        Owns known.borrow-lower_place.new p.0
+        × Learns known.args.types.old known.borrow-lower_place.new λ m.
+            (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+            → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+            → LowersPlace (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                (place_of known.args.pl) (value_of m p.0) (instrs_of p.1))
+      known.in_ok-pl_ty.is known.lower_place-pl_ty.ensures.value in
+    learns_owns_all (learns_trans lr_pl known.layout-lay.ensures.value) known.requires
+
+pub lower_store-returns-then-is_u8_or_bool : goal.lower_store-returns-then-is_u8_or_bool-goal
+lower_store-returns-then-is_u8_or_bool known =
+    let pl_ty = known.in_ok-pl_ty.field-0.0 in
+    let ins_pl = known.in_ok-pl_ty.field-0.1 in
+    let (_, lr_pl) = subst (λ r. IfOk r λ p.
+        Owns known.borrow-lower_place.new p.0
+        × Learns known.args.types.old known.borrow-lower_place.new λ m.
+            (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+            → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+            → LowersPlace (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                (place_of known.args.pl) (value_of m p.0) (instrs_of p.1))
+      known.in_ok-pl_ty.is known.lower_place-pl_ty.ensures.value in
+    let lso_ok = subst (λ r. IfOk r λ p.
+        (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+        → IsMeaningOf m known.borrow-layout.new → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+        → LowersScalarOp (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (operand_of known.args.src) (value_of m p.0) (instrs_of p.1))
+      known.in_ok-op_ty.is known.lower_scalar_op-op_ty.ensures.value in
+    let eq_op : known.in_ok-op_ty.field-0.0 ≡ pl_ty = grind_qf only (known.eq.ensures.value, known.if-not-eq.is) in
+    let ins_eq : instrs_of known.iappend_rt-then-is_u8_or_bool.result
+        ≡ iappend (instrs_of ins_pl) (iappend (instrs_of known.in_ok-op_ty.field-0.1) (icons (w_i32_store8 0 0) inil)) =
+      known.iappend_rt-then-is_u8_or_bool.ensures.value
+      ∙ ap (iappend (instrs_of ins_pl))
+          (known.iappend_rt.ensures.value ∙ ap (iappend (instrs_of known.in_ok-op_ty.field-0.1)) known.one_instr.ensures.value) in
+    let Q : Meaning → Type 0 =
+      λ m. (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+        → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+        → LowersStore (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (place_of known.args.pl) (operand_of known.args.src) (instrs_of known.iappend_rt-then-is_u8_or_bool.result) in
+    let lr12 = learns_trans lr_pl known.layout-lay.ensures.value in
+    let lr : Learns known.args.types.old known.borrow-layout.new Q =
+      learns_weaken (λ m hm (f_pl, _) me fpv tgt ag.
+        let is_u8 = (known.is_u8_or_bool.ensures.value known.if-is_u8_or_bool.is).1 m hm in
+        let lso = subst (λ t. LowersScalarOp (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (operand_of known.args.src) (value_of m t) (instrs_of known.in_ok-op_ty.field-0.1))
+          eq_op (lso_ok m me fpv hm tgt ag) in
+        subst (λ ins. LowersStore (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (place_of known.args.pl) (operand_of known.args.src) ins) (sym ins_eq)
+          (ls_u8 (place_of known.args.pl) (operand_of known.args.src) (value_of m pl_ty)
+            (instrs_of ins_pl) (instrs_of known.in_ok-op_ty.field-0.1) (f_pl me fpv tgt ag) is_u8 lso)) lr12 in
+    subst (λ k. Learns known.args.types.old k Q) (sym known.end-types) lr
+
+pub lower_store-lower_scalar_op-op_ty-then-is_i32_or_ptr-requires :
+    goal.lower_store-lower_scalar_op-op_ty-then-is_i32_or_ptr-requires-goal
+lower_store-lower_scalar_op-op_ty-then-is_i32_or_ptr-requires known =
+    let (_, lr_pl) = subst (λ r. IfOk r λ p.
+        Owns known.borrow-lower_place.new p.0
+        × Learns known.args.types.old known.borrow-lower_place.new λ m.
+            (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+            → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+            → LowersPlace (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                (place_of known.args.pl) (value_of m p.0) (instrs_of p.1))
+      known.in_ok-pl_ty.is known.lower_place-pl_ty.ensures.value in
+    learns_owns_all (learns_trans lr_pl known.layout-lay.ensures.value) known.requires
+
+pub lower_store-returns-then-is_i32_or_ptr : goal.lower_store-returns-then-is_i32_or_ptr-goal
+lower_store-returns-then-is_i32_or_ptr known =
+    let pl_ty = known.in_ok-pl_ty.field-0.0 in
+    let ins_pl = known.in_ok-pl_ty.field-0.1 in
+    let (_, lr_pl) = subst (λ r. IfOk r λ p.
+        Owns known.borrow-lower_place.new p.0
+        × Learns known.args.types.old known.borrow-lower_place.new λ m.
+            (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+            → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+            → LowersPlace (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                (place_of known.args.pl) (value_of m p.0) (instrs_of p.1))
+      known.in_ok-pl_ty.is known.lower_place-pl_ty.ensures.value in
+    let lso_ok = subst (λ r. IfOk r λ p.
+        (m : Meaning) (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+        → IsMeaningOf m known.borrow-layout.new → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+        → LowersScalarOp (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (operand_of known.args.src) (value_of m p.0) (instrs_of p.1))
+      known.in_ok-op_ty-2.is known.lower_scalar_op-op_ty-then-is_i32_or_ptr.ensures.value in
+    let eq_op : known.in_ok-op_ty-2.field-0.0 ≡ pl_ty =
+      grind_qf only (known.eq-then-is_i32_or_ptr.ensures.value, known.if-not-eq-then-is_i32_or_ptr.is) in
+    let ins_eq : instrs_of known.iappend_rt-then-is_i32_or_ptr-2.result
+        ≡ iappend (instrs_of ins_pl) (iappend (instrs_of known.in_ok-op_ty-2.field-0.1) (icons (w_i32_store 0 0) inil)) =
+      known.iappend_rt-then-is_i32_or_ptr-2.ensures.value
+      ∙ ap (iappend (instrs_of ins_pl))
+          (known.iappend_rt-then-is_i32_or_ptr.ensures.value
+           ∙ ap (iappend (instrs_of known.in_ok-op_ty-2.field-0.1)) known.one_instr-then-is_i32_or_ptr.ensures.value) in
+    let Q : Meaning → Type 0 =
+      λ m. (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+        → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+        → LowersStore (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (place_of known.args.pl) (operand_of known.args.src) (instrs_of known.iappend_rt-then-is_i32_or_ptr-2.result) in
+    let lr12 = learns_trans lr_pl known.layout-lay.ensures.value in
+    let lr : Learns known.args.types.old known.borrow-layout.new Q =
+      learns_weaken (λ m hm (f_pl, _) me fpv tgt ag.
+        let is_i32 = (known.is_i32_or_ptr.ensures.value known.if-is_i32_or_ptr.is).1 m hm in
+        let lso = subst (λ t. LowersScalarOp (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (operand_of known.args.src) (value_of m t) (instrs_of known.in_ok-op_ty-2.field-0.1))
+          eq_op (lso_ok m me fpv hm tgt ag) in
+        subst (λ ins. LowersStore (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (place_of known.args.pl) (operand_of known.args.src) ins) (sym ins_eq)
+          (ls_i32 (place_of known.args.pl) (operand_of known.args.src) (value_of m pl_ty)
+            (instrs_of ins_pl) (instrs_of known.in_ok-op_ty-2.field-0.1) (f_pl me fpv tgt ag) is_i32 lso)) lr12 in
+    subst (λ k. Learns known.args.types.old k Q) (sym known.end-types) lr
+
+pub lower_store-returns : goal.lower_store-returns-goal
+lower_store-returns known =
+    let pl_ty = known.in_ok-pl_ty.field-0.0 in
+    let ins_pl = known.in_ok-pl_ty.field-0.1 in
+    let (_, lr_pl) = subst (λ r. IfOk r λ p.
+        Owns known.borrow-lower_place.new p.0
+        × Learns known.args.types.old known.borrow-lower_place.new λ m.
+            (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+            → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+            → LowersPlace (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                (place_of known.args.pl) (value_of m p.0) (instrs_of p.1))
+      known.in_ok-pl_ty.is known.lower_place-pl_ty.ensures.value in
+    let Q : BinInstrs → Meaning → Type 0 =
+      λ ins m.
+        (me : MirEnv) (fpv : FramePlanValid known.args.fp.now)
+        → m.program.target ≡ wasm32 → Agrees m known.args.env.now me
+        → LowersStore (record { declarations = m.program; environment = me })
+            (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+            (place_of known.args.pl) (operand_of known.args.src) (instrs_of ins) in
+    let Goal : RattleGenerated.Prelude.Result BinInstrs LinearError → Type 0 =
+      λ r. IfOk r λ ins. Learns known.args.types.old known.args.types.new (Q ins) in
+    elim known.match-src.branch [
+      inr w ↦ subst Goal (sym w.value-is) tt
+    | inl w ↦
+        let s_loc = w.in-Copy.field-0 in
+        let s_off = w.in-Slot.field-0 in
+        let s_sz = w.in-Slot.field-1 in
+        let s_ty = w.in-Some.field-0.now in
+        let eq_st : s_ty ≡ pl_ty = grind_qf only (w.eq-in-Copy.ensures.value, w.if-not-eq-in-Copy.is) in
+        let s_at : get_elem? known.args.local_tys.now s_loc ≡ some s_ty =
+          grind_qf only (w.get-s_ty.ensures.value, w.in-Some.is) in
+        let shome_at : get_elem? known.args.fp.now.homes s_loc ≡ some (lh_slot s_off s_sz) =
+          grind_qf only (known.fields_of-fp.is, w.deref.ensures.value, w.get-s_off.ensures.value,
+                         w.in-Some-get.is, w.in-Slot.is) in
+        let shome_eq = get_or_of_get_elem? known.args.fp.now.homes s_loc (lh_slot s_off s_sz) lh_empty shome_at in
+        let cp_eq = subst (λ r. IfOk r λ ins. instrs_of ins ≡ copy_bytes_at 0 s_sz known.fields_of-fp.tmp0 known.fields_of-fp.tmp1)
+          w.in_ok-cp.is w.copy_bytes_at_rt-cp.ensures.value in
+        let tail_eq : instrs_of w.iappend_rt-in-Copy.result
+            ≡ iappend (set_sp_offset_instrs s_off known.fields_of-fp.tmp0)
+                (copy_bytes_at 0 s_sz known.fields_of-fp.tmp0 known.fields_of-fp.tmp1) =
+          w.iappend_rt-in-Copy.ensures.value ∙ grind_qf only (w.set_sp_offset_rt.ensures.value, cp_eq) in
+        let ins_eq : instrs_of w.iappend_rt-in-Copy-3.result
+            ≡ iappend (instrs_of ins_pl)
+                (iappend (icons (w_local_set known.args.fp.now.tmp1) inil)
+                  (iappend (set_sp_offset_instrs s_off known.args.fp.now.tmp0)
+                    (copy_bytes_at 0 s_sz known.args.fp.now.tmp0 known.args.fp.now.tmp1))) =
+          w.iappend_rt-in-Copy-3.ensures.value
+          ∙ ap (iappend (instrs_of ins_pl))
+              (w.iappend_rt-in-Copy-2.ensures.value
+               ∙ ap (λ a. iappend a (instrs_of w.iappend_rt-in-Copy.result)) w.one_instr-in-Copy.ensures.value
+               ∙ ap (iappend (icons (w_local_set known.fields_of-fp.tmp1) inil)) tail_eq
+               ∙ grind_qf only known.fields_of-fp.is) in
+        let op_eq : operand_of known.args.src ≡ copy s_loc = ap operand_of w.in-Copy.is in
+        let lr12 = learns_trans lr_pl known.layout-lay.ensures.value in
+        let lr : Learns known.args.types.old known.borrow-layout.new (Q w.iappend_rt-in-Copy-3.result) =
+          learns_weaken (λ m _ (f_pl, rel) me fpv tgt ag.
+            let (lay, hl, ext) =
+              subst (λ r. Relates r (λ own l. extent_of l ≡ as_extent own) (layout_of m.program (value_of m pl_ty)))
+                known.in-Ok.is rel in
+            let sz_eq : lay.size ≡ s_sz = grind_qf only (ext, w.size-in-Copy.ensures.value, w.if-size-s_sz.is) in
+            let sz_pos : 0 < s_sz = grind_qf only (ext, known.size.ensures.value, known.if-size-eq0.is, sz_eq) in
+            let s_at' : get_elem? (map (value_of m) known.args.local_tys.now) s_loc ≡ some (value_of m pl_ty) =
+              get_elem?_map_to (value_of m) known.args.local_tys.now s_loc s_ty s_at ∙ ap (λ t. some (value_of m t)) eq_st in
+            subst (λ o. LowersStore (record { declarations = m.program; environment = me })
+                (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                (place_of known.args.pl) o (instrs_of w.iappend_rt-in-Copy-3.result)) (sym op_eq)
+              (subst (λ ins. LowersStore (record { declarations = m.program; environment = me })
+                  (fp_of known.args.fp.now fpv) (map (value_of m) known.args.local_tys.now)
+                  (place_of known.args.pl) (copy s_loc) ins) (sym ins_eq)
+                (ls_slot (place_of known.args.pl) s_loc s_off s_sz (value_of m pl_ty) lay (instrs_of ins_pl)
+                  (f_pl me fpv tgt ag) s_at' shome_eq hl sz_eq sz_pos))) lr12 in
+        subst Goal (sym w.value-is) (subst (λ k. Learns known.args.types.old k (Q w.iappend_rt-in-Copy-3.result)) (sym known.end-types) lr)
+    ]

@@ -1,0 +1,567 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Whole-program linear-memory Wasm32 compilation entry point (`compile_linear_program`).
+
+ghost { from Prim.Native.Nat use ℕ, ◌<◌ };
+ghost { from Rattle.layout.specs.Handles use Meaning, value_of };
+ghost { from Rattle.layout.specs.Interpreting use IsMeaningOf, Learns, Owns };
+ghost { from Rattle.mir.specs.Meaning use ty_of };
+ghost { from Rattle.wasm_binary.specs use functype_of, valtype_of };
+ghost {
+    from Rattle.wasm_linear_body.specs use
+        SigMatchesSpec, SigsDistinct, SigsMetaOk, SpecSigFullModel
+};
+ghost { from Rattle.wasm_linear_types.specs use LinearSpecModel };
+ghost { from RattleBehavior.Budget use RuntimeConfig };
+ghost { from RattleDenotation.Program use Program };
+ghost { from RattleLanguage.Syntax use FunctionId };
+ghost { from RattleLanguage.Wasm32 use wasm32 };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleUsable.Conditions use Each };
+ghost { from RattleWasmModel.Validate use AllValTypesI32 };
+ghost { from RattleWasmRefinement.Executable use WasmIsCompiledFrom };
+ghost { from RattleWasmRefinement.Platform use bare_wasm_calls };
+ghost { from native.Bool use eqb };
+ghost { from native.List use get_elem?, length };
+ghost { from std.Bool use true };
+ghost { from std.List use map };
+ghost { from std.Logic use ◌≢◌ };
+ghost { from std.Option use none, some };
+
+use layout::{Concrete, Layout, Types, View};
+use mir::{Entry, Format, IntTy, Ty};
+use wasm_binary::{
+    ExportDesc, ExportKind, FuncBody, FuncType, Instr, Instrs, MemLimits, ValType, WasmModule,
+    validate_and_encode,
+};
+use wasm_linear_ops::{
+    callee_overflow_check_rt, callee_sp_sub_rt, iappend_rt, main_prologue_rt, one_instr,
+};
+use wasm_linear_statics::plan_statics;
+use wasm_linear_types::{LinearSpec, PassKind, StaticEntry, classify_passing};
+
+use crate::body::lower_body;
+use crate::frame::plan_frame;
+use crate::{LowerError, SpecSig, map_linear_error};
+
+const MAX_LINEAR_SPECS: usize = 4096;
+const MAX_DIFF_DEPTH: u32 = 32;
+
+fn make_i32_vec(n: usize) -> Vec<ValType>
+    ensures {
+        (length result ≡ n)
+        × AllValTypesI32 (map valtype_of result)
+    }
+{
+    let mut out: Vec<ValType> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        out.push(ValType::I32);
+        i += 1;
+    }
+    out
+}
+
+fn clone_functype(ft: &FuncType) -> FuncType
+    ensures { functype_of result ≡ functype_of ft.now }
+{
+    let mut params: Vec<ValType> = Vec::new();
+    for &p in ft.params.as_slice() {
+        params.push(p);
+    }
+    let mut results: Vec<ValType> = Vec::new();
+    for &r in ft.results.as_slice() {
+        results.push(r);
+    }
+    FuncType { params, results }
+}
+
+fn format_differs(a: Format, b: Format) -> bool
+    ensures { result ≡ true → a ≢ b }
+{
+    !matches!(
+        (a, b),
+        (Format::Binary32, Format::Binary32) | (Format::Binary64, Format::Binary64)
+    )
+}
+
+fn int_ty_differs(a: IntTy, b: IntTy) -> bool
+    ensures { result ≡ true → a ≢ b }
+{
+    !matches!(
+        (a, b),
+        (IntTy::U8, IntTy::U8)
+            | (IntTy::I8, IntTy::I8)
+            | (IntTy::U16, IntTy::U16)
+            | (IntTy::I16, IntTy::I16)
+            | (IntTy::U32, IntTy::U32)
+            | (IntTy::I32, IntTy::I32)
+            | (IntTy::U64, IntTy::U64)
+            | (IntTy::I64, IntTy::I64)
+            | (IntTy::U128, IntTy::U128)
+            | (IntTy::I128, IntTy::I128)
+    )
+}
+
+fn scalar_ty_differs(a: Ty, b: Ty) -> bool
+    ensures { result ≡ true → ty_of a ≢ ty_of b }
+{
+    match (a, b) {
+        (Ty::Unit, Ty::Unit)
+        | (Ty::Bool, Ty::Bool)
+        | (Ty::RawPointer, Ty::RawPointer)
+        | (Ty::NonNull, Ty::NonNull)
+        | (Ty::Usize, Ty::Usize)
+        | (Ty::Isize, Ty::Isize) => false,
+        (Ty::Int(x), Ty::Int(y)) => int_ty_differs(x, y),
+        (Ty::Float(x), Ty::Float(y)) => format_differs(x, y),
+        (Ty::MaybeNan(x), Ty::MaybeNan(y)) => format_differs(x, y),
+        (Ty::Term(_), _) | (_, Ty::Term(_)) => false,
+        _ => true,
+    }
+}
+
+fn concrete_differs(types: &Types<'_>, a: Concrete, b: Concrete, fuel: u32) -> bool
+    requires { Owns types.now a × Owns types.now b }
+    ensures {
+        result ≡ true
+        → (m : Meaning) → IsMeaningOf m types.now → value_of m a ≢ value_of m b
+    }
+{
+    if fuel == 0 || a == b {
+        return false;
+    }
+    match (types.view(a), types.view(b)) {
+        (View::Scalar(ta), View::Scalar(tb)) => scalar_ty_differs(ta, tb),
+        (View::Array(ea, na), View::Array(eb, nb)) => {
+            na != nb || (types.owns(ea) && types.owns(eb) && concrete_differs(types, ea, eb, fuel - 1))
+        }
+        (View::Simd(ea, na), View::Simd(eb, nb)) => {
+            na != nb || (types.owns(ea) && types.owns(eb) && concrete_differs(types, ea, eb, fuel - 1))
+        }
+        (View::MaybeUninit(ea), View::MaybeUninit(eb)) => {
+            types.owns(ea) && types.owns(eb) && concrete_differs(types, ea, eb, fuel - 1)
+        }
+        (View::Const(na), View::Const(nb)) => na != nb,
+        (View::Instance(ida), View::Instance(idb)) => {
+            if ida.to_bits() != idb.to_bits() {
+                return true;
+            }
+            let (Some(sa), Some(sb)) = (types.try_shape(a), types.try_shape(b)) else {
+                return false;
+            };
+            let va = sa.variant_count();
+            let vb = sb.variant_count();
+            if va != vb {
+                return true;
+            }
+            let mut v: u32 = 0;
+            while v < va {
+                let (Some(fa), Some(fb)) = (sa.field_count(v), sb.field_count(v)) else {
+                    return false;
+                };
+                if fa != fb {
+                    return true;
+                }
+                let mut f: u64 = 0;
+                while f < fa {
+                    let (Some((_, fta)), Some((_, ftb))) = (sa.field(v, f), sb.field(v, f)) else {
+                        return false;
+                    };
+                    if types.owns(fta) && types.owns(ftb) && concrete_differs(types, fta, ftb, fuel - 1) {
+                        return true;
+                    }
+                    f += 1;
+                }
+                v += 1;
+            }
+            false
+        }
+        (View::Witness(ida), View::Witness(idb)) => {
+            if ida.to_bits() != idb.to_bits() {
+                return true;
+            }
+            let (Ok(ca), Ok(cb)) = (types.argument_count(a), types.argument_count(b)) else {
+                return false;
+            };
+            if ca != cb {
+                return true;
+            }
+            let mut k: usize = 0;
+            while k < ca {
+                if k > 0xffff_ffff {
+                    return false;
+                }
+                let (Ok(aa), Ok(ab)) = (types.argument(a, k as u32), types.argument(b, k as u32)) else {
+                    return false;
+                };
+                if concrete_differs(types, aa, ab, fuel - 1) {
+                    return true;
+                }
+                k += 1;
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+fn gargs_differ(types: &Types<'_>, xs: &[Concrete], ys: &[Concrete]) -> bool
+    requires { Each (Owns types.now) xs.now × Each (Owns types.now) ys.now }
+    ensures {
+        result ≡ true
+        → (m : Meaning) → IsMeaningOf m types.now
+        → map (value_of m) xs.now ≢ map (value_of m) ys.now
+    }
+{
+    if xs.len() != ys.len() {
+        return true;
+    }
+    let mut k: usize = 0;
+    while k < xs.len() {
+        if concrete_differs(types, xs[k], ys[k], MAX_DIFF_DEPTH) {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+fn check_sigs_distinct(types: &Types<'_>, sigs: &[SpecSig]) -> Result<(), LowerError>
+    requires { SigsMetaOk types.now sigs.now }
+    ensures {
+        IfOk result λ _.
+            (m : Meaning) → IsMeaningOf m types.now → SigsDistinct m sigs.now
+    }
+{
+    let n = sigs.len();
+    let mut i: usize = 0;
+    while i < n {
+        let mut j: usize = i + 1;
+        while j < n {
+            if sigs[i].id.to_bits() == sigs[j].id.to_bits()
+                && !gargs_differ(
+                    types,
+                    sigs[i].generic_args.as_slice(),
+                    sigs[j].generic_args.as_slice(),
+                )
+            {
+                return Err(LowerError::UnsupportedGenerics);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn build_spec_sigs<'a>(
+    types: &mut Types<'a>,
+    specs: &[LinearSpec<'a>],
+) -> Result<Vec<SpecSig>, LowerError>
+    ensures {
+        IfOk result λ sigs.
+            (length sigs ≡ length specs.now)
+            × SigsMetaOk types.new sigs
+            × ((i : ℕ) (sp : LinearSpecModel) (sg : SpecSigFullModel)
+                → get_elem? specs.now i ≡ some sp
+                → get_elem? sigs i ≡ some sg
+                → SigMatchesSpec types.new (eqb i 0) sp sg)
+            × Learns types.old types.new λ _. ⊤
+    }
+{
+    let mut sigs: Vec<SpecSig> = Vec::new();
+    let mut idx: usize = 0;
+    while idx < specs.len() {
+        let Some(entry) = specs.get(idx) else {
+            return Err(LowerError::MissingFunction);
+        };
+        let f = entry.func().get();
+        if !matches!(&f.entry, Entry::Start) {
+            return Err(LowerError::UnsupportedSignature);
+        }
+        let is_main = idx == 0;
+        if is_main {
+            if f.generics.parameter_count != 0
+                || f.parameters.len() != 0
+                || !matches!(f.result, Ty::Int(IntTy::U8))
+            {
+                return Err(LowerError::UnsupportedSignature);
+            }
+        }
+        let gargs = entry.generic_args();
+        if !types.owns_all(gargs) {
+            return Err(LowerError::UnsupportedGenerics);
+        }
+        let Ok(env) = types.instantiate(&f.generics, gargs) else {
+            return Err(LowerError::UnsupportedGenerics);
+        };
+        if !env.all_have_values() {
+            return Err(LowerError::UnsupportedGenerics);
+        }
+        let Ok(res_ty) = env.resolve_wasm32(f.result) else {
+            return Err(LowerError::UnsupportedSignature);
+        };
+        if !types.owns(res_ty) {
+            return Err(LowerError::UnsupportedSignature);
+        }
+        let Ok(res_layout) = types.layout(res_ty) else {
+            return Err(LowerError::UnsupportedSignature);
+        };
+        let Some(res_passing) = classify_passing(types, res_ty, res_layout) else {
+            return Err(LowerError::UnsupportedSignature);
+        };
+        if is_main && !matches!(res_passing, PassKind::I32) {
+            return Err(LowerError::UnsupportedSignature);
+        }
+
+        let mut param_tys: Vec<Concrete> = Vec::new();
+        let mut param_passings: Vec<PassKind> = Vec::new();
+        let mut param_layouts: Vec<Layout> = Vec::new();
+        let mut local_tys: Vec<Concrete> = Vec::new();
+        let mut local_passings: Vec<PassKind> = Vec::new();
+        let mut local_layouts: Vec<Layout> = Vec::new();
+        let mut n_wparams: usize = 0;
+
+        for p_raw in f.parameters {
+            let Ok(pty) = env.resolve_wasm32(p_raw) else {
+                return Err(LowerError::UnsupportedSignature);
+            };
+            if !types.owns(pty) {
+                return Err(LowerError::UnsupportedSignature);
+            }
+            let Ok(play) = types.layout(pty) else {
+                return Err(LowerError::UnsupportedSignature);
+            };
+            let Some(ppk) = classify_passing(types, pty, play) else {
+                return Err(LowerError::UnsupportedSignature);
+            };
+            if !matches!(ppk, PassKind::None) {
+                let Some(next_wp) = n_wparams.checked_add(1) else {
+                    return Err(LowerError::TooManyLocals);
+                };
+                n_wparams = next_wp;
+            }
+            param_tys.push(pty);
+            param_passings.push(ppk);
+            param_layouts.push(play);
+            local_tys.push(pty);
+            local_passings.push(ppk);
+            local_layouts.push(play);
+        }
+
+        for v_raw in f.variables {
+            let Ok(vty) = env.resolve_wasm32(v_raw) else {
+                return Err(LowerError::UnsupportedLocalType);
+            };
+            if !types.owns(vty) {
+                return Err(LowerError::UnsupportedLocalType);
+            }
+            let Ok(vlay) = types.layout(vty) else {
+                return Err(LowerError::UnsupportedLocalType);
+            };
+            let Some(vpk) = classify_passing(types, vty, vlay) else {
+                return Err(LowerError::UnsupportedLocalType);
+            };
+            local_tys.push(vty);
+            local_passings.push(vpk);
+            local_layouts.push(vlay);
+        }
+
+        let ft = if is_main {
+            let mut results: Vec<ValType> = Vec::new();
+            results.push(ValType::I32);
+            FuncType {
+                params: Vec::new(),
+                results,
+            }
+        } else {
+            let wpi0: usize = if matches!(res_passing, PassKind::ByAddress) {
+                2
+            } else {
+                1
+            };
+            let Some(total_params) = wpi0.checked_add(n_wparams) else {
+                return Err(LowerError::TooManyLocals);
+            };
+            let mut results: Vec<ValType> = Vec::new();
+            if matches!(res_passing, PassKind::I32) {
+                results.push(ValType::I32);
+            }
+            FuncType {
+                params: make_i32_vec(total_params),
+                results,
+            }
+        };
+
+        let mut gargs_owned: Vec<Concrete> = Vec::new();
+        for &g in gargs {
+            gargs_owned.push(g);
+        }
+
+        sigs.push(SpecSig {
+            id: entry.id(),
+            generic_args: gargs_owned,
+            env,
+            param_tys,
+            param_passings,
+            param_layouts,
+            local_tys,
+            local_passings,
+            local_layouts,
+            res_ty,
+            res_passing,
+            res_layout,
+            ft,
+        });
+        idx += 1;
+    }
+    Ok(sigs)
+}
+
+/// Compiles a closed freestanding MIR specialization table and statics list using
+/// linear-memory stack frames, proving `WasmIsCompiledFrom`.
+pub fn compile_linear_program<'a>(
+    types: &mut Types<'a>,
+    statics: &[StaticEntry<'a>],
+    specs: &[LinearSpec<'a>],
+) -> Result<Vec<u8>, LowerError>
+    ensures {
+        IfOk result λ bs.
+            Learns types.old types.new λ m.
+                (config : RuntimeConfig) (program : Program) (main : FunctionId)
+                → program.declarations ≡ m.program
+                → program.declarations.target ≡ wasm32
+                → program.system_calls ≡ bare_wasm_calls
+                → config.inputs ≡ none
+                → program.statics ≡ statics.now
+                → (0 < length specs.now)
+                → ((e0 : LinearSpecModel) → get_elem? specs.now 0 ≡ some e0
+                    → (e0.id ≡ main) × (e0.generic_args ≡ []))
+                → ((i : ℕ) (e : LinearSpecModel) → get_elem? specs.now i ≡ some e
+                    → program.functions e.id ≡ some e.func)
+                → WasmIsCompiledFrom config program main bs
+    }
+{
+    if specs.len() == 0 {
+        return Err(LowerError::MissingMain);
+    }
+    if specs.len() > MAX_LINEAR_SPECS {
+        return Err(LowerError::TooManyFunctions);
+    }
+    let sigs = build_spec_sigs(types, specs)?;
+    check_sigs_distinct(types, sigs.as_slice())?;
+    let planned = plan_statics(types, statics).map_err(map_linear_error)?;
+    let ov: u32 = specs.len() as u32;
+
+    let mut mod_types: Vec<FuncType> = Vec::new();
+    let mut mod_funcs: Vec<u32> = Vec::new();
+    let mut mod_codes: Vec<FuncBody> = Vec::new();
+
+    let mut idx: usize = 0;
+    while idx < specs.len() {
+        let Some(entry) = specs.get(idx) else {
+            return Err(LowerError::MissingFunction);
+        };
+        let Some(sig) = sigs.get(idx) else {
+            return Err(LowerError::MissingFunction);
+        };
+        let f = entry.func().get();
+        if !matches!(&f.entry, Entry::Start) {
+            return Err(LowerError::UnsupportedSignature);
+        }
+        let is_main = idx == 0;
+        let (fp, ins_copy) = plan_frame(types, sigs.as_slice(), is_main, sig, f.body.clone())?;
+        let ins_body = lower_body(
+            types,
+            sigs.as_slice(),
+            ov,
+            sig.res_ty,
+            sig.res_passing,
+            sig.res_layout,
+            &sig.env,
+            &fp,
+            sig.local_tys.as_slice(),
+            planned.addrs.as_slice(),
+            fp.locals_end,
+            &[],
+            f.body,
+        )?;
+        let full_body = if is_main {
+            let prol = main_prologue_rt(fp.frame_size).map_err(map_linear_error)?;
+            iappend_rt(prol, iappend_rt(ins_body, one_instr(Instr::Unreachable)))
+        } else {
+            let ov_chk = callee_overflow_check_rt(ov, fp.frame_size).map_err(map_linear_error)?;
+            let sp_sub = callee_sp_sub_rt(fp.frame_size);
+            iappend_rt(
+                ov_chk,
+                iappend_rt(
+                    sp_sub,
+                    iappend_rt(ins_copy, iappend_rt(ins_body, one_instr(Instr::Unreachable))),
+                ),
+            )
+        };
+        let n_params = sig.ft.params.len();
+        if (fp.num_wlocals as usize) < n_params {
+            return Err(LowerError::TooManyLocals);
+        }
+        let extra = fp.num_wlocals - (n_params as u32);
+        let mut locals: Vec<(u32, ValType)> = Vec::new();
+        if extra > 0 {
+            locals.push((extra, ValType::I32));
+        }
+        mod_types.push(clone_functype(&sig.ft));
+        mod_funcs.push(idx as u32);
+        mod_codes.push(FuncBody {
+            locals,
+            body: full_body,
+        });
+        idx += 1;
+    }
+
+    // Append `$overflow` helper at index `ov = specs.len()`: `() -> () { call ov; unreachable }`.
+    mod_types.push(FuncType {
+        params: Vec::new(),
+        results: Vec::new(),
+    });
+    mod_funcs.push(ov);
+    mod_codes.push(FuncBody {
+        locals: Vec::new(),
+        body: Instrs::Cons(
+            Box::new(Instr::Call(ov)),
+            Box::new(one_instr(Instr::Unreachable)),
+        ),
+    });
+
+    let mut main_name: Vec<u8> = Vec::new();
+    main_name.push(b'm');
+    main_name.push(b'a');
+    main_name.push(b'i');
+    main_name.push(b'n');
+    let mut exports: Vec<ExportDesc> = Vec::new();
+    exports.push(ExportDesc {
+        name: main_name,
+        kind: ExportKind::Func,
+        idx: 0,
+    });
+
+    let module = WasmModule {
+        types: mod_types,
+        imports: Vec::new(),
+        funcs: mod_funcs,
+        table: Vec::new(),
+        memory: Some(MemLimits {
+            min_pages: planned.min_pages,
+            max_pages: Some(planned.min_pages),
+        }),
+        command: None,
+        exports,
+        codes: mod_codes,
+        datas: planned.segs,
+    };
+
+    match validate_and_encode(&module) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => Err(LowerError::Encode(e)),
+    }
+}

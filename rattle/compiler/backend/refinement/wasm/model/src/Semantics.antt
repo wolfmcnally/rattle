@@ -20,9 +20,10 @@ from RattleWasmModel.Syntax use
     w_i64_load, w_i64_mul, w_i64_or, w_i64_shl, w_i64_rotl, w_i64_rotr, w_i64_shr_s, w_i64_shr_u, w_i64_store, w_i64_sub,
     w_i64_xor, w_if, w_local_get, w_local_set, w_local_tee, w_loop, w_memory_grow, w_memory_size,
     w_nop, w_return, w_select, w_unreachable
-from RattleWasmModel.Validate use HasMainExport, MAX_WASM_PAGES, PAGE_SIZE, ValidModule, name_main
+from RattleWasmModel.Validate use
+    HasMainExport, MAX_WASM_PAGES, PAGE_SIZE, ValidModule, local_groups_count, name_main
 from native.Bool use eqb, leb, ltb
-from native.List use drop, get_elem?, length, replicate, set, take
+from native.List use drop, get_elem?, length, length-append, length-replicate, replicate, set, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], reverse, ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
@@ -295,6 +296,12 @@ WMemInBounds m st =
 abbrev pub expand_locals : List (ℕ × ValType) → List WVal
 expand_locals [] = []
 expand_locals ((cnt, vt) ∷ rest) = replicate cnt (default_val vt) ++ expand_locals rest
+
+pub length_expand_locals : (ls : List (ℕ × ValType)) → length (expand_locals ls) ≡ local_groups_count ls
+length_expand_locals [] = std.Path.refl
+length_expand_locals ((cnt, vt) ∷ rest) =
+    length-append (replicate cnt (default_val vt)) (expand_locals rest)
+    std.Path.∙ omega (length-replicate cnt (default_val vt), length_expand_locals rest)
 
 abbrev pub func_type_of : WasmModule → ℕ → Option FuncType
 func_type_of m idx =

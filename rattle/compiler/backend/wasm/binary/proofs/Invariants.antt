@@ -5,10 +5,11 @@ mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.wasm_binary.crate.given {𝓁} use
-    check_datas-given, check_exports-given, check_funcs-given, check_has_main-given,
-    check_imports-given, check_unique-given, push_code_section-given, push_data_section-given,
-    push_export_section-given, push_func_body-given, push_indices-given, push_names-given,
-    push_import_section-given, push_type_section-given, push_valtypes-given
+    check_code_locals-given, check_datas-given, check_exports-given, check_funcs-given,
+    check_has_main-given, check_imports-given, check_local_groups-given, check_unique-given,
+    push_code_section-given, push_data_section-given, push_export_section-given,
+    push_func_body-given, push_indices-given, push_names-given, push_import_section-given,
+    push_type_section-given, push_valtypes-given
 from Rattle.wasm_binary.specs use
     dataseg_of, export_of, funcbody_of, functype_of, import_of, local_group_of,
     opt_memlimits_of, valtype_of
@@ -16,7 +17,8 @@ from RattleWasmModel.Binary use
     encode_data_seg, encode_export, encode_func_body, encode_functype, encode_import,
     encode_list, encode_names, encode_local_group, encode_u32, encode_valtypes, encode_vec
 from RattleWasmModel.Validate use
-    AllDataInBounds, AllExportsValid, AllFuncTypesValid, AllImportTypesValid
+    AllCodeLocalsBounded, AllDataInBounds, AllExportsValid, AllFuncTypesValid, AllImportTypesValid,
+    local_groups_count
 from native.List use get_elem?, length
 from RattleWasmRefinement.Command use is_exit
 from RattleWasmModel.Syntax use ImportDesc
@@ -126,4 +128,19 @@ check_unique = record {
 abbrev pub check_has_main : check_has_main-given
 check_has_main = record {
   loop-i = λ now. now.i ≤ length now.args.exports.now;
+}
+
+abbrev pub check_local_groups : check_local_groups-given
+check_local_groups = record {
+  loop-group = λ now.
+      (now.total < 4294967296)
+      × (now.total + local_groups_count (map local_group_of now.group-iterator)
+         ≡ local_groups_count (map local_group_of now.args.locals.now));
+}
+
+abbrev pub check_code_locals : check_code_locals-given
+check_code_locals = record {
+  loop-fb = λ now.
+      AllCodeLocalsBounded (map funcbody_of now.fb-iterator)
+      → AllCodeLocalsBounded (map funcbody_of now.args.codes.now);
 }

@@ -46,7 +46,9 @@ use layout::{Concrete, Environment, Layout, Types, View};
 use mir::{Constant, Constants, Generics, IntTy, Repeated, Ty};
 use wasm_binary::DataSeg;
 
-use wasm_linear_types::{LinearError, StaticAddr, StaticEntry, align_up_u32, plain_agg_shape};
+use wasm_linear_types::{
+    LinearError, StaticAddr, StaticEntry, align_up_u32, lookup_static_addr, plain_agg_shape,
+};
 
 const STATIC_BASE: u32 = 131_072;
 const MAX_STATIC_PAGES: u32 = 65_534;
@@ -70,19 +72,6 @@ struct StaticMeta {
     size: u32,
     align: u32,
     writable: bool,
-}
-
-pub fn lookup_static_addr(addrs: &[StaticAddr], target: ItemId) -> Option<(usize, u32)>
-    ensures { result ≡ static_addr_lookup addrs.now target }
-{
-    let mut i: usize = 0;
-    for entry in addrs {
-        if entry.id.to_bits() == target.to_bits() {
-            return Some((i, entry.addr));
-        }
-        i += 1;
-    }
-    None
 }
 
 fn write_le_u64(buf: &mut [u8], off: usize, count: usize, mut val: u64) -> Result<(), LinearError>
