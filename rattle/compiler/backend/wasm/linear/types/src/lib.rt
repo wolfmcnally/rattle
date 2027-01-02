@@ -37,12 +37,17 @@ use layout::{Concrete, Layout, Shape, Types, View};
 use mir::{Declaration, IntTy, PackedDeclaration, PackedFunction, Ty};
 use std::marker::Model;
 
+/// Shared compiler-subset limits for proved linear-memory Wasm32 lowering.
+pub const MAX_LINEAR_SPECS: usize = 4096;
+pub const MAX_FRAME_BYTES: u32 = 65_536;
+
 /// Error outcomes for proved linear-memory Wasm32 lowering foundation crates.
 #[derive(Clone, Copy)]
 pub enum LinearError {
     UnsupportedBody,
     UnsupportedStatic,
     InvalidFramePlan,
+    NestingTooDeep,
 }
 
 /// Linear-memory Wasm32 parameter/result/local passing category.
@@ -409,7 +414,7 @@ pub fn validate_frame_plan(fp: &FramePlanRt) -> Result<(), LinearError>
     ensures { IfOk result λ _. FramePlanValid fp.now }
 {
     if (fp.frame_size % 32) != 0
-        || fp.frame_size > 65536
+        || fp.frame_size > MAX_FRAME_BYTES
         || fp.scratch_size > fp.locals_end
         || fp.locals_end > fp.frame_size
         || fp.tmp0 == 0

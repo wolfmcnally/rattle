@@ -45,6 +45,7 @@ pub(crate) fn map_linear_error(e: LinearError) -> LowerError {
         LinearError::UnsupportedBody => LowerError::UnsupportedBody,
         LinearError::UnsupportedStatic => LowerError::UnsupportedStatic,
         LinearError::InvalidFramePlan => LowerError::InvalidFramePlan,
+        LinearError::NestingTooDeep => LowerError::NestingTooDeep,
     }
 }
 

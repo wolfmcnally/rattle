@@ -40,12 +40,10 @@ use wasm_linear_ops::{
     one_instr, push_shift_zero, set_sp_offset_rt,
 };
 use wasm_linear_rvalue::{lower_rvalue, lower_store};
-use wasm_linear_types::{FramePlanRt, Home, PassKind, StaticAddr, align_up_u32};
+use wasm_linear_types::{FramePlanRt, Home, MAX_FRAME_BYTES, PassKind, StaticAddr, align_up_u32};
 
 use crate::call::lower_call;
 use crate::{LowerError, SpecSig, map_linear_error};
-
-const MAX_FRAME_BYTES: u32 = 65_536;
 
 fn is_switch_int(types: &Types<'_>, ty: Concrete) -> bool
     ensures {

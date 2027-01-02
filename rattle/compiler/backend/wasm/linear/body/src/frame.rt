@@ -28,12 +28,12 @@ use wasm_binary::Instrs;
 use wasm_linear_ops::{
     align_ok_32, copy_bytes_at_rt, iappend_rt, set_sp_offset_rt,
 };
-use wasm_linear_types::{FramePlanRt, Home, PassKind, align_up_u32, validate_frame_plan};
+use wasm_linear_types::{
+    FramePlanRt, Home, MAX_FRAME_BYTES, PassKind, align_up_u32, validate_frame_plan,
+};
 
 use crate::call::{find_sig, resolve_call_target};
 use crate::{LowerError, SpecSig, map_linear_error};
-
-const MAX_FRAME_BYTES: u32 = 65_536;
 
 #[derive(Clone, Copy)]
 struct BodyScan {

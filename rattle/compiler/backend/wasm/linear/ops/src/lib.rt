@@ -711,7 +711,7 @@ pub fn bump_shift(shift: &[u32]) -> Result<Vec<u32>, LinearError>
     let mut out = Vec::new();
     for &s in shift {
         let Some(next) = s.checked_add(1) else {
-            return Err(LinearError::UnsupportedBody);
+            return Err(LinearError::NestingTooDeep);
         };
         out.push(next);
     }
@@ -726,7 +726,7 @@ pub fn push_shift_zero(shift: &[u32]) -> Result<Vec<u32>, LinearError>
     out.push(0);
     for &s in shift {
         let Some(next) = s.checked_add(1) else {
-            return Err(LinearError::UnsupportedBody);
+            return Err(LinearError::NestingTooDeep);
         };
         out.push(next);
     }

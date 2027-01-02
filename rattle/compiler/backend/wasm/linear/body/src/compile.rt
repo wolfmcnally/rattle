@@ -38,13 +38,12 @@ use wasm_linear_ops::{
     callee_overflow_check_rt, callee_sp_sub_rt, iappend_rt, main_prologue_rt, one_instr,
 };
 use wasm_linear_statics::plan_statics;
-use wasm_linear_types::{LinearSpec, PassKind, StaticEntry, classify_passing};
+use wasm_linear_types::{LinearSpec, MAX_LINEAR_SPECS, PassKind, StaticEntry, classify_passing};
 
 use crate::body::lower_body;
 use crate::frame::plan_frame;
 use crate::{LowerError, SpecSig, map_linear_error};
 
-const MAX_LINEAR_SPECS: usize = 4096;
 const MAX_DIFF_DEPTH: u32 = 32;
 
 fn make_i32_vec(n: usize) -> Vec<ValType>

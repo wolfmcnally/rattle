@@ -14,10 +14,10 @@ from Rattle.wasm_linear_body.crate.needs {𝓁} use
     frame-plan_frame-scan_body_go-2-requires-goal,
     frame-scan_body_go-scan_body_go-requires-goal
 from Rattle.wasm_linear_body.crate.proofs.Helpers {𝓁} use
-    default_tactic, div_32_align, div_32_align_add, extent_align_eq, extent_size_eq, get_or_cases,
-    get_or_some
+    default_tactic, extent_align_eq, extent_size_eq, get_elem?_lt, get_or_cases, get_or_some
 from Rattle.wasm_linear_body.specs use SigMetaOk, sig_meta_weaken
-from Rattle.wasm_linear_types.specs use drop_all, drop_step, learns_owns_all, learns_trans
+from Rattle.wasm_linear_types.specs use
+    aligned_sp_32, aligned_sum_32, drop_all, drop_step, learns_owns_all, learns_trans
 from RattleGenerated.Prelude use ⊤
 from RattleWasmRefinement.Lower.LinearBody use lcp_by_addr, lcp_i32, lcp_nil, lcp_none
 from RattleWasmRefinement.Lower.LinearStep use lh_empty, lh_reg
@@ -45,18 +45,12 @@ frame-check_ret_ptr_safe-returns known =
         elim (get_or_cases known.args.fp.now.homes l lh_empty (lh_reg r) h) [
           inl (_, bad) ↦ absurd (cc only bad)
         | inr hit ↦
-            let lt_l : l < length known.args.fp.now.homes = get_lt known.args.fp.now.homes l (lh_reg r) hit in
+            let lt_l : l < length known.args.fp.now.homes = get_elem?_lt known.args.fp.now.homes l (lh_reg r) hit in
             ok_lt l r (omega (lt_l, eq_i)) hit
         ] in
     (grind default_tactic,
      grind default_tactic,
      no_one)
-  where
-    get_lt : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → i < length xs
-    get_lt [] zero _ bad = absurd (cc only bad)
-    get_lt [] (suc _) _ bad = absurd (cc only bad)
-    get_lt (_ ∷ _) zero _ _ = omega
-    get_lt (_ ∷ xs) (suc i) x h = omega (get_lt xs i x h)
 
 pub frame-build_copy_params-returns-then-pi-len : frame-build_copy_params-returns-then-pi-len-goal
 frame-build_copy_params-returns-then-pi-len known m me fpv _ _ =
@@ -148,7 +142,7 @@ frame-build_copy_params-returns known =
                 (sym dr_eq)
                 (lcp_none pi wpi (value_of m pty) _ ml _
                   (pk_eq ∙ ap some w.in-None-pk.is) hl sz_eq l_map hm_emp
-                  (λ sp sp32. subst (λ a. sp % a ≡ 0) (sym al_eq) (div_32_align sp w.align.result sp32 al_pos al_le al_div))
+                  (λ sp sp32. subst (λ a. sp % a ≡ 0) (sym al_eq) (aligned_sp_32 sp w.align.result al_pos al_div sp32))
                   (rw pi_suc at (h_rec m me fpv hm tgt)))
           ] refl rec)
     | inr (inl w) ↦
@@ -253,7 +247,7 @@ frame-build_copy_params-returns known =
                   (pk_eq ∙ ap some w.in-ByAddress.is) hl sz_eq l_map hm_slot
                   (omega w.if-wpi-eq0.is) (omega (w.if-wpi-num_wlocals.is, nw_eq_fp))
                   (rw t0_eq_fp at w.if-wpi-tmp0.is) (rw t1_eq_fp at w.if-wpi-tmp1.is)
-                  (λ sp sp32. subst (λ a. (sp + dst_off) % a ≡ 0) (sym al_eq) (div_32_align_add sp dst_off w.align-al.result sp32 al_pos al_le al_div w.if-dst_off-ne0.is))
+                  (λ sp sp32. subst (λ a. (sp + dst_off) % a ≡ 0) (sym al_eq) (aligned_sum_32 sp dst_off w.align-al.result al_pos al_div sp32 w.if-dst_off-ne0.is))
                   (subst (λ nw. RattleWasmRefinement.Lower.LinearBody.LowersCopyParams
                       (record { declarations = m.program; environment = me })
                       (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv)

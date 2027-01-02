@@ -8,7 +8,7 @@ from Rattle.core.specs.Lemmas.Auto use auto
 use Rattle.wasm_linear_types.crate.needs {𝓁} as goal
 from Rattle.wasm_linear_types.specs use
     FramePlanValid, agg_layout_of_array, agg_layout_of_instance, drop_all, drop_step,
-    eqb_handles_diff_len, field_of_matches, get_elem?_none, good_shape_of_shape, no_nan_aggregate,
+    eqb_handles_diff_len, field_of_matches, get_elem?_map, get_elem?_none, good_shape_of_shape, no_nan_aggregate,
     no_nan_scalar, tags_differ_of_shape, type_of_offset_hit
 from RattleWasmRefinement.Lower.LinearStep use LocalHome, lh_empty, lh_reg, lh_slot
 from native.List use drop, get_elem?, get_or, length, length-map
@@ -30,13 +30,6 @@ get_or_eq_some [] zero _ _ bad = absurd (cc only bad)
 get_or_eq_some [] (suc _) _ _ bad = absurd (cc only bad)
 get_or_eq_some (a ∷ _) zero x _ hit = grind_qf only hit
 get_or_eq_some (_ ∷ xs) (suc k) x d hit = get_or_eq_some xs k x d hit
-
-pub get_elem?_map : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ)
-    → get_elem? (map f xs) i ≡ RattleLanguage.Options.bind (get_elem? xs i) (λ x. some (f x))
-get_elem?_map _ [] zero = refl
-get_elem?_map _ [] (suc _) = refl
-get_elem?_map _ (_ ∷ _) zero = refl
-get_elem?_map f (_ ∷ xs) (suc i) = get_elem?_map f xs i
 
 pub ruleset default_tactic =
     (auto, get_elem?_none, drop_step, drop_all, eqb_handles_diff_len)

@@ -14,8 +14,8 @@ from Rattle.wasm_binary.specs use valtype_of
 from Rattle.wasm_linear_body.specs use
     get_elem?_snoc_end, get_elem?_snoc_lt, sig_matches_weaken, sig_meta_weaken, sigs_meta_weaken
 from Rattle.wasm_linear_types.specs use
-    all_below_cons, all_below_disjoint, drop_all, drop_step, each_at, get_elem?_none,
-    learns_owns_all, learns_refl, learns_trans, learns_weaken
+    aligned_sp_32, aligned_sum_32, all_below_cons, all_below_disjoint, drop_all, drop_step,
+    each_at, get_elem?_none, learns_owns_all, learns_refl, learns_trans, learns_weaken
 from RattleDenotation.Context use Context, concrete, type_layout
 from RattleGenerated.Prelude use Ok, Result
 from RattleLanguage.Layout use Layout as MirLayout, extent_of, layout_of
@@ -76,21 +76,17 @@ get_elem?_snoc_cases (_ ∷ xs) x (suc i) v h =
     | inr (eq_i, eq_x) ↦ inr (ap suc eq_i, eq_x)
     ]
 
-pub div_32_align : (sp al : ℕ)
-    → sp % 32 ≡ 0 → 0 < al → al ≤ 32 → 32 % al ≡ 0 → sp % al ≡ 0
-div_32_align sp al sp32 pos_al _ d32 =
-    let q32 : 32 ≡ (32 / al) * al = omega (div-add-mod 32 al, d32) in
-    let qsp : sp ≡ (sp / 32) * 32 = omega (div-add-mod sp 32, sp32) in
-    let sp_mul : sp ≡ ((sp / 32) * (32 / al)) * al =
-      qsp ∙ ap (λ x. (sp / 32) * x) q32 ∙ omega in
-    ap (λ x. x % al) (sp_mul ∙ omega) ∙ mul-add-mod_self_right ((sp / 32) * (32 / al)) al 0 ∙ omega pos_al
+pub get_elem?_lt : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x → i < length xs
+get_elem?_lt [] zero _ bad = absurd (cc only bad)
+get_elem?_lt [] (suc _) _ bad = absurd (cc only bad)
+get_elem?_lt (_ ∷ _) zero _ _ = omega
+get_elem?_lt (_ ∷ xs) (suc i) x h = omega (get_elem?_lt xs i x h)
 
-pub div_32_align_add : (sp off al : ℕ)
-    → sp % 32 ≡ 0 → 0 < al → al ≤ 32 → 32 % al ≡ 0 → off % al ≡ 0 → (sp + off) % al ≡ 0
-div_32_align_add sp off al sp32 pos_al le32 d32 off_al =
-    let sp_al = div_32_align sp al sp32 pos_al le32 d32 in
-    let sp_mul : sp ≡ (sp / al) * al = omega (div-add-mod sp al, sp_al) in
-    ap (λ x. (x + off) % al) sp_mul ∙ mul-add-mod_self_right (sp / al) al off ∙ off_al
+pub drop_nil_le : {A : Type 0} (xs : List A) (n : ℕ) → drop n xs ≡ [] → length xs ≤ n
+drop_nil_le [] _ _ = omega
+drop_nil_le (_ ∷ _) zero bad = absurd (cc only bad)
+drop_nil_le (_ ∷ xs) (suc n) h = omega (drop_nil_le xs n h)
 
 pub count_wparams_snoc : (decls : Declarations) (xs : List MirConcrete) (t : MirConcrete)
     (pk : WasmPassKind)

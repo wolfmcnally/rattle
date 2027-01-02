@@ -83,7 +83,7 @@ from RattleWasmRefinement.Lower.LinearRvalue use
     lr_intr_addr, lr_intr_bb_empty, lr_intr_bb_reg, lr_intr_offset, lr_intr_select_reg,
     lr_intr_with_addr, lr_load_empty, lr_load_i32, lr_load_slot, lr_load_u8, lr_not_bool,
     lr_op_empty, lr_op_reg, lr_op_slot, lr_op_slot_self, lr_size_of, lr_static_ptr,
-    lr_trunc_u32_u8, lr_variant_at, lr_variant_of, ls_empty, ls_i32, ls_slot, ls_u8,
+    lr_trunc_preserve, lr_trunc_u32_u8, lr_variant_at, lr_variant_of, ls_empty, ls_i32, ls_slot, ls_u8,
     set_sp_offset_instrs, step_set_sp_offset_lin
 from RattleWasmRefinement.Lower.LinearRvalueStep use
     find_static_not_impossible, holds_aggregate_own_eq, load_not_impossible, ptr_lt_of_has_type,
@@ -213,6 +213,131 @@ cast_to_u8_rel {v = int u32 _} {w = RattleWasmModel.Numerics.vf64 _} bad _ _ = a
 -- Check `bit_and n 255 ≡ n % 256` for `lr_trunc_u32_u8`.
 bit_and_255_mod : (n : ℕ) → bit_and n 255 ≡ n % 256
 bit_and_255_mod = bit_and_255
+
+trunc_to_u32_rel : {mem : Memory} {v v' : Value} {w : WVal}
+    → LinearValRel (Encodes (λ _. Unit {0}) mem) v w
+    → truncated_value (Ty.int u32) v ≡ some v'
+    → ((v0 : Value) → v0 ≡ v → elim v0 [ bool _ ↦ Unit {0} | int u8 _ ↦ Unit {0} | int u32 _ ↦ Unit {0} | _ ↦ ⊥ ])
+    → LinearValRel (Encodes (λ _. Unit {0}) mem) v' w
+trunc_to_u32_rel {v = bool b} {v'} {w = vi32 n} lvr tv _ =
+    let eq_v : int u32 (pos (cond b 1 0)) ≡ v' = grind_qf only tv in
+    subst (λ x. LinearValRel (Encodes (λ _. Unit {0}) _) x (vi32 n)) eq_v
+      (elim b as (λ c. n ≡ cond c 1 0 → (fits u32 (pos (cond c 1 0)) ≡ true) × (n ≡ to_bits u32 (pos (cond c 1 0)))) [
+        true ↦ λ e. (refl, e)
+      | false ↦ λ e. (refl, e)
+      ] lvr)
+trunc_to_u32_rel {v = int u8 z} {v'} {w = vi32 n} (f8, e8) tv _ =
+    let (fz, eq_w, eq_tb) : (fits u32 (RattleLanguage.Operators.wrap u32 z) ≡ true)
+        × (RattleLanguage.Operators.wrap u32 z ≡ z) × (to_bits u8 z ≡ to_bits u32 z) =
+      elim z as (λ zz. fits u8 zz ≡ true
+          → (fits u32 (RattleLanguage.Operators.wrap u32 zz) ≡ true)
+            × (RattleLanguage.Operators.wrap u32 zz ≡ zz) × (to_bits u8 zz ≡ to_bits u32 zz)) [
+        pos k ↦ λ h. let k_lt : k < 256 = grind_qf only h in (grind only k_lt, grind only k_lt, omega k_lt)
+      | RattleIntegers.Integer.negsuc _ ↦ λ bad. absurd (grind_qf only bad)
+      ] f8 in
+    let eq_v : int u32 (RattleLanguage.Operators.wrap u32 z) ≡ v' = grind_qf only tv in
+    subst (λ x. LinearValRel (Encodes (λ _. Unit {0}) _) x (vi32 n)) eq_v
+      (fz, e8 ∙ eq_tb ∙ ap (to_bits u32) (sym eq_w))
+trunc_to_u32_rel {v = int u32 z} {v'} {w = vi32 n} (f32, e32) tv _ =
+    let eq_w : RattleLanguage.Operators.wrap u32 z ≡ z =
+      elim z as (λ zz. fits u32 zz ≡ true → RattleLanguage.Operators.wrap u32 zz ≡ zz) [
+        pos k ↦ λ h. let k_lt : k < W32 = grind_qf only h in grind only k_lt
+      | RattleIntegers.Integer.negsuc _ ↦ λ bad. absurd (grind_qf only bad)
+      ] f32 in
+    let eq_v : int u32 z ≡ v' = sym (ap (int u32) eq_w) ∙ grind_qf only tv in
+    subst (λ x. LinearValRel (Encodes (λ _. Unit {0}) _) x (vi32 n)) eq_v (f32, e32)
+trunc_to_u32_rel {v = Value.unit} _ _ ok = absurd (ok Value.unit refl)
+trunc_to_u32_rel {v = int RattleLanguage.Syntax.i8 _} _ _ ok = absurd (ok _ refl)
+trunc_to_u32_rel {v = int RattleLanguage.Syntax.u16 _} _ _ ok = absurd (ok _ refl)
+trunc_to_u32_rel {v = int RattleLanguage.Syntax.i16 _} _ _ ok = absurd (ok _ refl)
+trunc_to_u32_rel {v = int i32 _} _ _ ok = absurd (ok _ refl)
+trunc_to_u32_rel {v = int RattleLanguage.Syntax.u64 _} _ _ ok = absurd (ok _ refl)
+trunc_to_u32_rel {v = int RattleLanguage.Syntax.i64 _} _ _ ok = absurd (ok _ refl)
+trunc_to_u32_rel {v = int RattleLanguage.Syntax.u128 _} _ _ ok = absurd (ok _ refl)
+trunc_to_u32_rel {v = int RattleLanguage.Syntax.i128 _} _ _ ok = absurd (ok _ refl)
+trunc_to_u32_rel {v = Value.float _ _} _ _ ok = absurd (ok _ refl)
+trunc_to_u32_rel {v = Value.maybe_nan _ _} _ _ ok = absurd (ok _ refl)
+trunc_to_u32_rel {v = ptr _} _ _ ok = absurd (ok _ refl)
+trunc_to_u32_rel {v = aggregate _ _ _} _ _ ok = absurd (ok _ refl)
+trunc_to_u32_rel {v = Value.any_bytes _ _} _ _ ok = absurd (ok _ refl)
+trunc_to_u32_rel {v = bool _} {w = RattleWasmModel.Semantics.vi64 _} bad _ _ = absurd bad
+trunc_to_u32_rel {v = bool _} {w = RattleWasmModel.Numerics.vf32 _} bad _ _ = absurd bad
+trunc_to_u32_rel {v = bool _} {w = RattleWasmModel.Numerics.vf64 _} bad _ _ = absurd bad
+trunc_to_u32_rel {v = int u8 _} {w = RattleWasmModel.Semantics.vi64 _} bad _ _ = absurd bad
+trunc_to_u32_rel {v = int u8 _} {w = RattleWasmModel.Numerics.vf32 _} bad _ _ = absurd bad
+trunc_to_u32_rel {v = int u8 _} {w = RattleWasmModel.Numerics.vf64 _} bad _ _ = absurd bad
+trunc_to_u32_rel {v = int u32 _} {w = RattleWasmModel.Semantics.vi64 _} bad _ _ = absurd bad
+trunc_to_u32_rel {v = int u32 _} {w = RattleWasmModel.Numerics.vf32 _} bad _ _ = absurd bad
+trunc_to_u32_rel {v = int u32 _} {w = RattleWasmModel.Numerics.vf64 _} bad _ _ = absurd bad
+
+trunc_u8_bool_to_u8_rel : {mem : Memory} {v v' : Value} {w : WVal}
+    → LinearValRel (Encodes (λ _. Unit {0}) mem) v w
+    → truncated_value (Ty.int u8) v ≡ some v'
+    → ((v0 : Value) → v0 ≡ v → elim v0 [ bool _ ↦ Unit {0} | int u8 _ ↦ Unit {0} | _ ↦ ⊥ ])
+    → LinearValRel (Encodes (λ _. Unit {0}) mem) v' w
+trunc_u8_bool_to_u8_rel {v = bool b} {v'} {w = vi32 n} lvr tv _ =
+    let eq_v : int u8 (pos (cond b 1 0)) ≡ v' = grind_qf only tv in
+    subst (λ x. LinearValRel (Encodes (λ _. Unit {0}) _) x (vi32 n)) eq_v
+      (elim b as (λ c. n ≡ cond c 1 0 → (fits u8 (pos (cond c 1 0)) ≡ true) × (n ≡ to_bits u8 (pos (cond c 1 0)))) [
+        true ↦ λ e. (refl, e)
+      | false ↦ λ e. (refl, e)
+      ] lvr)
+trunc_u8_bool_to_u8_rel {v = int u8 z} {v'} {w = vi32 n} (f8, e8) tv _ =
+    let eq_w : RattleLanguage.Operators.wrap u8 z ≡ z =
+      elim z as (λ zz. fits u8 zz ≡ true → RattleLanguage.Operators.wrap u8 zz ≡ zz) [
+        pos k ↦ λ h. let k_lt : k < 256 = grind_qf only h in grind only k_lt
+      | RattleIntegers.Integer.negsuc _ ↦ λ bad. absurd (grind_qf only bad)
+      ] f8 in
+    let eq_v : int u8 z ≡ v' = sym (ap (int u8) eq_w) ∙ grind_qf only tv in
+    subst (λ x. LinearValRel (Encodes (λ _. Unit {0}) _) x (vi32 n)) eq_v (f8, e8)
+trunc_u8_bool_to_u8_rel {v = Value.unit} _ _ ok = absurd (ok Value.unit refl)
+trunc_u8_bool_to_u8_rel {v = int RattleLanguage.Syntax.i8 _} _ _ ok = absurd (ok _ refl)
+trunc_u8_bool_to_u8_rel {v = int RattleLanguage.Syntax.u16 _} _ _ ok = absurd (ok _ refl)
+trunc_u8_bool_to_u8_rel {v = int RattleLanguage.Syntax.i16 _} _ _ ok = absurd (ok _ refl)
+trunc_u8_bool_to_u8_rel {v = int u32 _} _ _ ok = absurd (ok _ refl)
+trunc_u8_bool_to_u8_rel {v = int i32 _} _ _ ok = absurd (ok _ refl)
+trunc_u8_bool_to_u8_rel {v = int RattleLanguage.Syntax.u64 _} _ _ ok = absurd (ok _ refl)
+trunc_u8_bool_to_u8_rel {v = int RattleLanguage.Syntax.i64 _} _ _ ok = absurd (ok _ refl)
+trunc_u8_bool_to_u8_rel {v = int RattleLanguage.Syntax.u128 _} _ _ ok = absurd (ok _ refl)
+trunc_u8_bool_to_u8_rel {v = int RattleLanguage.Syntax.i128 _} _ _ ok = absurd (ok _ refl)
+trunc_u8_bool_to_u8_rel {v = Value.float _ _} _ _ ok = absurd (ok _ refl)
+trunc_u8_bool_to_u8_rel {v = Value.maybe_nan _ _} _ _ ok = absurd (ok _ refl)
+trunc_u8_bool_to_u8_rel {v = ptr _} _ _ ok = absurd (ok _ refl)
+trunc_u8_bool_to_u8_rel {v = aggregate _ _ _} _ _ ok = absurd (ok _ refl)
+trunc_u8_bool_to_u8_rel {v = Value.any_bytes _ _} _ _ ok = absurd (ok _ refl)
+trunc_u8_bool_to_u8_rel {v = bool _} {w = RattleWasmModel.Semantics.vi64 _} bad _ _ = absurd bad
+trunc_u8_bool_to_u8_rel {v = bool _} {w = RattleWasmModel.Numerics.vf32 _} bad _ _ = absurd bad
+trunc_u8_bool_to_u8_rel {v = bool _} {w = RattleWasmModel.Numerics.vf64 _} bad _ _ = absurd bad
+trunc_u8_bool_to_u8_rel {v = int u8 _} {w = RattleWasmModel.Semantics.vi64 _} bad _ _ = absurd bad
+trunc_u8_bool_to_u8_rel {v = int u8 _} {w = RattleWasmModel.Numerics.vf32 _} bad _ _ = absurd bad
+trunc_u8_bool_to_u8_rel {v = int u8 _} {w = RattleWasmModel.Numerics.vf64 _} bad _ _ = absurd bad
+
+has_type_u8_bool_shape : {ctx : Context} {raw_ty : Ty} {src_ty : Concrete} {v : Value}
+    → ctx.declarations.target ≡ wasm32
+    → concrete ctx raw_ty ≡ some src_ty
+    → ((src_ty ≡ scalar (Ty.int u8)) ⊎ (src_ty ≡ scalar Ty.bool))
+    → has_type ctx v raw_ty ≡ true
+    → elim v [ bool _ ↦ Unit {0} | int u8 _ ↦ Unit {0} | _ ↦ ⊥ ]
+has_type_u8_bool_shape {ctx} {src_ty} {v} tgt c_eq src_cs ht =
+    let ht1 : RattleLanguage.Options.is_some (bind (layout_of ctx.declarations src_ty) (λ l. l.encode 0 v)) ≡ true =
+      subst (λ mc. RattleLanguage.Options.is_some (bind (bind mc (layout_of ctx.declarations)) (λ l. l.encode 0 v)) ≡ true) c_eq ht in
+    elim src_cs [
+      inl eq8 ↦
+        let h2 = subst (λ t. RattleLanguage.Options.is_some (bind (layout_of ctx.declarations t) (λ l. l.encode 0 v)) ≡ true) eq8 ht1 in
+        let h3 = subst (λ tg. RattleLanguage.Options.is_some (bind (scalar_layout tg (Ty.int u8)) (λ l. l.encode 0 v)) ≡ true) tgt h2 in
+        elim v as (λ x. RattleLanguage.Options.is_some ((RattleLanguage.Layout.Scalars.int_layout wasm32 u8).encode 0 x) ≡ true → elim x [ bool _ ↦ Unit {0} | int u8 _ ↦ Unit {0} | _ ↦ ⊥ ]) [
+          int u8 _ ↦ λ _. tt
+        | int _ _ ↦ λ bad. absurd (cc only bad)
+        | _ ↦ λ bad. absurd (cc only bad)
+        ] h3
+    | inr eqb ↦
+        let h2 = subst (λ t. RattleLanguage.Options.is_some (bind (layout_of ctx.declarations t) (λ l. l.encode 0 v)) ≡ true) eqb ht1 in
+        let h3 = subst (λ tg. RattleLanguage.Options.is_some (bind (scalar_layout tg Ty.bool) (λ l. l.encode 0 v)) ≡ true) tgt h2 in
+        elim v as (λ x. RattleLanguage.Options.is_some ((RattleLanguage.Layout.Scalars.bool_layout wasm32).encode 0 x) ≡ true → elim x [ bool _ ↦ Unit {0} | int u8 _ ↦ Unit {0} | _ ↦ ⊥ ]) [
+          bool _ ↦ λ _. tt
+        | _ ↦ λ bad. absurd (cc only bad)
+        ] h3
+    ]
 
 -- Prove `has_type ctx v raw_ty ≡ true` forces `v` to match `bool` / `u8` / `u32`.
 has_type_widen_shape : {ctx : Context} {raw_ty : Ty} {src_ty : Concrete} {v : Value}
@@ -755,6 +880,38 @@ step_rvalue {m} {table} {ov} {setting} {ctx} {raw_tys} env {Goal} {now} {ml} {ds
         let cv_eq : cast_value (Ty.int u8) v0 ≡ some v' =
           subst (λ mc. bind mc (elim [ scalar t ↦ cast_value t v0 | _ ↦ none ]) ≡ some v') ct_eq h_ct in
         let lvr_res = cast_to_u8_rel lvr_v0 cv_eq (λ x ex. subst (λ y. elim y [ bool _ ↦ Unit {0} | int u8 _ ↦ Unit {0} | int u32 _ ↦ Unit {0} | _ ↦ ⊥ ]) (eq_v0 ∙ sym ex) (has_type_widen_shape {ctx = ctx} {raw_ty = from_ty} env.tgt cf_eq src_cs ht_ok)) in
+        let eq_act' : act ≡ RattleTrees.Node.ret v' = sym (grind_qf only h_g) in
+        let th_fin = eq_th1 ∙ ap (λ o. resumed (run_action o >>= k_ev) callers) eq_act
+          ∙ ap (λ x. resumed (node (map_children or_fault x) >>= k_ev) callers) eq_act'
+          ∙ ap (λ t. resumed t callers) (pure-bind v' k_ev) in
+        step_finish_reg env pt home_d th_fin fcode rp_s lvr_res cont
+    ] refl
+
+-- 10b. `lr_trunc_preserve`
+step_rvalue {m} {table} {ov} {setting} {ctx} {raw_tys} env {Goal} {now} {ml} {dst} {cont_k} {callers}
+    pt (lr_trunc_preserve from_ty to_ty src src_ty dst_ty wloc ins_s home_d cf_eq ct_eq pairs lso) eq_th fcode cont =
+    let k_ev : Value → Computation = λ v. finish_with ctx raw_tys ml dst v >>= cont_k in
+    let eq_th1 = eq_th ∙ ap (λ t. resumed t callers) (bind_assoc (run_action (evaluate ctx ml (truncating_cast from_ty to_ty src))) (finish_with ctx raw_tys ml dst) cont_k) in
+    elim (evaluate ctx ml (truncating_cast from_ty to_ty src)) as (λ ma. evaluate ctx ml (truncating_cast from_ty to_ty src) ≡ ma → Reaches (wasm_processor m (linear_abi table) (some ov)) setting Goal now) [
+      none ↦ λ eq_n. lin_faults (eq_th1 ∙ ap (λ o. resumed (run_action o >>= k_ev) callers) eq_n) (fault-bind k_ev)
+    | some act ↦ λ eq_act.
+        let (v', tv_all, h_g) = bind_found (RattleDenotation.Expressions.cast_by ctx ml truncated_value from_ty to_ty src) gives eq_act in
+        let (v0, ra0, h_ct) = bind_found (read_as ctx ml from_ty src) _ tv_all in
+        let (v_rd, rd0, ht0) = bind_found (read ctx ml src) _ ra0 in
+        let (ht_ok, eq_v0) = only_if_found (has_type ctx v_rd from_ty) v_rd ht0 in
+        let (w, rp_s, lvr0) = eval_scalar_op_ok {stk = []} env.tgt pt.lmatch lso rd0 in
+        let lvr_v0 = subst (λ x. LinearValRel (Encodes (λ _. Unit {0}) now.memory) x w) eq_v0 lvr0 in
+        let lvr_res : LinearValRel (Encodes (λ _. Unit {0}) now.memory) v' w =
+          elim pairs [
+            inl (src_cs, eq_dst32) ↦
+              let tv_eq : truncated_value (Ty.int u32) v0 ≡ some v' =
+                subst (λ mc. bind mc (elim [ scalar t ↦ truncated_value t v0 | _ ↦ none ]) ≡ some v') (ct_eq ∙ ap some eq_dst32) h_ct in
+              trunc_to_u32_rel lvr_v0 tv_eq (λ x ex. subst (λ y. elim y [ bool _ ↦ Unit {0} | int u8 _ ↦ Unit {0} | int u32 _ ↦ Unit {0} | _ ↦ ⊥ ]) (eq_v0 ∙ sym ex) (has_type_widen_shape {ctx = ctx} {raw_ty = from_ty} env.tgt cf_eq src_cs ht_ok))
+          | inr (src_cs, eq_dst8) ↦
+              let tv_eq : truncated_value (Ty.int u8) v0 ≡ some v' =
+                subst (λ mc. bind mc (elim [ scalar t ↦ truncated_value t v0 | _ ↦ none ]) ≡ some v') (ct_eq ∙ ap some eq_dst8) h_ct in
+              trunc_u8_bool_to_u8_rel lvr_v0 tv_eq (λ x ex. subst (λ y. elim y [ bool _ ↦ Unit {0} | int u8 _ ↦ Unit {0} | _ ↦ ⊥ ]) (eq_v0 ∙ sym ex) (has_type_u8_bool_shape {ctx = ctx} {raw_ty = from_ty} env.tgt cf_eq src_cs ht_ok))
+          ] in
         let eq_act' : act ≡ RattleTrees.Node.ret v' = sym (grind_qf only h_g) in
         let th_fin = eq_th1 ∙ ap (λ o. resumed (run_action o >>= k_ev) callers) eq_act
           ∙ ap (λ x. resumed (node (map_children or_fault x) >>= k_ev) callers) eq_act'

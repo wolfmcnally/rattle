@@ -802,6 +802,17 @@ pub data LowersRvalue (ctx : Context) (fp : FramePlan) (local_tys : List Concret
       → LowersScalarOp ctx fp local_tys src (scalar (Ty.int u32)) ins_s
       → LowersRvalue ctx fp local_tys static_addr dst (truncating_cast from_ty to_ty src)
           (iappend ins_s (icons (w_i32_const 255) (icons w_i32_and (icons (w_local_set wloc) inil))))
+  lr_trunc_preserve : (from_ty to_ty : Ty) (src : Operand) (src_ty dst_ty : Concrete) (wloc : ℕ) (ins_s : Instrs)
+      → fp.home dst ≡ lh_reg wloc
+      → concrete ctx from_ty ≡ some src_ty
+      → concrete ctx to_ty ≡ some dst_ty
+      → (((src_ty ≡ scalar (Ty.int u8)) ⊎ (src_ty ≡ scalar Ty.bool) ⊎ (src_ty ≡ scalar (Ty.int u32)))
+            × (dst_ty ≡ scalar (Ty.int u32)))
+        ⊎ (((src_ty ≡ scalar (Ty.int u8)) ⊎ (src_ty ≡ scalar Ty.bool))
+            × (dst_ty ≡ scalar (Ty.int u8)))
+      → LowersScalarOp ctx fp local_tys src src_ty ins_s
+      → LowersRvalue ctx fp local_tys static_addr dst (truncating_cast from_ty to_ty src)
+          (iappend ins_s (icons (w_local_set wloc) inil))
   -- `address_of`
   lr_address_of : (pl : Place) (pl_ty : Concrete) (wloc : ℕ) (ins_pl : Instrs)
       → fp.home dst ≡ lh_reg wloc

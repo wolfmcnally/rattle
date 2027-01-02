@@ -19,13 +19,12 @@ from Rattle.wasm_linear_body.crate.needs {𝓁} use
     call-resolve_call_target-loop-ga-preserved-goal,
     call-resolve_call_target-returns-goal
 from Rattle.wasm_linear_body.crate.proofs.Helpers {𝓁} use
-    default_tactic, div_32_align, div_32_align_add, each_snoc, extent_align_eq, extent_size_eq,
-    get_or_some, map_snoc
+    default_tactic, each_snoc, extent_align_eq, extent_size_eq, get_or_some, map_snoc
 from Rattle.wasm_linear_body.specs use
     SigMetaOk, eqb_handles_eq, sig_lookup_hit, sig_meta_weaken, sig_models
 from Rattle.wasm_linear_types.specs use
-    drop_all, drop_step, each_at, learns_owns_all, learns_refl, learns_trans, learns_weaken,
-    method_of_append
+    aligned_sp_32, aligned_sum_32, drop_all, drop_step, each_at, learns_owns_all, learns_refl,
+    learns_trans, learns_weaken, method_of_append
 from RattleDenotation.Expressions use Locals, read_known
 from RattleLanguage.Options use bind, traverse
 from RattleLanguage.Proofs.Options use bind_found
@@ -216,7 +215,7 @@ call-lower_call_args-returns known =
                          (lca_none_local (value_of m pty) wc.in-Copy.field-0 _ _ known.args.cur_off eo _ ml _ _
                            pk_n hl sz_eq l_map hm_emp
                            (λ sp sp32. subst (λ a. (sp + known.args.cur_off) % a ≡ 0) (sym al_eq)
-                             (div_32_align_add sp known.args.cur_off wc.align.result sp32 al_pos al_le al_div (rw al_same at wc.if-cur_off-ne0.is)))
+                             (aligned_sum_32 sp known.args.cur_off wc.align.result al_pos al_div sp32 (rw al_same at wc.if-cur_off-ne0.is)))
                            lca_r'))) lr
                 ] refl)
           | inr (inl wu) ↦
@@ -320,7 +319,7 @@ call-lower_call_args-returns known =
               (lca_by_addr (value_of m pty) wb.in-Copy-arg.field-0 wb.in-Slot.field-0 wb.in-Slot.field-1 _ _ known.args.cur_off wb.in-Some-align_up_u32.field-0 eo _ ml _ _
                 pk_b hl sz_eq l_map hm_sl (dst_eq ∙ ap (RattleWasmRefinement.Abi.align_up known.args.cur_off) (sym al_eq2))
                 (omega (nxt_eq, wb.if-next_off-scratch_size.is, sc_eq))
-                (λ sp sp32 _. subst (λ a. sp % a ≡ 0) (sym al_eq) (div_32_align sp wb.align-else-size-sz.result sp32 al_pos al_le al_div))
+                (λ sp sp32 _. subst (λ a. sp % a ≡ 0) (sym al_eq) (aligned_sp_32 sp wb.align-else-size-sz.result al_pos al_div sp32))
                 lca_r'))) lr)
     ]
 
@@ -428,7 +427,7 @@ call-lower_call-returns known =
             dst_ty = dst_map;
             args_ok = rw f0_n at lca;
             ret_ok = lcr_none known.args.dst (value_of m csig.res_ty) rl dst_map hm_e pk_n hl sz_eq
-              (λ sp sp32. subst (λ a. sp % a ≡ 0) (sym al_eq) (div_32_align sp wn.align.result sp32 al_pos al_le al_div));
+              (λ sp sp32. subst (λ a. sp % a ≡ 0) (sym al_eq) (aligned_sp_32 sp wn.align.result al_pos al_div sp32));
             ins_eq = rw pk_n (grind default_tactic);
           }
       | inr (inl wi) ↦
@@ -525,8 +524,8 @@ call-lower_call-returns known =
                  (RattleWasmRefinement.Lower.LinearRvalue.copy_slot_instrs (Rattle.wasm_linear_types.specs.fp_of known.args.fp.now fpv) 0 wb.in-Slot.field-0 wb.in-Slot.field-1)) e_add
                 (lcr_by_addr known.args.dst (value_of m csig.res_ty) 0 wb.in-Slot.field-0 wb.in-Slot.field-1 rl
                   dst_map hm_s pk_b hl sz_eq align0 (omega (wb.if-dst_sz-scratch_size.is, sc_eq))
-                  (λ sp sp32 _. subst (λ a. sp % a ≡ 0) (sym al_eq) (div_32_align sp wb.align-ral.result sp32 al_pos al_le al_div))
-                  (λ sp sp32. subst (λ a. (sp + wb.in-Slot.field-0) % a ≡ 0) (sym al_eq) (div_32_align_add sp wb.in-Slot.field-0 wb.align-ral.result sp32 al_pos al_le al_div wb.if-dst_off-ne0.is))));
+                  (λ sp sp32 _. subst (λ a. sp % a ≡ 0) (sym al_eq) (aligned_sp_32 sp wb.align-ral.result al_pos al_div sp32))
+                  (λ sp sp32. subst (λ a. (sp + wb.in-Slot.field-0) % a ≡ 0) (sym al_eq) (aligned_sum_32 sp wb.in-Slot.field-0 wb.align-ral.result al_pos al_div sp32 wb.if-dst_off-ne0.is))));
             ins_eq = rw pk_b (grind default_tactic);
           }
       ])

@@ -27,6 +27,7 @@ ghost {
 ghost { from Rattle.mir.types use item-Declaration as DeclVariants };
 ghost { from Rattle.wasm_build.specs use AllInCrates };
 ghost { from Rattle.wasm_linear_types.specs use LinearSpecModel };
+ghost { from Rattle.wasm_linear_types.types use MAX_LINEAR_SPECS };
 ghost { from RattleGuarantees.Crates use all_code, with_id };
 ghost { from RattleLanguage.Syntax use Function, Impl, TypeDefinition };
 ghost { from RattleLanguage.Types use Declarations };
@@ -45,9 +46,7 @@ use limits::CompilationConfig;
 use mir::{Body, Declaration, Entry, PackedDeclaration, PackedFunction, Statement};
 pub use wasm_linear_body::{EncodeError, LowerError};
 use wasm_linear_body::{compile_linear_program, resolve_call_target};
-use wasm_linear_types::{LinearSpec, StaticEntry, lookup_linear_spec_rt};
-
-const MAX_SPECS: usize = 4096;
+use wasm_linear_types::{LinearSpec, MAX_LINEAR_SPECS, StaticEntry, lookup_linear_spec_rt};
 
 #[derive(Clone, Copy)]
 pub struct Program<'a> {
@@ -242,19 +241,19 @@ fn intern_spec<'a>(
     requires {
         AllInCrates (map code_of crates.now) specs.old
         × (0 < length specs.old)
-        × (length specs.old ≤ types.MAX_SPECS)
+        × (length specs.old ≤ MAX_LINEAR_SPECS)
     }
     ensures {
         AllInCrates (map code_of crates.now) specs.new
         × (0 < length specs.new)
-        × (length specs.new ≤ types.MAX_SPECS)
+        × (length specs.new ≤ MAX_LINEAR_SPECS)
         × (get_elem? specs.new 0 ≡ get_elem? specs.old 0)
     }
 {
     if lookup_linear_spec_rt(specs.as_slice(), callee_id, generic_args.as_slice()).is_some() {
         return Ok(());
     }
-    if specs.len() >= MAX_SPECS {
+    if specs.len() >= MAX_LINEAR_SPECS {
         return Err(LowerError::TooManyFunctions);
     }
     let Some(callee_fn) = find_function(crates, callee_id) else {
@@ -275,13 +274,13 @@ fn collect_stmt<'a, 'b>(
         OwnsAll ty_table.old env.now
         × AllInCrates (map code_of crates.now) specs.old
         × (0 < length specs.old)
-        × (length specs.old ≤ types.MAX_SPECS)
+        × (length specs.old ≤ MAX_LINEAR_SPECS)
     }
     ensures {
         IfOk result λ _.
             AllInCrates (map code_of crates.now) specs.new
             × (0 < length specs.new)
-            × (length specs.new ≤ types.MAX_SPECS)
+            × (length specs.new ≤ MAX_LINEAR_SPECS)
             × (get_elem? specs.new 0 ≡ get_elem? specs.old 0)
             × Learns ty_table.old ty_table.new λ _. ⊤
     }
@@ -320,13 +319,13 @@ fn collect_body<'a, 'b>(
         OwnsAll ty_table.old env.now
         × AllInCrates (map code_of crates.now) specs.old
         × (0 < length specs.old)
-        × (length specs.old ≤ types.MAX_SPECS)
+        × (length specs.old ≤ MAX_LINEAR_SPECS)
     }
     ensures {
         IfOk result λ _.
             AllInCrates (map code_of crates.now) specs.new
             × (0 < length specs.new)
-            × (length specs.new ≤ types.MAX_SPECS)
+            × (length specs.new ≤ MAX_LINEAR_SPECS)
             × (get_elem? specs.new 0 ≡ get_elem? specs.old 0)
             × Learns ty_table.old ty_table.new λ _. ⊤
     }

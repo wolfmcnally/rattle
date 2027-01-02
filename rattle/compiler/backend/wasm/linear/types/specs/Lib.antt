@@ -399,8 +399,15 @@ good_shape_of_shape {decls} {ty} {sh} tgt h =
                 ty sh h).0 in
     subst (λ tg. GoodShape tg sh) tgt gs
 
+pub get_elem?_map : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ)
+    → get_elem? (map f xs) i ≡ RattleLanguage.Options.bind (get_elem? xs i) (λ x. some (f x))
+get_elem?_map _ [] zero = refl
+get_elem?_map _ [] (suc _) = refl
+get_elem?_map _ (_ ∷ _) zero = refl
+get_elem?_map f (_ ∷ xs) (suc i) = get_elem?_map f xs i
+
 -- Extract a `Field` and its `layout_of` directly from `shape_of` + `Matches` + `variants_of`!
-get_elem?_map_some : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (y : B)
+pub get_elem?_map_some : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (y : B)
     → get_elem? (map f xs) i ≡ some y
     → (x : A) × (get_elem? xs i ≡ some x) × (f x ≡ y)
 get_elem?_map_some _ [] zero _ bad = absurd (cc only bad)
@@ -408,7 +415,7 @@ get_elem?_map_some _ [] (suc _) _ bad = absurd (cc only bad)
 get_elem?_map_some f (a ∷ _) zero y hit = (a, refl, grind_qf only hit)
 get_elem?_map_some f (_ ∷ xs) (suc i) y hit = get_elem?_map_some f xs i y hit
 
-get_elem?_map_to : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A)
+pub get_elem?_map_to : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A)
     → get_elem? xs i ≡ some x
     → get_elem? (map f xs) i ≡ some (f x)
 get_elem?_map_to _ [] zero _ bad = absurd (cc only bad)

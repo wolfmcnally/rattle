@@ -19,10 +19,11 @@ from Rattle.wasm_linear_body.crate.needs {𝓁} use
     body-lower_stmt-lower_body-ins_e-requires-goal,
     body-lower_stmt-returns-goal
 from Rattle.wasm_linear_body.crate.proofs.Helpers {𝓁} use
-    default_tactic, div_32_align, div_32_align_add, extent_align_eq, extent_size_eq, get_or_some
+    default_tactic, extent_align_eq, extent_size_eq, get_or_some
 from Rattle.wasm_linear_body.specs use sigs_meta_weaken
 from Rattle.wasm_linear_types.specs use
-    all_below_cons, all_below_disjoint, learns_owns_all, learns_refl, learns_trans, learns_weaken
+    aligned_sp_32, aligned_sum_32, all_below_cons, all_below_disjoint, learns_owns_all,
+    learns_refl, learns_trans, learns_weaken
 from RattleLanguage.Syntax use Ty as MirTy, i32, u16, u32, u8
 from RattleLanguage.Types use scalar
 from RattleLanguage.Wasm32 use wasm32
@@ -314,7 +315,7 @@ body-lower_stmt-returns known =
                 c_eq hl sz_eq hm_reg (omega (w.if-z3_off-locals_end.is, le_eq))
                 (omega (nxt_eq, w.if-next_cursor-frame_size.is, fs_eq)) (omega (w.if-frame_size-eq0.is, fs_eq))
                 (λ sp sp32. subst (λ a. (sp + w.in-Some-align_up_u32.field-0) % a ≡ 0) (sym al_eq)
-                  (div_32_align_add sp w.in-Some-align_up_u32.field-0 w.align-al.result sp32 al_pos al_le al_div (z3_mod al_pos)))
+                  (aligned_sum_32 sp w.in-Some-align_up_u32.field-0 w.align-al.result al_pos al_div sp32 (z3_mod al_pos)))
                 disj pb))
             (learns_trans l1 l2))
     | inr (inr (inr (inr (inl w)))) ↦
@@ -430,7 +431,7 @@ body-lower_stmt-returns known =
                               (RattleLanguage.Syntax.return (RattleLanguage.Syntax.copy wc.in-Copy.field-0)) ins)
                             (grind default_tactic)
                             (ls_return_empty_local _ rl (pk_eq ∙ ap some wn.in-None-res_passing.is) hl sz_eq l_map' hm_emp
-                              (λ sp sp32. subst (λ a. sp % a ≡ 0) (sym al_eq) (div_32_align sp wc.align.result sp32 al_pos al_le al_div)))))
+                              (λ sp sp32. subst (λ a. sp % a ≡ 0) (sym al_eq) (aligned_sp_32 sp wc.align.result al_pos al_div sp32)))))
                         learns_refl)
                 | inr (inl wu) ↦
                     rw wu.value-is

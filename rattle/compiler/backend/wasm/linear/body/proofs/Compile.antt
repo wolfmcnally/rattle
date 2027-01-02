@@ -23,7 +23,7 @@ from Rattle.wasm_linear_body.crate.needs {𝓁} use
     compile-compile_linear_program-returns-goal
 from Rattle.wasm_linear_body.crate.proofs.Helpers {𝓁} use
     all_is_some_of_agrees, all_type_layout_of_pointwise, count_wparams_snoc, default_tactic,
-    drop_cons_head, each_snoc, get_elem?_snoc_cases, map_snoc
+    drop_cons_head, drop_nil_le, each_snoc, get_elem?_lt, get_elem?_snoc_cases, map_snoc
 from Rattle.wasm_linear_body.specs use
     LoweredSlot, SigMatchesSpec, SigMetaOk, SpecSigFullModel, assemble_linear_compiled,
     get_elem?_snoc_end, get_elem?_snoc_lt, sig_matches_weaken, sig_meta_weaken, sigs_meta_weaken
@@ -109,7 +109,7 @@ compile-build_spec_sigs-loop-p_raw-preserved known =
      rw (known.push-5.ensures.value, known.push-2.ensures.value, eq_lp) refl,
      rw (known.push-6.ensures.value, known.push-3.ensures.value, eq_ll) refl,
      rw known.push.ensures.value (ap (λ n. drop n known.get-f.result.parameters) len_snoc ∙ dr_next),
-     rw known.push.ensures.value (omega (len_snoc, get_lt_of_some known.get-f.result.parameters _ _ p_at)),
+     rw known.push.ensures.value (omega (len_snoc, get_elem?_lt known.get-f.result.parameters _ _ p_at)),
      rw known.push.ensures.value (each_snoc known.loop-p_raw.param_tys known.in-Ok-resolve_wasm32-2.field-0 (λ x h. l_new.owns x (own_p x h)) own_pty),
      rw known.push-2.ensures.value (each_snoc known.loop-p_raw.param_passings known.in-Some-classify_passing-2.field-0 pk3_p pk3_cur),
      learns_weaken (λ _ _ _. tt) (learns_trans lr_p l_new),
@@ -156,7 +156,7 @@ compile-build_spec_sigs-loop-p_raw-preserved known =
               ⊎ (wasm_passing_of_linear m.program a ≡ some wp_i32)
               ⊎ (wasm_passing_of_linear m.program a ≡ some wp_by_address) =
           λ i a ha.
-            let lt_i : i < length known.loop-p_raw.param_tys = omega (get_lt_of_some _ i a ha, length-map known.loop-p_raw.param_tys (value_of m)) in
+            let lt_i : i < length known.loop-p_raw.param_tys = omega (get_elem?_lt _ i a ha, length-map known.loop-p_raw.param_tys (value_of m)) in
             let (ct, ct_at) = get_elem?_lt_co known.loop-p_raw.param_tys i lt_i in
             let (pk0, pk_at) = get_elem?_lt_co known.loop-p_raw.param_passings i (omega (lt_i, l_pk)) in
             let (la0, la_at) = get_elem?_lt_co known.loop-p_raw.param_layouts i (omega (lt_i, l_la)) in
@@ -171,12 +171,6 @@ compile-build_spec_sigs-loop-p_raw-preserved known =
         let cw_step = count_wparams_snoc m.program (map (value_of m) known.loop-p_raw.param_tys) (value_of m known.in-Ok-resolve_wasm32-2.field-0) known.in-Some-classify_passing-2.field-0 ok_prev pk_cur in
         rw (known.push.ensures.value, map_snoc (value_of m) known.loop-p_raw.param_tys known.in-Ok-resolve_wasm32-2.field-0, cw_step, sym nw_old)
           (grind default_tactic)))
-  where
-    get_lt_of_some : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → i < length xs
-    get_lt_of_some [] zero _ bad = absurd (cc only bad)
-    get_lt_of_some [] (suc _) _ bad = absurd (cc only bad)
-    get_lt_of_some (_ ∷ _) zero _ _ = omega
-    get_lt_of_some (_ ∷ xs) (suc i) x h = omega (get_lt_of_some xs i x h)
 
 pub compile-build_spec_sigs-loop-v_raw-init : compile-build_spec_sigs-loop-v_raw-init-goal
 compile-build_spec_sigs-loop-v_raw-init known =
@@ -201,23 +195,13 @@ compile-build_spec_sigs-loop-v_raw-init known =
        (λ i rty cty h_r h_c.
           let hc' : get_elem? known.loop-p_raw.param_tys i ≡ some cty = rw eq_lt at h_c in
           let lt_p : i < length (map ty_of known.get-f.result.parameters) =
-            omega (get_lt_v known.loop-p_raw.param_tys i cty hc', eq_plen, length-map known.get-f.result.parameters ty_of) in
+            omega (get_elem?_lt known.loop-p_raw.param_tys i cty hc', eq_plen, length-map known.get-f.result.parameters ty_of) in
           elim (get_elem?_append_co (map ty_of known.get-f.result.parameters) (map ty_of known.get-f.result.variables) i rty h_r) [
             inl (_, hr0) ↦ c_p i rty cty hr0 hc'
           | inr (ge, _) ↦ absurd (omega (lt_p, ge))
           ],
         λ i cty pk lay h_c h_p h_l.
           m_p i cty pk lay (rw eq_lt at h_c) (rw eq_lp at h_p) (rw eq_ll at h_l)))
-  where
-    drop_nil_le : {A : Type 0} (xs : List A) (n : ℕ) → drop n xs ≡ [] → length xs ≤ n
-    drop_nil_le [] _ _ = omega
-    drop_nil_le (_ ∷ _) zero bad = absurd (cc only bad)
-    drop_nil_le (_ ∷ xs) (suc n) h = omega (drop_nil_le xs n h)
-    get_lt_v : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → i < length xs
-    get_lt_v [] zero _ bad = absurd (cc only bad)
-    get_lt_v [] (suc _) _ bad = absurd (cc only bad)
-    get_lt_v (_ ∷ _) zero _ _ = omega
-    get_lt_v (_ ∷ xs) (suc i) x h = omega (get_lt_v xs i x h)
 
 pub compile-build_spec_sigs-loop-v_raw-preserved : compile-build_spec_sigs-loop-v_raw-preserved-goal
 compile-build_spec_sigs-loop-v_raw-preserved known =
@@ -235,10 +219,10 @@ compile-build_spec_sigs-loop-v_raw-preserved known =
      rw (known.push-7.ensures.value, known.push-9.ensures.value) (length-append _ _ ∙ ap (λ x. x + 1) l_la ∙ sym (length-append _ _)),
      rw known.push-7.ensures.value (omega (len_snoc, le_pl)),
      rw known.push-7.ensures.value (ap (λ n. drop n known.get-f.result.variables) diff_suc ∙ dr_next),
-     rw known.push-7.ensures.value (omega (diff_suc, get_lt_vp known.get-f.result.variables _ _ v_at)),
-     λ i ty h. rw known.push-7.ensures.value (get_elem?_snoc_lt known.loop-v_raw.local_tys _ i (omega (get_lt_vp known.loop-p_raw.param_tys i ty h, le_pl)) ∙ pref_t i ty h),
-     λ i pk h. rw known.push-8.ensures.value (get_elem?_snoc_lt known.loop-v_raw.local_passings _ i (omega (get_lt_vp known.loop-p_raw.param_passings i pk h, known.loop-p_raw.invariant.0, le_pl, l_pk)) ∙ pref_p i pk h),
-     λ i la h. rw known.push-9.ensures.value (get_elem?_snoc_lt known.loop-v_raw.local_layouts _ i (omega (get_lt_vp known.loop-p_raw.param_layouts i la h, known.loop-p_raw.invariant.1, le_pl, l_la)) ∙ pref_l i la h),
+     rw known.push-7.ensures.value (omega (diff_suc, get_elem?_lt known.get-f.result.variables _ _ v_at)),
+     λ i ty h. rw known.push-7.ensures.value (get_elem?_snoc_lt known.loop-v_raw.local_tys _ i (omega (get_elem?_lt known.loop-p_raw.param_tys i ty h, le_pl)) ∙ pref_t i ty h),
+     λ i pk h. rw known.push-8.ensures.value (get_elem?_snoc_lt known.loop-v_raw.local_passings _ i (omega (get_elem?_lt known.loop-p_raw.param_passings i pk h, known.loop-p_raw.invariant.0, le_pl, l_pk)) ∙ pref_p i pk h),
+     λ i la h. rw known.push-9.ensures.value (get_elem?_snoc_lt known.loop-v_raw.local_layouts _ i (omega (get_elem?_lt known.loop-p_raw.param_layouts i la h, known.loop-p_raw.invariant.1, le_pl, l_la)) ∙ pref_l i la h),
      rw known.push-7.ensures.value (each_snoc known.loop-v_raw.local_tys known.in-Ok-resolve_wasm32-3.field-0 (λ x h. l_new.owns x (own_l x h)) own_vty),
      learns_weaken (λ _ _ _. tt) (learns_trans lr_l l_new),
      λ m me hm tgt ag.
@@ -257,7 +241,7 @@ compile-build_spec_sigs-loop-v_raw-preserved known =
               let dr_p_nil : drop (length known.loop-p_raw.param_tys) known.get-f.result.parameters ≡ [] =
                 known.loop-p_raw.invariant.5 ∙ (grind default_tactic) in
               let plen_eq : length known.loop-p_raw.param_tys ≡ length (map ty_of known.get-f.result.parameters) =
-                omega (known.loop-p_raw.invariant.6, drop_nil_vp known.get-f.result.parameters _ dr_p_nil, length-map known.get-f.result.parameters ty_of) in
+                omega (known.loop-p_raw.invariant.6, drop_nil_le known.get-f.result.parameters _ dr_p_nil, length-map known.get-f.result.parameters ty_of) in
               elim (get_elem?_append_co (map ty_of known.get-f.result.parameters) (map ty_of known.get-f.result.variables) i rty h_r) [
                 inl (lt_p, _) ↦ absurd (omega (eq_i, le_pl, plen_eq, lt_p))
               | inr (_, h_rv) ↦
@@ -284,16 +268,6 @@ compile-build_spec_sigs-loop-v_raw-preserved known =
                ext_cur ∙ ap as_extent eq_l,
                subst (λ c. wasm_passing_of_linear m.program (value_of m c) ≡ some pk) eq_c (pk_cur ∙ ap some eq_p))
           ]))
-  where
-    drop_nil_vp : {A : Type 0} (xs : List A) (n : ℕ) → drop n xs ≡ [] → length xs ≤ n
-    drop_nil_vp [] _ _ = omega
-    drop_nil_vp (_ ∷ _) zero bad = absurd (cc only bad)
-    drop_nil_vp (_ ∷ xs) (suc n) h = omega (drop_nil_vp xs n h)
-    get_lt_vp : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → i < length xs
-    get_lt_vp [] zero _ bad = absurd (cc only bad)
-    get_lt_vp [] (suc _) _ bad = absurd (cc only bad)
-    get_lt_vp (_ ∷ _) zero _ _ = omega
-    get_lt_vp (_ ∷ xs) (suc i) x h = omega (get_lt_vp xs i x h)
 
 pub compile-build_spec_sigs-loop-idx-preserved : compile-build_spec_sigs-loop-idx-preserved-goal
 compile-build_spec_sigs-loop-idx-preserved known =
@@ -315,11 +289,11 @@ compile-build_spec_sigs-loop-idx-preserved known =
     let fn_eq : Rattle.mir.specs.Items.function_of known.get-f.result ≡ known.in-Some.field-0.now.func =
       grind default_tactic in
     let eq_plen_raw : length known.loop-p_raw.param_tys ≡ length known.get-f.result.parameters =
-      omega (le_p, drop_nil_co known.get-f.result.parameters _ dr_p_nil) in
+      omega (le_p, drop_nil_le known.get-f.result.parameters _ dr_p_nil) in
     let eq_plen : length known.loop-p_raw.param_tys ≡ length known.in-Some.field-0.now.func.parameters =
       grind (eq_plen_raw, length-map known.get-f.result.parameters ty_of, fn_eq) in
     let eq_vlen : length known.loop-v_raw.local_tys - length known.loop-p_raw.param_tys ≡ length known.get-f.result.variables =
-      omega (le_v, drop_nil_co known.get-f.result.variables _ dr_v_nil) in
+      omega (le_v, drop_nil_le known.get-f.result.variables _ dr_v_nil) in
     let lt_eq : local_types (Rattle.mir.specs.Items.function_of known.get-f.result)
                 ≡ map ty_of known.get-f.result.parameters ++ map ty_of known.get-f.result.variables =
       grind default_tactic in
@@ -433,7 +407,7 @@ compile-build_spec_sigs-loop-idx-preserved known =
           all_type_layout_of_pointwise (record { declarations = m.program; environment = me }) (local_types known.in-Some.field-0.now.func)
             (λ i ty hty.
               let lt_i : i < length known.loop-v_raw.local_tys =
-                omega (get_lt_co (local_types known.in-Some.field-0.now.func) i ty hty, eq_llen) in
+                omega (get_elem?_lt (local_types known.in-Some.field-0.now.func) i ty hty, eq_llen) in
               let (ct, ct_at) = get_elem?_lt_co known.loop-v_raw.local_tys i lt_i in
               let (pk, pk_at) = get_elem?_lt_co known.loop-v_raw.local_passings i (omega (lt_i, l_pk)) in
               let (la, la_at) = get_elem?_lt_co known.loop-v_raw.local_layouts i (omega (lt_i, l_la)) in
@@ -465,16 +439,6 @@ compile-build_spec_sigs-loop-idx-preserved known =
                (subst (SigMatchesSpec known.loop-v_raw.types (eqb known.loop-idx.idx 0) known.in-Some.field-0.now) eq_s mat_new))
        ],
      learns_weaken (λ _ _ _. tt) (learns_trans lr_idx l_step))
-  where
-    drop_nil_co : {A : Type 0} (xs : List A) (n : ℕ) → drop n xs ≡ [] → length xs ≤ n
-    drop_nil_co [] _ _ = omega
-    drop_nil_co (_ ∷ _) zero bad = absurd (cc only bad)
-    drop_nil_co (_ ∷ xs) (suc n) h = omega (drop_nil_co xs n h)
-    get_lt_co : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → i < length xs
-    get_lt_co [] zero _ bad = absurd (cc only bad)
-    get_lt_co [] (suc _) _ bad = absurd (cc only bad)
-    get_lt_co (_ ∷ _) zero _ _ = omega
-    get_lt_co (_ ∷ xs) (suc i) x h = omega (get_lt_co xs i x h)
 
 pub compile-compile_linear_program-loop-idx-init : compile-compile_linear_program-loop-idx-init-goal
 compile-compile_linear_program-loop-idx-init known =
@@ -567,14 +531,14 @@ compile-compile_linear_program-loop-idx-preserved known =
              params_eq = ta.params_at known.loop-idx.idx _ sm_hit;
              locs_conc = λ l rty cty hr hc.
                let lt_l : l < length known.in-Some-get.field-0.now.local_tys =
-                 omega (get_lt_lp _ l cty hc, length-map known.in-Some-get.field-0.now.local_tys (value_of m)) in
+                 omega (get_elem?_lt _ l cty hc, length-map known.in-Some-get.field-0.now.local_tys (value_of m)) in
                let (ch, ch_at) = get_elem?_lt_co known.in-Some-get.field-0.now.local_tys l lt_l in
                let eq_c : value_of m ch ≡ cty = grind_qf only (get_elem?_map_co (value_of m) known.in-Some-get.field-0.now.local_tys l ch ch_at, hc) in
                locs_c l rty ch hr ch_at ∙ ap some eq_c;
              locs_len_eq = length-map known.in-Some-get.field-0.now.local_tys (value_of m) ∙ mat_cur.locals_len;
              param_tys_prefix = λ i ty hp.
                let lt_i : i < length known.in-Some-get.field-0.now.param_tys =
-                 omega (get_lt_lp _ i ty hp, length-map known.in-Some-get.field-0.now.param_tys (value_of m)) in
+                 omega (get_elem?_lt _ i ty hp, length-map known.in-Some-get.field-0.now.param_tys (value_of m)) in
                let (ch, ch_at) = get_elem?_lt_co known.in-Some-get.field-0.now.param_tys i lt_i in
                let eq_c : value_of m ch ≡ ty = grind_qf only (get_elem?_map_co (value_of m) known.in-Some-get.field-0.now.param_tys i ch ch_at, hp) in
                get_elem?_map_co (value_of m) known.in-Some-get.field-0.now.local_tys i ch (sm_cur.params_prefix i ch ch_at) ∙ ap some eq_c;
@@ -651,12 +615,6 @@ compile-compile_linear_program-loop-idx-preserved known =
                  slot_cur)
           ] refl))
        (learns_trans lr_loop l_step))
-  where
-    get_lt_lp : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → i < length xs
-    get_lt_lp [] zero _ bad = absurd (cc only bad)
-    get_lt_lp [] (suc _) _ bad = absurd (cc only bad)
-    get_lt_lp (_ ∷ _) zero _ _ = omega
-    get_lt_lp (_ ∷ xs) (suc i) x h = omega (get_lt_lp xs i x h)
 
 pub compile-compile_linear_program-returns : compile-compile_linear_program-returns-goal
 compile-compile_linear_program-returns known =
